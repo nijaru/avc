@@ -3,7 +3,7 @@ use avc::{
     Entry, Id, Object,
     engine::{Edit, Engine, MergeBudget},
     git::GitOid,
-    repository::{Error, Operation, Repository},
+    repository::{Error, Operation, Receipt, RefName, RefOperation, Repository},
 };
 use std::{
     collections::BTreeSet,
@@ -149,6 +149,25 @@ impl Fixture {
             tree,
         }
     }
+    fn advance(&self) -> GitOid {
+        let blob = hash(&self.git, "blob", b"upstream only\n");
+        let mut listing = self.listing.clone();
+        listing.extend_from_slice(format!("100644 blob {blob}\tupstream\0").as_bytes());
+        let tree = text(git(&self.git, &["mktree", "-z"], &listing));
+        let prior = self.commit.to_string().replace("sha1:", "");
+        let oid = hash(
+            &self.git,
+            "commit",
+            &commit_bytes(&tree, Some(&prior), b"Advance upstream\n"),
+        );
+        git(
+            &self.git,
+            &["update-ref", "refs/heads/main", &oid, &prior],
+            b"",
+        );
+        oid.parse().unwrap()
+    }
+
     fn native(&self) -> (tempfile::TempDir, Repository) {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("live"), b"untouched").unwrap();
@@ -1087,9 +1106,240 @@ fn actual_cli_roundtrip_guards_mutations_and_reports_foreign_scope() {
         text(git(&f.git, &["rev-parse", &format!("{oid}^")], b"")),
         commit.replace("sha1:", "")
     );
+
+    let upstream = f.advance();
+    let observed = upstream.to_string();
+    let upstream_hex = observed.strip_prefix("sha1:").unwrap();
+    let fetch = [
+        "git",
+        "fetch",
+        "--git-dir",
+        foreign,
+        "--commit",
+        &observed,
+        "--into",
+        "upstream/main",
+        "--expected-generation",
+        "0",
+        "--request-key",
+        "fetch-tip",
+    ];
+    let before = success(cli(dir.path(), &["status"]));
+    let objects_before = objects(&f.git);
+    assert!(!cli(dir.path(), &fetch).status.success());
+    let fetch = [&["--experimental"][..], &fetch].concat();
+    let fetched = success(cli(dir.path(), &fetch));
+    assert!(fetched.contains(&format!("foreign={upstream} ancestry=foreign")));
+    let anchor = fetched
+        .split_whitespace()
+        .find_map(|s| s.strip_prefix("revision="))
+        .unwrap();
+    let named = success(cli(dir.path(), &["ref", "list"]));
+    assert_eq!(
+        named.trim(),
+        format!("ref=upstream/main revision={anchor} generation=1")
+    );
+    assert_eq!(success(cli(dir.path(), &["status"])), before);
+    assert_eq!(objects(&f.git), objects_before);
+    assert_eq!(success(cli(dir.path(), &["receipt", "fetch-tip"])), fetched);
+    assert!(
+        success(cli(dir.path(), &["git", "origins", "--revision", anchor]))
+            .contains(&format!("foreign={upstream}"))
+    );
+
+    // The branch moved in stock Git, but the exact native rebase still uses its
+    // original parent as the comparison base, not a fabricated native ancestry.
+    success(cli(
+        dir.path(),
+        &[
+            "--experimental",
+            "rebase",
+            "--onto",
+            anchor,
+            "--expected-generation",
+            "3",
+            "--request-key",
+            "rebase-onto-upstream",
+        ],
+    ));
+    let candidate = success(cli(
+        dir.path(),
+        &["--experimental", "git", "export", "--git-dir", foreign],
+    ));
+    let new_oid = candidate
+        .split_whitespace()
+        .find_map(|s| s.strip_prefix("commit=sha1:"))
+        .unwrap();
+    assert_eq!(
+        text(git(&f.git, &["show", "-s", "--format=%P", new_oid], b"")),
+        upstream_hex
+    );
+    assert_eq!(
+        git(&f.git, &["show", &format!("{new_oid}:upstream")], b""),
+        b"upstream only\n"
+    );
+    assert_eq!(
+        git(&f.git, &["show", &format!("{new_oid}:cli")], b""),
+        b"native CLI\r\n"
+    );
+    assert_eq!(
+        text(git(&f.git, &["rev-parse", "refs/heads/main"], b"")),
+        upstream_hex
+    );
+    assert_eq!(fs::read(bytes).unwrap(), b"native CLI\r\n");
+
     fs::rename(&f.git, f.git.with_extension("gone")).unwrap();
+    assert_eq!(success(cli(dir.path(), &fetch)), fetched);
     assert_eq!(
         success(cli(dir.path(), &[&["--experimental"][..], &args].concat())),
         receipt
     );
+}
+
+#[test]
+fn fetch_owns_origin_payload_and_name_in_one_transaction() {
+    let f = Fixture::new();
+    let (native, mut repo) = f.native();
+    let upstream = f.advance();
+    let name: RefName = "upstream/main".parse().unwrap();
+    let original = repo.status().unwrap();
+    let seeded = repo
+        .set_reference(&name, original.revision.unwrap(), 0, "seed")
+        .unwrap();
+    let before = counts(native.path());
+    let db = rusqlite::Connection::open(native.path().join(".avc/store.sqlite")).unwrap();
+    db.execute_batch("CREATE TRIGGER deny_fetch BEFORE INSERT ON operations WHEN NEW.kind = 'fetch-git' BEGIN SELECT RAISE(ABORT, 'deny fetch receipt'); END;").unwrap();
+    let err = repo
+        .fetch_git(&f.git, upstream, &name, 1, "fetch")
+        .unwrap_err();
+    assert!(err.to_string().contains("deny fetch receipt"), "{err}");
+    assert_eq!(counts(native.path()), before);
+    assert_eq!(repo.reference(&name).unwrap(), Some(seeded.after));
+    assert_eq!(repo.status().unwrap(), original);
+    assert_eq!(repo.receipt("fetch").unwrap(), None);
+    db.execute_batch("DROP TRIGGER deny_fetch").unwrap();
+
+    let fetched = repo.fetch_git(&f.git, upstream, &name, 1, "fetch").unwrap();
+    let anchor = fetched.after.revision;
+    assert_eq!(fetched.before, Some(seeded.after));
+    assert_eq!(fetched.after.generation, 2);
+    assert_eq!(
+        fetched.operation,
+        RefOperation::FetchGit { commit: upstream }
+    );
+    assert_eq!(repo.status().unwrap(), original);
+    assert!(repo.revision(anchor).unwrap().parents.is_empty());
+    assert_eq!(
+        repo.git_origin(anchor).unwrap().unwrap().parents,
+        vec![f.commit]
+    );
+    assert!(matches!(
+        repo.set_reference(&name, anchor, 1, "fetch"),
+        Err(Error::RequestKeyReuse(_))
+    ));
+    let missing_dir = f.git.with_extension("missing");
+    assert!(matches!(
+        repo.fetch_git(&missing_dir, f.commit, &name, 1, "fetch"),
+        Err(Error::RequestKeyReuse(_))
+    ));
+    assert!(matches!(
+        repo.fetch_git(&missing_dir, upstream, &name, 1, "fresh-key"),
+        Err(Error::StaleReference {
+            expected: 1,
+            actual: 2,
+            ..
+        })
+    ));
+    assert_eq!(
+        repo.set_reference(&name, original.revision.unwrap(), 2, "repin")
+            .unwrap()
+            .after
+            .generation,
+        3
+    );
+    assert_eq!(
+        repo.fetch_git(&missing_dir, upstream, &name, 1, "fetch")
+            .unwrap(),
+        fetched
+    );
+
+    // Portable selected history owns the fetched origin, not the local label.
+    repo.select_revision(anchor, original.generation, "select-upstream")
+        .unwrap();
+    let mut portable = Vec::new();
+    repo.export_history(&mut portable).unwrap();
+    let restored_dir = tempfile::tempdir().unwrap();
+    let mut restored = Repository::init(restored_dir.path()).unwrap();
+    restored
+        .import_history(portable.as_slice(), "restore")
+        .unwrap();
+    assert_eq!(
+        restored.git_origin(anchor).unwrap(),
+        repo.git_origin(anchor).unwrap()
+    );
+    assert_eq!(restored.reference(&name).unwrap(), None);
+
+    // Damage may prevent export, but cannot reclassify an accepted fetched
+    // anchor as a native root or erase a completed fetch receipt.
+    db.execute_batch("PRAGMA foreign_keys=OFF; DROP TRIGGER git_origins_no_delete")
+        .unwrap();
+    assert_eq!(
+        db.execute(
+            "DELETE FROM git_origins WHERE revision = ?1",
+            [anchor.to_bytes().unwrap().as_slice()]
+        )
+        .unwrap(),
+        1
+    );
+    let foreign_before = objects(&f.git);
+    assert!(
+        repo.export_git(&f.git, anchor)
+            .unwrap_err()
+            .to_string()
+            .contains("missing retained Git origin")
+    );
+    assert_eq!(objects(&f.git), foreign_before);
+    assert_eq!(repo.receipt("fetch").unwrap(), Some(Receipt::Ref(fetched)));
+}
+
+#[test]
+fn concurrent_fetch_uses_the_name_cas_and_reconciles_identical_requests() {
+    let f = Fixture::new();
+    let (native, repo) = f.native();
+    let upstream = f.advance();
+    let initial = repo.status().unwrap();
+    let run = |name: &RefName, keys: [&str; 2]| {
+        let barrier = std::sync::Barrier::new(2);
+        let barrier = &barrier;
+        let git = &f.git;
+        let handles = keys.map(|key| (Repository::open(native.path()).unwrap(), key));
+        std::thread::scope(|scope| {
+            handles
+                .map(|(mut handle, key)| {
+                    scope.spawn(move || {
+                        barrier.wait();
+                        handle.fetch_git(git, upstream, name, 0, key)
+                    })
+                })
+                .map(|task| task.join().unwrap())
+        })
+    };
+    let name = "upstream/main".parse().unwrap();
+    let mut race = run(&name, ["left", "right"]);
+    race.sort_by_key(Result::is_err);
+    assert!(race[0].is_ok());
+    assert!(matches!(
+        race[1],
+        Err(Error::StaleReference {
+            expected: 0,
+            actual: 1,
+            ..
+        })
+    ));
+    let second = "shared".parse().unwrap();
+    let [a, b] = run(&second, ["same", "same"]);
+    assert_eq!(a.unwrap(), b.unwrap());
+    assert_eq!(repo.status().unwrap(), initial);
+    assert_eq!(repo.references(None, 20).unwrap().len(), 2);
+    assert_eq!(counts(native.path()).1, 2); // Original and one fetched origin.
 }

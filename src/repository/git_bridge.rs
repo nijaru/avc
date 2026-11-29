@@ -1,6 +1,6 @@
 //! Local Git translation. Origin records are retained authority about a foreign
 //! boundary; generated export mappings are deterministic derived data, not refs.
-use super::*;
+use super::{references::RefUpdate, *};
 use crate::{
     Revision,
     git::{GitCommit, GitOid, GitPlan, GitStore},
@@ -38,6 +38,62 @@ impl Repository {
             }
             return Err(Error::NotEmpty);
         }
+        let prepared = self.prepare_git_anchor(git_dir, commit)?;
+        self.publish(
+            0,
+            request_key,
+            prepared.objects,
+            Mutation::ImportGit {
+                root: prepared.root,
+                origin: &prepared.origin,
+            },
+        )
+    }
+
+    /// Admit one exact local Git tip under a native name's generation, without
+    /// advancing the selected source/head. The directory supplies bytes, not
+    /// identity or an upstream binding. Retry needs only the exact request.
+    pub fn fetch_git(
+        &mut self,
+        git_dir: &Path,
+        commit: GitOid,
+        name: &RefName,
+        expected_generation: u64,
+        request_key: &str,
+    ) -> Result<RefReceipt> {
+        self.ensure_idle()?;
+        check_request_key(request_key)?;
+        let update = RefUpdate {
+            name,
+            expected: expected_generation,
+            key: request_key,
+            operation: RefOperation::FetchGit { commit },
+        };
+        if let Some(prior) = update.recover_committed(&self.connection)? {
+            return Ok(prior);
+        }
+        let prepared = update
+            .check_before(&self.connection)
+            .and_then(|_| self.prepare_git_anchor(git_dir, commit));
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                // A concurrent identical request can win while we check the
+                // lease or read Git. Reconcile before returning that failure.
+                return match update.recover_committed(&self.connection)? {
+                    Some(prior) => Ok(prior),
+                    None => Err(error),
+                };
+            }
+        };
+        self.publish_reference(update, |tx| {
+            insert_objects(tx, prepared.objects)?;
+            insert_origin(tx, &prepared.origin)?;
+            Ok(prepared.origin.revision)
+        })
+    }
+
+    fn prepare_git_anchor(&self, git_dir: &Path, commit: GitOid) -> Result<PreparedAnchor> {
         let git = GitStore::open(git_dir)?;
         let foreign = git.read_commit(commit)?;
         let mut engine = Engine::new();
@@ -52,16 +108,11 @@ impl Repository {
         };
         let records = collect_closure([revision], |id| encode_bounded(engine.object(id)?))?;
         engine.verify(revision, limits())?;
-        let prepared = self.prepare_objects(records)?;
-        self.publish(
-            0,
-            request_key,
-            prepared,
-            Mutation::ImportGit {
-                root,
-                origin: &origin,
-            },
-        )
+        Ok(PreparedAnchor {
+            root,
+            origin,
+            objects: self.prepare_objects(records)?,
+        })
     }
 
     pub(super) fn reconcile_git_import(
@@ -206,6 +257,12 @@ impl Repository {
     }
 }
 
+struct PreparedAnchor {
+    root: Id,
+    origin: GitOrigin,
+    objects: Vec<(Id, Vec<u8>)>,
+}
+
 fn change(commit: GitOid) -> [u8; 16] {
     let bytes = commit.to_bytes();
     let mut hash = blake3::Hasher::new();
@@ -292,7 +349,8 @@ fn read_origin_record(connection: &Connection, revision: Id) -> Result<Option<Gi
         [revision.to_bytes()?.as_slice()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
     ).optional()?;
     if row.is_none() && connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM operations WHERE kind = 'import-git' AND after_revision = ?1)",
+        "SELECT EXISTS(SELECT 1 FROM operations WHERE kind = 'import-git' AND after_revision = ?1
+                       UNION ALL SELECT 1 FROM operations WHERE kind = 'fetch-git' AND after_ref_revision = ?1)",
         [revision.to_bytes()?.as_slice()], |r| r.get::<_, bool>(0))? {
         return Err(invalid("missing retained Git origin"));
     }

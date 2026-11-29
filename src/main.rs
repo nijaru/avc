@@ -1,6 +1,8 @@
 //! Thin experimental CLI; source selection and authored history are explicit.
 use avc::engine::{Edit, Engine, Limits, MergeBudget, Relocate};
-use avc::repository::{RefName, RefReceipt, RefValue, Repository, Selection, SelectionReceipt};
+use avc::repository::{
+    RefName, RefOperation, RefReceipt, RefValue, Repository, Selection, SelectionReceipt,
+};
 use avc::{Entry, Id, Object};
 use std::{
     io::{Read, Write},
@@ -210,7 +212,7 @@ struct Restack {
     #[usage(long)]
     request_key: String,
 }
-/// Local Git translation; no index, ref, worktree or network publication.
+/// Local Git translation; no Git ref, index, worktree or network publication.
 #[derive(Args)]
 struct Git {
     #[usage(subcommand)]
@@ -220,6 +222,8 @@ struct Git {
 enum GitCommand {
     /// Import an exact local Git commit into an untouched native store.
     Import(GitImport),
+    /// Admit an exact local Git tip under a native name without selecting it.
+    Fetch(GitFetch),
     /// Export an authored snapshot as candidate objects, not a Git ref.
     Export(GitExport),
     /// Inspect retained foreign boundaries; does not contact Git.
@@ -233,6 +237,23 @@ struct GitImport {
     /// Exact SHA-1 commit, optionally prefixed sha1:. Ref names are not accepted.
     #[usage(long)]
     commit: avc::git::GitOid,
+    #[usage(long)]
+    request_key: String,
+}
+#[derive(Args)]
+struct GitFetch {
+    /// Explicit local Git administration directory. No transport is used.
+    #[usage(long)]
+    git_dir: PathBuf,
+    /// Exact SHA-1 commit, optionally prefixed sha1:. Ref names are not accepted.
+    #[usage(long)]
+    commit: avc::git::GitOid,
+    /// Native name to create or move; not a Git tracking branch.
+    #[usage(long)]
+    into: RefName,
+    /// Expected native name generation; 0 means the name must not exist.
+    #[usage(long)]
+    expected_generation: u64,
     #[usage(long)]
     request_key: String,
 }
@@ -397,8 +418,12 @@ fn print_reference(name: &RefName, value: RefValue) {
     );
 }
 fn print_ref_receipt(receipt: &RefReceipt) {
+    let foreign = match receipt.operation {
+        RefOperation::Set { .. } => String::new(),
+        RefOperation::FetchGit { commit } => format!(" foreign={commit} ancestry=foreign"),
+    };
     println!(
-        "ref={} revision={} generation={} request={}",
+        "ref={} revision={} generation={} request={}{foreign}",
         receipt.name.as_str().escape_debug(),
         receipt.after.revision,
         receipt.after.generation,
@@ -680,7 +705,7 @@ fn run(cli: CommandLine) -> Result<()> {
                 command: RefCommand::Set(_)
             })
             | Command::Git(Git {
-                command: GitCommand::Import(_) | GitCommand::Export(_)
+                command: GitCommand::Import(_) | GitCommand::Fetch(_) | GitCommand::Export(_)
             })
     );
     if mutating && !cli.experimental {
@@ -719,6 +744,16 @@ fn run(cli: CommandLine) -> Result<()> {
                 eprintln!(
                     "Native import anchor with retained foreign Git ancestry boundary; no Git refs or files changed."
                 );
+            }
+            GitCommand::Fetch(args) => {
+                let receipt = repo.fetch_git(
+                    &args.git_dir,
+                    args.commit,
+                    &args.into,
+                    args.expected_generation,
+                    &args.request_key,
+                )?;
+                print_ref_receipt(&receipt);
             }
             GitCommand::Export(args) => {
                 let revision = match args.revision {

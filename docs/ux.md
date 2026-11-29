@@ -186,6 +186,10 @@ Agents can operate without Git, checkout, shell, or local file copy. An authenti
 
 ## 8. Fetch, push, verify, export
 
+**Available now:** `git fetch --git-dir DIR --commit OID --into NAME --expected-generation N --request-key KEY` (with `--experimental`) copies a verified exact local Git tip into a native name. Inspect the returned anchor or use it as an explicit rebase target. The local name lease does not qualify any Git branch or remote. See [Git](git.md#available-local-round-trip) for the supported subset.
+
+**Future remote workflows:**
+
 ```sh
 avc fetch origin
 avc push origin main

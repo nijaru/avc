@@ -74,6 +74,10 @@ pub enum Error {
         expected: u64,
         actual: u64,
     },
+    StaleGitTip {
+        expected: crate::git::GitOid,
+        actual: crate::git::GitOid,
+    },
     RequestKeyReuse(String),
     NotEmpty,
     RecoveryRequired,
@@ -101,6 +105,12 @@ impl fmt::Display for Error {
                     f,
                     "stale reference {}: expected {expected}, actual {actual}",
                     name.as_str().escape_debug()
+                )
+            }
+            Self::StaleGitTip { expected, actual } => {
+                write!(
+                    f,
+                    "stale Git branch tip: expected {expected}, fetched {actual}"
                 )
             }
             Self::RequestKeyReuse(key) => {

@@ -1,4 +1,5 @@
-//! Bounded, local SHA-1 Git translation. No refs, index, checkout, or network.
+//! SHA-1 Git translation. Transport stages a pinned remote tip in a private
+//! bare store; translation never writes into a Git worktree, index or ref.
 //!
 //! Limits apply independently to Git payloads and native canonical payloads:
 //! 16 MiB/object, 256 MiB/closure, 100,000 unique objects and expanded entries,
@@ -25,6 +26,9 @@ use sha1collisiondetection::Sha1CD;
 const MAX_ENTRIES: usize = 100_000;
 const MAX_AUTHOR: usize = 4096;
 const MAX_MESSAGE: usize = 1024 * 1024;
+
+mod remote;
+pub(crate) use remote::StagedTip;
 
 #[cfg(test)]
 mod tests;

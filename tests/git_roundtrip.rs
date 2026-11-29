@@ -1005,24 +1005,25 @@ fn actual_cli_native_born_export_guards_unborn_dirty_and_explicit_revision_selec
     assert_eq!(text(git(&target, &["for-each-ref"], b"")), "");
 }
 
+fn cli_command(dir: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_avc"));
+    command.arg("--repository").arg(dir).args(args);
+    command
+}
+fn cli(dir: &Path, args: &[&str]) -> std::process::Output {
+    cli_command(dir, args).output().unwrap()
+}
+fn success(output: std::process::Output) -> String {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
 #[test]
 fn actual_cli_roundtrip_guards_mutations_and_reports_foreign_scope() {
-    fn cli(dir: &Path, args: &[&str]) -> std::process::Output {
-        Command::new(env!("CARGO_BIN_EXE_avc"))
-            .arg("--repository")
-            .arg(dir)
-            .args(args)
-            .output()
-            .unwrap()
-    }
-    fn success(output: std::process::Output) -> String {
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8(output.stdout).unwrap()
-    }
     let f = Fixture::new();
     let dir = tempfile::tempdir().unwrap();
     success(cli(dir.path(), &["--experimental", "init"]));
@@ -1194,6 +1195,91 @@ fn actual_cli_roundtrip_guards_mutations_and_reports_foreign_scope() {
         success(cli(dir.path(), &[&["--experimental"][..], &args].concat())),
         receipt
     );
+}
+
+#[test]
+fn transport_fetches_only_the_requested_branch_and_requires_the_observed_tip() {
+    let f = Fixture::new();
+    let (native, repo) = f.native();
+    let upstream = f.advance();
+    let status = repo.status().unwrap();
+    let original = f.commit.to_string();
+    let tip = upstream.to_string();
+    let before = counts(native.path());
+    let git_before = objects(&f.git);
+    let refs_before = git(&f.git, &["for-each-ref"], b"");
+    let scratch = tempfile::tempdir().unwrap();
+    let args = [
+        "--experimental",
+        "git",
+        "fetch",
+        "--remote",
+        f.git.to_str().unwrap(),
+        "--branch",
+        "refs/heads/main",
+        "--commit",
+        &tip,
+        "--into",
+        "upstream/main",
+        "--expected-generation",
+        "0",
+        "--request-key",
+        "transport",
+    ];
+    let run = |args: &[&str]| {
+        cli_command(native.path(), args)
+            .env("TMPDIR", scratch.path())
+            .env("GIT_ALLOW_PROTOCOL", "")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "init.defaultObjectFormat")
+            .env("GIT_CONFIG_VALUE_0", "sha256")
+            .output()
+            .unwrap()
+    };
+    let mut stale = args;
+    stale[8] = &original;
+    let rejected = run(&stale);
+    assert!(!rejected.status.success());
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr)
+            .contains(&format!("expected {original}, fetched {tip}"))
+    );
+    let mut wrong_branch = args;
+    wrong_branch[6] = "refs/heads/missing";
+    assert!(!run(&wrong_branch).status.success());
+    wrong_branch[6] = "refs/heads/main:refs/heads/other";
+    assert!(
+        String::from_utf8_lossy(&run(&wrong_branch).stderr).contains("invalid Git branch name")
+    );
+    assert!(!run(&[&args[..5], &args[7..]].concat()).status.success());
+    assert!(
+        !run(&[&args[..], &["--git-dir", f.git.to_str().unwrap()]].concat())
+            .status
+            .success()
+    );
+    assert_eq!(counts(native.path()), before);
+    assert_eq!(repo.receipt("transport").unwrap(), None);
+    assert!(fs::read_dir(scratch.path()).unwrap().next().is_none());
+
+    let receipt = success(run(&args));
+    let name = "upstream/main".parse().unwrap();
+    let anchor = repo.reference(&name).unwrap().unwrap().revision;
+    assert_eq!(
+        repo.git_origin(anchor).unwrap().unwrap().parents,
+        vec![f.commit]
+    );
+    assert_eq!(repo.status().unwrap(), status);
+    assert_eq!(objects(&f.git), git_before);
+    assert_eq!(git(&f.git, &["for-each-ref"], b""), refs_before);
+    assert!(fs::read_dir(scratch.path()).unwrap().next().is_none());
+
+    fs::rename(&f.git, f.git.with_extension("offline")).unwrap();
+    assert_eq!(success(run(&args)), receipt);
+    let mut stale_name = args;
+    stale_name[14] = "other-request";
+    let rejected = run(&stale_name);
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("stale reference upstream/main"));
+    assert!(fs::read_dir(scratch.path()).unwrap().next().is_none());
 }
 
 #[test]

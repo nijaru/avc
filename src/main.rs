@@ -212,7 +212,7 @@ struct Restack {
     #[usage(long)]
     request_key: String,
 }
-/// Local Git translation; no Git ref, index, worktree or network publication.
+/// Git translation and read-only fetch; no Git ref, index or worktree publication.
 #[derive(Args)]
 struct Git {
     #[usage(subcommand)]
@@ -222,7 +222,7 @@ struct Git {
 enum GitCommand {
     /// Import an exact local Git commit into an untouched native store.
     Import(GitImport),
-    /// Admit an exact local Git tip under a native name without selecting it.
+    /// Admit an exact Git tip from a local store or a remote branch without selecting it.
     Fetch(GitFetch),
     /// Export an authored snapshot as candidate objects, not a Git ref.
     Export(GitExport),
@@ -242,9 +242,15 @@ struct GitImport {
 }
 #[derive(Args)]
 struct GitFetch {
-    /// Explicit local Git administration directory. No transport is used.
-    #[usage(long)]
-    git_dir: PathBuf,
+    /// Read objects from an explicit local Git administration directory.
+    #[usage(long, conflicts("--remote", "--branch"))]
+    git_dir: Option<PathBuf>,
+    /// Fetch over HTTPS or from an absolute path to a trusted bare Git repo.
+    #[usage(long, requires("--branch"))]
+    remote: Option<String>,
+    /// Full remote branch name (refs/heads/NAME); the fetched tip must match --commit.
+    #[usage(long, requires("--remote"))]
+    branch: Option<String>,
     /// Exact SHA-1 commit, optionally prefixed sha1:. Ref names are not accepted.
     #[usage(long)]
     commit: avc::git::GitOid,
@@ -746,13 +752,24 @@ fn run(cli: CommandLine) -> Result<()> {
                 );
             }
             GitCommand::Fetch(args) => {
-                let receipt = repo.fetch_git(
-                    &args.git_dir,
-                    args.commit,
-                    &args.into,
-                    args.expected_generation,
-                    &args.request_key,
-                )?;
+                let receipt = match (&args.git_dir, &args.remote, &args.branch) {
+                    (Some(dir), None, None) => repo.fetch_git(
+                        dir,
+                        args.commit,
+                        &args.into,
+                        args.expected_generation,
+                        &args.request_key,
+                    ),
+                    (None, Some(remote), Some(branch)) => repo.fetch_git_remote(
+                        remote,
+                        branch,
+                        args.commit,
+                        &args.into,
+                        args.expected_generation,
+                        &args.request_key,
+                    ),
+                    _ => return Err("choose --git-dir or --remote with --branch".into()),
+                }?;
                 print_ref_receipt(&receipt);
             }
             GitCommand::Export(args) => {

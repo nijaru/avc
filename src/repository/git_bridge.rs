@@ -1,9 +1,9 @@
-//! Local Git translation. Origin records are retained authority about a foreign
+//! Git translation. Origin records are retained authority about a foreign
 //! boundary; generated export mappings are deterministic derived data, not refs.
 use super::{references::RefUpdate, *};
 use crate::{
     Revision,
-    git::{GitCommit, GitOid, GitPlan, GitStore},
+    git::{GitCommit, GitOid, GitPlan, GitStore, StagedTip},
 };
 
 /// Exact foreign boundary of a deterministic, zero-native-parent import anchor.
@@ -38,7 +38,7 @@ impl Repository {
             }
             return Err(Error::NotEmpty);
         }
-        let prepared = self.prepare_git_anchor(git_dir, commit)?;
+        let prepared = self.prepare_git_anchor(&GitStore::open(git_dir)?, commit)?;
         self.publish(
             0,
             request_key,
@@ -61,6 +61,37 @@ impl Repository {
         expected_generation: u64,
         request_key: &str,
     ) -> Result<RefReceipt> {
+        self.fetch_git_from(name, expected_generation, request_key, commit, |repo| {
+            repo.prepare_git_anchor(&GitStore::open(git_dir)?, commit)
+        })
+    }
+
+    /// Stage one fully qualified branch from an explicit HTTPS or trusted local
+    /// bare endpoint. The fetched tip must match `commit`. The endpoint and
+    /// branch are not recorded as provenance or used during receipt recovery.
+    pub fn fetch_git_remote(
+        &mut self,
+        remote: &str,
+        branch: &str,
+        commit: GitOid,
+        name: &RefName,
+        expected_generation: u64,
+        request_key: &str,
+    ) -> Result<RefReceipt> {
+        self.fetch_git_from(name, expected_generation, request_key, commit, |repo| {
+            let staged = StagedTip::fetch(remote, branch, commit)?;
+            repo.prepare_git_anchor(&staged.store, commit)
+        })
+    }
+
+    fn fetch_git_from(
+        &mut self,
+        name: &RefName,
+        expected_generation: u64,
+        request_key: &str,
+        commit: GitOid,
+        prepare: impl FnOnce(&Self) -> Result<PreparedAnchor>,
+    ) -> Result<RefReceipt> {
         self.ensure_idle()?;
         check_request_key(request_key)?;
         let update = RefUpdate {
@@ -74,7 +105,7 @@ impl Repository {
         }
         let prepared = update
             .check_before(&self.connection)
-            .and_then(|_| self.prepare_git_anchor(git_dir, commit));
+            .and_then(|_| prepare(self));
         let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -93,8 +124,7 @@ impl Repository {
         })
     }
 
-    fn prepare_git_anchor(&self, git_dir: &Path, commit: GitOid) -> Result<PreparedAnchor> {
-        let git = GitStore::open(git_dir)?;
+    fn prepare_git_anchor(&self, git: &GitStore, commit: GitOid) -> Result<PreparedAnchor> {
         let foreign = git.read_commit(commit)?;
         let mut engine = Engine::new();
         let root = git.import_source(foreign.tree, &mut engine)?;

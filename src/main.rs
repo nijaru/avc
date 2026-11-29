@@ -1,5 +1,6 @@
 //! Thin experimental CLI; source selection and authored history are explicit.
 use avc::engine::{Edit, Engine, Limits, MergeBudget, Relocate};
+use avc::git::GitUpstream;
 use avc::repository::{
     RefName, RefOperation, RefReceipt, RefValue, Repository, Selection, SelectionReceipt,
 };
@@ -224,6 +225,8 @@ enum GitCommand {
     Import(GitImport),
     /// Admit an exact Git tip from a local store or a remote branch without selecting it.
     Fetch(GitFetch),
+    /// Bind and inspect named upstream snapshots.
+    Upstream(UpstreamCommands),
     /// Export an authored snapshot as candidate objects, not a Git ref.
     Export(GitExport),
     /// Inspect retained foreign boundaries; does not contact Git.
@@ -254,14 +257,48 @@ struct GitFetch {
     /// Exact SHA-1 commit, optionally prefixed sha1:. Ref names are not accepted.
     #[usage(long)]
     commit: avc::git::GitOid,
-    /// Native name to create or move; not a Git tracking branch.
+    /// Unbound native name to create or move with --git-dir or --remote.
     #[usage(long)]
-    into: RefName,
-    /// Expected native name generation; 0 means the name must not exist.
+    into: Option<RefName>,
+    /// Refresh this configured upstream using its retained endpoint and branch.
+    #[usage(long, conflicts("--into", "--git-dir", "--remote", "--branch"))]
+    upstream: Option<RefName>,
+    /// Expected native name generation; 0 creates an unbound name.
     #[usage(long)]
     expected_generation: u64,
     #[usage(long)]
     request_key: String,
+}
+#[derive(Args)]
+struct UpstreamCommands {
+    #[usage(subcommand)]
+    command: UpstreamCommand,
+}
+#[derive(Subcommands)]
+enum UpstreamCommand {
+    /// Bind a new name by fetching an exact first tip (generation 1).
+    Add(AddUpstream),
+    /// Show the last accepted snapshot without contacting Git.
+    Show(ShowUpstream),
+}
+#[derive(Args)]
+struct AddUpstream {
+    name: RefName,
+    /// Anonymous HTTPS URL or absolute path to a trusted bare Git repository.
+    #[usage(long)]
+    remote: String,
+    /// Full remote branch name (refs/heads/NAME).
+    #[usage(long)]
+    branch: String,
+    /// Exact expected Git tip; the staged branch must match this SHA-1 OID.
+    #[usage(long)]
+    commit: avc::git::GitOid,
+    #[usage(long)]
+    request_key: String,
+}
+#[derive(Args)]
+struct ShowUpstream {
+    name: RefName,
 }
 #[derive(Args)]
 struct GitExport {
@@ -424,9 +461,17 @@ fn print_reference(name: &RefName, value: RefValue) {
     );
 }
 fn print_ref_receipt(receipt: &RefReceipt) {
-    let foreign = match receipt.operation {
+    let foreign = match &receipt.operation {
         RefOperation::Set { .. } => String::new(),
         RefOperation::FetchGit { commit } => format!(" foreign={commit} ancestry=foreign"),
+        RefOperation::TrackGit { commit, upstream } => format!(
+            " foreign={commit} ancestry=foreign remote={:?} branch={:?}",
+            upstream.remote(),
+            upstream.branch()
+        ),
+        RefOperation::RefreshGit { commit } => {
+            format!(" foreign={commit} ancestry=foreign upstream=bound")
+        }
     };
     println!(
         "ref={} revision={} generation={} request={}{foreign}",
@@ -694,6 +739,39 @@ fn relocate(repo: &mut Repository, args: Move, copy: bool) -> Result<SelectionRe
     let root = engine.transform(base, &[action], &[])?;
     Ok(repo.commit_source(&engine, root, args.expected_generation, &args.request_key)?)
 }
+fn fetch_git(repo: &mut Repository, args: GitFetch) -> Result<RefReceipt> {
+    let provider = (&args.git_dir, &args.remote, &args.branch);
+    let receipt = match (&args.into, &args.upstream, provider) {
+        (Some(name), None, (Some(dir), None, None)) => repo.fetch_git(
+            dir,
+            args.commit,
+            name,
+            args.expected_generation,
+            &args.request_key,
+        ),
+        (Some(name), None, (None, Some(remote), Some(branch))) => repo.fetch_git_remote(
+            remote,
+            branch,
+            args.commit,
+            name,
+            args.expected_generation,
+            &args.request_key,
+        ),
+        (None, Some(name), (None, None, None)) => repo.refresh_git(
+            name,
+            args.expected_generation,
+            args.commit,
+            &args.request_key,
+        ),
+        _ => {
+            return Err(
+                "choose --upstream or use --into with --git-dir or --remote and --branch".into(),
+            );
+        }
+    }?;
+    Ok(receipt)
+}
+
 fn run(cli: CommandLine) -> Result<()> {
     let mutating = matches!(
         cli.command,
@@ -711,7 +789,12 @@ fn run(cli: CommandLine) -> Result<()> {
                 command: RefCommand::Set(_)
             })
             | Command::Git(Git {
-                command: GitCommand::Import(_) | GitCommand::Fetch(_) | GitCommand::Export(_)
+                command: GitCommand::Import(_)
+                    | GitCommand::Fetch(_)
+                    | GitCommand::Upstream(UpstreamCommands {
+                        command: UpstreamCommand::Add(_)
+                    })
+                    | GitCommand::Export(_)
             })
     );
     if mutating && !cli.experimental {
@@ -751,27 +834,32 @@ fn run(cli: CommandLine) -> Result<()> {
                     "Native import anchor with retained foreign Git ancestry boundary; no Git refs or files changed."
                 );
             }
-            GitCommand::Fetch(args) => {
-                let receipt = match (&args.git_dir, &args.remote, &args.branch) {
-                    (Some(dir), None, None) => repo.fetch_git(
-                        dir,
+            GitCommand::Fetch(args) => print_ref_receipt(&fetch_git(&mut repo, args)?),
+            GitCommand::Upstream(args) => match args.command {
+                UpstreamCommand::Add(args) => {
+                    let upstream = GitUpstream::new(&args.remote, &args.branch)?;
+                    print_ref_receipt(&repo.track_git(
+                        &args.name,
+                        &upstream,
                         args.commit,
-                        &args.into,
-                        args.expected_generation,
                         &args.request_key,
-                    ),
-                    (None, Some(remote), Some(branch)) => repo.fetch_git_remote(
-                        remote,
-                        branch,
-                        args.commit,
-                        &args.into,
-                        args.expected_generation,
-                        &args.request_key,
-                    ),
-                    _ => return Err("choose --git-dir or --remote with --branch".into()),
-                }?;
-                print_ref_receipt(&receipt);
-            }
+                    )?);
+                }
+                UpstreamCommand::Show(args) => {
+                    let tracked = repo
+                        .git_upstream(&args.name)?
+                        .ok_or(avc::repository::Error::NotGitUpstream(args.name.clone()))?;
+                    println!(
+                        "upstream={} remote={:?} branch={:?} git-tip={} revision={} generation={} state=last-observed",
+                        args.name.as_str().escape_debug(),
+                        tracked.upstream.remote(),
+                        tracked.upstream.branch(),
+                        tracked.commit,
+                        tracked.tip.revision,
+                        tracked.tip.generation
+                    );
+                }
+            },
             GitCommand::Export(args) => {
                 let revision = match args.revision {
                     Some(id) => id,
@@ -807,7 +895,7 @@ fn run(cli: CommandLine) -> Result<()> {
                 }
                 for origin in origins {
                     println!(
-                        "anchor={} foreign={} foreign-parents={} tracking=none ancestry=foreign",
+                        "anchor={} foreign={} foreign-parents={} ancestry=foreign",
                         origin.revision,
                         origin.commit,
                         origin.parents.len()

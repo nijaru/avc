@@ -2,7 +2,7 @@
 use avc::{
     Entry, Id, Object,
     engine::{Edit, Engine, MergeBudget},
-    git::GitOid,
+    git::{GitOid, GitUpstream},
     repository::{Error, Operation, Receipt, RefName, RefOperation, Repository},
 };
 use std::{
@@ -1043,7 +1043,7 @@ fn actual_cli_roundtrip_guards_mutations_and_reports_foreign_scope() {
     let receipt = success(cli(dir.path(), &[&["--experimental"][..], &args].concat()));
     assert!(receipt.contains(&format!("foreign={commit}")));
     let origins = success(cli(dir.path(), &["git", "origins"]));
-    assert!(origins.contains("foreign-parents=1 tracking=none ancestry=foreign"));
+    assert!(origins.contains("foreign-parents=1 ancestry=foreign"));
     assert!(success(cli(dir.path(), &["status"])).contains("Git ancestry: not inspected"));
     let bytes = dir.path().join("supplier");
     fs::write(&bytes, b"native CLI\r\n").unwrap();
@@ -1280,6 +1280,247 @@ fn transport_fetches_only_the_requested_branch_and_requires_the_observed_tip() {
     let rejected = run(&stale_name);
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("stale reference upstream/main"));
     assert!(fs::read_dir(scratch.path()).unwrap().next().is_none());
+}
+
+#[test]
+fn actual_cli_tracks_one_branch_and_refreshes_only_the_pinned_snapshot() {
+    let f = Fixture::new();
+    let (native, mut repo) = f.native();
+    put(&mut repo, "dirty", b"native", b"not yet committed");
+    let original = repo.status().unwrap();
+    let first = f.commit.to_string();
+    git(
+        &f.git,
+        &[
+            "update-ref",
+            "refs/heads/decoy",
+            first.strip_prefix("sha1:").unwrap(),
+        ],
+        b"",
+    );
+    git(&f.git, &["symbolic-ref", "HEAD", "refs/heads/decoy"], b"");
+    let remote = f.git.to_str().unwrap();
+    let add = [
+        "git",
+        "upstream",
+        "add",
+        "work/main",
+        "--remote",
+        remote,
+        "--branch",
+        "refs/heads/main",
+        "--commit",
+        &first,
+        "--request-key",
+        "bind",
+    ];
+    let run = |args: &[&str]| cli(native.path(), args);
+    assert!(!run(&add).status.success());
+    let add = [&["--experimental"][..], &add].concat();
+    let first_ack = success(run(&add));
+    let name: RefName = "work/main".parse().unwrap();
+    let binding = GitUpstream::new(remote, "refs/heads/main").unwrap();
+    let initial = repo.git_upstream(&name).unwrap().unwrap();
+    assert_eq!(initial.commit, f.commit);
+    assert_eq!(initial.tip.generation, 1);
+    assert_eq!(initial.tip.revision, original.revision.unwrap());
+    assert_eq!(initial.upstream, binding);
+    assert_eq!(repo.references(None, 20).unwrap()[0].value, initial.tip);
+    assert_eq!(repo.status().unwrap(), original);
+
+    // An ad hoc write, even to the right revision or exact OID, is not an observation.
+    assert!(matches!(
+        repo.set_reference(&name, initial.tip.revision, 1, "set"),
+        Err(Error::GitUpstreamRequiresFetch(_))
+    ));
+    let missing = f.git.with_extension("missing");
+    assert!(matches!(
+        repo.fetch_git(&missing, f.commit, &name, 1, "ad-hoc"),
+        Err(Error::GitUpstreamRequiresFetch(_))
+    ));
+    let other: RefName = "ordinary".parse().unwrap();
+    repo.set_reference(&other, initial.tip.revision, 0, "ordinary")
+        .unwrap();
+    assert!(matches!(
+        repo.refresh_git(&other, 1, f.commit, "not-bound"),
+        Err(Error::NotGitUpstream(_))
+    ));
+
+    let upstream = f.advance();
+    let tip = upstream.to_string();
+    let fetch = |pin| {
+        [
+            "--experimental",
+            "git",
+            "fetch",
+            "--upstream",
+            "work/main",
+            "--commit",
+            pin,
+            "--expected-generation",
+            "1",
+            "--request-key",
+            "refresh",
+        ]
+    };
+    let refs = git(&f.git, &["for-each-ref"], b"");
+    let rejected = run(&fetch(&first));
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("stale Git branch tip"));
+    assert_eq!(repo.git_upstream(&name).unwrap(), Some(initial));
+    assert_eq!(repo.receipt("refresh").unwrap(), None);
+    let refreshed = success(run(&fetch(&tip)));
+    let current = repo.git_upstream(&name).unwrap().unwrap();
+    assert_eq!(current.commit, upstream);
+    assert_eq!(current.tip.generation, 2);
+    assert_eq!(current.upstream, binding);
+    assert_eq!(
+        repo.git_origin(current.tip.revision)
+            .unwrap()
+            .unwrap()
+            .parents,
+        vec![f.commit]
+    );
+    assert_eq!(repo.status().unwrap(), original);
+    assert_eq!(git(&f.git, &["for-each-ref"], b""), refs);
+
+    fs::rename(&f.git, f.git.with_extension("offline")).unwrap();
+    let shown = success(run(&["git", "upstream", "show", "work/main"]));
+    assert!(shown.contains(&format!(
+        "git-tip={tip} revision={} generation=2 state=last-observed",
+        current.tip.revision
+    )));
+    assert_eq!(success(run(&add)), first_ack);
+    assert_eq!(success(run(&fetch(&tip))), refreshed);
+    assert_eq!(success(run(&["receipt", "refresh"])), refreshed);
+    let changed = GitUpstream::new(remote, "refs/heads/elsewhere").unwrap();
+    assert!(matches!(
+        repo.track_git(&name, &changed, f.commit, "bind"),
+        Err(Error::RequestKeyReuse(_))
+    ));
+    assert!(matches!(
+        repo.track_git(&name, &changed, f.commit, "new-bind"),
+        Err(Error::StaleReference {
+            expected: 0,
+            actual: 2,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn upstream_journal_enforces_scope_and_rolls_back_origin_and_binding() {
+    let f = Fixture::new();
+    let native = tempfile::tempdir().unwrap();
+    let mut repo = Repository::init(native.path()).unwrap();
+    let name: RefName = "tracked".parse().unwrap();
+    let upstream = GitUpstream::new(f.git.to_str().unwrap(), "refs/heads/main").unwrap();
+    let db = rusqlite::Connection::open(native.path().join(".avc/store.sqlite")).unwrap();
+    db.execute_batch("CREATE TRIGGER deny_track BEFORE INSERT ON operations WHEN NEW.kind = 'track-git' BEGIN SELECT RAISE(ABORT, 'deny track receipt'); END;").unwrap();
+    let before = counts(native.path());
+    let err = repo
+        .track_git(&name, &upstream, f.commit, "track")
+        .unwrap_err();
+    assert!(err.to_string().contains("deny track receipt"));
+    assert_eq!(counts(native.path()), before);
+    assert!(repo.git_upstream(&name).unwrap().is_none());
+    assert!(repo.receipt("track").unwrap().is_none());
+    db.execute_batch("DROP TRIGGER deny_track; PRAGMA foreign_keys=ON")
+        .unwrap();
+    let receipt = repo.track_git(&name, &upstream, f.commit, "track").unwrap();
+    assert_eq!(
+        receipt.operation,
+        RefOperation::TrackGit {
+            commit: f.commit,
+            upstream: upstream.clone()
+        }
+    );
+    let revision_bytes = receipt.after.revision.to_bytes().unwrap();
+    let commit_bytes = f.commit.to_bytes();
+    for (kind, target, prev, next, oid, endpoint, branch) in [
+        ("ref-set", "tracked", Some(1), 2, None, None, None),
+        (
+            "fetch-git",
+            "tracked",
+            Some(1),
+            2,
+            Some(commit_bytes.as_slice()),
+            None,
+            None,
+        ),
+        (
+            "refresh-git",
+            "new",
+            None,
+            1,
+            Some(commit_bytes.as_slice()),
+            None,
+            None,
+        ),
+        (
+            "track-git",
+            "tracked",
+            Some(1),
+            2,
+            Some(commit_bytes.as_slice()),
+            Some(upstream.remote()),
+            Some(upstream.branch()),
+        ),
+        (
+            "track-git",
+            "new",
+            None,
+            1,
+            Some(commit_bytes.as_slice()),
+            Some(upstream.remote()),
+            None,
+        ),
+    ] {
+        let attempted = db.execute("INSERT INTO operations (request_key, kind, ref_name, before_ref_generation, after_ref_generation, after_ref_revision, git_commit, git_remote, git_branch)
+            VALUES ('bad', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", rusqlite::params![kind, target, prev, next, revision_bytes.as_slice(), oid, endpoint, branch]);
+        assert!(attempted.is_err(), "accepted invalid {kind} transition");
+    }
+    let plain = "plain".parse().unwrap();
+    repo.set_reference(&plain, receipt.after.revision, 0, "plain")
+        .unwrap();
+    assert!(db.execute("INSERT INTO operations (request_key, kind, ref_name, before_ref_generation, after_ref_generation, after_ref_revision, git_commit)
+        VALUES ('bad', 'refresh-git', 'plain', 1, 2, ?1, ?2)", rusqlite::params![revision_bytes.as_slice(), commit_bytes.as_slice()]).is_err());
+    assert_eq!(repo.reference(&name).unwrap(), Some(receipt.after));
+    assert_eq!(repo.status().unwrap().generation, 0);
+
+    let latest = f.advance();
+    let before = counts(native.path());
+    db.execute_batch("CREATE TRIGGER deny_refresh BEFORE INSERT ON operations WHEN NEW.kind = 'refresh-git' BEGIN SELECT RAISE(ABORT, 'deny refresh receipt'); END;").unwrap();
+    let err = repo.refresh_git(&name, 1, latest, "refresh").unwrap_err();
+    assert!(err.to_string().contains("deny refresh receipt"));
+    assert_eq!(counts(native.path()), before);
+    assert_eq!(repo.reference(&name).unwrap(), Some(receipt.after));
+    db.execute_batch("DROP TRIGGER deny_refresh").unwrap();
+    let refreshed = repo.refresh_git(&name, 1, latest, "refresh").unwrap();
+    assert_eq!(
+        refreshed.operation,
+        RefOperation::RefreshGit { commit: latest }
+    );
+    db.execute_batch("PRAGMA foreign_keys=OFF; DROP TRIGGER git_origins_no_delete")
+        .unwrap();
+    assert_eq!(
+        db.execute(
+            "DELETE FROM git_origins WHERE commit_oid = ?1",
+            [latest.to_bytes().as_slice()]
+        )
+        .unwrap(),
+        1
+    );
+    assert!(
+        repo.git_origin(refreshed.after.revision)
+            .unwrap_err()
+            .to_string()
+            .contains("missing retained Git origin")
+    );
+    assert_eq!(
+        repo.receipt("refresh").unwrap(),
+        Some(Receipt::Ref(refreshed))
+    );
 }
 
 #[test]

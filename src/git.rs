@@ -28,6 +28,7 @@ const MAX_AUTHOR: usize = 4096;
 const MAX_MESSAGE: usize = 1024 * 1024;
 
 mod remote;
+pub use remote::GitUpstream;
 pub(crate) use remote::StagedTip;
 
 #[cfg(test)]

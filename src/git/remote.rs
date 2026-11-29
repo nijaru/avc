@@ -1,10 +1,64 @@
-//! Read-only transport. An endpoint supplies bytes for an exact commit; it
-//! never becomes mutable tracking authority in the native repository.
+//! Read-only transport and validated, exact endpoint/branch identities.
 use super::{GitOid, GitStore, invalid};
 use crate::repository::{Error, Result};
 use std::{ffi::OsString, path::Path, process::Stdio};
 
 const STAGED_REF: &str = "refs/avc/fetched";
+
+/// The configured transport and branch, not a permanent remote repository ID.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GitUpstream {
+    remote: String,
+    branch: String,
+    transport: Transport,
+}
+
+impl GitUpstream {
+    /// Validates spelling without Git, filesystem access or network I/O.
+    pub fn new(remote: &str, branch: &str) -> Result<Self> {
+        let transport = Transport::parse(remote)?;
+        if !branch.starts_with("refs/heads/")
+            || branch.len() > 1024
+            || branch
+                .chars()
+                .any(|c| c.is_control() || " ~^:?*[\\".contains(c))
+            || branch.contains("..")
+            || branch.contains("@{")
+            || branch.ends_with('.')
+            || branch
+                .split('/')
+                .any(|part| part.is_empty() || part.starts_with('.') || part.ends_with(".lock"))
+        {
+            return Err(invalid("invalid Git branch name; expected refs/heads/NAME"));
+        }
+        Ok(Self {
+            remote: remote.to_owned(),
+            branch: branch.to_owned(),
+            transport,
+        })
+    }
+
+    pub fn remote(&self) -> &str {
+        &self.remote
+    }
+
+    pub fn branch(&self) -> &str {
+        &self.branch
+    }
+
+    fn endpoint(&self) -> Result<(OsString, &'static str)> {
+        match self.transport {
+            Transport::Bare => {
+                let store = GitStore::open(Path::new(&self.remote))?;
+                if store.small(&["rev-parse", "--is-bare-repository"], &[], 16)? != b"true\n" {
+                    return Err(invalid("local Git transport requires a bare repository"));
+                }
+                Ok((store.git_dir.into_os_string(), "file"))
+            }
+            Transport::Https => Ok((self.remote.clone().into(), "https")),
+        }
+    }
+}
 
 pub(crate) struct StagedTip {
     _directory: tempfile::TempDir,
@@ -12,11 +66,9 @@ pub(crate) struct StagedTip {
 }
 
 impl StagedTip {
-    pub(crate) fn fetch(remote: &str, branch: &str, expected: GitOid) -> Result<Self> {
-        if !branch.starts_with("refs/heads/") || branch.len() > 1024 {
-            return Err(invalid("expected a full Git branch name under refs/heads/"));
-        }
-        let (endpoint, protocol) = endpoint(remote)?;
+    pub(crate) fn fetch(upstream: &GitUpstream, expected: GitOid) -> Result<Self> {
+        let branch = upstream.branch();
+        let (endpoint, protocol) = upstream.endpoint()?;
         let directory = tempfile::Builder::new().prefix("avc-git-").tempdir()?;
         let store = GitStore {
             git_dir: directory.path().canonicalize()?,
@@ -102,20 +154,33 @@ impl StagedTip {
     }
 }
 
-fn endpoint(remote: &str) -> Result<(OsString, &'static str)> {
-    if Path::new(remote).is_absolute() {
-        let store = GitStore::open(Path::new(remote))?;
-        if store.small(&["rev-parse", "--is-bare-repository"], &[], 16)? != b"true\n" {
-            return Err(invalid("local Git transport requires a bare repository"));
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Transport {
+    Bare,
+    Https,
+}
+
+impl Transport {
+    fn parse(remote: &str) -> Result<Self> {
+        if remote.len() <= 4096 && !remote.chars().any(char::is_control) {
+            if Path::new(remote).is_absolute() {
+                return Ok(Self::Bare);
+            }
+            if is_https(remote) {
+                return Ok(Self::Https);
+            }
         }
-        return Ok((store.git_dir.into_os_string(), "file"));
+        Err(invalid(
+            "expected an HTTPS Git URL without credentials or an absolute path to a trusted bare Git repository",
+        ))
     }
-    // Deliberately narrow HTTPS URL grammar. Reject credentials, fragments,
-    // queries and escapes, and never reinterpret another scheme as a path.
-    if remote.len() <= 4096
-        && let Some((authority, path)) = remote
-            .strip_prefix("https://")
-            .and_then(|s| s.split_once('/'))
+}
+
+// Deliberately narrow HTTPS URL grammar: no credentials, queries or escapes.
+fn is_https(remote: &str) -> bool {
+    if let Some((authority, path)) = remote
+        .strip_prefix("https://")
+        .and_then(|s| s.split_once('/'))
         && !path.is_empty()
         && path
             .bytes()
@@ -139,13 +204,9 @@ fn endpoint(remote: &str) -> Result<(OsString, &'static str)> {
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b == b'-')
             });
-        if valid_host && valid_port {
-            return Ok((remote.into(), "https"));
-        }
+        return valid_host && valid_port;
     }
-    Err(invalid(
-        "expected an HTTPS Git URL without credentials or an absolute path to a trusted bare Git repository",
-    ))
+    false
 }
 
 #[cfg(test)]
@@ -158,7 +219,7 @@ mod tests {
             "https://example.test/owner/repo.git",
             "https://git.test:8443/repo",
         ] {
-            assert_eq!(endpoint(url).unwrap(), (url.into(), "https"));
+            assert_eq!(Transport::parse(url).unwrap(), Transport::Https);
         }
         for url in [
             "http://example.test/repo",
@@ -174,7 +235,7 @@ mod tests {
             "https://example.test:65536/repo",
             "https:///example.test/repo",
         ] {
-            let error = endpoint(url).unwrap_err().to_string();
+            let error = Transport::parse(url).unwrap_err().to_string();
             assert!(!error.contains("secret"));
         }
     }

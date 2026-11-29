@@ -3,7 +3,7 @@
 use super::{references::RefUpdate, *};
 use crate::{
     Revision,
-    git::{GitCommit, GitOid, GitPlan, GitStore, StagedTip},
+    git::{GitCommit, GitOid, GitPlan, GitStore, GitUpstream, StagedTip},
 };
 
 /// Exact foreign boundary of a deterministic, zero-native-parent import anchor.
@@ -61,9 +61,13 @@ impl Repository {
         expected_generation: u64,
         request_key: &str,
     ) -> Result<RefReceipt> {
-        self.fetch_git_from(name, expected_generation, request_key, commit, |repo| {
-            repo.prepare_git_anchor(&GitStore::open(git_dir)?, commit)
-        })
+        self.fetch_git_from(
+            name,
+            expected_generation,
+            request_key,
+            RefOperation::FetchGit { commit },
+            |repo| repo.prepare_git_anchor(&GitStore::open(git_dir)?, commit),
+        )
     }
 
     /// Stage one fully qualified branch from an explicit HTTPS or trusted local
@@ -78,10 +82,57 @@ impl Repository {
         expected_generation: u64,
         request_key: &str,
     ) -> Result<RefReceipt> {
-        self.fetch_git_from(name, expected_generation, request_key, commit, |repo| {
-            let staged = StagedTip::fetch(remote, branch, commit)?;
-            repo.prepare_git_anchor(&staged.store, commit)
-        })
+        self.fetch_git_from(
+            name,
+            expected_generation,
+            request_key,
+            RefOperation::FetchGit { commit },
+            |repo| repo.prepare_remote_anchor(&GitUpstream::new(remote, branch)?, commit),
+        )
+    }
+
+    /// Create a name bound to an exact endpoint and branch, together with its
+    /// first verified observation. An existing native or tracked name refuses.
+    pub fn track_git(
+        &mut self,
+        name: &RefName,
+        upstream: &GitUpstream,
+        commit: GitOid,
+        request_key: &str,
+    ) -> Result<RefReceipt> {
+        self.fetch_git_from(
+            name,
+            0,
+            request_key,
+            RefOperation::TrackGit {
+                commit,
+                upstream: upstream.clone(),
+            },
+            |repo| repo.prepare_remote_anchor(upstream, commit),
+        )
+    }
+
+    /// Fetch a pinned tip from this name's immutable binding. The user chooses
+    /// the OID; this neither infers a fast-forward nor updates the Git branch.
+    pub fn refresh_git(
+        &mut self,
+        name: &RefName,
+        expected_generation: u64,
+        commit: GitOid,
+        request_key: &str,
+    ) -> Result<RefReceipt> {
+        self.fetch_git_from(
+            name,
+            expected_generation,
+            request_key,
+            RefOperation::RefreshGit { commit },
+            |repo| {
+                let tracked = repo
+                    .git_upstream(name)?
+                    .ok_or_else(|| Error::NotGitUpstream(name.clone()))?;
+                repo.prepare_remote_anchor(&tracked.upstream, commit)
+            },
+        )
     }
 
     fn fetch_git_from(
@@ -89,7 +140,7 @@ impl Repository {
         name: &RefName,
         expected_generation: u64,
         request_key: &str,
-        commit: GitOid,
+        operation: RefOperation,
         prepare: impl FnOnce(&Self) -> Result<PreparedAnchor>,
     ) -> Result<RefReceipt> {
         self.ensure_idle()?;
@@ -98,7 +149,7 @@ impl Repository {
             name,
             expected: expected_generation,
             key: request_key,
-            operation: RefOperation::FetchGit { commit },
+            operation,
         };
         if let Some(prior) = update.recover_committed(&self.connection)? {
             return Ok(prior);
@@ -122,6 +173,15 @@ impl Repository {
             insert_origin(tx, &prepared.origin)?;
             Ok(prepared.origin.revision)
         })
+    }
+
+    fn prepare_remote_anchor(
+        &self,
+        upstream: &GitUpstream,
+        commit: GitOid,
+    ) -> Result<PreparedAnchor> {
+        let staged = StagedTip::fetch(upstream, commit)?;
+        self.prepare_git_anchor(&staged.store, commit)
     }
 
     fn prepare_git_anchor(&self, git: &GitStore, commit: GitOid) -> Result<PreparedAnchor> {
@@ -380,7 +440,7 @@ fn read_origin_record(connection: &Connection, revision: Id) -> Result<Option<Gi
     ).optional()?;
     if row.is_none() && connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM operations WHERE kind = 'import-git' AND after_revision = ?1
-                       UNION ALL SELECT 1 FROM operations WHERE kind = 'fetch-git' AND after_ref_revision = ?1)",
+                       UNION ALL SELECT 1 FROM operations WHERE ref_name IS NOT NULL AND git_commit IS NOT NULL AND after_ref_revision = ?1)",
         [revision.to_bytes()?.as_slice()], |r| r.get::<_, bool>(0))? {
         return Err(invalid("missing retained Git origin"));
     }

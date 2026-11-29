@@ -1,6 +1,6 @@
 //! Native revision references are independent chains in the immutable journal.
 use super::*;
-use crate::git::GitOid;
+use crate::git::{GitOid, GitUpstream};
 use std::str::FromStr;
 
 /// Exact UTF-8 bytes; slash segments have no filesystem interpretation.
@@ -42,10 +42,36 @@ pub struct NamedRef {
     pub value: RefValue,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TrackedGit {
+    pub upstream: GitUpstream,
+    pub tip: RefValue,
+    pub commit: GitOid,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RefOperation {
-    Set { revision: Id },
-    FetchGit { commit: GitOid },
+    Set {
+        revision: Id,
+    },
+    FetchGit {
+        commit: GitOid,
+    },
+    TrackGit {
+        commit: GitOid,
+        upstream: GitUpstream,
+    },
+    RefreshGit {
+        commit: GitOid,
+    },
+}
+
+fn tracked_kind(kind: &str) -> Result<bool> {
+    match kind {
+        "track-git" | "refresh-git" => Ok(true),
+        "ref-set" | "fetch-git" => Ok(false),
+        _ => Err(invalid("reference journal kind")),
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -88,7 +114,8 @@ impl RefUpdate<'_> {
     }
 
     pub(super) fn check_before(&self, connection: &Connection) -> Result<(Option<RefValue>, i64)> {
-        let before = current(connection, self.name)?;
+        let state = current(connection, self.name)?;
+        let before = state.map(|(value, _)| value);
         let actual = before.map_or(0, |value| value.generation);
         if actual != self.expected {
             return Err(Error::StaleReference {
@@ -96,6 +123,16 @@ impl RefUpdate<'_> {
                 expected: self.expected,
                 actual,
             });
+        }
+        let tracked = state.is_some_and(|(_, tracked)| tracked);
+        match &self.operation {
+            RefOperation::RefreshGit { .. } if !tracked => {
+                return Err(Error::NotGitUpstream(self.name.clone()));
+            }
+            RefOperation::Set { .. } | RefOperation::FetchGit { .. } if tracked => {
+                return Err(Error::GitUpstreamRequiresFetch(self.name.clone()));
+            }
+            _ => {}
         }
         let next = i64::try_from(actual)
             .ok()
@@ -111,14 +148,38 @@ const LIST: &str = "SELECT birth.ref_name, latest.after_ref_revision, latest.aft
     FROM operations AS birth
     JOIN operations AS latest ON latest.ref_name = birth.ref_name
       AND latest.after_ref_generation = (SELECT MAX(tip.after_ref_generation) FROM operations AS tip WHERE tip.ref_name = birth.ref_name)
-    WHERE birth.kind IN ('ref-set', 'fetch-git') AND birth.before_ref_generation IS NULL AND birth.ref_name > ?1
+    WHERE birth.before_ref_generation IS NULL AND birth.ref_name > ?1
     ORDER BY birth.ref_name LIMIT ?2";
 
 impl Repository {
     /// Metadata only: a reference does not certify its target's payload health.
     pub fn reference(&self, name: &RefName) -> Result<Option<RefValue>> {
         self.ensure_idle()?;
-        current(&self.connection, name)
+        Ok(current(&self.connection, name)?.map(|(value, _)| value))
+    }
+
+    /// The binding and most recent accepted snapshot, from one SQL snapshot.
+    /// This does not contact Git or certify live ref state or payload health.
+    pub fn git_upstream(&self, name: &RefName) -> Result<Option<TrackedGit>> {
+        self.ensure_idle()?;
+        let row = self.connection.query_row(
+            "SELECT birth.git_remote, birth.git_branch, tip.after_ref_revision, tip.after_ref_generation, tip.git_commit, tip.kind
+            FROM operations AS birth JOIN operations AS tip ON tip.ref_name = birth.ref_name
+                AND tip.after_ref_generation = (SELECT MAX(after_ref_generation) FROM operations WHERE ref_name = birth.ref_name)
+            WHERE birth.ref_name = ?1 AND birth.after_ref_generation = 1 AND birth.kind = 'track-git'",
+            [name.as_str()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get(2)?, r.get(3)?, r.get::<_, Vec<u8>>(4)?, r.get::<_, String>(5)?)),
+        ).optional()?;
+        row.map(|(remote, branch, revision, generation, commit, kind)| {
+            if !tracked_kind(&kind)? {
+                return Err(invalid("untracked transition on Git upstream"));
+            }
+            Ok(TrackedGit {
+                upstream: GitUpstream::new(&remote, &branch)?,
+                tip: decode_value(revision, generation)?,
+                commit: GitOid::from_bytes(&commit)?,
+            })
+        })
+        .transpose()
     }
 
     /// A bounded, byte-ordered page from one SQL read snapshot.
@@ -181,13 +242,17 @@ impl Repository {
         }
         let (before, next) = update.check_before(&tx)?;
         let revision = admit(&tx)?;
-        let (kind, oid) = match update.operation {
-            RefOperation::Set { .. } => ("ref-set", None),
-            RefOperation::FetchGit { commit } => ("fetch-git", Some(commit.to_bytes())),
+        let (kind, oid, upstream) = match &update.operation {
+            RefOperation::Set { .. } => ("ref-set", None, None),
+            RefOperation::FetchGit { commit } => ("fetch-git", Some(commit.to_bytes()), None),
+            RefOperation::TrackGit { commit, upstream } => {
+                ("track-git", Some(commit.to_bytes()), Some(upstream))
+            }
+            RefOperation::RefreshGit { commit } => ("refresh-git", Some(commit.to_bytes()), None),
         };
         tx.execute(
-            "INSERT INTO operations (request_key, kind, ref_name, before_ref_generation, after_ref_generation, after_ref_revision, git_commit) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![update.key, kind, update.name.as_str(), before.map(|value| value.generation as i64), next, revision.to_bytes()?.as_slice(), oid.as_ref().map(|bytes| bytes.as_slice())],
+            "INSERT INTO operations (request_key, kind, ref_name, before_ref_generation, after_ref_generation, after_ref_revision, git_commit, git_remote, git_branch) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![update.key, kind, update.name.as_str(), before.map(|value| value.generation as i64), next, revision.to_bytes()?.as_slice(), oid.as_ref().map(|bytes| bytes.as_slice()), upstream.map(GitUpstream::remote), upstream.map(GitUpstream::branch)],
         )?;
         tx.commit()?;
         Ok(RefReceipt {
@@ -214,13 +279,15 @@ fn decode_value(revision: Vec<u8>, generation: i64) -> Result<RefValue> {
     })
 }
 
-fn current(connection: &Connection, name: &RefName) -> Result<Option<RefValue>> {
+fn current(connection: &Connection, name: &RefName) -> Result<Option<(RefValue, bool)>> {
     let row = connection.query_row(
-        "SELECT after_ref_revision, after_ref_generation FROM operations WHERE ref_name = ?1 ORDER BY after_ref_generation DESC LIMIT 1",
-        [name.as_str()], |row| Ok((row.get(0)?, row.get(1)?)),
+        "SELECT after_ref_revision, after_ref_generation, kind FROM operations WHERE ref_name = ?1 ORDER BY after_ref_generation DESC LIMIT 1",
+        [name.as_str()], |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?)),
     ).optional()?;
-    row.map(|(revision, generation)| decode_value(revision, generation))
-        .transpose()
+    row.map(|(revision, generation, kind)| {
+        Ok((decode_value(revision, generation)?, tracked_kind(&kind)?))
+    })
+    .transpose()
 }
 
 pub(super) type StoredRefReceipt = (String, Option<i64>, i64, Vec<u8>);
@@ -229,18 +296,36 @@ pub(super) fn decode_receipt(
     connection: &Connection,
     key: &str,
     (name, before_generation, after_generation, after_revision): StoredRefReceipt,
+    kind: &str,
     git_commit: Option<GitOid>,
+    upstream: Option<GitUpstream>,
 ) -> Result<RefReceipt> {
     let name: RefName = name.parse()?;
     let after = decode_value(after_revision, after_generation)?;
     if before_generation.unwrap_or(0).checked_add(1) != Some(after_generation) {
         return Err(invalid("reference receipt generation step"));
     }
+    let operation = match (kind, git_commit, upstream) {
+        ("ref-set", None, None) => RefOperation::Set {
+            revision: after.revision,
+        },
+        ("fetch-git", Some(commit), None) => RefOperation::FetchGit { commit },
+        ("track-git", Some(commit), Some(upstream)) if before_generation.is_none() => {
+            RefOperation::TrackGit { commit, upstream }
+        }
+        ("refresh-git", Some(commit), None) if before_generation.is_some() => {
+            RefOperation::RefreshGit { commit }
+        }
+        _ => return Err(invalid("reference receipt operation metadata")),
+    };
     let before = before_generation.map(|generation| {
-        let revision = connection.query_row(
-            "SELECT after_ref_revision FROM operations WHERE ref_name = ?1 AND after_ref_generation = ?2",
-            params![name.as_str(), generation], |row| row.get(0),
+        let (revision, previous_kind): (Vec<u8>, String) = connection.query_row(
+            "SELECT after_ref_revision, kind FROM operations WHERE ref_name = ?1 AND after_ref_generation = ?2",
+            params![name.as_str(), generation], |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional()?.ok_or_else(|| invalid("missing reference receipt predecessor"))?;
+        if tracked_kind(&previous_kind)? != (kind == "refresh-git") {
+            return Err(invalid("reference receipt crosses Git upstream boundary"));
+        }
         decode_value(revision, generation)
     }).transpose()?;
     Ok(RefReceipt {
@@ -248,12 +333,7 @@ pub(super) fn decode_receipt(
         name,
         before,
         after,
-        operation: match git_commit {
-            Some(commit) => RefOperation::FetchGit { commit },
-            None => RefOperation::Set {
-                revision: after.revision,
-            },
-        },
+        operation,
     })
 }
 

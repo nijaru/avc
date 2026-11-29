@@ -39,7 +39,7 @@ pub const MAX_CLOSURE_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_OBJECTS: usize = 100_000;
 const MAX_REQUEST_BYTES: usize = 1024;
 const APPLICATION_ID: i64 = 0x41564331;
-const SCHEMA_VERSION: i64 = 16;
+const SCHEMA_VERSION: i64 = 17;
 
 mod capture;
 pub use capture::CaptureScope;
@@ -54,7 +54,7 @@ mod restack_scope;
 use restack_scope::RestackScope;
 pub use restack_scope::RevisionRewrite;
 mod references;
-pub use references::{NamedRef, RefName, RefOperation, RefReceipt, RefValue};
+pub use references::{NamedRef, RefName, RefOperation, RefReceipt, RefValue, TrackedGit};
 mod transfer;
 
 #[derive(Debug)]
@@ -74,6 +74,8 @@ pub enum Error {
         expected: u64,
         actual: u64,
     },
+    NotGitUpstream(RefName),
+    GitUpstreamRequiresFetch(RefName),
     StaleGitTip {
         expected: crate::git::GitOid,
         actual: crate::git::GitOid,
@@ -104,6 +106,16 @@ impl fmt::Display for Error {
                 write!(
                     f,
                     "stale reference {}: expected {expected}, actual {actual}",
+                    name.as_str().escape_debug()
+                )
+            }
+            Self::NotGitUpstream(name) => {
+                write!(f, "not a Git upstream: {}", name.as_str().escape_debug())
+            }
+            Self::GitUpstreamRequiresFetch(name) => {
+                write!(
+                    f,
+                    "Git upstream {} can only advance with git fetch --upstream",
                     name.as_str().escape_debug()
                 )
             }
@@ -857,7 +869,7 @@ CREATE TABLE git_exports (
 ) STRICT;
 CREATE TABLE operations (
     request_key TEXT PRIMARY KEY CHECK(length(CAST(request_key AS BLOB)) BETWEEN 1 AND 1024),
-    kind TEXT NOT NULL CHECK(kind IN ('source', 'capture', 'commit', 'merge-commit', 'amend', 'rebase', 'restack', 'import-history', 'import-git', 'undo', 'select', 'ref-set', 'fetch-git')),
+    kind TEXT NOT NULL CHECK(kind IN ('source', 'capture', 'commit', 'merge-commit', 'amend', 'rebase', 'restack', 'import-history', 'import-git', 'undo', 'select', 'ref-set', 'fetch-git', 'track-git', 'refresh-git')),
     before_root BLOB REFERENCES objects(id),
     before_generation INTEGER CHECK(before_generation >= 0),
     before_revision BLOB REFERENCES objects(id),
@@ -867,6 +879,8 @@ CREATE TABLE operations (
     undo_target TEXT REFERENCES operations(request_key),
     onto_revision BLOB REFERENCES objects(id),
     git_commit BLOB REFERENCES git_origins(commit_oid),
+    git_remote TEXT CHECK(length(CAST(git_remote AS BLOB)) BETWEEN 1 AND 4096),
+    git_branch TEXT CHECK(length(CAST(git_branch AS BLOB)) BETWEEN 12 AND 1024 AND substr(git_branch, 1, 11) = 'refs/heads/'),
     capture_scope BLOB CHECK(capture_scope IS NULL OR length(capture_scope) BETWEEN 1 AND 131072),
     import_origins BLOB CHECK(import_origins IS NULL OR length(import_origins) BETWEEN 44 AND 8600044),
     ref_name TEXT COLLATE BINARY,
@@ -876,13 +890,16 @@ CREATE TABLE operations (
     merge_parent BLOB REFERENCES objects(id) CHECK(merge_parent IS NULL OR (length(merge_parent) = 33 AND substr(merge_parent, 1, 1) = X'05')),
     restack_scope BLOB CHECK(restack_scope IS NULL OR length(restack_scope) BETWEEN 176 AND 6600110),
     FOREIGN KEY(ref_name, before_ref_generation) REFERENCES operations(ref_name, after_ref_generation),
-    CHECK((kind NOT IN ('ref-set', 'fetch-git') AND before_root IS NOT NULL AND before_generation IS NOT NULL AND after_root IS NOT NULL AND after_generation IS NOT NULL AND ref_name IS NULL AND before_ref_generation IS NULL AND after_ref_generation IS NULL AND after_ref_revision IS NULL) OR
-          (kind IN ('ref-set', 'fetch-git') AND before_root IS NULL AND before_generation IS NULL AND before_revision IS NULL AND after_root IS NULL AND after_generation IS NULL AND after_revision IS NULL AND ref_name IS NOT NULL AND after_ref_generation IS NOT NULL AND after_ref_revision IS NOT NULL)),
+    CHECK((kind NOT IN ('ref-set', 'fetch-git', 'track-git', 'refresh-git') AND before_root IS NOT NULL AND before_generation IS NOT NULL AND after_root IS NOT NULL AND after_generation IS NOT NULL AND ref_name IS NULL AND before_ref_generation IS NULL AND after_ref_generation IS NULL AND after_ref_revision IS NULL) OR
+          (kind IN ('ref-set', 'fetch-git', 'track-git', 'refresh-git') AND before_root IS NULL AND before_generation IS NULL AND before_revision IS NULL AND after_root IS NULL AND after_generation IS NULL AND after_revision IS NULL AND ref_name IS NOT NULL AND after_ref_generation IS NOT NULL AND after_ref_revision IS NOT NULL)),
+    CHECK((kind = 'track-git' AND before_ref_generation IS NULL AND git_remote IS NOT NULL AND git_branch IS NOT NULL) OR
+          (kind != 'track-git' AND git_remote IS NULL AND git_branch IS NULL)),
+    CHECK(kind != 'refresh-git' OR before_ref_generation IS NOT NULL),
     CHECK((kind = 'restack' AND restack_scope IS NOT NULL) OR (kind != 'restack' AND restack_scope IS NULL)),
     CHECK((kind = 'merge-commit' AND merge_parent IS NOT NULL) OR (kind != 'merge-commit' AND merge_parent IS NULL)),
     CHECK((kind = 'import-history' AND import_origins IS NOT NULL) OR (kind != 'import-history' AND import_origins IS NULL)),
     CHECK((kind = 'capture' AND capture_scope IS NOT NULL) OR (kind != 'capture' AND capture_scope IS NULL)),
-    CHECK((kind IN ('import-git', 'fetch-git') AND git_commit IS NOT NULL) OR (kind NOT IN ('import-git', 'fetch-git') AND git_commit IS NULL)),
+    CHECK((kind IN ('import-git', 'fetch-git', 'track-git', 'refresh-git') AND git_commit IS NOT NULL) OR (kind NOT IN ('import-git', 'fetch-git', 'track-git', 'refresh-git') AND git_commit IS NULL)),
     CHECK((kind = 'rebase' AND onto_revision IS NOT NULL) OR (kind != 'rebase' AND onto_revision IS NULL)),
     CHECK((kind = 'undo' AND undo_target IS NOT NULL) OR (kind != 'undo' AND undo_target IS NULL)),
     CHECK((kind IN ('source', 'capture') AND before_revision IS after_revision) OR
@@ -893,7 +910,7 @@ CREATE TABLE operations (
           (kind = 'import-git' AND before_generation = 0 AND before_revision IS NULL AND after_revision IS NOT NULL) OR
           (kind IN ('rebase', 'restack') AND before_revision IS NOT NULL AND after_revision IS NOT NULL) OR
           (kind = 'select' AND after_revision IS NOT NULL) OR
-          kind IN ('undo', 'ref-set', 'fetch-git'))
+          kind IN ('undo', 'ref-set', 'fetch-git', 'track-git', 'refresh-git'))
 ) STRICT;
 CREATE TABLE capture_observations (
     request_key TEXT PRIMARY KEY REFERENCES operations(request_key) DEFERRABLE INITIALLY DEFERRED,
@@ -906,9 +923,14 @@ BEGIN SELECT RAISE(ABORT, 'capture observation/receipt mismatch'); END;
 CREATE TRIGGER capture_observations_no_update BEFORE UPDATE ON capture_observations BEGIN SELECT RAISE(ABORT, 'immutable capture observation'); END;
 CREATE TRIGGER capture_observations_no_delete BEFORE DELETE ON capture_observations BEGIN SELECT RAISE(ABORT, 'retained capture observation'); END;
 CREATE UNIQUE INDEX operations_ref_generation ON operations(ref_name, after_ref_generation);
-CREATE UNIQUE INDEX operations_ref_birth ON operations(ref_name) WHERE kind IN ('ref-set', 'fetch-git') AND before_ref_generation IS NULL;
+CREATE UNIQUE INDEX operations_ref_birth ON operations(ref_name) WHERE ref_name IS NOT NULL AND before_ref_generation IS NULL;
 CREATE INDEX operations_git_anchor ON operations(after_revision) WHERE kind = 'import-git';
-CREATE INDEX operations_fetched_git_anchor ON operations(after_ref_revision) WHERE kind = 'fetch-git';
+CREATE INDEX operations_fetched_git_anchor ON operations(after_ref_revision) WHERE ref_name IS NOT NULL AND git_commit IS NOT NULL;
+CREATE TRIGGER git_tracking_chain BEFORE INSERT ON operations
+WHEN NEW.before_ref_generation IS NOT NULL AND (NEW.kind = 'refresh-git') != EXISTS (
+    SELECT 1 FROM operations WHERE ref_name = NEW.ref_name AND after_ref_generation = NEW.before_ref_generation
+        AND kind IN ('track-git', 'refresh-git')
+) BEGIN SELECT RAISE(ABORT, 'Git tracking reference scope mismatch'); END;
 CREATE TRIGGER git_receipt_origin BEFORE INSERT ON operations
 WHEN NEW.git_commit IS NOT NULL AND NOT EXISTS (
     SELECT 1 FROM git_origins WHERE revision = coalesce(NEW.after_revision, NEW.after_ref_revision) AND commit_oid = NEW.git_commit
@@ -1036,7 +1058,7 @@ fn selection(connection: &Connection) -> Result<Selection> {
 }
 fn receipt(connection: &Connection, key: &str) -> Result<Option<Receipt>> {
     let mut statement = connection.prepare(
-        "SELECT kind, before_root, before_generation, before_revision, after_root, after_generation, after_revision, undo_target, onto_revision, git_commit, capture_scope, import_origins, ref_name, before_ref_generation, after_ref_generation, after_ref_revision, merge_parent, restack_scope FROM operations WHERE request_key = ?1",
+        "SELECT kind, before_root, before_generation, before_revision, after_root, after_generation, after_revision, undo_target, onto_revision, git_commit, capture_scope, import_origins, ref_name, before_ref_generation, after_ref_generation, after_ref_revision, merge_parent, restack_scope, git_remote, git_branch FROM operations WHERE request_key = ?1",
     )?;
     let mut rows = statement.query([key])?;
     let Some(row) = rows.next()? else {
@@ -1044,15 +1066,24 @@ fn receipt(connection: &Connection, key: &str) -> Result<Option<Receipt>> {
     };
     let kind: String = row.get(0)?;
     let git_commit: Option<Vec<u8>> = row.get(9)?;
-    if matches!(kind.as_str(), "ref-set" | "fetch-git") {
+    let endpoint: Option<String> = row.get(18)?;
+    let branch: Option<String> = row.get(19)?;
+    if matches!(
+        kind.as_str(),
+        "ref-set" | "fetch-git" | "track-git" | "refresh-git"
+    ) {
         for column in [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 16, 17] {
             if !matches!(row.get_ref(column)?, rusqlite::types::ValueRef::Null) {
                 return Err(invalid("reference receipt has selection-only metadata"));
             }
         }
-        if (kind == "fetch-git") != git_commit.is_some() {
-            return Err(invalid("reference receipt Git commit"));
-        }
+        let upstream = match (endpoint, branch) {
+            (Some(endpoint), Some(branch)) => {
+                Some(crate::git::GitUpstream::new(&endpoint, &branch)?)
+            }
+            (None, None) => None,
+            _ => return Err(invalid("incomplete Git upstream binding")),
+        };
         let commit = git_commit
             .as_deref()
             .map(crate::git::GitOid::from_bytes)
@@ -1061,8 +1092,13 @@ fn receipt(connection: &Connection, key: &str) -> Result<Option<Receipt>> {
             connection,
             key,
             (row.get(12)?, row.get(13)?, row.get(14)?, row.get(15)?),
+            &kind,
             commit,
+            upstream,
         )?)));
+    }
+    if endpoint.is_some() || branch.is_some() {
+        return Err(invalid("selection receipt has Git upstream metadata"));
     }
     let before = decode_selection((row.get(1)?, row.get(2)?, row.get(3)?))?;
     let after = decode_selection((row.get(4)?, row.get(5)?, row.get(6)?))?;

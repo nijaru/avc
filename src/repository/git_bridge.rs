@@ -3,7 +3,7 @@
 use super::{references::RefUpdate, *};
 use crate::{
     Revision,
-    git::{GitCommit, GitOid, GitPlan, GitStore, GitUpstream, StagedTip},
+    git::{GitCommit, GitOid, GitPlan, GitStore, GitUpstream, StagedGit},
 };
 
 /// Exact foreign boundary of a deterministic, zero-native-parent import anchor.
@@ -180,7 +180,7 @@ impl Repository {
         upstream: &GitUpstream,
         commit: GitOid,
     ) -> Result<PreparedAnchor> {
-        let staged = StagedTip::fetch(upstream, commit)?;
+        let staged = StagedGit::fetch(upstream, commit)?;
         self.prepare_git_anchor(&staged.store, commit)
     }
 
@@ -270,11 +270,35 @@ impl Repository {
     /// neither native selection nor any Git ref/index/worktree is changed.
     pub fn export_git(&mut self, git_dir: &Path, revision: Id) -> Result<GitOid> {
         self.ensure_idle()?;
+        let git = GitStore::open(git_dir)?;
+        let prepared = self.prepare_git_export(&git, revision)?;
+        prepared.plan.write(&git)?;
+        // This transaction owns only a rebuildable mapping. Git objects were
+        // installed first; no cross-store atomic/ref-publication claim is made.
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (id, translated) in prepared.translations {
+            check_export_mapping(&tx, id, translated)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO git_exports VALUES (?1, 1, 1, ?2)",
+                params![id.to_bytes()?.as_slice(), translated.to_bytes().as_slice()],
+            )?;
+        }
+        tx.commit()?;
+        durability_fence(&self.connection)?;
+        Ok(prepared.commit)
+    }
+
+    pub(super) fn prepare_git_export(
+        &self,
+        git: &GitStore,
+        revision: Id,
+    ) -> Result<PreparedExport> {
         let records = collect_closure([revision], |id| self.read_object(id))?;
         let mut engine = Engine::new();
         engine.import(records, revision, limits())?;
         let scope = OriginScope::load(&self.connection)?;
-        let git = GitStore::open(git_dir)?;
         let mut plan = GitPlan::new();
         let mut mapped = BTreeMap::new();
         let mut translations = BTreeMap::new();
@@ -297,7 +321,7 @@ impl Repository {
                     })
                     .collect::<Result<Vec<_>>>()?;
                 // Source trees were prepared before descending into parents.
-                let oid = plan.commit(&git, id, value, &parents)?;
+                let oid = plan.commit(git, id, value, &parents)?;
                 check_export_mapping(&self.connection, id, oid)?;
                 mapped.insert(id, oid);
                 translations.insert(id, oid);
@@ -318,33 +342,28 @@ impl Repository {
                 } else {
                     // Preflight source before any writes, even for a revision
                     // already translated on a previous export.
-                    plan.tree(&git, &engine, value.root)?;
+                    plan.tree(git, &engine, value.root)?;
                     pending.push((id, true));
                     pending.extend(value.parents.iter().map(|id| (*id, false)));
                 }
             }
         }
-        let oid = mapped
+        let commit = mapped
             .get(&revision)
             .copied()
             .ok_or_else(|| invalid("missing Git candidate"))?;
-        plan.write(&git)?;
-        // This transaction owns only a rebuildable mapping. Git objects were
-        // installed first; no cross-store atomic/ref-publication claim is made.
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for (id, translated) in translations {
-            check_export_mapping(&tx, id, translated)?;
-            tx.execute(
-                "INSERT OR IGNORE INTO git_exports VALUES (?1, 1, 1, ?2)",
-                params![id.to_bytes()?.as_slice(), translated.to_bytes().as_slice()],
-            )?;
-        }
-        tx.commit()?;
-        durability_fence(&self.connection)?;
-        Ok(oid)
+        Ok(PreparedExport {
+            plan,
+            commit,
+            translations,
+        })
     }
+}
+
+pub(super) struct PreparedExport {
+    pub plan: GitPlan,
+    pub commit: GitOid,
+    translations: BTreeMap<Id, GitOid>,
 }
 
 struct PreparedAnchor {

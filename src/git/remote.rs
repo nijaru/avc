@@ -46,36 +46,39 @@ impl GitUpstream {
         &self.branch
     }
 
+    pub(super) fn open_bare(&self) -> Result<GitStore> {
+        if self.transport != Transport::Bare {
+            return Err(invalid(
+                "Git push requires a trusted local bare endpoint; network push is not supported",
+            ));
+        }
+        let store = GitStore::open(Path::new(&self.remote))?;
+        if store.small(&["rev-parse", "--is-bare-repository"], &[], 16)? != b"true\n" {
+            return Err(invalid("local Git transport requires a bare repository"));
+        }
+        Ok(store)
+    }
+
     fn endpoint(&self) -> Result<(OsString, &'static str)> {
         match self.transport {
-            Transport::Bare => {
-                let store = GitStore::open(Path::new(&self.remote))?;
-                if store.small(&["rev-parse", "--is-bare-repository"], &[], 16)? != b"true\n" {
-                    return Err(invalid("local Git transport requires a bare repository"));
-                }
-                Ok((store.git_dir.into_os_string(), "file"))
-            }
+            Transport::Bare => Ok((self.open_bare()?.git_dir.into_os_string(), "file")),
             Transport::Https => Ok((self.remote.clone().into(), "https")),
         }
     }
 }
 
-pub(crate) struct StagedTip {
+pub(crate) struct StagedGit {
     _directory: tempfile::TempDir,
     pub(crate) store: GitStore,
 }
 
-impl StagedTip {
-    pub(crate) fn fetch(upstream: &GitUpstream, expected: GitOid) -> Result<Self> {
-        let branch = upstream.branch();
-        let (endpoint, protocol) = upstream.endpoint()?;
+impl StagedGit {
+    pub(crate) fn init() -> Result<Self> {
         let directory = tempfile::Builder::new().prefix("avc-git-").tempdir()?;
         let store = GitStore {
             git_dir: directory.path().canonicalize()?,
+            sync_writes: false,
         };
-        store
-            .small(&["check-ref-format", branch], &[], 0)
-            .map_err(|_| invalid("invalid Git branch name"))?;
         store.small(
             &[
                 "init",
@@ -89,6 +92,20 @@ impl StagedTip {
             0,
         )?;
 
+        Ok(Self {
+            _directory: directory,
+            store,
+        })
+    }
+
+    pub(crate) fn fetch(upstream: &GitUpstream, expected: GitOid) -> Result<Self> {
+        let branch = upstream.branch();
+        let (endpoint, protocol) = upstream.endpoint()?;
+        let staged = Self::init()?;
+        let store = &staged.store;
+        store
+            .small(&["check-ref-format", branch], &[], 0)
+            .map_err(|_| invalid("invalid Git branch name"))?;
         // The new store has no config beyond init, no hooks and no remotes.
         // Widen the plumbing subprocess's protocol allowlist for this one call.
         let status = store
@@ -147,10 +164,7 @@ impl StagedTip {
         if actual != expected {
             return Err(Error::StaleGitTip { expected, actual });
         }
-        Ok(Self {
-            _directory: directory,
-            store,
-        })
+        Ok(staged)
     }
 }
 

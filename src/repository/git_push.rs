@@ -1,0 +1,222 @@
+//! At most one publication attempt per durably reserved key. A pending intent
+//! can only be observed on retry, never submitted again.
+use super::{references::read_upstream, *};
+use crate::git::{BarePush, GitOid, GitUpstream, StagedGit};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GitPushReceipt {
+    pub request_key: String,
+    pub name: RefName,
+    pub upstream: GitUpstream,
+    pub generation: u64,
+    pub expected: GitOid,
+    pub revision: Id,
+    pub candidate: GitOid,
+    pub acknowledged: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GitPushObservation {
+    Candidate,
+    Other(GitOid),
+    Missing,
+    Unavailable,
+}
+
+#[derive(Debug)]
+pub enum GitPushResult {
+    Acknowledged(GitPushReceipt),
+    Pending {
+        receipt: GitPushReceipt,
+        observation: GitPushObservation,
+        issue: Option<Error>,
+    },
+}
+
+struct Request<'a> {
+    key: &'a str,
+    name: &'a RefName,
+    generation: u64,
+    expected: GitOid,
+    revision: Id,
+}
+
+impl Request<'_> {
+    fn prior(&self, connection: &Connection) -> Result<Option<GitPushReceipt>> {
+        match receipt(connection, self.key)? {
+            None => Ok(None),
+            Some(Receipt::GitPush(prior))
+                if prior.name == *self.name
+                    && prior.generation == self.generation
+                    && prior.expected == self.expected
+                    && prior.revision == self.revision =>
+            {
+                Ok(Some(prior))
+            }
+            Some(_) => Err(Error::RequestKeyReuse(self.key.to_owned())),
+        }
+    }
+
+    fn upstream(&self, connection: &Connection) -> Result<GitUpstream> {
+        let tracked = read_upstream(connection, self.name)?
+            .ok_or_else(|| Error::NotGitUpstream(self.name.clone()))?;
+        if tracked.tip.generation != self.generation {
+            return Err(Error::StaleReference {
+                name: self.name.clone(),
+                expected: self.generation,
+                actual: tracked.tip.generation,
+            });
+        }
+        if tracked.commit != self.expected {
+            return Err(invalid(&format!(
+                "Git push expected tip differs from last upstream observation {}",
+                tracked.commit
+            )));
+        }
+        Ok(tracked.upstream)
+    }
+}
+
+impl Repository {
+    /// Publish an explicit native revision as a fast-forward of an existing
+    /// branch in a trusted local bare Git repository. No native name or
+    /// selected source/head advances. Retrying cannot repeat the external write.
+    pub fn push_git(
+        &mut self,
+        name: &RefName,
+        expected_generation: u64,
+        expected: GitOid,
+        revision: Id,
+        request_key: &str,
+    ) -> Result<GitPushResult> {
+        self.ensure_idle()?;
+        check_request_key(request_key)?;
+        let request = Request {
+            key: request_key,
+            name,
+            generation: expected_generation,
+            expected,
+            revision,
+        };
+        if let Some(prior) = request.prior(&self.connection)? {
+            return self.retry_git_push(prior);
+        }
+
+        // No target writes or native locks during private qualification.
+        let prepared = (|| -> Result<_> {
+            let upstream = request.upstream(&self.connection)?;
+            let endpoint = BarePush::open(&upstream)?;
+            endpoint.require_tip(expected)?;
+            let staged = StagedGit::init()?;
+            let prepared = self.prepare_git_export(&staged.store, revision)?;
+            prepared.plan.write(&staged.store)?;
+            endpoint.verify_staged_fast_forward(staged, expected, prepared.commit)?;
+            Ok((endpoint, prepared))
+        })();
+        let (endpoint, prepared) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                return match request.prior(&self.connection)? {
+                    Some(prior) => self.retry_git_push(prior),
+                    None => Err(error),
+                };
+            }
+        };
+
+        // Only the process which COMMITs the fresh intent may proceed. Do not
+        // leave a SQLite transaction open across Git writes or readback.
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(prior) = request.prior(&tx)? {
+            tx.rollback()?;
+            return self.retry_git_push(prior);
+        }
+        let upstream = request.upstream(&tx)?;
+        tx.execute(
+            "INSERT INTO operations (request_key, kind, push_name, push_generation, push_revision, push_oid) VALUES (?1, 'push-git', ?2, ?3, ?4, ?5)",
+            params![request_key, name.as_str(), expected_generation as i64, revision.to_bytes()?.as_slice(), prepared.commit.to_bytes().as_slice()],
+        )?;
+        tx.commit()?;
+        let mut intent = GitPushReceipt {
+            request_key: request_key.to_owned(),
+            name: name.clone(),
+            upstream,
+            generation: expected_generation,
+            expected,
+            revision,
+            candidate: prepared.commit,
+            acknowledged: false,
+        };
+        let result = endpoint
+            .publish(&prepared.plan, expected, intent.candidate)
+            .and_then(|()| {
+                self.connection
+                    .execute("INSERT INTO git_push_acks VALUES (?1)", [request_key])?;
+                Ok(())
+            });
+        match result {
+            Ok(()) => {
+                intent.acknowledged = true;
+                Ok(GitPushResult::Acknowledged(intent))
+            }
+            Err(error) => Ok(observe(intent, endpoint.tip(), Some(error))),
+        }
+    }
+
+    fn retry_git_push(&self, prior: GitPushReceipt) -> Result<GitPushResult> {
+        durability_fence(&self.connection)?;
+        if prior.acknowledged {
+            return Ok(GitPushResult::Acknowledged(prior));
+        }
+        let current = BarePush::open(&prior.upstream).and_then(|endpoint| endpoint.tip());
+        Ok(observe(prior, current, None))
+    }
+}
+
+fn observe(
+    receipt: GitPushReceipt,
+    current: Result<Option<GitOid>>,
+    issue: Option<Error>,
+) -> GitPushResult {
+    let observation = match current {
+        Ok(Some(oid)) if oid == receipt.candidate => GitPushObservation::Candidate,
+        Ok(Some(oid)) => GitPushObservation::Other(oid),
+        Ok(None) => GitPushObservation::Missing,
+        Err(_) => GitPushObservation::Unavailable,
+    };
+    GitPushResult::Pending {
+        receipt,
+        observation,
+        issue,
+    }
+}
+
+pub(super) fn read_receipt(connection: &Connection, key: &str) -> Result<GitPushReceipt> {
+    type Stored = (String, i64, Vec<u8>, Vec<u8>, Vec<u8>, String, String, bool);
+    let (name, generation, revision, candidate, old, endpoint, branch, acknowledged): Stored = connection.query_row(
+        "SELECT intent.push_name, intent.push_generation, intent.push_revision, intent.push_oid, observed.git_commit, binding.git_remote, binding.git_branch,
+                EXISTS(SELECT 1 FROM git_push_acks WHERE request_key = intent.request_key)
+         FROM operations AS intent
+         JOIN operations AS observed ON observed.ref_name = intent.push_name AND observed.after_ref_generation = intent.push_generation AND observed.kind IN ('track-git', 'refresh-git')
+         JOIN operations AS binding ON binding.ref_name = intent.push_name AND binding.after_ref_generation = 1 AND binding.kind = 'track-git'
+         WHERE intent.request_key = ?1 AND intent.kind = 'push-git'",
+        [key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+    ).optional()?.ok_or_else(|| invalid("missing Git push intent or upstream observation"))?;
+    let revision = Id::from_bytes(&revision)?;
+    let candidate = GitOid::from_bytes(&candidate)?;
+    let expected = GitOid::from_bytes(&old)?;
+    if generation <= 0 || revision.kind != crate::REVISION_KIND || candidate == expected {
+        return Err(invalid("Git push intent metadata"));
+    }
+    Ok(GitPushReceipt {
+        request_key: key.to_owned(),
+        name: name.parse()?,
+        upstream: GitUpstream::new(&endpoint, &branch)?,
+        generation: generation as u64,
+        expected,
+        revision,
+        candidate,
+        acknowledged,
+    })
+}

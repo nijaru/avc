@@ -188,6 +188,8 @@ Agents can operate without Git, checkout, shell, or local file copy. An authenti
 
 **Available now:** `git fetch --git-dir DIR --commit OID --into NAME --expected-generation N --request-key KEY` (with `--experimental`) copies a verified exact local Git tip into a native name. Inspect the returned anchor or use it as an explicit rebase target. Replace `--git-dir DIR` with `--remote URL --branch refs/heads/NAME` to fetch a remote branch whose staged tip must equal `--commit`. That ad hoc form does not bind a name. [`git upstream add`](git.md#keep-a-named-upstream) stores an endpoint and branch with the first pinned tip. Inspect the last accepted snapshot with `git upstream show`; refresh with `git fetch --upstream NAME --commit OID --expected-generation N --request-key KEY`. Neither the name nor its generation is a remote lease.
 
+**Local publication:** `git push --upstream NAME --revision ID --expected-generation N --expected-commit OID --request-key KEY` with `--experimental` fast-forwards a bound trusted bare Git repository only. A pending retry reads the branch, not a second write; see [the publication contract](git.md#guarded-publication-to-a-local-bare-upstream).
+
 **Future remote workflows:**
 
 ```sh

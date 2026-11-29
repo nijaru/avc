@@ -3,7 +3,10 @@ use avc::{
     Entry, Id, Object,
     engine::{Edit, Engine, MergeBudget},
     git::{GitOid, GitUpstream},
-    repository::{Error, Operation, Receipt, RefName, RefOperation, Repository},
+    repository::{
+        Error, GitPushObservation, GitPushResult, Operation, Receipt, RefName, RefOperation,
+        Repository,
+    },
 };
 use std::{
     collections::BTreeSet,
@@ -1521,6 +1524,295 @@ fn upstream_journal_enforces_scope_and_rolls_back_origin_and_binding() {
         repo.receipt("refresh").unwrap(),
         Some(Receipt::Ref(refreshed))
     );
+}
+
+fn track_main(f: &Fixture, repo: &mut Repository) -> RefName {
+    let name = "main-upstream".parse().unwrap();
+    let endpoint = GitUpstream::new(f.git.to_str().unwrap(), "refs/heads/main").unwrap();
+    repo.track_git(&name, &endpoint, f.commit, "bind-for-push")
+        .unwrap();
+    name
+}
+
+#[test]
+fn cli_push_then_refresh_and_push_again_preserves_ancestry_and_exact_source() {
+    let f = Fixture::new();
+    let (native, mut repo) = f.native();
+    let name = track_main(&f, &mut repo);
+    let old = f.commit.to_string();
+    let old_hex = old.strip_prefix("sha1:").unwrap();
+    git(
+        &f.git,
+        &["update-ref", "refs/heads/untouched", old_hex],
+        b"",
+    );
+    put(&mut repo, "edit", b"new", b"published\r\n");
+    let revision = author(&mut repo, "Native <native@example.test>", "child");
+    put(&mut repo, "dirty", b"draft", b"not selected for push");
+    let selected = repo.status().unwrap();
+    let revision_text = revision.to_string();
+    let args = [
+        "git",
+        "push",
+        "--upstream",
+        name.as_str(),
+        "--revision",
+        &revision_text,
+        "--expected-generation",
+        "1",
+        "--expected-commit",
+        &old,
+        "--request-key",
+        "publish",
+    ];
+    assert!(!cli(native.path(), &args).status.success());
+    let args = [&["--experimental"][..], &args].concat();
+    let output = success(cli(native.path(), &args));
+    assert!(output.contains("publication=acknowledged"));
+    let Some(Receipt::GitPush(first)) = repo.receipt("publish").unwrap() else {
+        panic!("missing push receipt")
+    };
+    let actual = text(git(&f.git, &["rev-parse", "refs/heads/main"], b""));
+    assert_eq!(actual.parse::<GitOid>().unwrap(), first.candidate);
+    assert_eq!(first.expected, f.commit);
+    assert_eq!(first.revision, revision);
+    assert_eq!(
+        text(git(&f.git, &["show", "-s", "--format=%P", &actual], b"")),
+        old_hex
+    );
+    assert_eq!(
+        git(&f.git, &["show", &format!("{actual}:new")], b""),
+        b"published\r\n"
+    );
+    assert_eq!(
+        text(git(
+            &f.git,
+            &["ls-tree", "--name-only", &actual, "draft"],
+            b""
+        )),
+        ""
+    );
+    assert_eq!(
+        text(git(&f.git, &["rev-parse", "refs/heads/untouched"], b"")),
+        old_hex
+    );
+    assert_eq!(repo.status().unwrap(), selected);
+    assert_eq!(repo.git_upstream(&name).unwrap().unwrap().commit, f.commit);
+
+    // The new observation has an import anchor unrelated to the original
+    // native ID. The next push proves fast-forward in Git, not in that DAG.
+    let refresh = repo
+        .refresh_git(&name, 1, first.candidate, "observed-publish")
+        .unwrap();
+    assert_ne!(refresh.after.revision, revision);
+    let next = author(&mut repo, "Native <native@example.test>", "second");
+    let GitPushResult::Acknowledged(second) = repo
+        .push_git(&name, 2, first.candidate, next, "publish-2")
+        .unwrap()
+    else {
+        panic!("second push did not acknowledge")
+    };
+    let second_hex = second.candidate.to_string().replace("sha1:", "");
+    assert_eq!(
+        text(git(
+            &f.git,
+            &["show", "-s", "--format=%P", &second_hex],
+            b""
+        )),
+        actual
+    );
+    fs::rename(&f.git, f.git.with_extension("offline")).unwrap();
+    assert_eq!(success(cli(native.path(), &args)), output);
+}
+
+#[test]
+fn push_preflight_refuses_stale_nonfastforward_and_incomplete_graphs_without_target_writes() {
+    let f = Fixture::new();
+    let native = tempfile::tempdir().unwrap();
+    let mut repo = Repository::init(native.path()).unwrap();
+    let name = track_main(&f, &mut repo);
+    put(
+        &mut repo,
+        "source-unrelated",
+        b"unrelated",
+        b"not a descendant",
+    );
+    let unrelated = author(&mut repo, "Native <native@example.test>", "unrelated");
+    let before = objects(&f.git);
+    let refused = repo
+        .push_git(&name, 1, f.commit, unrelated, "non-fast-forward")
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("not a proven fast-forward"),
+        "{refused}"
+    );
+    assert_eq!(objects(&f.git), before);
+    assert!(repo.receipt("non-fast-forward").unwrap().is_none());
+
+    let old_native = repo.git_upstream(&name).unwrap().unwrap().tip.revision;
+    repo.select_revision(old_native, repo.status().unwrap().generation, "base")
+        .unwrap();
+    let child = author(&mut repo, "Native <native@example.test>", "candidate");
+    let older = repo.git_origin(old_native).unwrap().unwrap().parents[0]
+        .to_string()
+        .replace("sha1:", "");
+    let file = f.git.join("objects").join(&older[..2]).join(&older[2..]);
+    let bytes = fs::read(&file).unwrap();
+    fs::remove_file(&file).unwrap();
+    let before = objects(&f.git);
+    let refused = repo
+        .push_git(&name, 1, f.commit, child, "incomplete")
+        .unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("complete candidate object graph"),
+        "{refused}"
+    );
+    assert_eq!(objects(&f.git), before);
+    assert!(repo.receipt("incomplete").unwrap().is_none());
+    fs::write(&file, bytes).unwrap();
+
+    let latest = f.advance();
+    let before = objects(&f.git);
+    let refused = repo
+        .push_git(&name, 1, f.commit, child, "stale")
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("stale Git push target"),
+        "{refused}"
+    );
+    assert_eq!(objects(&f.git), before);
+    assert!(repo.receipt("stale").unwrap().is_none());
+    assert_eq!(
+        text(git(&f.git, &["rev-parse", "refs/heads/main"], b""))
+            .parse::<GitOid>()
+            .unwrap(),
+        latest
+    );
+}
+
+#[test]
+fn competing_pushes_with_the_same_git_lease_cannot_both_publish() {
+    let f = Fixture::new();
+    let (native, mut repo) = f.native();
+    let name = track_main(&f, &mut repo);
+    let one = author(&mut repo, "Native <native@example.test>", "one");
+    let two = author(&mut repo, "Native <native@example.test>", "two");
+    let clients = [("push-one", one), ("push-two", two)]
+        .map(|(key, id)| (Repository::open(native.path()).unwrap(), key, id));
+    let barrier = std::sync::Barrier::new(2);
+    let results = std::thread::scope(|scope| {
+        clients
+            .map(|(mut client, key, id)| {
+                let (barrier, name, old) = (&barrier, &name, f.commit);
+                scope.spawn(move || {
+                    barrier.wait();
+                    client.push_git(name, 1, old, id, key)
+                })
+            })
+            .map(|task| task.join().unwrap())
+    });
+    let mut winners = results.iter().filter_map(|outcome| match outcome {
+        Ok(GitPushResult::Acknowledged(receipt)) => Some(receipt.candidate),
+        _ => None,
+    });
+    let winner = winners
+        .next()
+        .unwrap_or_else(|| panic!("no acknowledged publisher: {results:?}"));
+    assert!(winners.next().is_none(), "both publishers acknowledged");
+    for result in results {
+        match result {
+            // Readback may run while the winning writer is still in flight.
+            Ok(GitPushResult::Pending {
+                observation: GitPushObservation::Other(oid),
+                ..
+            }) => assert!(oid == winner || oid == f.commit),
+            Ok(GitPushResult::Pending {
+                observation: GitPushObservation::Unavailable,
+                ..
+            }) => {}
+            Ok(GitPushResult::Acknowledged(_)) => {}
+            Err(refused) => assert!(
+                refused.to_string().contains("stale Git push target"),
+                "{refused}"
+            ),
+            pending => panic!("unexpected push outcome: {pending:?}"),
+        }
+    }
+    assert_eq!(
+        text(git(&f.git, &["rev-parse", "refs/heads/main"], b""))
+            .parse::<GitOid>()
+            .unwrap(),
+        winner
+    );
+}
+
+#[test]
+fn unacknowledged_push_is_observed_but_never_replayed_after_branch_returns_to_old_tip() {
+    let f = Fixture::new();
+    let (native, mut repo) = f.native();
+    let name = track_main(&f, &mut repo);
+    let child = author(&mut repo, "Native <native@example.test>", "candidate");
+    let db = rusqlite::Connection::open(native.path().join(".avc/store.sqlite")).unwrap();
+    db.execute_batch("CREATE TRIGGER deny_intent BEFORE INSERT ON operations WHEN NEW.kind = 'push-git' BEGIN SELECT RAISE(ABORT, 'deny publication intent'); END;").unwrap();
+    let before = objects(&f.git);
+    let denied = repo
+        .push_git(&name, 1, f.commit, child, "lost")
+        .unwrap_err();
+    assert!(denied.to_string().contains("deny publication intent"));
+    assert_eq!(objects(&f.git), before);
+    assert!(repo.receipt("lost").unwrap().is_none());
+    db.execute_batch("DROP TRIGGER deny_intent; CREATE TRIGGER deny_ack BEFORE INSERT ON git_push_acks BEGIN SELECT RAISE(ABORT, 'deny publication acknowledgement'); END;").unwrap();
+    let GitPushResult::Pending {
+        receipt,
+        observation,
+        issue: Some(issue),
+    } = repo.push_git(&name, 1, f.commit, child, "lost").unwrap()
+    else {
+        panic!("expected pending Git intent")
+    };
+    assert_eq!(observation, GitPushObservation::Candidate);
+    assert!(
+        issue
+            .to_string()
+            .contains("deny publication acknowledgement")
+    );
+    assert!(!receipt.acknowledged);
+    assert_eq!(
+        repo.receipt("lost").unwrap(),
+        Some(Receipt::GitPush(receipt.clone()))
+    );
+    db.execute_batch("DROP TRIGGER deny_ack").unwrap();
+    let old = f.commit.to_string().replace("sha1:", "");
+    let new = receipt.candidate.to_string().replace("sha1:", "");
+    assert_eq!(
+        text(git(&f.git, &["rev-parse", "refs/heads/main"], b"")),
+        new
+    );
+    git(&f.git, &["update-ref", "refs/heads/main", &old, &new], b"");
+    let GitPushResult::Pending {
+        receipt: retry,
+        observation,
+        issue: None,
+    } = repo.push_git(&name, 1, f.commit, child, "lost").unwrap()
+    else {
+        panic!("retry repeated publication")
+    };
+    assert_eq!(retry, receipt);
+    assert_eq!(observation, GitPushObservation::Other(f.commit));
+    assert_eq!(
+        text(git(&f.git, &["rev-parse", "refs/heads/main"], b"")),
+        old
+    );
+    assert!(matches!(
+        repo.push_git(&name, 2, f.commit, child, "lost"),
+        Err(Error::RequestKeyReuse(_))
+    ));
+    assert!(matches!(
+        repo.set_reference(&"unbound".parse().unwrap(), child, 0, "lost"),
+        Err(Error::RequestKeyReuse(_))
+    ));
 }
 
 #[test]

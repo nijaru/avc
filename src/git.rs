@@ -27,9 +27,11 @@ const MAX_ENTRIES: usize = 100_000;
 const MAX_AUTHOR: usize = 4096;
 const MAX_MESSAGE: usize = 1024 * 1024;
 
+mod push;
+pub(crate) use push::BarePush;
 mod remote;
 pub use remote::GitUpstream;
-pub(crate) use remote::StagedTip;
+pub(crate) use remote::StagedGit;
 
 #[cfg(test)]
 mod tests;
@@ -112,6 +114,7 @@ impl GitCommit {
 
 pub struct GitStore {
     git_dir: PathBuf,
+    sync_writes: bool,
 }
 
 impl GitStore {
@@ -121,7 +124,10 @@ impl GitStore {
         if !git_dir.is_dir() {
             return Err(invalid("Git administration path is not a directory"));
         }
-        let store = Self { git_dir };
+        let store = Self {
+            git_dir,
+            sync_writes: false,
+        };
         let format = store.small(&["rev-parse", "--show-object-format=storage"], &[], 64)?;
         if format != b"sha1\n" {
             return Err(invalid("only SHA-1 Git repositories are supported"));
@@ -167,6 +173,9 @@ impl GitStore {
             "maintenance.auto=false",
         ] {
             command.args(["-c", setting]);
+        }
+        if self.sync_writes {
+            command.args(["-c", "core.fsync=all", "-c", "core.fsyncMethod=fsync"]);
         }
         command
             .stdin(Stdio::piped())

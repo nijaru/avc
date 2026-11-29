@@ -39,12 +39,14 @@ pub const MAX_CLOSURE_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_OBJECTS: usize = 100_000;
 const MAX_REQUEST_BYTES: usize = 1024;
 const APPLICATION_ID: i64 = 0x41564331;
-const SCHEMA_VERSION: i64 = 17;
+const SCHEMA_VERSION: i64 = 18;
 
 mod capture;
 pub use capture::CaptureScope;
 mod git_bridge;
 pub use git_bridge::GitOrigin;
+mod git_push;
+pub use git_push::{GitPushObservation, GitPushReceipt, GitPushResult};
 mod history;
 mod origin_scope;
 use origin_scope::OriginScope;
@@ -356,11 +358,12 @@ pub struct SelectionReceipt {
     pub after: Selection,
 }
 
-/// An immutable acknowledgement from the shared operation-key namespace.
+/// Retained outcome or external-effect intent from the shared request-key namespace.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Receipt {
     Selection(SelectionReceipt),
     Ref(RefReceipt),
+    GitPush(GitPushReceipt),
 }
 
 pub struct Repository {
@@ -869,7 +872,7 @@ CREATE TABLE git_exports (
 ) STRICT;
 CREATE TABLE operations (
     request_key TEXT PRIMARY KEY CHECK(length(CAST(request_key AS BLOB)) BETWEEN 1 AND 1024),
-    kind TEXT NOT NULL CHECK(kind IN ('source', 'capture', 'commit', 'merge-commit', 'amend', 'rebase', 'restack', 'import-history', 'import-git', 'undo', 'select', 'ref-set', 'fetch-git', 'track-git', 'refresh-git')),
+    kind TEXT NOT NULL CHECK(kind IN ('source', 'capture', 'commit', 'merge-commit', 'amend', 'rebase', 'restack', 'import-history', 'import-git', 'undo', 'select', 'ref-set', 'fetch-git', 'track-git', 'refresh-git', 'push-git')),
     before_root BLOB REFERENCES objects(id),
     before_generation INTEGER CHECK(before_generation >= 0),
     before_revision BLOB REFERENCES objects(id),
@@ -889,9 +892,17 @@ CREATE TABLE operations (
     after_ref_revision BLOB REFERENCES objects(id) CHECK(length(after_ref_revision) = 33 AND substr(after_ref_revision, 1, 1) = X'05'),
     merge_parent BLOB REFERENCES objects(id) CHECK(merge_parent IS NULL OR (length(merge_parent) = 33 AND substr(merge_parent, 1, 1) = X'05')),
     restack_scope BLOB CHECK(restack_scope IS NULL OR length(restack_scope) BETWEEN 176 AND 6600110),
+    push_name TEXT COLLATE BINARY,
+    push_generation INTEGER CHECK(push_generation > 0),
+    push_revision BLOB REFERENCES objects(id) CHECK(length(push_revision) = 33 AND substr(push_revision, 1, 1) = X'05'),
+    push_oid BLOB CHECK(length(push_oid) = 21 AND substr(push_oid, 1, 1) = X'01'),
     FOREIGN KEY(ref_name, before_ref_generation) REFERENCES operations(ref_name, after_ref_generation),
-    CHECK((kind NOT IN ('ref-set', 'fetch-git', 'track-git', 'refresh-git') AND before_root IS NOT NULL AND before_generation IS NOT NULL AND after_root IS NOT NULL AND after_generation IS NOT NULL AND ref_name IS NULL AND before_ref_generation IS NULL AND after_ref_generation IS NULL AND after_ref_revision IS NULL) OR
-          (kind IN ('ref-set', 'fetch-git', 'track-git', 'refresh-git') AND before_root IS NULL AND before_generation IS NULL AND before_revision IS NULL AND after_root IS NULL AND after_generation IS NULL AND after_revision IS NULL AND ref_name IS NOT NULL AND after_ref_generation IS NOT NULL AND after_ref_revision IS NOT NULL)),
+    FOREIGN KEY(push_name, push_generation) REFERENCES operations(ref_name, after_ref_generation),
+    CHECK((kind NOT IN ('ref-set', 'fetch-git', 'track-git', 'refresh-git', 'push-git') AND before_root IS NOT NULL AND before_generation IS NOT NULL AND after_root IS NOT NULL AND after_generation IS NOT NULL AND ref_name IS NULL AND before_ref_generation IS NULL AND after_ref_generation IS NULL AND after_ref_revision IS NULL) OR
+          (kind IN ('ref-set', 'fetch-git', 'track-git', 'refresh-git') AND before_root IS NULL AND before_generation IS NULL AND before_revision IS NULL AND after_root IS NULL AND after_generation IS NULL AND after_revision IS NULL AND ref_name IS NOT NULL AND after_ref_generation IS NOT NULL AND after_ref_revision IS NOT NULL) OR
+          (kind = 'push-git' AND before_root IS NULL AND before_generation IS NULL AND before_revision IS NULL AND after_root IS NULL AND after_generation IS NULL AND after_revision IS NULL AND ref_name IS NULL AND before_ref_generation IS NULL AND after_ref_generation IS NULL AND after_ref_revision IS NULL)),
+    CHECK((kind = 'push-git' AND push_name IS NOT NULL AND push_generation IS NOT NULL AND push_revision IS NOT NULL AND push_oid IS NOT NULL) OR
+          (kind != 'push-git' AND push_name IS NULL AND push_generation IS NULL AND push_revision IS NULL AND push_oid IS NULL)),
     CHECK((kind = 'track-git' AND before_ref_generation IS NULL AND git_remote IS NOT NULL AND git_branch IS NOT NULL) OR
           (kind != 'track-git' AND git_remote IS NULL AND git_branch IS NULL)),
     CHECK(kind != 'refresh-git' OR before_ref_generation IS NOT NULL),
@@ -910,8 +921,21 @@ CREATE TABLE operations (
           (kind = 'import-git' AND before_generation = 0 AND before_revision IS NULL AND after_revision IS NOT NULL) OR
           (kind IN ('rebase', 'restack') AND before_revision IS NOT NULL AND after_revision IS NOT NULL) OR
           (kind = 'select' AND after_revision IS NOT NULL) OR
-          kind IN ('undo', 'ref-set', 'fetch-git', 'track-git', 'refresh-git'))
+          kind IN ('undo', 'ref-set', 'fetch-git', 'track-git', 'refresh-git', 'push-git'))
 ) STRICT;
+CREATE TABLE git_push_acks (
+    request_key TEXT PRIMARY KEY REFERENCES operations(request_key)
+) STRICT;
+CREATE TRIGGER git_push_target BEFORE INSERT ON operations
+WHEN NEW.kind = 'push-git' AND NOT EXISTS (
+    SELECT 1 FROM operations WHERE ref_name = NEW.push_name AND after_ref_generation = NEW.push_generation
+        AND kind IN ('track-git', 'refresh-git') AND git_commit != NEW.push_oid
+) BEGIN SELECT RAISE(ABORT, 'Git push requires a tracked observation and a distinct candidate'); END;
+CREATE TRIGGER git_push_ack_scope BEFORE INSERT ON git_push_acks
+WHEN NOT EXISTS (SELECT 1 FROM operations WHERE request_key = NEW.request_key AND kind = 'push-git')
+BEGIN SELECT RAISE(ABORT, 'Git push acknowledgement has no intent'); END;
+CREATE TRIGGER git_push_acks_no_update BEFORE UPDATE ON git_push_acks BEGIN SELECT RAISE(ABORT, 'immutable Git push acknowledgement'); END;
+CREATE TRIGGER git_push_acks_no_delete BEFORE DELETE ON git_push_acks BEGIN SELECT RAISE(ABORT, 'retained Git push acknowledgement'); END;
 CREATE TABLE capture_observations (
     request_key TEXT PRIMARY KEY REFERENCES operations(request_key) DEFERRABLE INITIALLY DEFERRED,
     witnesses BLOB NOT NULL CHECK(length(witnesses) BETWEEN 1 AND 16773120),
@@ -1065,6 +1089,11 @@ fn receipt(connection: &Connection, key: &str) -> Result<Option<Receipt>> {
         return Ok(None);
     };
     let kind: String = row.get(0)?;
+    if kind == "push-git" {
+        return Ok(Some(Receipt::GitPush(git_push::read_receipt(
+            connection, key,
+        )?)));
+    }
     let git_commit: Option<Vec<u8>> = row.get(9)?;
     let endpoint: Option<String> = row.get(18)?;
     let branch: Option<String> = row.get(19)?;
@@ -1220,7 +1249,7 @@ fn receipt(connection: &Connection, key: &str) -> Result<Option<Receipt>> {
 fn selection_receipt_value(prior: Option<Receipt>, key: &str) -> Result<Option<SelectionReceipt>> {
     match prior {
         Some(Receipt::Selection(prior)) => Ok(Some(prior)),
-        Some(Receipt::Ref(_)) => Err(Error::RequestKeyReuse(key.to_owned())),
+        Some(Receipt::Ref(_) | Receipt::GitPush(_)) => Err(Error::RequestKeyReuse(key.to_owned())),
         None => Ok(None),
     }
 }

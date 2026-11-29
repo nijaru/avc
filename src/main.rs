@@ -2,7 +2,8 @@
 use avc::engine::{Edit, Engine, Limits, MergeBudget, Relocate};
 use avc::git::GitUpstream;
 use avc::repository::{
-    RefName, RefOperation, RefReceipt, RefValue, Repository, Selection, SelectionReceipt,
+    GitPushObservation, GitPushReceipt, GitPushResult, RefName, RefOperation, RefReceipt, RefValue,
+    Repository, Selection, SelectionReceipt,
 };
 use avc::{Entry, Id, Object};
 use std::{
@@ -213,7 +214,7 @@ struct Restack {
     #[usage(long)]
     request_key: String,
 }
-/// Git translation and read-only fetch; no Git ref, index or worktree publication.
+/// Git translation, pinned fetch and guarded publication to a trusted local bare repo.
 #[derive(Args)]
 struct Git {
     #[usage(subcommand)]
@@ -229,6 +230,8 @@ enum GitCommand {
     Upstream(UpstreamCommands),
     /// Export an authored snapshot as candidate objects, not a Git ref.
     Export(GitExport),
+    /// Fast-forward the exact branch of a bound local bare upstream.
+    Push(GitPush),
     /// Inspect retained foreign boundaries; does not contact Git.
     Origins(GitOrigins),
 }
@@ -307,6 +310,23 @@ struct GitExport {
     /// Exact authored revision; default requires clean selected source/head.
     #[usage(long)]
     revision: Option<Id>,
+}
+#[derive(Args)]
+struct GitPush {
+    /// Bound upstream name; only trusted local bare endpoints are supported.
+    #[usage(long)]
+    upstream: RefName,
+    /// Exact native revision to publish. Selected source is not used.
+    #[usage(long)]
+    revision: Id,
+    /// Generation of the accepted upstream snapshot.
+    #[usage(long)]
+    expected_generation: u64,
+    /// Exact old SHA-1 Git OID: must match both the snapshot and the live branch.
+    #[usage(long)]
+    expected_commit: avc::git::GitOid,
+    #[usage(long)]
+    request_key: String,
 }
 #[derive(Args)]
 struct GitOrigins {
@@ -481,6 +501,57 @@ fn print_ref_receipt(receipt: &RefReceipt) {
         receipt.request_key.escape_debug()
     );
 }
+fn print_git_push(receipt: &GitPushReceipt) {
+    println!(
+        "upstream={} remote={:?} branch={:?} generation={} expected={} candidate={} revision={} request={} publication={}",
+        receipt.name.as_str().escape_debug(),
+        receipt.upstream.remote(),
+        receipt.upstream.branch(),
+        receipt.generation,
+        receipt.expected,
+        receipt.candidate,
+        receipt.revision,
+        receipt.request_key.escape_debug(),
+        if receipt.acknowledged {
+            "acknowledged"
+        } else {
+            "pending"
+        }
+    );
+}
+
+fn push_git(repo: &mut Repository, args: GitPush) -> Result<()> {
+    match repo.push_git(
+        &args.upstream,
+        args.expected_generation,
+        args.expected_commit,
+        args.revision,
+        &args.request_key,
+    )? {
+        GitPushResult::Acknowledged(receipt) => print_git_push(&receipt),
+        GitPushResult::Pending {
+            receipt,
+            observation,
+            issue,
+        } => {
+            print_git_push(&receipt);
+            if let Some(issue) = issue {
+                eprintln!("Git publication or acknowledgement failed: {issue}");
+            }
+            let observed = match observation {
+                GitPushObservation::Candidate => {
+                    format!("{} (candidate observed, writer unknown)", receipt.candidate)
+                }
+                GitPushObservation::Other(oid) => oid.to_string(),
+                GitPushObservation::Missing => "branch missing".to_owned(),
+                GitPushObservation::Unavailable => "branch unavailable".to_owned(),
+            };
+            return Err(format!("Git publication not acknowledged; observed {observed}; this request cannot send another write").into());
+        }
+    }
+    Ok(())
+}
+
 fn print_receipt(receipt: &SelectionReceipt) {
     let revision = receipt
         .after
@@ -795,6 +866,7 @@ fn run(cli: CommandLine) -> Result<()> {
                         command: UpstreamCommand::Add(_)
                     })
                     | GitCommand::Export(_)
+                    | GitCommand::Push(_)
             })
     );
     if mutating && !cli.experimental {
@@ -882,6 +954,7 @@ fn run(cli: CommandLine) -> Result<()> {
                     "Candidate objects only: no Git ref, index, worktree or network publication. Git timestamps use floor seconds; exact native nanoseconds remain in audit headers."
                 );
             }
+            GitCommand::Push(args) => push_git(&mut repo, args)?,
             GitCommand::Origins(args) => {
                 let head = args.revision.or(repo.status()?.revision);
                 let origins = match head {
@@ -1006,6 +1079,7 @@ fn run(cli: CommandLine) -> Result<()> {
             match receipt {
                 avc::repository::Receipt::Selection(receipt) => print_receipt(&receipt),
                 avc::repository::Receipt::Ref(receipt) => print_ref_receipt(&receipt),
+                avc::repository::Receipt::GitPush(receipt) => print_git_push(&receipt),
             }
         }
         Command::Ref(args) => match args.command {

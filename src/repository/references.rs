@@ -162,24 +162,7 @@ impl Repository {
     /// This does not contact Git or certify live ref state or payload health.
     pub fn git_upstream(&self, name: &RefName) -> Result<Option<TrackedGit>> {
         self.ensure_idle()?;
-        let row = self.connection.query_row(
-            "SELECT birth.git_remote, birth.git_branch, tip.after_ref_revision, tip.after_ref_generation, tip.git_commit, tip.kind
-            FROM operations AS birth JOIN operations AS tip ON tip.ref_name = birth.ref_name
-                AND tip.after_ref_generation = (SELECT MAX(after_ref_generation) FROM operations WHERE ref_name = birth.ref_name)
-            WHERE birth.ref_name = ?1 AND birth.after_ref_generation = 1 AND birth.kind = 'track-git'",
-            [name.as_str()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get(2)?, r.get(3)?, r.get::<_, Vec<u8>>(4)?, r.get::<_, String>(5)?)),
-        ).optional()?;
-        row.map(|(remote, branch, revision, generation, commit, kind)| {
-            if !tracked_kind(&kind)? {
-                return Err(invalid("untracked transition on Git upstream"));
-            }
-            Ok(TrackedGit {
-                upstream: GitUpstream::new(&remote, &branch)?,
-                tip: decode_value(revision, generation)?,
-                commit: GitOid::from_bytes(&commit)?,
-            })
-        })
-        .transpose()
+        read_upstream(&self.connection, name)
     }
 
     /// A bounded, byte-ordered page from one SQL read snapshot.
@@ -266,6 +249,27 @@ impl Repository {
             operation: update.operation,
         })
     }
+}
+
+pub(super) fn read_upstream(connection: &Connection, name: &RefName) -> Result<Option<TrackedGit>> {
+    let row = connection.query_row(
+        "SELECT birth.git_remote, birth.git_branch, tip.after_ref_revision, tip.after_ref_generation, tip.git_commit, tip.kind
+        FROM operations AS birth JOIN operations AS tip ON tip.ref_name = birth.ref_name
+            AND tip.after_ref_generation = (SELECT MAX(after_ref_generation) FROM operations WHERE ref_name = birth.ref_name)
+        WHERE birth.ref_name = ?1 AND birth.after_ref_generation = 1 AND birth.kind = 'track-git'",
+        [name.as_str()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get(2)?, r.get(3)?, r.get::<_, Vec<u8>>(4)?, r.get::<_, String>(5)?)),
+    ).optional()?;
+    row.map(|(remote, branch, revision, generation, commit, kind)| {
+        if !tracked_kind(&kind)? {
+            return Err(invalid("untracked transition on Git upstream"));
+        }
+        Ok(TrackedGit {
+            upstream: GitUpstream::new(&remote, &branch)?,
+            tip: decode_value(revision, generation)?,
+            commit: GitOid::from_bytes(&commit)?,
+        })
+    })
+    .transpose()
 }
 
 fn decode_value(revision: Vec<u8>, generation: i64) -> Result<RefValue> {

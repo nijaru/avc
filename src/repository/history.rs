@@ -270,6 +270,9 @@ pub(super) fn undo_selection(
                 "selection undo cannot target a reference operation",
             ));
         }
+        Some(Receipt::GitPush(_)) => {
+            return Err(invalid("selection undo cannot undo Git publication"));
+        }
         None => return Err(invalid("undo target has no committed receipt")),
     };
     if original.after.generation != current.generation {

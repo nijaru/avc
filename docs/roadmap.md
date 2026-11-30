@@ -32,6 +32,14 @@ The stage numbers below group concerns, not a requirement to finish every featur
 
 Current canonical checks are in the README. The independent reference's `--vectors` checks both byte grammar and rooted closure; `AVC_REFERENCE_CHECK=1 cargo test --locked --offline` also checks newly generated Rust roots against Python. The pure cost probe is `cargo run --release --locked --example source_cost -- 10000 [shared]`, not an end-to-end VCS benchmark.
 
+## Local daily-use gate
+
+Work toward a supported local workflow before making hosting a dependency. Use a disposable real project to exercise editing, review, capture, authoring, switching and recovery, plus a Git round trip as an exit path. Daily use is not established until ordinary work can be recovered without silently overwriting local edits.
+
+- **Database recovery implemented:** [same-schema backup and isolated restore](ux.md#back-up-the-local-repository) preserve refs, receipts and stored work across loss of the original. Live files need a separate backup. The CLI gate restores data still in the original WAL and refuses a corrupt or existing destination.
+- **Next:** inspect live path changes against the pinned selected source without mutating either. Make differences, unsupported paths and observation limits clear before making capture more automatic.
+- **Before in-place switching:** bind workspace authority and a scoped lease, retain exact before-images durably, and qualify interrupted updates and retries. Do not infer filesystem ownership from a ref or overwrite later editor writes.
+
 ## Stage 0 — inspect local checkout and create the new crate
 
 1. Work in `~/github/nijaru/avc` on the actual machine; read the global `nijaru/dotfiles/instructions/AGENTS.md`, inspect `git status`/branch/remotes, verify docs and preserve local uncommitted work. Never discard existing `.avc`/Git data; unsupported legacy `.avc` is refused.

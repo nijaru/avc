@@ -41,6 +41,7 @@ const MAX_REQUEST_BYTES: usize = 1024;
 const APPLICATION_ID: i64 = 0x41564331;
 const SCHEMA_VERSION: i64 = 19;
 
+mod backup;
 mod capture;
 pub use capture::{CaptureScope, CapturedSource};
 mod git_bridge;
@@ -489,25 +490,9 @@ impl Repository {
             directory.join("store.sqlite"),
             OpenFlags::SQLITE_OPEN_READ_WRITE,
         )?;
-        let app: i64 = connection.pragma_query_value(None, "application_id", |r| r.get(0))?;
-        let version: i64 = connection.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if app != APPLICATION_ID {
-            return Err(invalid("unknown database format"));
-        }
-        if version != SCHEMA_VERSION {
-            return Err(Error::Invalid(format!(
-                "unsupported physical schema {version}; expected {SCHEMA_VERSION}; automatic migration is not supported"
-            )));
-        }
+        require_database_format(&connection, APPLICATION_ID, "unknown database format")?;
         configure(&connection, false)?;
-        let valid: bool = connection.query_row(
-            "SELECT length(instance) = 16 FROM repository WHERE singleton = 1",
-            [],
-            |r| r.get(0),
-        )?;
-        if !valid {
-            return Err(invalid("repository instance"));
-        }
+        require_repository_instance(&connection)?;
         let repo = Self { connection };
         repo.status()?;
         // A creator can fail or die after schema commit but before directory
@@ -1083,7 +1068,37 @@ fn durability_fence(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn configure(connection: &Connection, initialize: bool) -> Result<()> {
+fn require_database_format(
+    connection: &Connection,
+    application: i64,
+    description: &str,
+) -> Result<()> {
+    let app: i64 = connection.pragma_query_value(None, "application_id", |r| r.get(0))?;
+    if app != application {
+        return Err(invalid(description));
+    }
+    let version: i64 = connection.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version != SCHEMA_VERSION {
+        return Err(Error::Invalid(format!(
+            "unsupported physical schema {version}; expected {SCHEMA_VERSION}; automatic migration is not supported"
+        )));
+    }
+    Ok(())
+}
+
+fn require_repository_instance(connection: &Connection) -> Result<()> {
+    let valid: bool = connection.query_row(
+        "SELECT length(instance) = 16 FROM repository WHERE singleton = 1",
+        [],
+        |r| r.get(0),
+    )?;
+    if !valid {
+        return Err(invalid("repository instance"));
+    }
+    Ok(())
+}
+
+fn configure_bounds(connection: &Connection) -> Result<()> {
     connection.busy_timeout(Duration::from_secs(5))?;
     // SQLite materializes result rows before Rust can inspect their declared
     // lengths. Bound that allocation too; allow record-header/ID overhead.
@@ -1093,6 +1108,11 @@ fn configure(connection: &Connection, initialize: bool) -> Result<()> {
     if connection.limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH)? != row_limit {
         return Err(invalid("SQLite row limit unavailable"));
     }
+    Ok(())
+}
+
+fn configure(connection: &Connection, initialize: bool) -> Result<()> {
+    configure_bounds(connection)?;
     if initialize {
         connection.pragma_update(None, "journal_mode", "WAL")?;
     }
@@ -1518,15 +1538,22 @@ fn with_object_payload<T>(
     let Some(row) = rows.next()? else {
         return Ok(None);
     };
-    let length: i64 = row.get(0)?;
+    Ok(Some(use_payload(checked_payload(row, 0, 1)?)?))
+}
+fn checked_payload<'a>(
+    row: &'a rusqlite::Row<'_>,
+    length: usize,
+    payload: usize,
+) -> Result<&'a [u8]> {
+    let length: i64 = row.get(length)?;
     let length = bounded_length(u64::try_from(length).map_err(|_| invalid("object length"))?)?;
-    let rusqlite::types::ValueRef::Blob(payload) = row.get_ref(1)? else {
+    let rusqlite::types::ValueRef::Blob(payload) = row.get_ref(payload)? else {
         return Err(invalid("object payload storage type"));
     };
     if payload.len() != length {
         return Err(invalid("object payload length"));
     }
-    Ok(Some(use_payload(payload)?))
+    Ok(payload)
 }
 fn require_file(path: &Path) -> Result<()> {
     if !fs::symlink_metadata(path)?.file_type().is_file() {

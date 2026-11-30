@@ -123,6 +123,18 @@ This is not the filesystem `switch`, workspace or recovery workflow below.
 
 ## 4. Switching, checkpointing and recovering
 
+### Back up the local repository
+
+```sh
+avc backup create --output ../project-backup.sqlite
+avc --experimental backup restore --input ../project-backup.sqlite --to ../project-recovered
+avc --repository ../project-recovered status
+```
+
+Use unused paths for the backup and destination. The snapshot includes the database's committed selection, history, refs, receipts and private captures, even when those transactions still live in the WAL. It does not include uncaptured edits, working files, credentials or the rest of your environment. Keep it private and make a separate backup of ordinary files. To reopen stored source beside the recovered repository, use `restore --to NEW_DIR` from that repository.
+
+This recovers the same local repository identity with the same physical schema, not an independent clone or a portable exchange format. For sharing selected history or carrying it to another schema, use `export --history`. Never substitute a raw copy of `store.sqlite`. Restore does not overwrite anything; if interrupted, inspect the new directory and retry at a different path.
+
 ### Recover captured work into a fresh directory
 
 ```sh

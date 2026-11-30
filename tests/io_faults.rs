@@ -617,6 +617,74 @@ fn exact_revision_restore_leaves_dirty_work_and_does_not_clobber_interrupted_out
     assert_eq!(fs::read(file).unwrap(), b"even newer live bytes");
 }
 
+#[test]
+fn interrupted_database_restore_does_not_expose_a_store_at_an_unsynced_project_edge() {
+    let h = Harness::new();
+    let scratch = h.scratch.path().canonicalize().unwrap();
+    let source = scratch.join("source");
+    fs::create_dir(&source).unwrap();
+    let saved = Repository::init(&source).unwrap().status().unwrap();
+    let artifact = scratch.join("backup.sqlite");
+    h.success(
+        &source,
+        &["backup", "create", "--output", artifact.to_str().unwrap()],
+    );
+
+    let scope = scratch.join("scope");
+    let parent = scope.join(".avc/restore-parent");
+    fs::create_dir_all(&parent).unwrap();
+    let target = parent.join("restored");
+    let restore = |target: &Path| {
+        cli(
+            &source,
+            &[
+                "--experimental",
+                "backup",
+                "restore",
+                "--input",
+                artifact.to_str().unwrap(),
+                "--to",
+                target.to_str().unwrap(),
+            ],
+        )
+    };
+    let (baseline, events) = h.inject(&mut restore(&target), &scope, "exit", 0);
+    assert_success(&baseline, "database restore before fault");
+    let boundary = events
+        .iter()
+        .rfind(|event| {
+            matches!(event.op.as_str(), "fsync" | "F_FULLFSYNC" | "fdatasync")
+                && event.path == "/restore-parent"
+        })
+        .expect("project parent directory sync");
+    fs::remove_dir_all(&target).unwrap();
+
+    let (interrupted, trace) = h.inject(&mut restore(&target), &scope, "exit", boundary.n);
+    assert_eq!(interrupted.status.code(), Some(EXIT));
+    assert!(interrupted.stdout.is_empty());
+    let fault = trace.last().unwrap();
+    assert_eq!(
+        (
+            fault.op.as_str(),
+            fault.path.as_str(),
+            fault.action.as_str()
+        ),
+        (boundary.op.as_str(), "/restore-parent", "exit")
+    );
+    assert!(target.is_dir());
+    assert!(!target.join(".avc").exists());
+    let witness = target.join("keep");
+    fs::write(&witness, b"post-interruption data").unwrap();
+    assert!(!h.run(&mut restore(&target)).status.success());
+    assert_eq!(fs::read(witness).unwrap(), b"post-interruption data");
+    let fresh = parent.join("fresh");
+    assert_success(
+        &h.run(&mut restore(&fresh)),
+        "database restore at a fresh path",
+    );
+    assert_eq!(Repository::open(&fresh).unwrap().status().unwrap(), saved);
+}
+
 fn export_command(project: &Path, output: &Path) -> Command {
     cli(project, &["export", "--output", output.to_str().unwrap()])
 }

@@ -38,6 +38,7 @@ enum Command {
     Verify(Verify),
     Export(Export),
     Import(Import),
+    Backup(Backups),
     Restore(Restore),
     Recover(Recover),
     Receipt(ReceiptArgs),
@@ -102,6 +103,31 @@ struct Import {
     input: PathBuf,
     #[usage(long)]
     request_key: String,
+}
+/// Back up and restore the complete local database, not working files.
+#[derive(Args)]
+struct Backups {
+    #[usage(subcommand)]
+    command: BackupCommand,
+}
+#[derive(Subcommands)]
+enum BackupCommand {
+    Create(BackupCreate),
+    Restore(BackupRestore),
+}
+/// Save a checked same-schema database snapshot to a new standalone file.
+#[derive(Args)]
+struct BackupCreate {
+    #[usage(long)]
+    output: PathBuf,
+}
+/// Restore a trusted local backup into an exclusively new project directory.
+#[derive(Args)]
+struct BackupRestore {
+    #[usage(long)]
+    input: PathBuf,
+    #[usage(long)]
+    to: PathBuf,
 }
 /// Materialize exact source into an exclusively new directory (not a workspace).
 #[derive(Args)]
@@ -1173,6 +1199,9 @@ fn run(cli: CommandLine) -> Result<()> {
         cli.command,
         Command::Init(_)
             | Command::Import(_)
+            | Command::Backup(Backups {
+                command: BackupCommand::Restore(_)
+            })
             | Command::Source(_)
             | Command::Restore(_)
             | Command::Recover(Recover {
@@ -1215,9 +1244,25 @@ fn run(cli: CommandLine) -> Result<()> {
         );
         return Ok(());
     }
+    if let Command::Backup(backup) = &cli.command {
+        let saved = match &backup.command {
+            BackupCommand::Create(args) => Repository::backup_to(&cli.repository, &args.output)?,
+            BackupCommand::Restore(args) => Repository::restore_backup(&args.input, &args.to)?,
+        };
+        println!(
+            "root={} generation={} revision={}",
+            saved.root,
+            saved.generation,
+            saved
+                .revision
+                .map_or_else(|| "unborn".to_owned(), |id| id.to_string())
+        );
+        println!("Same-schema database snapshot; working files are not included.");
+        return Ok(());
+    }
     let mut repo = Repository::open(&cli.repository)?;
     match cli.command {
-        Command::Init(_) => unreachable!(),
+        Command::Init(_) | Command::Backup(_) => unreachable!(),
         Command::Status(_) => {
             let Selection {
                 root,

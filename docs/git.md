@@ -110,6 +110,20 @@ Push publishes the current commit, not saved changes or edits on disk. It uses t
 
 Push prints a request key before attempting publication. If the reply is lost, run `avc --experimental git push --resume KEY` with the same HTTPS options if needed. Resume checks an existing intent and never sends another write. Use `avc receipt KEY` to inspect local journal state without contacting Git.
 
+### Replay a local change when the upstream moved
+
+If a teammate advanced the branch from your original base, fetch and inspect the new anchor:
+
+```sh
+avc --experimental git fetch --upstream origin/main
+avc git upstream show origin/main
+avc --experimental rebase --onto NEW_ANCHOR_REVISION
+```
+
+Use the native `revision=` from `upstream show`, not the Git OID. This replays **one native commit**. For multiple commits, [restack](ux.md#atomic-linear-restacking) the exact range that has not already integrated. AVC does not infer that range or prove ancestry across a foreign boundary during replay. Do not replay a commit already present upstream or use this as a shortcut for an unknown or rewritten history.
+
+Replay changes the local commit and saved source, not the working files. If it produces a conflict, [inspect the variants and resolve it](ux.md#resolve-one-exact-conflict), then run `avc --experimental amend` to record the saved resolution. Push still checks that the exact new Git parent is current. Before resuming edits, open the rewritten tip with `avc --experimental worktree add ../updated`; committing live paths from the old directory can put the old bytes back.
+
 ## Fetch an exact remote branch tip
 
 Use stock Git to inspect a fully qualified branch and supply its expected commit to AVC. For example, in an initialized AVC store:

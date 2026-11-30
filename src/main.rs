@@ -144,6 +144,9 @@ struct StatusArgs {
 struct Show {
     #[usage(long)]
     root: Option<Id>,
+    /// Read the exact bytes of a file or symlink term listed by this conflict.
+    #[usage(long)]
+    variant: Option<Id>,
     path: Option<String>,
 }
 /// Review unsaved tracked edits, saved changes, or two exact sources.
@@ -342,12 +345,18 @@ struct AuthorArgs {
 }
 #[derive(Args)]
 struct Amend {
-    #[usage(flatten)]
-    authoring: AuthorArgs,
+    /// Replace the author; otherwise retain it. Pinned form accepts AVC_AUTHOR.
     #[usage(long)]
-    expected_generation: u64,
+    author: Option<String>,
+    /// Replace the message; otherwise retain it.
+    #[usage(long, short = 'm')]
+    message: Option<String>,
+    /// Expected selection generation for a pinned amend.
     #[usage(long)]
-    request_key: String,
+    expected_generation: Option<u64>,
+    /// Retry key for a pinned amend.
+    #[usage(long)]
+    request_key: Option<String>,
 }
 /// Pin tracked changes or explicit source paths for review; never author or write live files.
 #[derive(Args)]
@@ -372,17 +381,19 @@ struct Capture {
     #[usage(required_unless("--tracked"), conflicts("--tracked"))]
     paths: Vec<PathBuf>,
 }
-/// Replay one clean selected change onto an exact native revision; no restacking.
+/// Replay one selected change onto an exact native revision without changing files.
 #[derive(Args)]
 struct Rebase {
     #[usage(long)]
     onto: Id,
+    /// Expected selection generation for a pinned rebase.
     #[usage(long)]
-    expected_generation: u64,
+    expected_generation: Option<u64>,
+    /// Retry key for a pinned rebase.
     #[usage(long)]
-    request_key: String,
+    request_key: Option<String>,
 }
-/// Replay BASE's selected linear descendants onto ONTO atomically; no files or refs change.
+/// Replay BASE's selected linear descendants onto ONTO without changing files.
 #[derive(Args)]
 struct Restack {
     /// Exact revision boundary, excluded from the nonempty linear range.
@@ -391,10 +402,12 @@ struct Restack {
     /// Exact replacement parent for the oldest included revision.
     #[usage(long)]
     onto: String,
+    /// Expected selection generation for a pinned restack.
     #[usage(long)]
-    expected_generation: u64,
+    expected_generation: Option<u64>,
+    /// Retry key for a pinned restack.
     #[usage(long)]
-    request_key: String,
+    request_key: Option<String>,
 }
 /// Git translation, pinned fetch and guarded bare or HTTPS publication.
 #[derive(Args)]
@@ -809,7 +822,7 @@ struct Move {
     #[usage(long)]
     request_key: String,
 }
-/// Resolve one witnessed conflict by taking a positive term listed by show.
+/// Resolve one witnessed conflict by taking a listed term or supplying an edited file.
 #[derive(Args)]
 struct Resolve {
     /// Exact source path. Omit for a whole-source conflict.
@@ -818,12 +831,20 @@ struct Resolve {
     #[usage(long)]
     expect: Id,
     /// One-based number from the conflict's take=N lines.
+    #[usage(long, required_unless("--file"), conflicts("--file"))]
+    take: Option<usize>,
+    /// Read the resolution from this regular file, without changing working files.
     #[usage(long)]
-    take: usize,
+    file: Option<PathBuf>,
+    /// Give the resolved file executable mode (default: non-executable).
+    #[usage(long, requires("--file"))]
+    executable: bool,
+    /// Expected selection generation for a pinned resolution.
     #[usage(long)]
-    expected_generation: u64,
+    expected_generation: Option<u64>,
+    /// Retry key for a pinned resolution.
     #[usage(long)]
-    request_key: String,
+    request_key: Option<String>,
 }
 /// Compose three source roots with an explicit comparison base (not ancestry).
 #[derive(Args)]
@@ -852,6 +873,13 @@ fn materialize_source(repo: &Repository, root: Id, to: &Path) -> Result<()> {
     avc::materialize::restore(&engine, root, to).map_err(|error| {
         format!("{error}; source remains retained; destination may be incomplete—use a different fresh directory")
     })?;
+    Ok(())
+}
+fn print_blob(engine: &Engine, id: Id) -> Result<()> {
+    let Object::Blob(bytes) = engine.object(id)? else {
+        return Err("corrupt blob type".into());
+    };
+    std::io::stdout().lock().write_all(bytes)?;
     Ok(())
 }
 fn entry_text(entry: &Entry) -> String {
@@ -1203,6 +1231,46 @@ fn new_request_key() -> Result<String> {
     Ok(format!("local-{:032x}", u128::from_be_bytes(bytes)))
 }
 
+fn selection_operation(
+    repo: &Repository,
+    generation: Option<u64>,
+    key: Option<String>,
+) -> Result<(u64, String)> {
+    match (generation, key) {
+        (None, None) => Ok((repo.status()?.generation, new_request_key()?)),
+        (Some(generation), Some(key)) => Ok((generation, key)),
+        _ => Err("use --expected-generation and --request-key together".into()),
+    }
+}
+
+fn amend(repo: &mut Repository, args: Amend) -> Result<SelectionReceipt> {
+    let (generation, key, author, message) = match (args.expected_generation, args.request_key) {
+        (None, None) => {
+            let current = repo.status()?;
+            let previous = repo.revision(current.revision.ok_or("amend requires a commit")?)?;
+            if current.root == previous.root && args.author.is_none() && args.message.is_none() {
+                return Err("nothing saved to amend; capture the edited paths or supply a new message with -m".into());
+            }
+            (
+                current.generation,
+                new_request_key()?,
+                args.author.unwrap_or(previous.author),
+                args.message.unwrap_or(previous.message),
+            )
+        }
+        (Some(generation), Some(key)) => (
+            generation,
+            key,
+            args.author
+                .or_else(|| std::env::var("AVC_AUTHOR").ok())
+                .ok_or("pinned amend needs --author or AVC_AUTHOR")?,
+            args.message.ok_or("pinned amend needs -m MESSAGE")?,
+        ),
+        _ => return Err("use --expected-generation and --request-key together".into()),
+    };
+    Ok(repo.amend(&author, &message, generation, &key)?)
+}
+
 fn commit(repo: &mut Repository, location: &Project, args: Commit) -> Result<SelectionReceipt> {
     let AuthorArgs { author, message } = args.authoring;
     let (generation, key) = match (args.expected_generation, args.capture, args.saved, args.request_key) {
@@ -1461,11 +1529,39 @@ fn source(repo: &mut Repository, command: SourceCommand) -> Result<()> {
         SourceCommand::Move(args) => relocate(repo, args, false)?,
         SourceCommand::Copy(args) => relocate(repo, args, true)?,
         SourceCommand::Resolve(args) => {
-            let (base, mut engine) =
-                mutation_base(repo, None, args.expected_generation, &args.request_key)?;
+            let (generation, key) =
+                selection_operation(repo, args.expected_generation, args.request_key)?;
+            let (base, mut engine) = mutation_base(repo, None, generation, &key)?;
             let path = source_path(args.path.as_deref())?;
-            let root = engine.resolve_positive(base, &path, args.expect, args.take)?;
-            repo.commit_source(&engine, root, args.expected_generation, &args.request_key)?
+            let root = match (args.take, args.file) {
+                (Some(take), None) => engine.resolve_positive(base, &path, args.expect, take)?,
+                (None, Some(file)) => {
+                    if path.is_empty() || args.expect.kind != avc::CONFLICT_KIND {
+                        return Err(
+                            "file resolution requires a non-root path and its exact conflict ID"
+                                .into(),
+                        );
+                    }
+                    let expected = Entry::Conflict(args.expect);
+                    if engine.read(base, &path)? != expected {
+                        return Err("stale witness: the path is not this conflict".into());
+                    }
+                    let blob = engine.blob(file_bytes(&file)?)?;
+                    engine.edit(
+                        base,
+                        &[Edit {
+                            path,
+                            expected,
+                            value: Entry::File {
+                                blob,
+                                executable: args.executable,
+                            },
+                        }],
+                    )?
+                }
+                _ => return Err("choose --take N or --file PATH".into()),
+            };
+            repo.commit_source(&engine, root, generation, &key)?
         }
         SourceCommand::Merge(args) => {
             let mut engine = repo.load_root(args.base)?;
@@ -1984,13 +2080,11 @@ fn run(cli: CommandLine) -> Result<()> {
             let engine = repo.load_root(root)?;
             let path = source_path(args.path.as_deref())?;
             let entry = engine.read(root, &path)?;
+            if args.variant.is_some() && !matches!(entry, Entry::Conflict(_)) {
+                return Err("--variant requires a conflict at this path".into());
+            }
             match entry {
-                Entry::File { blob, .. } | Entry::Symlink(blob) => {
-                    let Object::Blob(bytes) = engine.object(blob)? else {
-                        return Err("corrupt blob type".into());
-                    };
-                    std::io::stdout().lock().write_all(bytes)?;
-                }
+                Entry::File { blob, .. } | Entry::Symlink(blob) => print_blob(&engine, blob)?,
                 Entry::Directory(_) => {
                     for (name, entry) in engine.list(root, &path)? {
                         println!("{}\t{}", name.escape_ascii(), entry_text(&entry));
@@ -2000,6 +2094,18 @@ fn run(cli: CommandLine) -> Result<()> {
                     let Object::Conflict(c) = engine.object(id)? else {
                         return Err("corrupt conflict type".into());
                     };
+                    if let Some(variant) = args.variant {
+                        let present = c.positive.iter().chain(&c.negative).any(|(entry, _)| {
+                            matches!(*entry, Entry::File { blob, .. } | Entry::Symlink(blob) if blob == variant)
+                        });
+                        if !present {
+                            return Err(
+                                "this conflict has no file or symlink term with that blob ID"
+                                    .into(),
+                            );
+                        }
+                        return print_blob(&engine, variant);
+                    }
                     println!("Conflict {id}");
                     for (index, (entry, count)) in c.positive.iter().enumerate() {
                         println!("take={} +{count} {}", index + 1, entry_text(entry));
@@ -2162,37 +2268,29 @@ fn run(cli: CommandLine) -> Result<()> {
             );
         }
         Command::Commit(args) => print_receipt(&commit(&mut repo, &location, args)?),
-        Command::Amend(Amend {
-            authoring: args,
-            expected_generation,
-            request_key,
-        }) => {
-            let receipt = repo.amend(
-                &args.author,
-                &args.message,
-                expected_generation,
-                &request_key,
-            )?;
+        Command::Amend(args) => {
+            let receipt = amend(&mut repo, args)?;
             print_receipt(&receipt);
             if let Err(error) = rewrite_diagnostics(&repo, &receipt) {
                 eprintln!("Amend committed; comparison diagnostics unavailable: {error}");
             }
         }
         Command::Rebase(args) => {
-            let receipt = repo.rebase(args.onto, args.expected_generation, &args.request_key)?;
+            let (generation, key) =
+                selection_operation(&repo, args.expected_generation, args.request_key)?;
+            let receipt = repo.rebase(args.onto, generation, &key)?;
             print_receipt(&receipt);
+            eprintln!("Replayed saved history only; working files unchanged.");
             if let Err(error) = rewrite_diagnostics(&repo, &receipt) {
                 eprintln!("Rebase committed; comparison diagnostics unavailable: {error}");
             }
         }
         Command::Restack(args) => {
-            let receipt = repo.restack(
-                args.base.parse()?,
-                args.onto.parse()?,
-                args.expected_generation,
-                &args.request_key,
-            )?;
+            let (generation, key) =
+                selection_operation(&repo, args.expected_generation, args.request_key)?;
+            let receipt = repo.restack(args.base.parse()?, args.onto.parse()?, generation, &key)?;
             print_receipt(&receipt);
+            eprintln!("Replayed saved history only; working files unchanged.");
         }
         Command::History(args) => match args.command {
             HistoryCommand::Select(args) => {

@@ -1733,6 +1733,142 @@ fn clone_opens_a_native_branch_and_binds_the_same_snapshot_for_push() {
     assert_eq!(fs::read(native.join("README")).unwrap(), b"later live edit");
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn git_divergence_can_be_replayed_and_resolved_without_touching_live_files() {
+    let f = Fixture::with_raw_name(false);
+    let (native, mut repo) = f.native();
+    let work = native.path();
+    let name = track_main(&f, &mut repo);
+    let ours = b"local README replacement\n";
+    fs::write(work.join("README"), ours).unwrap();
+    put(&mut repo, "local", b"README", ours);
+    let original = author(&mut repo, "Native <native@example.test>", "Edit README");
+    let prior = repo.revision(original).unwrap();
+
+    let theirs = b"remote README replacement\n";
+    let remote_blob = hash(&f.git, "blob", theirs);
+    let mut listing = f
+        .listing
+        .split_inclusive(|&byte| byte == 0)
+        .filter(|entry| !entry.ends_with(b"\tREADME\0"))
+        .flatten()
+        .copied()
+        .collect::<Vec<_>>();
+    listing.extend_from_slice(format!("100644 blob {remote_blob}\tREADME\0").as_bytes());
+    let tree = text(git(&f.git, &["mktree", "-z"], &listing));
+    let old = f.commit.to_string();
+    let old = old.strip_prefix("sha1:").unwrap();
+    let remote = hash(
+        &f.git,
+        "commit",
+        &commit_bytes(&tree, Some(old), b"Edit upstream README\n"),
+    );
+    git(
+        &f.git,
+        &["update-ref", "refs/heads/main", &remote, old],
+        b"",
+    );
+    let push = ["--experimental", "git", "push", "--upstream", name.as_str()];
+    assert!(!cli(work, &push).status.success());
+    assert_eq!(
+        text(git(&f.git, &["rev-parse", "refs/heads/main"], b"")),
+        remote
+    );
+    success(cli(
+        work,
+        &[
+            "--experimental",
+            "git",
+            "fetch",
+            "--upstream",
+            name.as_str(),
+        ],
+    ));
+    let target = repo.git_upstream(&name).unwrap().unwrap().tip.revision;
+    let rebased = cli(
+        work,
+        &["--experimental", "rebase", "--onto", &target.to_string()],
+    );
+    assert!(String::from_utf8_lossy(&rebased.stderr).contains("Unresolved source conflicts"));
+    success(rebased);
+    let conflict = success(cli(work, &["show", "README"]));
+    let witness = conflict
+        .lines()
+        .next()
+        .unwrap()
+        .strip_prefix("Conflict ")
+        .unwrap();
+    // Inspect all three byte alternatives without guessing term order.
+    for bytes in [&b"line one\r\nline two\n"[..], &ours[..], &theirs[..]] {
+        let blob = Object::Blob(bytes.to_vec()).id().unwrap().to_string();
+        let out = cli(work, &["show", "README", "--variant", &blob]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, bytes);
+    }
+    let other_blob = Object::Blob(vec![0, 255, 1, 13, 10]).id().unwrap();
+    let other = cli(
+        work,
+        &["show", "README", "--variant", &other_blob.to_string()],
+    );
+    assert!(
+        !other.status.success() && other.stdout.is_empty(),
+        "{other:?}"
+    );
+    let resolution = b"Local and remote README decisions combined\r\n";
+    let edited = work.join("readme.resolution");
+    fs::write(&edited, resolution).unwrap();
+    let resolve = |expect| {
+        cli(
+            work,
+            &[
+                "--experimental",
+                "source",
+                "resolve",
+                "README",
+                "--expect",
+                expect,
+                "--file",
+                edited.to_str().unwrap(),
+            ],
+        )
+    };
+    let wrong = Id::hash(avc::CONFLICT_KIND, b"not the observed conflict")
+        .unwrap()
+        .to_string();
+    let unresolved = repo.status().unwrap();
+    assert!(!resolve(&wrong).status.success());
+    assert_eq!(repo.status().unwrap(), unresolved);
+    success(resolve(witness));
+    success(cli(work, &["--experimental", "amend"]));
+    let head = repo
+        .revision(repo.status().unwrap().revision.unwrap())
+        .unwrap();
+    assert_eq!(head.parents, [target]);
+    assert_eq!(head.change, prior.change);
+    assert_eq!(head.author, prior.author);
+    assert_eq!(head.message, prior.message);
+    assert_eq!(fs::read(work.join("README")).unwrap(), ours);
+    success(cli(work, &push));
+    let child = text(git(&f.git, &["rev-parse", "refs/heads/main"], b""));
+    assert_eq!(
+        text(git(&f.git, &["show", "-s", "--format=%P", &child], b"")),
+        remote
+    );
+    assert_eq!(
+        text(git(
+            &f.git,
+            &["diff-tree", "--no-commit-id", "--name-only", "-r", &child],
+            b""
+        )),
+        "README"
+    );
+    assert_eq!(
+        git(&f.git, &["show", &format!("{child}:README")], b""),
+        resolution
+    );
+}
+
 #[test]
 fn cli_push_then_refresh_and_push_again_preserves_ancestry_and_exact_source() {
     let f = Fixture::new();

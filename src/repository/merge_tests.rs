@@ -215,7 +215,7 @@ fn merge_sql_and_receipt_decoder_require_typed_parent_and_exact_selection_shape(
     {
         let key = format!("bad-{i}");
         let sql = format!(
-            "INSERT INTO operations (request_key, kind, before_root, before_generation, before_revision, after_root, after_generation, after_revision, merge_parent) SELECT ?1, {kind}, before_root, before_generation, {before_head}, {root}, after_generation, {after_head}, {extra} FROM operations WHERE request_key = 'merge'"
+            "INSERT INTO operations (request_key, kind, before_root, before_generation, before_revision, after_root, after_generation, after_revision, merge_parent) SELECT ?1, {kind}, before_root, 100 + {i}, {before_head}, {root}, 101 + {i}, {after_head}, {extra} FROM operations WHERE request_key = 'merge'"
         );
         assert!(
             repo.connection.execute(&sql, [&key]).is_err(),

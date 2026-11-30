@@ -99,12 +99,7 @@ impl Repository {
         if let Some(prior) = self.selection_receipt(request_key)? {
             return self.reconcile(prior, expected_generation, mutation);
         }
-        if author.trim().is_empty() {
-            return Err(invalid("author must not be blank"));
-        }
-        if author.len() > crate::codec::MAX_AUTHOR || message.len() > crate::codec::MAX_MESSAGE {
-            return Err(Error::Limit("revision metadata"));
-        }
+        validate_authoring(author, message)?;
         let current = self.status()?;
         if current.generation != expected_generation {
             if let Some(prior) = self.selection_receipt(request_key)? {
@@ -294,12 +289,15 @@ pub(super) fn read_revision(connection: &Connection, id: Id) -> Result<Revision>
     Ok(revision)
 }
 
+pub(super) fn authored_root(connection: &Connection, head: Option<Id>) -> Result<Id> {
+    match head {
+        Some(head) => Ok(read_revision(connection, head)?.root),
+        None => Ok(Object::Map(crate::Node::Leaf(Vec::new())).id()?),
+    }
+}
+
 pub(super) fn require_clean_selection(connection: &Connection, current: Selection) -> Result<()> {
-    let clean_root = match current.revision {
-        Some(head) => read_revision(connection, head)?.root,
-        None => Object::Map(crate::Node::Leaf(Vec::new())).id()?,
-    };
-    if current.root != clean_root {
+    if current.root != authored_root(connection, current.revision)? {
         return Err(invalid(
             "revision selection refuses selected-but-uncommitted source; commit it or undo its current source operation first",
         ));
@@ -336,6 +334,56 @@ pub(super) fn undo_selection(
         ));
     }
     Ok(original.before)
+}
+
+pub(super) fn validate_authoring(author: &str, message: &str) -> Result<()> {
+    if author.trim().is_empty() {
+        return Err(invalid("author must not be blank"));
+    }
+    if author.len() > crate::codec::MAX_AUTHOR || message.len() > crate::codec::MAX_MESSAGE {
+        return Err(Error::Limit("revision metadata"));
+    }
+    Ok(())
+}
+
+pub(super) fn authoring_matches(
+    connection: &Connection,
+    prior: &SelectionReceipt,
+    author: &str,
+    message: &str,
+    kind: Authoring,
+) -> Result<bool> {
+    let id = prior
+        .after
+        .revision
+        .ok_or_else(|| invalid("commit receipt has no revision"))?;
+    let revision = read_revision(connection, id)?;
+    if revision.author != author || revision.message != message || revision.root != prior.after.root
+    {
+        return Ok(false);
+    }
+    Ok(match kind {
+        Authoring::Amend => {
+            let predecessor = read_revision(
+                connection,
+                prior
+                    .before
+                    .revision
+                    .ok_or_else(|| invalid("amend receipt has no predecessor"))?,
+            )?;
+            revision.parents == predecessor.parents && revision.change == predecessor.change
+        }
+        Authoring::Commit => {
+            revision.parents == prior.before.revision.into_iter().collect::<Vec<_>>()
+        }
+        Authoring::Merge { parent } => {
+            let head = prior
+                .before
+                .revision
+                .ok_or_else(|| invalid("merge commit receipt has no predecessor"))?;
+            revision.parents == [head, parent]
+        }
+    })
 }
 
 pub(super) fn prepare(

@@ -394,6 +394,76 @@ fn denied_sqlite_mutation_boundaries_leave_no_partial_authority() {
 }
 
 #[test]
+fn worktree_commit_rollback_and_lost_ack_preserve_exact_observation() {
+    let project = tempfile::tempdir().unwrap();
+    let mut repo = Repository::init(project.path()).unwrap();
+    let scope = CaptureScope::new(project.path(), vec![vec![b"file".to_vec()]]).unwrap();
+    let file = project.path().join("file");
+    std::fs::write(&file, b"observed").unwrap();
+    let before = repo.status().unwrap();
+    let counts = |db: &Connection| {
+        db.query_row(
+            "SELECT (SELECT count(*) FROM objects), (SELECT count(*) FROM capture_observations)",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .unwrap()
+    };
+    let original_counts = counts(&repo.connection);
+    repo.connection.commit_hook(Some(|| true)).unwrap();
+    assert!(
+        repo.commit_worktree(&scope, "Ada", "exact", 0, "observed")
+            .is_err()
+    );
+    repo.connection.commit_hook(None::<fn() -> bool>).unwrap();
+    assert_eq!(repo.status().unwrap(), before);
+    assert_eq!(counts(&repo.connection), original_counts);
+    assert!(repo.receipt("observed").unwrap().is_none());
+
+    repo.connection.wal_hook(Some(|_, _| {
+        Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
+            Some("post-commit hook failure".into()),
+        ))
+    }));
+    assert!(
+        repo.commit_worktree(&scope, "Ada", "exact", 0, "observed")
+            .is_err()
+    );
+    repo.connection.wal_hook(None);
+    std::fs::remove_file(&file).unwrap();
+    let Receipt::Selection(original) = repo.receipt("observed").unwrap().unwrap() else {
+        panic!("expected selection receipt");
+    };
+    assert_eq!(original.before, before);
+    assert_eq!(original.after.generation, 1);
+    assert_eq!(repo.status().unwrap(), original.after);
+    assert_eq!(counts(&repo.connection).1, original_counts.1 + 1);
+    assert!(repo.capture_observation("observed").unwrap().is_some());
+    assert_eq!(
+        repo.commit_worktree(&scope, "Ada", "exact", 0, "observed")
+            .unwrap(),
+        original,
+    );
+    assert!(matches!(
+        repo.commit_worktree(&scope, "Ada", "different", 0, "observed"),
+        Err(Error::RequestKeyReuse(_))
+    ));
+    assert!(matches!(
+        repo.commit_worktree(&scope, "Ada", "exact", 0, "new"),
+        Err(Error::Stale {
+            expected: 0,
+            actual: 1
+        })
+    ));
+    assert!(matches!(
+        repo.commit("Ada", "exact", 0, "observed"),
+        Err(Error::RequestKeyReuse(_))
+    ));
+    assert!(!file.exists());
+}
+
+#[test]
 fn post_commit_wal_hook_error_reconciles_the_already_committed_outcome() {
     let project = tempfile::tempdir().unwrap();
     let mut repo = Repository::init(project.path()).unwrap();

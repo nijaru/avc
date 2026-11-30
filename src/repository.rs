@@ -39,8 +39,8 @@ pub const MAX_CLOSURE_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_OBJECTS: usize = 100_000;
 const MAX_REQUEST_BYTES: usize = 1024;
 const APPLICATION_ID: i64 = 0x41564331;
-// Schema 20 adds tracked scope/observation mode 3 to private capture rows.
-const SCHEMA_VERSION: i64 = 20;
+// Schema 21 adds atomic worktree authoring to the private operation journal.
+const SCHEMA_VERSION: i64 = 21;
 
 mod backup;
 mod capture;
@@ -276,6 +276,9 @@ pub enum Operation {
         scope: CaptureScope,
     },
     Commit,
+    CommitWorktree {
+        scope: CaptureScope,
+    },
     MergeCommit {
         parent: Id,
     },
@@ -305,6 +308,7 @@ impl Operation {
             Self::Source => "source",
             Self::Capture { .. } => "capture",
             Self::Commit => "commit",
+            Self::CommitWorktree { .. } => "commit-worktree",
             Self::MergeCommit { .. } => "merge-commit",
             Self::Amend => "amend",
             Self::Rebase { .. } => "rebase",
@@ -317,7 +321,7 @@ impl Operation {
     }
     fn capture_scope(&self) -> Option<Vec<u8>> {
         match self {
-            Self::Capture { scope } => Some(scope.encode()),
+            Self::Capture { scope } | Self::CommitWorktree { scope } => Some(scope.encode()),
             _ => None,
         }
     }
@@ -379,6 +383,13 @@ enum Mutation<'a> {
         message: &'a str,
         kind: Authoring,
     },
+    CommitWorktree {
+        root: Id,
+        scope: &'a CaptureScope,
+        witnesses: &'a [u8],
+        author: &'a str,
+        message: &'a str,
+    },
     ImportHistory {
         root: Id,
         revision: Option<Id>,
@@ -414,6 +425,9 @@ impl Mutation<'_> {
                 scope: scope.clone(),
             },
             Self::Author { kind, .. } => kind.operation(),
+            Self::CommitWorktree { scope, .. } => Operation::CommitWorktree {
+                scope: scope.clone(),
+            },
             Self::ImportHistory { .. } => Operation::ImportHistory,
             Self::ImportGit { origin, .. } => Operation::ImportGit {
                 commit: origin.commit,
@@ -776,6 +790,25 @@ impl Repository {
                     revision: Some(id),
                 }
             }
+            Mutation::CommitWorktree {
+                root,
+                scope,
+                witnesses,
+                author,
+                message,
+            } => {
+                capture::require_worktree_commit_base(&tx, before)?;
+                let candidate = Selection { root, ..before };
+                let (id, payload) =
+                    history::prepare(&tx, candidate, author, message, Authoring::Commit)?;
+                insert_objects(&tx, [(id, payload)])?;
+                capture::insert_observation(&tx, request_key, root, scope, witnesses)?;
+                Selection {
+                    root,
+                    generation: next as u64,
+                    revision: Some(id),
+                }
+            }
         };
         let before_revision = before.revision.map(Id::to_bytes).transpose()?;
         let after_revision = after.revision.map(Id::to_bytes).transpose()?;
@@ -831,6 +864,15 @@ impl Repository {
         if let Mutation::Capture { scope, .. } = mutation {
             return self.reconcile_capture(prior, expected, scope);
         }
+        if let Mutation::CommitWorktree {
+            scope,
+            author,
+            message,
+            ..
+        } = mutation
+        {
+            return self.reconcile_worktree_commit(prior, expected, scope, author, message);
+        }
         if let Mutation::Rebase { onto, .. } = mutation {
             return self.reconcile_rebase(prior, expected, onto);
         }
@@ -872,36 +914,7 @@ impl Repository {
                         kind,
                     },
                 ) if *operation == kind.operation() => {
-                    let id = prior
-                        .after
-                        .revision
-                        .ok_or_else(|| invalid("commit receipt has no revision"))?;
-                    let revision = history::read_revision(&self.connection, id)?;
-                    revision.author == author
-                        && revision.message == message
-                        && revision.root == prior.after.root
-                        && match kind {
-                            Authoring::Amend => {
-                                let predecessor = history::read_revision(
-                                    &self.connection,
-                                    prior.before.revision.ok_or_else(|| {
-                                        invalid("amend receipt has no predecessor")
-                                    })?,
-                                )?;
-                                revision.parents == predecessor.parents
-                                    && revision.change == predecessor.change
-                            }
-                            Authoring::Commit => {
-                                revision.parents
-                                    == prior.before.revision.into_iter().collect::<Vec<_>>()
-                            }
-                            Authoring::Merge { parent } => {
-                                let head = prior.before.revision.ok_or_else(|| {
-                                    invalid("merge commit receipt has no predecessor")
-                                })?;
-                                revision.parents == [head, parent]
-                            }
-                        }
+                    history::authoring_matches(&self.connection, &prior, author, message, kind)?
                 }
                 _ => false,
             };
@@ -946,7 +959,7 @@ CREATE TABLE git_exports (
 ) STRICT;
 CREATE TABLE operations (
     request_key TEXT PRIMARY KEY CHECK(length(CAST(request_key AS BLOB)) BETWEEN 1 AND 1024),
-    kind TEXT NOT NULL CHECK(kind IN ('source', 'capture', 'commit', 'merge-commit', 'amend', 'rebase', 'restack', 'import-history', 'import-git', 'undo', 'select', 'ref-set', 'receive-history', 'fetch-git', 'track-git', 'refresh-git', 'push-git')),
+    kind TEXT NOT NULL CHECK(kind IN ('source', 'capture', 'commit', 'commit-worktree', 'merge-commit', 'amend', 'rebase', 'restack', 'import-history', 'import-git', 'undo', 'select', 'ref-set', 'receive-history', 'fetch-git', 'track-git', 'refresh-git', 'push-git')),
     before_root BLOB REFERENCES objects(id),
     before_generation INTEGER CHECK(before_generation >= 0),
     before_revision BLOB REFERENCES objects(id),
@@ -983,12 +996,13 @@ CREATE TABLE operations (
     CHECK((kind = 'restack' AND restack_scope IS NOT NULL) OR (kind != 'restack' AND restack_scope IS NULL)),
     CHECK((kind = 'merge-commit' AND merge_parent IS NOT NULL) OR (kind != 'merge-commit' AND merge_parent IS NULL)),
     CHECK((kind = 'import-history' AND import_origins IS NOT NULL) OR (kind != 'import-history' AND import_origins IS NULL)),
-    CHECK((kind = 'capture' AND capture_scope IS NOT NULL) OR (kind != 'capture' AND capture_scope IS NULL)),
+    CHECK((kind IN ('capture', 'commit-worktree')) = (capture_scope IS NOT NULL)),
     CHECK((kind IN ('import-git', 'fetch-git', 'track-git', 'refresh-git') AND git_commit IS NOT NULL) OR (kind NOT IN ('import-git', 'fetch-git', 'track-git', 'refresh-git') AND git_commit IS NULL)),
     CHECK((kind = 'rebase' AND onto_revision IS NOT NULL) OR (kind != 'rebase' AND onto_revision IS NULL)),
     CHECK((kind = 'undo' AND undo_target IS NOT NULL) OR (kind != 'undo' AND undo_target IS NULL)),
     CHECK((kind IN ('source', 'capture') AND before_revision IS after_revision) OR
           (kind = 'commit' AND before_root = after_root AND after_revision IS NOT NULL AND before_revision IS NOT after_revision) OR
+          (kind = 'commit-worktree' AND before_root != after_root AND after_revision IS NOT NULL AND before_revision IS NOT after_revision) OR
           (kind = 'merge-commit' AND before_root = after_root AND before_revision IS NOT NULL AND after_revision IS NOT NULL AND before_revision IS NOT after_revision AND merge_parent IS NOT before_revision) OR
           (kind = 'amend' AND before_root = after_root AND before_revision IS NOT NULL AND after_revision IS NOT NULL AND before_revision IS NOT after_revision) OR
           (kind = 'import-history' AND before_generation = 0 AND before_revision IS NULL) OR
@@ -1016,10 +1030,11 @@ CREATE TABLE capture_observations (
     checksum BLOB NOT NULL CHECK(length(checksum) = 32)
 ) STRICT;
 CREATE TRIGGER capture_receipt_metadata BEFORE INSERT ON operations
-WHEN (NEW.kind = 'capture') != EXISTS(SELECT 1 FROM capture_observations WHERE request_key = NEW.request_key)
+WHEN (NEW.kind IN ('capture', 'commit-worktree')) != EXISTS(SELECT 1 FROM capture_observations WHERE request_key = NEW.request_key)
 BEGIN SELECT RAISE(ABORT, 'capture observation/receipt mismatch'); END;
 CREATE TRIGGER capture_observations_no_update BEFORE UPDATE ON capture_observations BEGIN SELECT RAISE(ABORT, 'immutable capture observation'); END;
 CREATE TRIGGER capture_observations_no_delete BEFORE DELETE ON capture_observations BEGIN SELECT RAISE(ABORT, 'retained capture observation'); END;
+CREATE UNIQUE INDEX operations_selection_generation ON operations(after_generation) WHERE after_generation IS NOT NULL;
 CREATE UNIQUE INDEX operations_ref_generation ON operations(ref_name, after_ref_generation);
 CREATE UNIQUE INDEX operations_ref_birth ON operations(ref_name) WHERE ref_name IS NOT NULL AND before_ref_generation IS NULL;
 CREATE INDEX operations_git_anchor ON operations(after_revision) WHERE kind = 'import-git';
@@ -1291,7 +1306,7 @@ fn receipt(connection: &Connection, key: &str) -> Result<Option<Receipt>> {
     if (kind == "import-git") != git_commit.is_some() {
         return Err(invalid("receipt Git commit"));
     }
-    if (kind == "capture") != capture_scope.is_some() {
+    if matches!(kind.as_str(), "capture" | "commit-worktree") != capture_scope.is_some() {
         return Err(invalid("receipt capture scope"));
     }
     if (kind == "import-history") != import_origins.is_some() {
@@ -1313,6 +1328,17 @@ fn receipt(connection: &Connection, key: &str) -> Result<Option<Receipt>> {
                 && before.revision != after.revision =>
         {
             Operation::Commit
+        }
+        "commit-worktree"
+            if before.root != after.root
+                && after.revision.is_some()
+                && before.revision != after.revision =>
+        {
+            Operation::CommitWorktree {
+                scope: CaptureScope::decode(
+                    &capture_scope.ok_or_else(|| invalid("receipt worktree commit scope"))?,
+                )?,
+            }
         }
         "merge-commit"
             if before.root == after.root

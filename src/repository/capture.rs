@@ -201,6 +201,23 @@ fn observe_scope(
     crate::capture::observe_verified(engine, base, &directory, scope.paths(), scope.mode())
 }
 
+pub(super) fn require_worktree_commit_base(
+    connection: &Connection,
+    selected: Selection,
+) -> Result<()> {
+    if selected.root != history::authored_root(connection, selected.revision)? {
+        return Err(invalid(
+            "saved changes are pending; review them with `avc diff --saved` and use `avc --experimental commit --saved`, or undo the latest selection change",
+        ));
+    }
+    Ok(())
+}
+
+struct PreparedObservation {
+    observed: Observation,
+    objects: Vec<(Id, Vec<u8>)>,
+}
+
 fn compare_live(engine: &mut Engine, root: Id, scope: &CaptureScope) -> Result<LiveStatus> {
     let (observation, _) = observe_scope(engine, root, scope)?;
     Ok(LiveStatus {
@@ -218,10 +235,7 @@ impl Repository {
 
     fn load_saved_pair(&self) -> Result<(Selection, [Id; 2], Engine)> {
         let selected = self.status()?;
-        let head = match selected.revision {
-            Some(head) => self.revision(head)?.root,
-            None => Object::Map(crate::Node::Leaf(Vec::new())).id()?,
-        };
+        let head = history::authored_root(&self.connection, selected.revision)?;
         let roots = [head, selected.root];
         Ok((selected, roots, self.load_roots(roots)?))
     }
@@ -352,30 +366,120 @@ impl Repository {
                 actual: before.generation,
             });
         }
-        let mut engine = self.load_root(before.root)?;
+        let PreparedObservation { observed, objects } =
+            self.prepare_observation(before.root, scope, false)?;
+        self.publish(
+            expected,
+            key,
+            objects,
+            Mutation::Capture {
+                root: observed.root,
+                scope,
+                witnesses: &observed.witnesses,
+            },
+        )
+    }
+
+    /// Observe changed tracked source or an explicit scope and publish one commit.
+    /// Requires the selected source to match its authored head (or empty at init).
+    /// A committed retry returns the same observed bytes without opening live files.
+    pub fn commit_worktree(
+        &mut self,
+        scope: &CaptureScope,
+        author: &str,
+        message: &str,
+        expected: u64,
+        key: &str,
+    ) -> Result<SelectionReceipt> {
+        self.ensure_idle()?;
+        check_request_key(key)?;
+        if let Some(prior) = self.selection_receipt(key)? {
+            return self.reconcile_worktree_commit(prior, expected, scope, author, message);
+        }
+        history::validate_authoring(author, message)?;
+        let before = self.status()?;
+        if before.generation != expected {
+            if let Some(prior) = self.selection_receipt(key)? {
+                return self.reconcile_worktree_commit(prior, expected, scope, author, message);
+            }
+            return Err(Error::Stale {
+                expected,
+                actual: before.generation,
+            });
+        }
+        require_worktree_commit_base(&self.connection, before)?;
+        let PreparedObservation { observed, objects } =
+            self.prepare_observation(before.root, scope, true)?;
+        self.publish(
+            expected,
+            key,
+            objects,
+            Mutation::CommitWorktree {
+                root: observed.root,
+                scope,
+                witnesses: &observed.witnesses,
+                author,
+                message,
+            },
+        )
+    }
+
+    pub(super) fn reconcile_worktree_commit(
+        &self,
+        prior: SelectionReceipt,
+        expected: u64,
+        scope: &CaptureScope,
+        author: &str,
+        message: &str,
+    ) -> Result<SelectionReceipt> {
+        if prior.before.generation != expected
+            || !matches!(&prior.operation, Operation::CommitWorktree { scope: saved } if saved == scope)
+            || !history::authoring_matches(
+                &self.connection,
+                &prior,
+                author,
+                message,
+                Authoring::Commit,
+            )?
+        {
+            return Err(Error::RequestKeyReuse(prior.request_key));
+        }
+        Ok(prior)
+    }
+
+    fn prepare_observation(
+        &self,
+        base: Id,
+        scope: &CaptureScope,
+        committing: bool,
+    ) -> Result<PreparedObservation> {
+        let mut engine = self.load_root(base)?;
         // Only IDs loaded and verified from this store before observation can
         // bypass admission's retained-row read. The store cannot overwrite or
         // delete them, and the engine cannot bind their IDs to different bytes.
         let verified: BTreeSet<_> = engine.objects().map(|(id, _)| id).collect();
-        let (observation, owning) = observe_scope(&mut engine, before.root, scope)?;
-        if observation.witnesses.is_empty() || observation.witnesses.len() > MAX_WITNESS_BYTES {
+        let (observed, owning) = observe_scope(&mut engine, base, scope)?;
+        if committing {
+            if observed.root == base {
+                return Err(invalid(
+                    "nothing to commit in the observed scope; name new paths explicitly",
+                ));
+            }
+            if owning.iter().any(|id| id.kind == crate::CONFLICT_KIND) {
+                return Err(invalid("unresolved conflicts in the proposed source"));
+            }
+        }
+        if observed.witnesses.is_empty() || observed.witnesses.len() > MAX_WITNESS_BYTES {
             return Err(Error::Limit("capture observation witness bytes"));
         }
         let records = owning
             .difference(&verified)
             .map(|&id| Ok((id, encode_bounded(engine.object(id)?)?)))
             .collect::<Result<_>>()?;
-        let prepared = self.prepare_objects(records)?;
-        self.publish(
-            expected,
-            key,
-            prepared,
-            Mutation::Capture {
-                root: observation.root,
-                scope,
-                witnesses: &observation.witnesses,
-            },
-        )
+        Ok(PreparedObservation {
+            observed,
+            objects: self.prepare_objects(records)?,
+        })
     }
     pub(super) fn reconcile_capture(
         &self,
@@ -399,8 +503,9 @@ impl Repository {
         let Some(Receipt::Selection(prior)) = self.receipt(key)? else {
             return Ok(None);
         };
-        let Operation::Capture { scope } = prior.operation else {
-            return Ok(None);
+        let scope = match prior.operation {
+            Operation::Capture { scope } | Operation::CommitWorktree { scope } => scope,
+            _ => return Ok(None),
         };
         let row: Option<(Vec<u8>, Vec<u8>)> = self
             .connection

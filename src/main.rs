@@ -246,20 +246,28 @@ struct RefSet {
     #[usage(long)]
     request_key: String,
 }
-/// Author the selected source, not live filesystem files. Does not scan a workspace.
+/// Commit tracked edits, named live paths, or an explicitly saved selection.
 #[derive(Args)]
 struct Commit {
     #[usage(flatten)]
     authoring: AuthorArgs,
-    /// Author this exact selection generation.
-    #[usage(long, required_unless("--capture"), conflicts("--capture"))]
+    /// Author this exact selection generation without scanning live files.
+    #[usage(long, conflicts("--capture", "--saved"))]
     expected_generation: Option<u64>,
     /// Author this saved capture only if its selection is still current.
-    #[usage(long)]
+    #[usage(long, conflicts("--saved"))]
     capture: Option<String>,
-    /// Record this exact second parent after the selected head; does not compute a merge.
+    /// Commit the current saved source without reading live files.
+    #[usage(long)]
+    saved: bool,
+    /// Exact retry key for use with --capture or --expected-generation.
+    #[usage(long)]
+    request_key: Option<String>,
+    /// Record this exact second parent for an explicitly selected source; does not compute a merge.
     #[usage(long)]
     merge_parent: Option<String>,
+    /// Commit only these relative live paths, including new files and directory contents.
+    paths: Vec<PathBuf>,
 }
 #[derive(Args)]
 struct AuthorArgs {
@@ -268,8 +276,6 @@ struct AuthorArgs {
     author: String,
     #[usage(long, short = 'm')]
     message: String,
-    #[usage(long)]
-    request_key: String,
 }
 #[derive(Args)]
 struct Amend {
@@ -277,6 +283,8 @@ struct Amend {
     authoring: AuthorArgs,
     #[usage(long)]
     expected_generation: u64,
+    #[usage(long)]
+    request_key: String,
 }
 /// Pin tracked changes or explicit source paths for review; never author or write live files.
 #[derive(Args)]
@@ -1094,6 +1102,42 @@ fn new_request_key() -> Result<String> {
     Ok(format!("local-{:032x}", u128::from_be_bytes(bytes)))
 }
 
+fn commit(repo: &mut Repository, project: &Path, args: Commit) -> Result<SelectionReceipt> {
+    let AuthorArgs { author, message } = args.authoring;
+    let (generation, key) = match (args.expected_generation, args.capture, args.saved, args.request_key) {
+        (None, None, false, None) => {
+            if args.merge_parent.is_some() {
+                return Err("--merge-parent requires --saved, --capture or --expected-generation".into());
+            }
+            let generation = repo.status()?.generation;
+            let scope = if args.paths.is_empty() {
+                CaptureScope::tracked(project)?
+            } else {
+                CaptureScope::recursive_removing_missing(project, scope_paths(args.paths)?)?
+            };
+            return Ok(repo.commit_worktree(&scope, &author, &message, generation, &new_request_key()?)?);
+        }
+        (Some(generation), None, false, Some(key)) => (generation, key),
+        (None, Some(capture), false, key) => {
+            let key = match key {
+                Some(key) => key,
+                None => new_request_key()?,
+            };
+            (repo.captured_source(&capture)?.generation, key)
+        }
+        (None, None, true, None) => (repo.status()?.generation, new_request_key()?),
+        _ => return Err("--expected-generation and --request-key must be used together, or use --request-key with --capture".into()),
+    };
+    if !args.paths.is_empty() {
+        return Err("named live paths cannot be combined with a saved selection".into());
+    }
+    if let Some(parent) = args.merge_parent {
+        Ok(repo.commit_merge(parent.parse()?, &author, &message, generation, &key)?)
+    } else {
+        Ok(repo.commit(&author, &message, generation, &key)?)
+    }
+}
+
 fn print_receipt(receipt: &SelectionReceipt) {
     let revision = receipt
         .after
@@ -1108,6 +1152,9 @@ fn print_receipt(receipt: &SelectionReceipt) {
             rewrites,
         } => format!(" base={base} onto={onto} rewrites={}", rewrites.len()),
         avc::repository::Operation::MergeCommit { parent } => format!(" merge-parent={parent}"),
+        avc::repository::Operation::CommitWorktree { .. } => {
+            " operation=commit-worktree".to_owned()
+        }
         avc::repository::Operation::Undo { target } => format!(" undo={}", target.escape_debug()),
         avc::repository::Operation::ImportGit { commit } => format!(" foreign={commit}"),
         avc::repository::Operation::Capture { scope } => {
@@ -1894,39 +1941,17 @@ fn run(cli: CommandLine) -> Result<()> {
                 "Use the same --repository; replace CAPTURE_KEY with the request key above and NEW_KEY with a fresh key."
             );
         }
-        Command::Commit(Commit {
-            authoring: args,
-            expected_generation,
-            capture,
-            merge_parent,
-        }) => {
-            let generation = match (expected_generation, capture) {
-                (Some(generation), None) => generation,
-                (None, Some(key)) => repo.captured_source(&key)?.generation,
-                _ => return Err("specify --expected-generation or --capture KEY".into()),
-            };
-            let receipt = if let Some(parent) = merge_parent {
-                repo.commit_merge(
-                    parent.parse()?,
-                    &args.author,
-                    &args.message,
-                    generation,
-                    &args.request_key,
-                )?
-            } else {
-                repo.commit(&args.author, &args.message, generation, &args.request_key)?
-            };
-            print_receipt(&receipt);
-        }
+        Command::Commit(args) => print_receipt(&commit(&mut repo, &cli.repository, args)?),
         Command::Amend(Amend {
             authoring: args,
             expected_generation,
+            request_key,
         }) => {
             let receipt = repo.amend(
                 &args.author,
                 &args.message,
                 expected_generation,
-                &args.request_key,
+                &request_key,
             )?;
             print_receipt(&receipt);
             if let Err(error) = rewrite_diagnostics(&repo, &receipt) {

@@ -219,6 +219,116 @@ fn actual_cli_authors_selected_source_and_reads_persisted_history() {
 }
 
 #[test]
+fn commit_observes_tracked_changes_or_named_paths_without_saving_in_between() {
+    let project = tempfile::tempdir().unwrap();
+    let p = project.path();
+    success(p, &["--experimental", "init"]);
+    let files = ["a", "b", "c"];
+    for path in files {
+        fs::write(p.join(path), format!("initial {path}\n")).unwrap();
+    }
+    let base_args = ["--experimental", "commit", "--author", "Ada", "-m"];
+    let commit = |args: &[&str]| {
+        let args: Vec<_> = base_args
+            .iter()
+            .copied()
+            .chain(args.iter().copied())
+            .collect();
+        cli(p, &args).output().unwrap()
+    };
+    let accepts = |args: &[&str]| {
+        let output = commit(args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    };
+    let rejects = |args: &[&str], reason: &str| {
+        let output = commit(args);
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(reason),
+            "{output:?}"
+        );
+    };
+    rejects(&["No paths"], "nothing to commit");
+    accepts(&["Initial", "a", "b", "c"]);
+    let repo = Repository::open(p).unwrap();
+    let first = repo.status().unwrap();
+    assert_eq!(first.generation, 1);
+    let first_revision = first.revision.unwrap();
+    assert!(repo.revision(first_revision).unwrap().parents.is_empty());
+
+    fs::write(p.join("a"), b"edited a\n").unwrap();
+    fs::write(p.join("b"), b"edited b\n").unwrap();
+    fs::remove_file(p.join("c")).unwrap();
+    fs::write(p.join("new"), b"new\n").unwrap();
+    #[cfg(unix)]
+    assert!(
+        Command::new("mkfifo")
+            .arg(p.join("private"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    accepts(&["Only a and new", "a", "new"]);
+    let second = repo.status().unwrap();
+    assert_eq!(second.generation, 2);
+    assert_eq!(
+        repo.revision(second.revision.unwrap()).unwrap().parents,
+        [first_revision]
+    );
+    assert_eq!(success(p, &["show", "a"]).stdout, b"edited a\n");
+    assert_eq!(success(p, &["show", "b"]).stdout, b"initial b\n");
+    assert_eq!(success(p, &["show", "new"]).stdout, b"new\n");
+
+    accepts(&["Remaining tracked edits"]);
+    assert_eq!(repo.status().unwrap().generation, 3);
+    assert_eq!(success(p, &["show", "b"]).stdout, b"edited b\n");
+    assert!(!cli(p, &["show", "c"]).output().unwrap().status.success());
+    assert!(
+        !cli(p, &["show", "private"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let ops = Repository::selection_operations(p, 20).unwrap();
+    assert_eq!(ops.len(), 3);
+    assert!(ops.iter().all(|op| op.kind == "commit-worktree"));
+    assert!(
+        repo.capture_observation(&ops[0].request_key)
+            .unwrap()
+            .is_some()
+    );
+    assert!(repo.captured_source(&ops[0].request_key).is_err());
+
+    fs::write(p.join("a"), b"saved a\n").unwrap();
+    success(
+        p,
+        &[
+            "--experimental",
+            "capture",
+            "--request-key",
+            "review",
+            "--expected-generation",
+            "3",
+            "a",
+        ],
+    );
+    let saved = repo.status().unwrap();
+    fs::write(p.join("a"), b"later a\n").unwrap();
+    rejects(&["Refuse unstaged", "a"], "saved changes are pending");
+    rejects(&["Refuse combined", "--saved", "a"], "cannot be combined");
+    assert_eq!(repo.status().unwrap(), saved);
+    accepts(&["Author saved", "--saved"]);
+    assert_eq!(repo.status().unwrap().generation, 5);
+    assert_eq!(success(p, &["show", "a"]).stdout, b"saved a\n");
+    assert_eq!(fs::read(p.join("a")).unwrap(), b"later a\n");
+    success(p, &["--experimental", "history", "undo"]);
+    assert_eq!(repo.status().unwrap().root, saved.root);
+    assert_eq!(repo.status().unwrap().revision, saved.revision);
+    assert_eq!(fs::read(p.join("a")).unwrap(), b"later a\n");
+}
+
+#[test]
 fn operations_find_latest_selection_and_plain_undo_leaves_files_and_refs_alone() {
     let project = tempfile::tempdir().unwrap();
     let p = project.path();

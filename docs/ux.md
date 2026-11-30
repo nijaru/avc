@@ -160,7 +160,21 @@ avc --experimental commit --merge-parent "$right_revision" \
   --expected-generation "$candidate_generation" --request-key author-merge
 ```
 
-Read `$candidate_root` and `$candidate_generation` from the composition receipt. Composition fully verifies the source inputs and selects the result without authoring; review it before deciding to commit. Commit records the reviewed bytes and ordered parents; it never automatically follows refs or writes live files. If either generation is stale, inspect the current selection and replan rather than changing only the generation number.
+Read `$candidate_root` and `$candidate_generation` from the composition receipt. Composition fully verifies the source inputs and selects the result without authoring. If you resolve a conflict, use the new root and generation for review and authoring. Commit records the selected bytes and ordered parents; it never automatically follows refs or writes live files. If a generation is stale, inspect the current selection and replan rather than changing only the generation number.
+
+### Resolve one exact conflict
+
+```sh
+avc show "$path"
+avc --experimental source resolve "$path" --expect "$conflict_id" --take "$term" \
+  --expected-generation "$selection_generation" --request-key resolve-one
+```
+
+Copy the ConflictId and a `take=N` number from `show`. To inspect and resolve a whole-source conflict, omit the path from both commands. Numbers identify distinct positive terms in canonical order, not left/right sides or authors. Coefficients (`+N` and `-N`) describe the signed expression; negative terms are not selectable. Use the original input roots with `show --root` to inspect bytes when comparing alternatives from a merge.
+
+Resolution takes that exact value, preserving its type, mode and content. Taking an absent term removes only the selected binding, while taking a directory preserves its exact subtree, including any descendant conflicts. A whole-source choice selects one of its directory roots. Other conflicts remain. Nothing is written to live files, and no revision or ref is updated.
+
+The exact conflict and selection generation must match. The command verifies the entire before-source, including unchosen alternatives, and uses the ordinary source receipt and undo. An exact retry uses the receipt's original before-root; `receipt KEY` recovers the recorded outcome without rereading source. Custom file replacement remains a separate explicit source edit, and no marker file is created or interpreted.
 
 ### Future combined workflow
 
@@ -172,7 +186,7 @@ avc show REV:path
 avc diff REV1 REV2
 ```
 
-Only a complete, verified merge-base context permits a completed merge. With multiple maximal common ancestors, **v1 returns `AmbiguousMergeBase`** and requires an explicit verified `--base REV` selection with preview; it does not invent a recursive virtual base. See [format](format.md). An unavailable promised/foreign ancestor leads to `NeedObjects`/`Pending`, **not a fabricated root**. Different resolutions of an unresolved comparison base return `UnresolvedBase` with no new source; choose an explicit resolved base or explicit replacement rather than accepting algebraic deletion/resurrection. Recorded relocation candidates that interact with another candidate currently retain whole-source alternatives; resolving such a root is an explicit whole-source choice, not independent rename/delete path rows. Trivial equal/base cases and safe disjoint text/mode/directory edits combine; ambiguous binary/type/delete/overlap cases retain *normalized signed source conflict terms*. The CLI renders conflicts with side/base labels for inspection, but marker text in the ordinary filesystem is a view, not the canonical conflict value. Resolution explicitly binds a selected result to the original conflict version. Git push refuses unresolved native conflicts unless deliberate conversion semantics are selected.
+Only a complete, verified merge-base context permits a completed merge. With multiple maximal common ancestors, **v1 returns `AmbiguousMergeBase`** and requires an explicit verified `--base REV` selection with preview; it does not invent a recursive virtual base. See [format](format.md). An unavailable promised/foreign ancestor leads to `NeedObjects`/`Pending`, **not a fabricated root**. Different resolutions of an unresolved comparison base return `UnresolvedBase` with no new source; choose an explicit resolved base or explicit replacement rather than accepting algebraic deletion/resurrection. Recorded relocation candidates that interact with another candidate currently retain whole-source alternatives; resolving such a root is an explicit whole-source choice, not independent rename/delete path rows. Trivial equal/base cases and safe disjoint text/mode/directory edits combine; ambiguous binary/type/delete/overlap cases retain *normalized signed source conflict terms*. A future presentation may attach side/base provenance for inspection; marker text in the ordinary filesystem is a view, not the canonical conflict value. Resolution explicitly binds a selected result to the original conflict version. Git push refuses unresolved native conflicts unless deliberate conversion semantics are selected.
 
 A failed computation due to deadline/memory/I/O is `Pending` and protects inputs, not a semantic conflict. An automatically clean merge is **not** a claim of program correctness; optional test/review evidence binds the exact candidate and environment.
 

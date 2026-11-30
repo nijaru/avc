@@ -329,6 +329,48 @@ impl Engine {
         self.transform(root, &[], edits)
     }
 
+    /// Replace one exact witnessed conflict with a positive term in canonical
+    /// order (`take` is one-based). An empty path resolves a whole-source
+    /// conflict to one of its directory roots. No other conflict is resolved.
+    pub fn resolve_positive(
+        &mut self,
+        root: Id,
+        path: &[Vec<u8>],
+        expected: Id,
+        take: usize,
+    ) -> Result<Id> {
+        if expected.kind != crate::CONFLICT_KIND {
+            return Err(invalid("resolution requires an exact conflict ID"));
+        }
+        let witness = Entry::Conflict(expected);
+        if self.read(root, path)? != witness {
+            return Err(Error::Stale);
+        }
+        let Object::Conflict(conflict) = self.object(expected)? else {
+            return Err(invalid("expected conflict object"));
+        };
+        let choice = take
+            .checked_sub(1)
+            .and_then(|index| conflict.positive.get(index))
+            .ok_or_else(|| invalid("resolution choice must be a listed positive term"))?;
+        let value = choice.0.clone();
+        if path.is_empty() {
+            let Entry::Directory(selected) = value else {
+                return Err(invalid("root conflict choice must be a directory"));
+            };
+            self.root(selected)?;
+            return Ok(selected);
+        }
+        self.edit(
+            root,
+            &[Edit {
+                path: path.to_vec(),
+                expected: witness,
+                value,
+            }],
+        )
+    }
+
     pub fn transform(&mut self, root: Id, moves: &[Relocate], edits: &[Edit]) -> Result<Id> {
         self.root(root)?;
         if root.kind == 4 {

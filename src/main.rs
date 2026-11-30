@@ -514,6 +514,7 @@ enum SourceCommand {
     Move(Move),
     Copy(Move),
     Merge(Merge),
+    Resolve(Resolve),
 }
 /// Replace one entry using explicit file bytes and an exact selected generation.
 #[derive(Args)]
@@ -553,6 +554,22 @@ struct Move {
     overwrite: bool,
     #[usage(long)]
     base: Option<Id>,
+    #[usage(long)]
+    expected_generation: u64,
+    #[usage(long)]
+    request_key: String,
+}
+/// Resolve one witnessed conflict by taking a positive term listed by show.
+#[derive(Args)]
+struct Resolve {
+    /// Exact source path. Omit for a whole-source conflict.
+    path: Option<String>,
+    /// Exact ConflictId at the path.
+    #[usage(long)]
+    expect: Id,
+    /// One-based number from the conflict's take=N lines.
+    #[usage(long)]
+    take: usize,
     #[usage(long)]
     expected_generation: u64,
     #[usage(long)]
@@ -891,6 +908,13 @@ fn source(repo: &mut Repository, command: SourceCommand) -> Result<()> {
         }
         SourceCommand::Move(args) => relocate(repo, args, false)?,
         SourceCommand::Copy(args) => relocate(repo, args, true)?,
+        SourceCommand::Resolve(args) => {
+            let (base, mut engine) =
+                mutation_base(repo, None, args.expected_generation, &args.request_key)?;
+            let path = source_path(args.path.as_deref())?;
+            let root = engine.resolve_positive(base, &path, args.expect, args.take)?;
+            repo.commit_source(&engine, root, args.expected_generation, &args.request_key)?
+        }
         SourceCommand::Merge(args) => {
             let mut engine = repo.load_root(args.base)?;
             for root in [args.left, args.right] {
@@ -1247,10 +1271,11 @@ fn run(cli: CommandLine) -> Result<()> {
                         return Err("corrupt conflict type".into());
                     };
                     println!("Conflict {id}");
-                    for (sign, terms) in [("+", &c.positive), ("-", &c.negative)] {
-                        for (entry, count) in terms {
-                            println!("{sign}{count} {}", entry_text(entry));
-                        }
+                    for (index, (entry, count)) in c.positive.iter().enumerate() {
+                        println!("take={} +{count} {}", index + 1, entry_text(entry));
+                    }
+                    for (entry, count) in &c.negative {
+                        println!("-{count} {}", entry_text(entry));
                     }
                 }
                 Entry::Absent => return Err("path is absent in exact source".into()),

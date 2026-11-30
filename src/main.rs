@@ -431,6 +431,7 @@ impl Git {
                 &self.command,
                 GitCommand::Clone(_)
                     | GitCommand::Fetch(GitFetch { git_dir: None, .. })
+                    | GitCommand::Update(_)
                     | GitCommand::Upstream(UpstreamCommands {
                         command: UpstreamCommand::Add(_)
                     })
@@ -438,7 +439,8 @@ impl Git {
             )
         {
             return Err(
-                "HTTPS options require git clone, git fetch, git upstream add, or git push over HTTPS".into(),
+                "HTTPS options require git clone, fetch, update, upstream add, or push over HTTPS"
+                    .into(),
             );
         }
         let mut opts = if self.https_auth {
@@ -463,6 +465,7 @@ enum GitCommand {
     Import(GitImport),
     /// Record a Git branch observation without changing your working files.
     Fetch(GitFetch),
+    Update(GitUpdate),
     /// Bind and inspect named upstream snapshots.
     Upstream(UpstreamCommands),
     /// Export an authored snapshot as candidate objects, not a Git ref.
@@ -523,6 +526,19 @@ struct GitFetch {
     #[usage(long)]
     expected_generation: Option<u64>,
     /// Retry key for a pinned fetch.
+    #[usage(long)]
+    request_key: Option<String>,
+}
+/// Fast-forward the current branch into a new linked worktree, without rewriting old files.
+#[derive(Args)]
+struct GitUpdate {
+    /// Use the last fetched snapshot of this bound upstream.
+    #[usage(long)]
+    upstream: RefName,
+    /// Unused directory outside any AVC project.
+    #[usage(long)]
+    to: PathBuf,
+    /// Retry a committed update from the same worktree, upstream and destination.
     #[usage(long)]
     request_key: Option<String>,
 }
@@ -1349,6 +1365,21 @@ fn print_receipt(receipt: &SelectionReceipt) {
         avc::repository::Operation::Branch { name, .. } => {
             format!(" branch={}", name.as_str().escape_debug())
         }
+        avc::repository::Operation::GitBranchUpdate(update) => format!(
+            " operation={} branch={} upstream={} upstream-generation={} previous={} target={} git-tip={} to={}",
+            if update.arrival {
+                "git-update-arrive"
+            } else {
+                "git-update-depart"
+            },
+            update.branch.as_str().escape_debug(),
+            update.upstream.as_str().escape_debug(),
+            update.upstream_generation,
+            update.previous,
+            update.revision,
+            update.commit,
+            update.destination.escape_ascii(),
+        ),
         avc::repository::Operation::ImportGit { commit } => format!(" foreign={commit}"),
         avc::repository::Operation::Capture { scope } => {
             format!(" capture-paths={}", scope.paths().len())
@@ -1809,6 +1840,7 @@ fn run(cli: CommandLine) -> Result<()> {
                 command: GitCommand::Clone(_)
                     | GitCommand::Import(_)
                     | GitCommand::Fetch(_)
+                    | GitCommand::Update(_)
                     | GitCommand::Upstream(UpstreamCommands {
                         command: UpstreamCommand::Add(_)
                     })
@@ -2019,6 +2051,25 @@ fn run(cli: CommandLine) -> Result<()> {
                     );
                 }
                 GitCommand::Fetch(args) => print_ref_receipt(&fetch_git(&mut repo, args, &https)?),
+                GitCommand::Update(args) => {
+                    let key = match args.request_key {
+                        Some(key) => key,
+                        None => new_request_key()?,
+                    };
+                    eprintln!("Git update request: {}", key.escape_debug());
+                    drop(repo);
+                    let receipt = Repository::update_git_worktree(
+                        project,
+                        &args.upstream,
+                        &args.to,
+                        &key,
+                        &https,
+                    )?;
+                    print_receipt(&receipt);
+                    println!(
+                        "Update recorded in the new linked worktree. Old working files and remote unchanged."
+                    );
+                }
                 GitCommand::Upstream(args) => match args.command {
                     UpstreamCommand::Add(args) => {
                         let upstream = GitUpstream::new(&args.remote, &args.branch)?;

@@ -39,8 +39,8 @@ pub const MAX_CLOSURE_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_OBJECTS: usize = 100_000;
 const MAX_REQUEST_BYTES: usize = 1024;
 const APPLICATION_ID: i64 = 0x41564331;
-// Schema 23 adds local branches and journals worktree attachment changes.
-const SCHEMA_VERSION: i64 = 23;
+// Schema 24 records both ends of a linked-worktree Git branch update.
+const SCHEMA_VERSION: i64 = 24;
 const PRIMARY_WORKTREE: i64 = 1;
 
 mod backup;
@@ -56,6 +56,8 @@ mod git_bridge;
 pub use git_bridge::GitOrigin;
 mod git_push;
 pub use git_push::{GitPushObservation, GitPushReceipt, GitPushResult};
+mod git_update;
+pub use git_update::GitBranchUpdate;
 mod history;
 pub use history::SelectionOperation;
 mod merge_base;
@@ -313,6 +315,7 @@ pub enum Operation {
         action: BranchAction,
         name: BranchName,
     },
+    GitBranchUpdate(GitBranchUpdate),
     ImportHistory,
     ImportGit {
         commit: crate::git::GitOid,
@@ -334,6 +337,13 @@ impl Operation {
             Self::Restack { .. } => "restack",
             Self::Select { .. } => "select",
             Self::Branch { action, .. } => action.journal_kind(),
+            Self::GitBranchUpdate(update) => {
+                if update.arrival {
+                    "git-update-arrive"
+                } else {
+                    "git-update-depart"
+                }
+            }
             Self::ImportHistory => "import-history",
             Self::ImportGit { .. } => "import-git",
             Self::Undo { .. } => "undo",
@@ -1060,7 +1070,7 @@ CREATE TABLE git_exports (
 ) STRICT;
 CREATE TABLE operations (
     request_key TEXT PRIMARY KEY CHECK(length(CAST(request_key AS BLOB)) BETWEEN 1 AND 1024),
-    kind TEXT NOT NULL CHECK(kind IN ('source', 'capture', 'commit', 'commit-worktree', 'merge-commit', 'amend', 'rebase', 'restack', 'import-history', 'import-git', 'undo', 'select', 'branch-new', 'branch-attach', 'branch-detach', 'ref-set', 'receive-history', 'fetch-git', 'track-git', 'refresh-git', 'push-git')),
+    kind TEXT NOT NULL CHECK(kind IN ('source', 'capture', 'commit', 'commit-worktree', 'merge-commit', 'amend', 'rebase', 'restack', 'import-history', 'import-git', 'undo', 'select', 'branch-new', 'branch-attach', 'branch-detach', 'git-update-arrive', 'git-update-depart', 'ref-set', 'receive-history', 'fetch-git', 'track-git', 'refresh-git', 'push-git')),
     before_root BLOB REFERENCES objects(id),
     before_generation INTEGER CHECK(before_generation >= 0),
     before_revision BLOB REFERENCES objects(id),
@@ -1086,7 +1096,7 @@ CREATE TABLE operations (
     push_oid BLOB CHECK(length(push_oid) = 21 AND substr(push_oid, 1, 1) = X'01'),
     worktree INTEGER REFERENCES worktrees(worktree),
     branch_name TEXT COLLATE BINARY CHECK(length(CAST(branch_name AS BLOB)) BETWEEN 1 AND 1024),
-    CHECK((kind IN ('branch-new', 'branch-attach', 'branch-detach')) = (branch_name IS NOT NULL)),
+    CHECK((kind IN ('branch-new', 'branch-attach', 'branch-detach', 'git-update-arrive', 'git-update-depart')) = (branch_name IS NOT NULL)),
     UNIQUE(worktree, request_key),
     FOREIGN KEY(worktree, undo_target) REFERENCES operations(worktree, request_key),
     CHECK((worktree IS NOT NULL) = (after_generation IS NOT NULL)),
@@ -1143,6 +1153,17 @@ WHEN (NEW.kind IN ('capture', 'commit-worktree')) != EXISTS(SELECT 1 FROM captur
 BEGIN SELECT RAISE(ABORT, 'capture observation/receipt mismatch'); END;
 CREATE TRIGGER capture_observations_no_update BEFORE UPDATE ON capture_observations BEGIN SELECT RAISE(ABORT, 'immutable capture observation'); END;
 CREATE TRIGGER capture_observations_no_delete BEFORE DELETE ON capture_observations BEGIN SELECT RAISE(ABORT, 'retained capture observation'); END;
+CREATE TABLE git_branch_updates (
+    departure TEXT PRIMARY KEY REFERENCES operations(request_key),
+    arrival TEXT NOT NULL UNIQUE REFERENCES operations(request_key),
+    upstream TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    destination_argument BLOB NOT NULL CHECK(length(destination_argument) BETWEEN 1 AND 65536),
+    CHECK(departure != arrival),
+    FOREIGN KEY(upstream, generation) REFERENCES operations(ref_name, after_ref_generation)
+) STRICT;
+CREATE TRIGGER git_branch_updates_no_update BEFORE UPDATE ON git_branch_updates BEGIN SELECT RAISE(ABORT, 'immutable Git branch update'); END;
+CREATE TRIGGER git_branch_updates_no_delete BEFORE DELETE ON git_branch_updates BEGIN SELECT RAISE(ABORT, 'immutable Git branch update'); END;
 CREATE UNIQUE INDEX operations_selection_generation ON operations(worktree, after_generation) WHERE worktree IS NOT NULL;
 CREATE INDEX operations_capture_list ON operations(worktree, request_key) WHERE kind = 'capture';
 CREATE UNIQUE INDEX operations_ref_generation ON operations(ref_name, after_ref_generation);
@@ -1356,8 +1377,9 @@ fn receipt(connection: &Connection, key: &str, worktree: Option<i64>) -> Result<
         return Err(Error::RequestKeyReuse(key.to_owned()));
     }
     let branch_action = BranchAction::from_journal(&kind);
+    let git_update = matches!(kind.as_str(), "git-update-arrive" | "git-update-depart");
     let branch_name: Option<String> = row.get(21)?;
-    if branch_action.is_some() != branch_name.is_some() {
+    if (branch_action.is_some() || git_update) != branch_name.is_some() {
         return Err(invalid("receipt branch attachment name"));
     }
     if kind == "push-git" {
@@ -1435,7 +1457,24 @@ fn receipt(connection: &Connection, key: &str, worktree: Option<i64>) -> Result<
     if let Some(bytes) = import_origins {
         OriginScope::decode(bytes)?;
     }
+    let update_branch = branch_name
+        .as_deref()
+        .filter(|_| git_update)
+        .map(str::to_owned);
     let operation = match (kind.as_str(), branch_action.zip(branch_name)) {
+        (_, None)
+            if git_update
+                && before.root == after.root
+                && before.revision.is_some()
+                && before.revision == after.revision =>
+        {
+            Operation::GitBranchUpdate(git_update::read_update(
+                connection,
+                key,
+                kind == "git-update-arrive",
+                &update_branch.expect("validated update branch"),
+            )?)
+        }
         (_, Some((action, name)))
             if before.root == after.root
                 && before.revision.is_some()

@@ -328,7 +328,10 @@ pub(super) fn undo_selection(
             actual: current.generation,
         });
     }
-    if matches!(original.operation, Operation::Branch { .. }) {
+    if matches!(
+        original.operation,
+        Operation::Branch { .. } | Operation::GitBranchUpdate(_)
+    ) {
         return Err(invalid(
             "undo does not change branch attachment; use branch attach or detach",
         ));

@@ -185,6 +185,37 @@ impl BarePush {
     }
 }
 
+/// Prove ancestry without installing objects in or writing refs to the peer.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn verify_upstream_advance(
+    upstream: &GitUpstream,
+    previous: GitOid,
+    next: GitOid,
+    https: &super::GitHttpsOptions,
+) -> Result<()> {
+    if upstream.is_https() {
+        let staged = StagedGit::fetch(upstream, next, https, true)?;
+        staged.store.verify_fast_forward(previous, next)
+    } else {
+        if !https.is_empty() {
+            return Err(invalid(
+                "HTTPS options cannot be used with a local Git endpoint",
+            ));
+        }
+        let peer = BarePush::open(upstream)?;
+        let actual = peer
+            .tip()?
+            .ok_or_else(|| invalid("upstream branch is missing"))?;
+        if actual != next {
+            return Err(crate::repository::Error::StaleGitTip {
+                expected: next,
+                actual,
+            });
+        }
+        peer.verify_staged_fast_forward(StagedGit::init()?, previous, next)
+    }
+}
+
 impl GitStore {
     // Inherited Git settings are already isolated. Reject on-disk sharing
     // too, so writes to a separate receiver cannot populate the sender's ODB.
@@ -235,7 +266,7 @@ impl GitStore {
         )?;
         if !status.success() {
             return Err(invalid(
-                "Git push candidate is not a proven fast-forward of the expected tip",
+                "Git candidate is not a proven fast-forward of the expected tip",
             ));
         }
         Ok(())

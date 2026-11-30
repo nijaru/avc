@@ -113,7 +113,7 @@ fn identity(metadata: &fs::Metadata) -> [u8; 16] {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn database_identity(primary: &Path) -> Result<[u8; 16]> {
+pub(super) fn database_identity(primary: &Path) -> Result<[u8; 16]> {
     let database = fs::symlink_metadata(primary.join(".avc/store.sqlite"))?;
     if !database.is_file() {
         return Err(invalid("expected a primary AVC store, not a link"));
@@ -131,7 +131,7 @@ impl Repository {
         destination: &Path,
     ) -> Result<Selection> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        return add(source, Start::Revision(revision), destination);
+        return add(source, Start::Revision(revision), destination)?.selection();
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (source, revision, destination);
@@ -148,10 +148,47 @@ impl Repository {
         request_key: &str,
     ) -> Result<Selection> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        return add(source, Start::Branch(name, request_key), destination);
+        return add(source, Start::Branch(name, request_key), destination)?.selection();
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (source, name, destination, request_key);
+            Err(invalid("linked worktrees require Linux or macOS"))
+        }
+    }
+
+    /// Advance an attached import anchor to a proven descendant in a freshly
+    /// published worktree. The remote and old worktree files stay unchanged.
+    pub fn update_git_worktree(
+        source: &Path,
+        upstream: &RefName,
+        destination: &Path,
+        request_key: &str,
+        https: &crate::git::GitHttpsOptions,
+    ) -> Result<SelectionReceipt> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let argument = std::path::absolute(destination)?;
+            if argument.as_os_str().as_bytes().len() > MAX_PATH
+                || argument.as_os_str().as_bytes().contains(&0)
+            {
+                return Err(invalid("invalid Git update destination argument"));
+            }
+            match add(
+                source,
+                Start::Update {
+                    upstream,
+                    request_key,
+                    https,
+                },
+                &argument,
+            )? {
+                Added::Update(receipt) => Ok(*receipt),
+                Added::Selection(_) => Err(invalid("missing Git branch update receipt")),
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (source, upstream, destination, request_key, https);
             Err(invalid("linked worktrees require Linux or macOS"))
         }
     }
@@ -240,17 +277,83 @@ fn same_directory_with_marker(project: &Path, directory: [u8; 16]) -> Result<boo
 enum Start<'a> {
     Revision(Option<Id>),
     Branch(&'a BranchName, &'a str),
+    Update {
+        upstream: &'a RefName,
+        request_key: &'a str,
+        https: &'a crate::git::GitHttpsOptions,
+    },
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn add(source: &Path, start: Start<'_>, destination: &Path) -> Result<Selection> {
-    use rustix::fs::{RenameFlags, renameat_with};
+enum Added {
+    Selection(Selection),
+    Update(Box<SelectionReceipt>),
+}
 
-    let Some(Component::Normal(name)) = destination.components().next_back() else {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Added {
+    fn selection(self) -> Result<Selection> {
+        match self {
+            Self::Selection(selection) => Ok(selection),
+            Self::Update(_) => Err(invalid("unexpected Git branch update receipt")),
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn worktree_path(path: &Path) -> Result<(&OsStr, PathBuf)> {
+    let Some(Component::Normal(name)) = path.components().next_back() else {
         return Err(invalid("worktree destination must name a fresh directory"));
     };
-    let parent = parent(destination).canonicalize()?;
-    let destination = parent.join(name);
+    Ok((name, parent(path).canonicalize()?.join(name)))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn add(source: &Path, start: Start<'_>, destination: &Path) -> Result<Added> {
+    let mut target = OpenTarget::resolve(&source.canonicalize()?)?;
+    target.primary = target.primary.canonicalize()?;
+    let primary = target.primary.clone();
+    let database = database_identity(&primary)?;
+    let mut repo = Repository::open_target(target)?;
+    if database_identity(&primary)? != database {
+        return Err(invalid("primary AVC store changed while opening it"));
+    }
+    if let Start::Update {
+        upstream,
+        request_key,
+        ..
+    } = start
+    {
+        let replay = |repo: &Repository| {
+            git_update::PreparedUpdate::replay(repo, upstream, request_key, destination)
+                .map(|result| result.map(|receipt| Added::Update(Box::new(receipt))))
+        };
+        if let Some(prior) = replay(&repo)? {
+            return Ok(prior);
+        }
+        return match install(&mut repo, &primary, database, start, destination) {
+            Ok(added) => Ok(added),
+            // Recovery must use the original open store and must not require
+            // the destination parent, live destination, or remote to exist.
+            Err(error) => replay(&repo)?.ok_or(error),
+        };
+    }
+    install(&mut repo, &primary, database, start, destination)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn install(
+    repo: &mut Repository,
+    primary: &Path,
+    database: [u8; 16],
+    start: Start<'_>,
+    destination: &Path,
+) -> Result<Added> {
+    use rustix::fs::{RenameFlags, renameat_with};
+
+    let argument = destination;
+    let (name, destination) = worktree_path(argument)?;
+    let parent = parent(&destination);
     require_absent(&destination)?;
     for ancestor in parent.ancestors() {
         match fs::symlink_metadata(ancestor.join(".avc")) {
@@ -264,15 +367,12 @@ fn add(source: &Path, start: Start<'_>, destination: &Path) -> Result<Selection>
         }
     }
     let destination_bytes = destination.as_os_str().as_bytes();
-    let target = OpenTarget::resolve(source)?;
-    let primary = target.primary.canonicalize()?;
     let primary_bytes = primary.as_os_str().as_bytes();
     if primary_bytes.len() > MAX_PATH || destination_bytes.len() > MAX_PATH {
         return Err(Error::Limit("worktree path bytes"));
     }
-    let parent_fd = File::open(&parent)?;
-    let database = database_identity(&primary)?;
-    let mut repo = Repository::open_target(target)?;
+    let parent_fd = File::open(parent)?;
+    let mut update = None;
     let revision = match start {
         Start::Revision(Some(id)) => id,
         Start::Revision(None) => repo
@@ -283,12 +383,23 @@ fn add(source: &Path, start: Start<'_>, destination: &Path) -> Result<Selection>
             check_request_key(request_key)?;
             repo.frozen_branch_tip(name)?
         }
+        Start::Update {
+            upstream,
+            request_key,
+            https,
+        } => {
+            let prepared =
+                git_update::PreparedUpdate::prepare(repo, upstream, request_key, https, argument)?;
+            let revision = prepared.revision;
+            update = Some(prepared);
+            revision
+        }
     };
     let root = repo.revision(revision)?.root;
     let engine = repo.load_root(root)?;
     let staging = tempfile::Builder::new()
         .prefix(".avc-worktree-")
-        .tempdir_in(&parent)?;
+        .tempdir_in(parent)?;
     let stage_fd = File::open(staging.path())?;
     let project = staging.path().join("project");
     crate::materialize::restore_with_limits(&engine, root, &project, limits())
@@ -320,6 +431,11 @@ fn add(source: &Path, start: Start<'_>, destination: &Path) -> Result<Selection>
     let tx = repo
         .connection
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if database_identity(primary)? != database {
+        return Err(invalid(
+            "primary AVC store changed before worktree registration",
+        ));
+    }
     tx.execute(
         "INSERT INTO worktrees (token, project, directory, database_file) VALUES (?1, ?2, ?3, ?4)",
         params![
@@ -359,17 +475,27 @@ fn add(source: &Path, start: Start<'_>, destination: &Path) -> Result<Selection>
         repo.worktree = worktree;
         return repo
             .change_branch(BranchAction::Attach, name, 0, key)
-            .map(|receipt| receipt.after)
+            .map(|receipt| Added::Selection(receipt.after))
             .map_err(|error| Error::WorktreeAttach {
                 path: destination,
                 error: Box::new(error),
             });
     }
-    Ok(Selection {
+    let initial = Selection {
         root,
         revision: Some(revision),
         generation: 0,
-    })
+    };
+    if let Some(update) = update {
+        return update
+            .finish(repo, worktree, initial, &destination, primary, database)
+            .map(|receipt| Added::Update(Box::new(receipt)))
+            .map_err(|error| Error::WorktreeAttach {
+                path: destination,
+                error: Box::new(error),
+            });
+    }
+    Ok(Added::Selection(initial))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

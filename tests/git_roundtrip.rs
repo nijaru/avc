@@ -1735,6 +1735,272 @@ fn clone_opens_a_native_branch_and_binds_the_same_snapshot_for_push() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
+fn git_update_moves_the_branch_only_after_a_verified_worktree_is_visible() {
+    let f = Fixture::with_raw_name(false);
+    let root = f._temp.path().canonicalize().unwrap();
+    let native = root.join("native");
+    let parent = root.join("updates");
+    fs::create_dir(&parent).unwrap();
+    let destination = parent.join("next");
+    let stranded = root.join("stranded");
+    success(
+        Command::new(env!("CARGO_BIN_EXE_avc"))
+            .current_dir(&root)
+            .args([
+                "--experimental",
+                "git",
+                "clone",
+                f.git.canonicalize().unwrap().to_str().unwrap(),
+                native.to_str().unwrap(),
+                "--branch",
+                "main",
+            ])
+            .output()
+            .unwrap(),
+    );
+    let fetch = || {
+        success(cli(
+            &native,
+            &[
+                "--experimental",
+                "git",
+                "fetch",
+                "--upstream",
+                "origin/main",
+            ],
+        ))
+    };
+    let update = |to: &Path, key| {
+        cli(
+            &native,
+            &[
+                "--experimental",
+                "git",
+                "update",
+                "--upstream",
+                "origin/main",
+                "--to",
+                to.to_str().unwrap(),
+                "--request-key",
+                key,
+            ],
+        )
+    };
+    let rejects = |out: std::process::Output, reason| {
+        assert!(!out.status.success(), "{out:?}");
+        let error = String::from_utf8(out.stderr).unwrap();
+        assert!(error.contains(reason), "{error}");
+    };
+    let repo = Repository::open(&native).unwrap();
+    let original = repo.status().unwrap();
+    fs::write(native.join("README"), b"local unsaved bytes").unwrap();
+    rejects(update(&destination, "not-new"), "already selects");
+    assert!(!destination.exists());
+
+    let unrelated = hash(
+        &f.git,
+        "commit",
+        &commit_bytes(&f.tree, None, b"Unrelated root\n"),
+    );
+    git(&f.git, &["update-ref", "refs/heads/main", &unrelated], b"");
+    fetch();
+    rejects(
+        update(&destination, "diverged"),
+        "not a proven fast-forward",
+    );
+    assert!(!destination.exists());
+    git(
+        &f.git,
+        &[
+            "update-ref",
+            "refs/heads/main",
+            &f.commit.to_string().replace("sha1:", ""),
+        ],
+        b"",
+    );
+    let middle = f.advance().to_string().replace("sha1:", "");
+    rejects(update(&destination, "stale"), "stale Git branch tip");
+    let tree = text(git(
+        &f.git,
+        &["rev-parse", &format!("{middle}^{{tree}}")],
+        b"",
+    ));
+    let tip = hash(
+        &f.git,
+        "commit",
+        &commit_bytes(&tree, Some(&middle), b"Second advance\n"),
+    );
+    git(&f.git, &["update-ref", "refs/heads/main", &tip], b"");
+    fetch();
+    let pin = repo
+        .git_upstream(&"origin/main".parse().unwrap())
+        .unwrap()
+        .unwrap();
+    let upstream_objects = objects(&f.git);
+
+    fs::create_dir(&destination).unwrap();
+    fs::write(destination.join("sentinel"), b"keep").unwrap();
+    rejects(update(&destination, "exists"), "already exists");
+    assert_eq!(fs::read(destination.join("sentinel")).unwrap(), b"keep");
+    fs::remove_dir_all(&destination).unwrap();
+
+    // Deny the last write after both generation steps and the branch transfer.
+    // The transaction must leave the already-published worktree detached.
+    let db = rusqlite::Connection::open(native.join(".avc/store.sqlite")).unwrap();
+    db.execute_batch("CREATE TRIGGER test_interrupt_update BEFORE INSERT ON git_branch_updates BEGIN SELECT RAISE(ABORT, 'deny update receipt'); END").unwrap();
+    rejects(update(&stranded, "abort"), "deny update receipt");
+    assert_eq!(repo.status().unwrap(), original);
+    assert_eq!(repo.branch_context().unwrap().1.unwrap().as_str(), "main");
+    let detached = Repository::open(&stranded)
+        .unwrap()
+        .branch_context()
+        .unwrap();
+    assert!(detached.1.is_none());
+    assert_eq!(detached.0.revision, Some(pin.tip.revision));
+    assert_eq!(detached.0.generation, 0);
+    assert!(repo.receipt("abort").unwrap().is_none());
+    db.execute_batch("DROP TRIGGER test_interrupt_update")
+        .unwrap();
+
+    // Advance only the observation generation between proof and handoff. The
+    // same Git OID is not enough to own the originally checked native lease.
+    let refreshed = root.join("refreshed");
+    db.execute_batch("CREATE TRIGGER test_refresh_update AFTER INSERT ON worktrees BEGIN
+        INSERT INTO operations(request_key, kind, ref_name, before_ref_generation, after_ref_generation, after_ref_revision, git_commit)
+        SELECT 'competing-refresh', 'refresh-git', ref_name, after_ref_generation, after_ref_generation + 1, after_ref_revision, git_commit
+        FROM operations WHERE ref_name = 'origin/main' ORDER BY after_ref_generation DESC LIMIT 1;
+        END").unwrap();
+    rejects(
+        update(&refreshed, "stale-lease"),
+        "upstream observation changed",
+    );
+    assert_eq!(repo.status().unwrap(), original);
+    assert!(
+        Repository::open(&refreshed)
+            .unwrap()
+            .branch_context()
+            .unwrap()
+            .1
+            .is_none()
+    );
+    db.execute_batch("DROP TRIGGER test_refresh_update")
+        .unwrap();
+
+    let output = success(update(&destination, "advance"));
+    assert!(
+        output.contains(&format!("target={}", pin.tip.revision)),
+        "{output}"
+    );
+    assert_eq!(
+        fs::read(native.join("README")).unwrap(),
+        b"local unsaved bytes"
+    );
+    let (old, branch) = repo.branch_context().unwrap();
+    assert!(branch.is_none());
+    assert_eq!(old.root, original.root);
+    assert_eq!(old.revision, original.revision);
+    assert_eq!(old.generation, original.generation + 1);
+    let new_repo = Repository::open(&destination).unwrap();
+    let (new, branch) = new_repo.branch_context().unwrap();
+    assert_eq!(new.revision, Some(pin.tip.revision));
+    assert_eq!(new.generation, 1);
+    assert_eq!(branch.unwrap().as_str(), "main");
+    assert!(!destination.join(".git").exists());
+    assert_eq!(
+        fs::read(destination.join("README")).unwrap(),
+        b"line one\r\nline two\n"
+    );
+    assert!(!native.join("upstream").exists());
+    assert_eq!(
+        fs::read(destination.join("upstream")).unwrap(),
+        b"upstream only\n"
+    );
+    let arrival = success(cli(&destination, &["history", "operations"]));
+    assert!(arrival.contains("operation=git-update-arrive"), "{arrival}");
+    let arrival_key = arrival
+        .split_once("request=\"")
+        .unwrap()
+        .1
+        .split_once('\"')
+        .unwrap()
+        .0;
+    let Some(Receipt::Selection(departure)) = repo.receipt("advance").unwrap() else {
+        panic!("missing departure")
+    };
+    let Some(Receipt::Selection(arrival)) = new_repo.receipt(arrival_key).unwrap() else {
+        panic!("missing arrival")
+    };
+    assert!(
+        matches!(departure.operation, Operation::GitBranchUpdate(update) if !update.arrival && update.revision == pin.tip.revision)
+    );
+    assert!(
+        matches!(arrival.operation, Operation::GitBranchUpdate(update) if update.arrival && update.revision == pin.tip.revision)
+    );
+    rejects(
+        cli(&destination, &["--experimental", "history", "undo"]),
+        "undo does not change branch attachment",
+    );
+    assert_eq!(objects(&f.git), upstream_objects);
+    assert_eq!(
+        text(git(&f.git, &["rev-parse", "refs/heads/main"], b"")),
+        tip
+    );
+
+    // After acknowledgment loss, replay does not even require the remote.
+    let away = root.join("away.git");
+    fs::rename(&f.git, &away).unwrap();
+    fs::write(destination.join("README"), b"new worktree edit").unwrap();
+    assert_eq!(success(update(&destination, "advance")), output);
+    assert_eq!(
+        fs::read(destination.join("README")).unwrap(),
+        b"new worktree edit"
+    );
+    rejects(update(&root.join("other"), "advance"), "request key reused");
+    success(cli(
+        &destination,
+        &[
+            "--experimental",
+            "commit",
+            "-m",
+            "Local",
+            "--author",
+            "Ada <ada@example.test>",
+        ],
+    ));
+    let local = new_repo.branch_context().unwrap();
+    let other = root.join("other");
+    rejects(
+        cli(
+            &destination,
+            &[
+                "--experimental",
+                "git",
+                "update",
+                "--upstream",
+                "origin/main",
+                "--to",
+                other.to_str().unwrap(),
+            ],
+        ),
+        "replay local commits explicitly",
+    );
+    assert!(!other.exists());
+    assert_eq!(new_repo.branch_context().unwrap(), local);
+
+    // Retrying the committed request reuses its exact original destination
+    // argument, not a fresh filesystem resolution of the directory.
+    let parked = root.join("updates-parked");
+    fs::rename(&parent, &parked).unwrap();
+    assert_eq!(success(update(&destination, "advance")), output);
+    assert!(!destination.exists());
+    assert_eq!(
+        fs::read(parked.join("next/README")).unwrap(),
+        b"new worktree edit"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
 fn git_divergence_can_be_replayed_and_resolved_without_touching_live_files() {
     let f = Fixture::with_raw_name(false);
     let (native, mut repo) = f.native();
@@ -1958,6 +2224,66 @@ fn cli_push_then_refresh_and_push_again_preserves_ancestry_and_exact_source() {
     );
     fs::rename(&f.git, f.git.with_extension("offline")).unwrap();
     assert_eq!(success(cli(native.path(), &args)), output);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn git_update_obtains_ancestry_over_authenticated_https_without_pushing() {
+    let f = Fixture::with_raw_name(false);
+    let root = f._temp.path().canonicalize().unwrap();
+    let server = https::HttpsServer::start(&root);
+    let ca = server.ca_file();
+    let native = root.join("native-https");
+    let next = root.join("updated-https");
+    let run = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_avc"));
+        cmd.current_dir(&root);
+        server.command(&mut cmd);
+        let result = cmd
+            .args([
+                "--experimental",
+                "git",
+                "--https-auth",
+                "--https-ca-file",
+                ca.to_str().unwrap(),
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!has_secret(&result.stdout) && !has_secret(&result.stderr));
+        success(result)
+    };
+    run(&[
+        "clone",
+        &server.url("foreign.git"),
+        native.to_str().unwrap(),
+        "--branch",
+        "main",
+    ]);
+    let oid = f.advance();
+    let before = objects(&f.git);
+    let fetch = run(&[
+        "fetch",
+        "--upstream",
+        "origin/main",
+        "--repository",
+        native.to_str().unwrap(),
+    ]);
+    assert!(fetch.contains(&oid.to_string()));
+    let update = run(&[
+        "update",
+        "--upstream",
+        "origin/main",
+        "--to",
+        next.to_str().unwrap(),
+        "--repository",
+        native.to_str().unwrap(),
+    ]);
+    assert!(update.contains(&oid.to_string()));
+    assert_eq!(fs::read(next.join("upstream")).unwrap(), b"upstream only\n");
+    assert_eq!(objects(&f.git), before);
+    assert_eq!(server.receives(), 0);
+    assert!(!server.saw_webdav());
 }
 
 #[test]

@@ -328,6 +328,11 @@ pub(super) fn undo_selection(
             actual: current.generation,
         });
     }
+    if matches!(original.operation, Operation::Branch { .. }) {
+        return Err(invalid(
+            "undo does not change branch attachment; use branch attach or detach",
+        ));
+    }
     if original.after != current {
         return Err(invalid(
             "undo target does not match the current source/head",

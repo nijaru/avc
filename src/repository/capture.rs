@@ -180,6 +180,7 @@ pub struct WorktreeStatus {
 #[derive(Debug)]
 pub struct StatusReport {
     pub selected: Selection,
+    pub branch: Option<BranchName>,
     pub saved: Vec<Difference>,
     pub live: Option<LiveStatus>,
 }
@@ -227,11 +228,10 @@ fn compare_live(engine: &mut Engine, root: Id, scope: &CaptureScope) -> Result<L
 }
 
 impl Repository {
-    fn load_saved_pair(&self) -> Result<(Selection, [Id; 2], Engine)> {
-        let selected = self.status()?;
+    fn load_saved_pair(&self, selected: Selection) -> Result<([Id; 2], Engine)> {
         let head = history::authored_root(&self.connection, selected.revision)?;
         let roots = [head, selected.root];
-        Ok((selected, roots, self.load_roots(roots)?))
+        Ok((roots, self.load_roots(roots)?))
     }
 
     /// Compare selected source to the authored head (or empty source at init),
@@ -239,13 +239,15 @@ impl Repository {
     /// verify the union of both retained roots within one closure budget.
     pub fn inspect_status(project: &Path, live: Option<&CaptureScope>) -> Result<StatusReport> {
         let repo = Self::open_for_inspection(project)?;
-        let (selected, [head, root], mut engine) = repo.load_saved_pair()?;
+        let (selected, branch) = repo.branch_context()?;
+        let ([head, root], mut engine) = repo.load_saved_pair(selected)?;
         let saved = engine.diff(head, root)?;
         let live = live
             .map(|scope| compare_live(&mut engine, root, scope))
             .transpose()?;
         Ok(StatusReport {
             selected,
+            branch,
             saved,
             live,
         })
@@ -253,7 +255,8 @@ impl Repository {
 
     /// Read the exact authored and saved source roots for review, without a live scan.
     pub fn preview_saved(project: &Path) -> Result<(Engine, [Id; 2])> {
-        let (_, roots, engine) = Self::open_for_inspection(project)?.load_saved_pair()?;
+        let repo = Self::open_for_inspection(project)?;
+        let (roots, engine) = repo.load_saved_pair(repo.status()?)?;
         Ok((engine, roots))
     }
 

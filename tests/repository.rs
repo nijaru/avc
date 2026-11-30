@@ -130,9 +130,9 @@ fn unsupported_physical_schema_refuses_without_migration_or_data_changes() {
     assert_eq!(
         db.pragma_query_value::<i64, _>(None, "user_version", |r| r.get(0))
             .unwrap(),
-        22
+        23
     );
-    db.pragma_update(None, "user_version", 21).unwrap();
+    db.pragma_update(None, "user_version", 22).unwrap();
     drop(db);
     // Retain a witness in the obsolete raw-file layout as well as the database.
     let objects = project.path().join(".avc/objects/sealed");
@@ -146,7 +146,7 @@ fn unsupported_physical_schema_refuses_without_migration_or_data_changes() {
         Err(error) => error,
     };
     assert!(
-        matches!(&error, Error::Invalid(message) if message.contains("unsupported physical schema 21"))
+        matches!(&error, Error::Invalid(message) if message.contains("unsupported physical schema 22"))
     );
     assert_eq!(fs::read(&database_path).unwrap(), before);
     assert_eq!(fs::read(witness).unwrap(), b"preserve old payload");
@@ -158,9 +158,9 @@ fn unsupported_physical_schema_refuses_without_migration_or_data_changes() {
     assert_eq!(
         db.pragma_query_value::<i64, _>(None, "user_version", |r| r.get(0))
             .unwrap(),
-        21
+        22
     );
-    db.pragma_update(None, "user_version", 22).unwrap();
+    db.pragma_update(None, "user_version", 23).unwrap();
     drop(db);
     let repo = Repository::open(project.path()).unwrap();
     assert_eq!(repo.status().unwrap(), merged.after);

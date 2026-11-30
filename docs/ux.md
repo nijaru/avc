@@ -28,9 +28,17 @@ AVC owns the project’s local history. Git is the path to an existing Git team,
 
 After the first commit, run `avc --experimental worktree add ../task` on Linux or macOS. The destination must be unused, with an existing parent outside any AVC project. It starts at the current authored revision, or the one specified by `--revision ID`. Saved changes and live edits in the original stay there.
 
-Run `status`, `diff`, `commit` and `history undo` in the new directory as usual. A linked directory has its own selection and operation journal; keys still cannot be reused across the shared store. Commits and named refs are available from either directory, but commits do not move the other directory's head or an existing ref. Linked worktrees are detached for now.
+Run `status`, `diff`, `commit` and `history undo` in the new directory as usual. A linked directory has its own selection and operation journal; keys still cannot be reused across the shared store. Commits and named refs are available from either directory, but commits do not move the other directory's head or a `ref set` alias. New worktrees start detached.
 
 Keep both directories at their original locations. An interrupted add may leave the complete worktree without a reply; inspect the destination instead of deleting or overwriting it. [Database backup](#back-up-the-local-repository) includes the shared database but not working files. A restored copy does not take over links to the original. Use [a fork](#resume-a-capture-in-an-independent-repository) for a project you need to move or keep independently.
+
+### Name a local branch
+
+In a detached worktree with a commit, run `avc --experimental branch new NAME`. The branch follows this worktree's authored head when you commit, amend, rebase or undo. `avc status` shows its name; `avc branch list` shows the exact tips and which branches are attached. Branches are separate from `ref set` aliases and Git upstream bindings.
+
+Run `avc --experimental branch detach` before giving up a worktree. It keeps the branch's last tip and leaves saved and live edits where they are. To resume the branch, open a worktree at the tip shown by `branch list`, then run `avc --experimental branch attach NAME`. Attach refuses a different authored revision or a branch held by another worktree. None of these commands updates files. `history select` requires a detached worktree, and `history undo` does not reverse attachments.
+
+Detach important branches before moving or retiring a linked directory. A restored database retains linked attachments, but the old directories cannot open it and there is not yet a command to release an attachment from a lost directory.
 
 ## 2. Starting and cloning
 

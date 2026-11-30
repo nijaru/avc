@@ -5,8 +5,9 @@ use avc::git::{
     push_foreign,
 };
 use avc::repository::{
-    CaptureScope, GitPushObservation, GitPushReceipt, GitPushResult, RefName, RefOperation,
-    RefReceipt, RefValue, Repository, Selection, SelectionReceipt,
+    BranchAction, BranchLocation, BranchName, CaptureScope, GitPushObservation, GitPushReceipt,
+    GitPushResult, RefName, RefOperation, RefReceipt, RefValue, Repository, Selection,
+    SelectionReceipt,
 };
 use avc::{Entry, Id, Object};
 use std::{
@@ -57,6 +58,7 @@ enum Command {
     Git(Git),
     History(History),
     Worktree(Worktrees),
+    Branch(Branches),
     Log(Log),
 }
 /// Initialize without reading or changing existing project files.
@@ -80,6 +82,38 @@ struct WorktreeAdd {
     /// Exact starting revision (default: the current authored revision, not saved edits).
     #[usage(long)]
     revision: Option<Id>,
+}
+/// Manage local branch tips and their worktree attachments.
+#[derive(Args)]
+struct Branches {
+    #[usage(subcommand)]
+    command: BranchCommand,
+}
+#[derive(Subcommands)]
+enum BranchCommand {
+    /// Create and attach a branch at the current authored revision.
+    New(BranchTarget),
+    /// Attach an available branch at this worktree's authored revision.
+    Attach(BranchTarget),
+    /// Freeze the current branch at its tip without changing files.
+    Detach(BranchDetach),
+    List(BranchList),
+}
+#[derive(Args)]
+struct BranchTarget {
+    name: BranchName,
+}
+#[derive(Args)]
+struct BranchDetach;
+/// List local branches and where they are attached.
+#[derive(Args)]
+struct BranchList {
+    /// Start after this name (exclusive).
+    #[usage(long)]
+    after: Option<BranchName>,
+    /// Maximum number of branches to print (1–1,000).
+    #[usage(long, default = "100")]
+    limit: usize,
 }
 /// Show saved and unsaved changes. By default, inspect tracked paths only.
 #[derive(Args)]
@@ -976,6 +1010,9 @@ fn status(location: &Project, args: StatusArgs) -> Result<()> {
     };
     let report = Repository::inspect_status(project, scope.as_ref())?;
     print_status(report.selected, description);
+    if let Some(name) = report.branch {
+        println!("Branch: {}", name.as_str().escape_debug());
+    }
     println!("\nSaved but uncommitted:");
     if report.saved.is_empty() {
         println!("None.");
@@ -1163,6 +1200,9 @@ fn print_receipt(receipt: &SelectionReceipt) {
             " operation=commit-worktree".to_owned()
         }
         avc::repository::Operation::Undo { target } => format!(" undo={}", target.escape_debug()),
+        avc::repository::Operation::Branch { name, .. } => {
+            format!(" branch={}", name.as_str().escape_debug())
+        }
         avc::repository::Operation::ImportGit { commit } => format!(" foreign={commit}"),
         avc::repository::Operation::Capture { scope } => {
             format!(" capture-paths={}", scope.paths().len())
@@ -1563,6 +1603,11 @@ fn run(cli: CommandLine) -> Result<()> {
         cli.command,
         Command::Init(_)
             | Command::Worktree(_)
+            | Command::Branch(Branches {
+                command: BranchCommand::New(_)
+                    | BranchCommand::Attach(_)
+                    | BranchCommand::Detach(_)
+            })
             | Command::Import(_)
             | Command::Backup(Backups {
                 command: BackupCommand::Restore(_)
@@ -1639,6 +1684,29 @@ fn run(cli: CommandLine) -> Result<()> {
         print_status(selected, "not scanned");
         return Ok(());
     }
+    if let Command::Branch(Branches {
+        command: BranchCommand::List(args),
+    }) = &cli.command
+    {
+        let branches = Repository::branches(project, args.after.as_ref(), args.limit)?;
+        if branches.is_empty() {
+            println!("No branches in this range.");
+        }
+        for branch in branches {
+            let location = match branch.location {
+                BranchLocation::Here => "this worktree",
+                BranchLocation::OtherWorktree => "another worktree",
+                BranchLocation::Detached => "not attached",
+            };
+            println!(
+                "{} {} ({})",
+                branch.name.as_str().escape_debug(),
+                branch.revision,
+                location
+            );
+        }
+        return Ok(());
+    }
     if let Command::Status(args) = cli.command {
         return status(&location, args);
     }
@@ -1695,6 +1763,26 @@ fn run(cli: CommandLine) -> Result<()> {
         | Command::Diff(_)
         | Command::Worktree(_) => {
             unreachable!()
+        }
+        Command::Branch(args) => {
+            let (selection, current) = repo.branch_context()?;
+            let (action, name, verb) = match args.command {
+                BranchCommand::New(args) => (BranchAction::New, args.name, "Created and attached"),
+                BranchCommand::Attach(args) => (BranchAction::Attach, args.name, "Attached"),
+                BranchCommand::Detach(_) => (
+                    BranchAction::Detach,
+                    current.ok_or("This worktree is already detached.")?,
+                    "Detached",
+                ),
+                BranchCommand::List(_) => unreachable!(),
+            };
+            let receipt =
+                repo.change_branch(action, &name, selection.generation, &new_request_key()?)?;
+            println!(
+                "{verb} branch {}. Files unchanged.",
+                name.as_str().escape_debug()
+            );
+            print_receipt(&receipt);
         }
         Command::Git(args) => {
             let https = args.https_options()?;

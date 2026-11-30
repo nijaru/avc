@@ -1,6 +1,6 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-use avc::repository::{CaptureScope, Error, Repository};
+use avc::repository::{BranchAction, BranchLocation, CaptureScope, Error, Repository};
 use std::{fs, path::Path, process::Command};
 
 fn cli(directory: &Path, args: &[&str]) -> String {
@@ -11,6 +11,17 @@ fn cli(directory: &Path, args: &[&str]) -> String {
         .unwrap();
     assert!(output.status.success(), "{args:?}: {output:?}");
     String::from_utf8(output.stdout).unwrap()
+}
+
+fn refuse(directory: &Path, args: &[&str], explanation: &str) {
+    let output = Command::new(env!("CARGO_BIN_EXE_avc"))
+        .current_dir(directory)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{args:?}: {output:?}");
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains(explanation), "{args:?}: {error}");
 }
 
 fn seed(primary: &Path) -> Repository {
@@ -170,4 +181,149 @@ fn a_link_cannot_be_copied_or_redirected_to_a_restored_store() {
     assert!(Repository::open(&task).is_err());
     assert!(Repository::inspect_status(&task, None).is_err());
     assert_eq!(fs::read(task.join("note")).unwrap(), b"authored\n");
+}
+
+#[test]
+fn a_branch_tracks_authoring_and_undo_without_touching_other_worktrees() {
+    let temp = tempfile::tempdir().unwrap();
+    let primary = temp.path().join("main");
+    let task = temp.path().join("task");
+    let base = seed(&primary).status().unwrap();
+    Repository::add_worktree(&primary, None, &task).unwrap();
+    let mut repo = Repository::open(&task).unwrap();
+    let name = "topic/edit".parse().unwrap();
+    fs::write(task.join("note"), b"editing here\n").unwrap();
+    cli(&task, &["--experimental", "branch", "new", "topic/edit"]);
+    assert!(cli(&task, &["status"]).contains("Branch: topic/edit"));
+    let list = cli(&primary, &["branch", "list"]);
+    assert!(list.contains(&format!(
+        "topic/edit {} (another worktree)",
+        base.revision.unwrap()
+    )));
+    assert!(cli(&task, &["history", "operations"]).contains("operation=branch-new"));
+    refuse(
+        &task,
+        &["--experimental", "history", "undo"],
+        "undo does not change branch attachment",
+    );
+    refuse(
+        &primary,
+        &["--experimental", "branch", "attach", "topic/edit"],
+        "already attached to another worktree",
+    );
+    assert!(matches!(
+        repo.commit_worktree(
+            &CaptureScope::tracked(&task).unwrap(),
+            "Ada",
+            "prepared before attachment",
+            0,
+            "stale branch write"
+        ),
+        Err(Error::Stale {
+            expected: 0,
+            actual: 1
+        })
+    ));
+    assert!(repo.receipt("stale branch write").unwrap().is_none());
+    assert!(
+        repo.select_revision(base.revision.unwrap(), 1, "wrong select")
+            .unwrap_err()
+            .to_string()
+            .contains("requires a detached worktree")
+    );
+    cli(
+        &task,
+        &["--experimental", "commit", "--author", "Ada", "-m", "edit"],
+    );
+    let edited = repo.status().unwrap().revision.unwrap();
+    let branch = &Repository::branches(&task, None, 3).unwrap()[0];
+    assert_eq!(branch.revision, edited);
+    assert_eq!(branch.location, BranchLocation::Here);
+    cli(&task, &["--experimental", "history", "undo"]);
+    assert_eq!(
+        Repository::branches(&task, None, 3).unwrap()[0].revision,
+        base.revision.unwrap()
+    );
+    // Undo did not rewrite files. Commit the live edit again and freeze the tip.
+    cli(
+        &task,
+        &[
+            "--experimental",
+            "commit",
+            "--author",
+            "Ada",
+            "-m",
+            "final edit",
+        ],
+    );
+    let terminal = repo.status().unwrap().revision.unwrap();
+    cli(&task, &["--experimental", "branch", "detach"]);
+    assert_eq!(repo.branch_context().unwrap().1, None);
+    let branch = &Repository::branches(&primary, None, 3).unwrap()[0];
+    assert_eq!(branch.revision, terminal);
+    assert_eq!(branch.location, BranchLocation::Detached);
+    refuse(
+        &primary,
+        &["--experimental", "branch", "attach", "topic/edit"],
+        "branch tip differs",
+    );
+    assert!(
+        Repository::branches(&primary, Some(&name), 3)
+            .unwrap()
+            .is_empty()
+    );
+    cli(&task, &["--experimental", "branch", "attach", "topic/edit"]);
+    assert_eq!(repo.branch_context().unwrap().1, Some(name));
+    assert_eq!(Repository::open(&primary).unwrap().status().unwrap(), base);
+    assert_eq!(fs::read(primary.join("note")).unwrap(), b"authored\n");
+    assert_eq!(fs::read(task.join("note")).unwrap(), b"editing here\n");
+}
+
+#[test]
+fn two_worktrees_cannot_both_attach_the_same_frozen_branch() {
+    let temp = tempfile::tempdir().unwrap();
+    let primary = temp.path().join("main");
+    let task = temp.path().join("task");
+    let mut repo = seed(&primary);
+    let name = "topic".parse().unwrap();
+    let created = repo
+        .change_branch(BranchAction::New, &name, 1, "create topic")
+        .unwrap();
+    repo.change_branch(BranchAction::Detach, &name, 2, "release topic")
+        .unwrap();
+    assert_eq!(
+        repo.change_branch(BranchAction::New, &name, 1, "create topic")
+            .unwrap(),
+        created
+    );
+    assert!(matches!(
+        repo.change_branch(BranchAction::Attach, &name, 1, "create topic"),
+        Err(Error::RequestKeyReuse(_))
+    ));
+    Repository::add_worktree(&primary, None, &task).unwrap();
+    let mut other = Repository::open(&task).unwrap();
+    let gate = std::sync::Barrier::new(2);
+    let (left, right) = std::thread::scope(|scope| {
+        let competitor = scope.spawn(|| {
+            gate.wait();
+            other.change_branch(BranchAction::Attach, &name, 0, "attach task")
+        });
+        gate.wait();
+        let own = repo.change_branch(BranchAction::Attach, &name, 3, "attach primary");
+        (own, competitor.join().unwrap())
+    });
+    assert_ne!(left.is_ok(), right.is_ok());
+    let (loser, generation, rejected, error) = match (left, right) {
+        (Ok(_), Err(error)) => (&other, 0, "attach task", error),
+        (Err(error), Ok(_)) => (&repo, 3, "attach primary", error),
+        _ => unreachable!(),
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("already attached to another worktree")
+    );
+    assert_eq!(loser.branch_context().unwrap().1, None);
+    assert_eq!(loser.status().unwrap().generation, generation);
+    assert!(loser.receipt(rejected).unwrap().is_none());
 }

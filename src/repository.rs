@@ -48,6 +48,8 @@ pub use git_bridge::GitOrigin;
 mod git_push;
 pub use git_push::{GitPushObservation, GitPushReceipt, GitPushResult};
 mod history;
+mod merge_base;
+pub use merge_base::MergeBase;
 mod origin_scope;
 use origin_scope::OriginScope;
 mod rebase;
@@ -100,6 +102,9 @@ pub enum Error {
     RecoveryRequired,
     DurabilityPending,
     MissingObject(Id),
+    NoMergeBase,
+    AmbiguousMergeBase(Vec<Id>),
+    IncompleteMergeAncestry(Id),
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -185,6 +190,27 @@ impl fmt::Display for Error {
                 "WAL durability checkpoint incomplete: retry after active readers/writers release",
             ),
             Self::MissingObject(id) => write!(f, "missing retained object {id}"),
+            Self::NoMergeBase => f.write_str("no common revision; no merge base was inferred"),
+            Self::AmbiguousMergeBase(candidates) => {
+                write!(
+                    f,
+                    "ambiguous merge base ({} best common revisions):",
+                    candidates.len()
+                )?;
+                for candidate in candidates.iter().take(4) {
+                    write!(f, " {candidate}")?;
+                }
+                if candidates.len() > 4 {
+                    f.write_str(" ...")?;
+                }
+                f.write_str("; choose an explicit source base to compose")
+            }
+            Self::IncompleteMergeAncestry(anchor) => {
+                write!(
+                    f,
+                    "merge ancestry incomplete at Git import anchor {anchor}; no merge base was inferred"
+                )
+            }
         }
     }
 }

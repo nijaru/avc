@@ -449,7 +449,7 @@ struct GitForeignPush {
     #[usage(long)]
     expected_commit: avc::git::GitOid,
 }
-/// Generation-checked local history operations; no filesystem or remote effects.
+/// Local history queries and generation-checked selection; no workspace or remote effects.
 #[derive(Args)]
 struct History {
     #[usage(subcommand)]
@@ -461,6 +461,15 @@ enum HistoryCommand {
     Select(SelectRevision),
     /// Restore the exact current operation's before-source/head under a new generation.
     Undo(Undo),
+    /// Find the unique best common ancestor and pinned source roots; does not merge.
+    MergeBase(MergeBaseArgs),
+}
+#[derive(Args)]
+struct MergeBaseArgs {
+    /// Exact left revision ID, not a ref name.
+    left: String,
+    /// Exact right revision ID, not a ref name.
+    right: String,
 }
 #[derive(Args)]
 struct SelectRevision {
@@ -1082,7 +1091,9 @@ fn run(cli: CommandLine) -> Result<()> {
             | Command::Amend(_)
             | Command::Rebase(_)
             | Command::Restack(_)
-            | Command::History(_)
+            | Command::History(History {
+                command: HistoryCommand::Select(_) | HistoryCommand::Undo(_)
+            })
             | Command::Ref(References {
                 command: RefCommand::Set(_)
             })
@@ -1460,6 +1471,13 @@ fn run(cli: CommandLine) -> Result<()> {
                 print_receipt(&receipt);
                 eprintln!(
                     "Local source/head selection restored under a new generation; filesystem and remotes unchanged."
+                );
+            }
+            HistoryCommand::MergeBase(args) => {
+                let base = repo.merge_base(args.left.parse()?, args.right.parse()?)?;
+                println!(
+                    "base-revision={} base-root={} left-root={} right-root={}",
+                    base.revision, base.root, base.left_root, base.right_root
                 );
             }
         },

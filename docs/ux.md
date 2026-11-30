@@ -141,6 +141,29 @@ Explicit `checkpoint` records included tracked/nonignored-new scope, unknown/ign
 
 ## 5. Merge and conflicts
 
+### Compose a native merge from exact revisions
+
+```sh
+avc history merge-base "$left_revision" "$right_revision"
+```
+
+This read-only query returns `base-revision=`, `base-root=`, `left-root=` and `right-root=`. It walks both revisions' ordered parents, including second parents, and returns the unique best common revision. Equal source roots do not imply shared history. If the histories are unrelated, there are several best bases, or a Git import anchor has opaque parents, it refuses rather than guessing. Missing or damaged ancestry also refuses. This checks ancestry metadata and direct dependencies, not all historical file bytes, and changes no selection, ref or file.
+
+To author a merge with `$left_revision` first, use `status` to confirm that it is your selected head and that selected source equals `left-root`. Copy the three roots from the query and use the selection generation from `status`:
+
+```sh
+avc --experimental source merge "$base_root" "$left_root" "$right_root" \
+  --expected-generation "$selection_generation" --request-key compose
+avc diff "$left_root" "$candidate_root"
+avc --experimental commit --merge-parent "$right_revision" \
+  --author 'Example <example@example.test>' -m 'Merge the reviewed source' \
+  --expected-generation "$candidate_generation" --request-key author-merge
+```
+
+Read `$candidate_root` and `$candidate_generation` from the composition receipt. Composition fully verifies the source inputs and selects the result without authoring; review it before deciding to commit. Commit records the reviewed bytes and ordered parents; it never automatically follows refs or writes live files. If either generation is stale, inspect the current selection and replan rather than changing only the generation number.
+
+### Future combined workflow
+
 ```sh
 avc merge feature
 avc rebase --onto main

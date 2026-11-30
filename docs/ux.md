@@ -135,6 +135,17 @@ avc --experimental recover capture "$capture_key" --to ../recovered
 
 Recovery verifies the complete source the capture selected, including any previously selected siblings outside the capture scope. It uses the receipt's root even after undo, later edits or removal of the original directory. It cannot recover uncaptured live edits. Only an absent destination with non-symlink parents is allowed. Unresolved conflicts or damaged source refuse before creating it. If output fails partway, AVC leaves the new directory for inspection; it does not overwrite, resume or clean it up on retry. No commit, ref, current selection or workspace changes. The output is ordinary files, not a repository or history export.
 
+### Open an authored snapshot beside current work
+
+```sh
+avc ref show main
+avc --experimental restore --revision "$revision" --to ../reference-tree
+```
+
+Use the exact revision ID, not its ref name. A later ref move cannot change the revision you pinned. `--revision` and `--root` are alternative inputs; with neither, `restore` uses the current selected source. Revision restore checks the revision metadata and complete target source, not all historical file bytes. It works even if the current selection contains uncommitted changes and does not read or change live edits.
+
+This creates only a new directory of ordinary files. It does not select the revision, change a ref, or register a workspace. If interrupted, the destination may be incomplete. Keep it for inspection or use a different fresh path; retry never resumes or overwrites an existing directory.
+
 ### Future workspace and checkpoint workflow
 
 ```sh

@@ -488,6 +488,135 @@ fn assert_faulted_prefix(
     );
 }
 
+#[test]
+fn exact_revision_restore_leaves_dirty_work_and_does_not_clobber_interrupted_output() {
+    use avc::repository::CaptureScope;
+
+    let h = Harness::new();
+    let scratch = h.scratch.path().canonicalize().unwrap();
+    let project = scratch.join("project");
+    fs::create_dir(&project).unwrap();
+    let file = project.join("file");
+    let scope = CaptureScope::new(&project, vec![vec![b"file".to_vec()]]).unwrap();
+    let original = b"published source\x00\xff\r\n";
+    fs::write(&file, original).unwrap();
+    let mut repo = Repository::init(&project).unwrap();
+    repo.capture(&scope, 0, "old-source").unwrap();
+    let authored = repo
+        .commit("Example <example@test.invalid>", "Old task", 1, "old")
+        .unwrap()
+        .after;
+    let revision = authored.revision.unwrap();
+    let name = "task".parse().unwrap();
+    repo.set_reference(&name, revision, 0, "first-task")
+        .unwrap();
+    let pinned = repo.reference(&name).unwrap().unwrap().revision;
+
+    fs::write(&file, b"new committed source").unwrap();
+    repo.capture(&scope, 2, "later-source").unwrap();
+    let later = repo
+        .commit("Example <example@test.invalid>", "Later task", 3, "later")
+        .unwrap()
+        .after
+        .revision
+        .unwrap();
+    repo.set_reference(&name, later, 1, "move-task").unwrap();
+    fs::write(&file, b"different selected bytes").unwrap();
+    let dirty = repo.capture(&scope, 4, "dirty-source").unwrap().after;
+    fs::write(&file, b"even newer live bytes").unwrap();
+    drop(repo);
+
+    // A separate fixture named .avc is only an output scope for the native
+    // shim. The real repository, its WAL, and the live file are outside it.
+    let outputs = scratch.join("output-scope");
+    let output_parent = outputs.join(".avc");
+    fs::create_dir_all(&output_parent).unwrap();
+    let dest = output_parent.join("fresh");
+    let pinned_arg = pinned.to_string();
+    let restore = |to: &Path| {
+        cli(
+            &project,
+            &[
+                "--experimental",
+                "restore",
+                "--revision",
+                &pinned_arg,
+                "--to",
+                to.to_str().unwrap(),
+            ],
+        )
+    };
+    let exclusive = h.cli(
+        &project,
+        &[
+            "--experimental",
+            "restore",
+            "--revision",
+            &pinned_arg,
+            "--root",
+            &authored.root.to_string(),
+            "--to",
+            dest.to_str().unwrap(),
+        ],
+    );
+    assert!(!exclusive.status.success() && !dest.exists());
+    let (baseline, events) = h.inject(&mut restore(&dest), &outputs, "exit", 0);
+    assert_success(&baseline, "detached revision restore");
+    assert!(
+        String::from_utf8_lossy(&baseline.stdout)
+            .contains(&format!("revision {pinned} (source {})", authored.root))
+    );
+    assert_eq!(fs::read(dest.join("file")).unwrap(), original);
+    let write = events
+        .iter()
+        .find(|event| event.path == "/fresh/file" && event.partial_eligible())
+        .expect("trace the first output payload write");
+    fs::remove_dir_all(&dest).unwrap();
+
+    let (interrupted, trace) = h.inject(&mut restore(&dest), &outputs, "exit", write.n);
+    assert_eq!(interrupted.status.code(), Some(EXIT));
+    assert!(interrupted.stdout.is_empty());
+    assert_faulted_prefix(
+        &events,
+        &trace,
+        write,
+        "exit",
+        "interrupted detached output",
+    );
+    assert_eq!(fs::read(dest.join("file")).unwrap(), b"");
+    let sentinel = dest.join("after-interruption");
+    fs::write(&sentinel, b"keep me").unwrap();
+    let retry = h.run(&mut restore(&dest));
+    assert!(!retry.status.success());
+    assert!(String::from_utf8_lossy(&retry.stderr).contains("create exclusive directory"));
+    assert_eq!(fs::read(dest.join("file")).unwrap(), b"");
+    assert_eq!(fs::read(sentinel).unwrap(), b"keep me");
+    let new = output_parent.join("another-fresh-directory");
+    assert_success(&h.run(&mut restore(&new)), "retry to a fresh path");
+    assert_eq!(fs::read(new.join("file")).unwrap(), original);
+
+    let damaged = output_parent.join("damaged");
+    let id = Object::Blob(original.to_vec()).id().unwrap();
+    let db = rusqlite::Connection::open(project.join(".avc/store.sqlite")).unwrap();
+    db.execute_batch("DROP TRIGGER objects_no_update").unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE objects SET payload = zeroblob(length) WHERE id = ?1",
+            [id.to_bytes().unwrap().as_slice()]
+        )
+        .unwrap(),
+        1
+    );
+    let refused = h.run(&mut restore(&damaged));
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("object hash mismatch"));
+    assert!(!damaged.exists());
+    let repo = Repository::open(&project).unwrap();
+    assert_eq!(repo.status().unwrap(), dirty);
+    assert_eq!(repo.reference(&name).unwrap().unwrap().revision, later);
+    assert_eq!(fs::read(file).unwrap(), b"even newer live bytes");
+}
+
 fn export_command(project: &Path, output: &Path) -> Command {
     cli(project, &["export", "--output", output.to_str().unwrap()])
 }

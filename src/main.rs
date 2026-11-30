@@ -103,8 +103,12 @@ struct Import {
 /// Materialize exact source into an exclusively new directory (not a workspace).
 #[derive(Args)]
 struct Restore {
+    /// Exact source root. Defaults to selected source unless --revision is given.
     #[usage(long)]
     root: Option<Id>,
+    /// Materialize just this exact authored revision's source, without selecting it.
+    #[usage(long, conflicts("--root"))]
+    revision: Option<Id>,
     #[usage(long)]
     to: PathBuf,
 }
@@ -1376,12 +1380,21 @@ fn run(cli: CommandLine) -> Result<()> {
             print_receipt(&receipt);
         }
         Command::Restore(args) => {
-            let root = selected(&repo, args.root)?;
-            materialize_source(&repo, root, &args.to)?;
-            println!(
-                "Materialized {root} into {}; no workspace registered.",
-                args.to.display()
-            );
+            if let Some(revision) = args.revision {
+                let root = repo.revision(revision)?.root;
+                materialize_source(&repo, root, &args.to)?;
+                println!(
+                    "Materialized revision {revision} (source {root}) into {}; selection unchanged, no workspace registered.",
+                    args.to.display()
+                );
+            } else {
+                let root = selected(&repo, args.root)?;
+                materialize_source(&repo, root, &args.to)?;
+                println!(
+                    "Materialized {root} into {}; no workspace registered.",
+                    args.to.display()
+                );
+            }
         }
         Command::Recover(args) => match args.command {
             RecoverCommand::List(list) => {

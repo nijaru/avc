@@ -27,7 +27,7 @@ Start with a disposable project or a copy of a [supported Git repository](docs/g
 3. Before leaving unfinished work, capture it and save its request key. Later, `history fork --capture KEY --to NEW_DIR` opens those exact bytes without touching the old directory. [Back up the repository](docs/ux.md#back-up-the-local-repository) separately from live files.
 4. For Git-backed work, [verify or publish the exact child of the pinned Git tip](docs/git.md#guarded-publication-to-a-local-bare-upstream). For native work, [return an independently authored revision](docs/ux.md#return-a-finished-native-revision) without moving the original selection.
 
-This loop is experimental and uses separate directories, not an in-place checkout. Keep the original project and independent backups while trying it.
+This loop is experimental and uses separate directories, not an in-place checkout. Keep the original project, independent backups, and the AVC build that created them. Database backups require the same physical schema; AVC does not upgrade old stores.
 
 ## Build and try
 

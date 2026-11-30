@@ -99,6 +99,15 @@ In the broader target workflow, default `commit` selects changed **tracked** fil
 
 History rewrites create immutable new revisions; a no-op rebase can retain the existing one. Amend/rebase preserves the logical ChangeId while `revision` references remain exact. A change may become **empty** when its result is already present on the new base: report this explicitly, retain the old immutable revision under scoped undo protection, and do not promise that a later rebase will automatically reconstruct latent edit intent from an empty source diff. Split/fold creates explicit new identities and mappings. Shared refs never automatically follow a local rewrite. `history undo` conditionally returns the scoped *local history selection*; it does not claim to revert current filesystem files or remote publication.
 
+### Review an exact capture
+
+```sh
+avc diff --text BEFORE_ROOT AFTER_ROOT
+avc diff --text --path src/parser.rs BEFORE_ROOT AFTER_ROOT
+```
+
+Use the roots printed by capture to review the bytes `commit` would use. Bare `diff` shows typed entries and object IDs. `--text` adds changed lines for regular UTF-8 files and labels skipped content, such as binary files or comparisons over the work or output budget. Tabs, controls and non-LF endings are escaped; this is for review, not for applying a patch. A directory added or removed in full is shown as one binding. Inspect a particular descendant with `--path`; both complete source closures are still verified. If an ancestor is a file or conflict, review that ancestor rather than trying to look through it.
+
 ### Atomic linear restacking
 
 **Available:** `avc --experimental restack --base OLD_REVISION --onto NEW_PARENT --expected-generation N --request-key KEY` replays the selected head's nonempty linear descendants of the exact old revision, excluding that base. Selected source must equal the authored head's source. Each included revision must have exactly one original parent; a merge or imported Git anchor is allowed as the excluded base or new parent, not as a change to flatten. An unrelated base, empty range, repeated ChangeId within the range, or any range ChangeId already in the new parent's native ancestry refuses. Foreign Git ancestry is not expanded or certified.

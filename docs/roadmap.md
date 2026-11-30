@@ -37,7 +37,7 @@ Current canonical checks are in the README. The independent reference's `--vecto
 Work toward a supported local workflow before making hosting a dependency. Use a disposable real project to exercise editing, review, capture, authoring, switching and recovery, plus a Git round trip as an exit path. Daily use is not established until ordinary work can be recovered without silently overwriting local edits.
 
 - **Database recovery implemented:** [same-schema backup and isolated restore](ux.md#back-up-the-local-repository) preserve refs, receipts and stored work across loss of the original. Live files need a separate backup. The CLI gate restores data still in the original WAL and refuses a corrupt or existing destination.
-- **Live inspection implemented:** [`status --worktree`](ux.md#inspect-live-paths) compares requested paths to a pinned selected source without storing the observation. The CLI gate covers staged versus live bytes, scoped deletions, unsupported inputs, and damaged off-path data.
+- **Live inspection implemented:** [`status --worktree`](ux.md#inspect-live-paths) compares requested paths to a pinned selected source without storing the observation. The CLI gate covers selected versus live bytes, scoped deletions, unsupported inputs, and damaged off-path data. [Exact capture review](ux.md#review-an-exact-capture) shows changed text from pinned roots without reading later live edits.
 - **Before in-place switching:** bind workspace authority and a scoped lease, retain exact before-images durably, and qualify interrupted updates and retries. Do not infer filesystem ownership from a ref or overwrite later editor writes.
 
 ## Stage 0 — inspect local checkout and create the new crate

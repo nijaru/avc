@@ -806,6 +806,20 @@ impl Engine {
         )?;
         Ok(output)
     }
+    /// Compare one exact path or subtree. Absent bindings are allowed, but a
+    /// path through a conflict or non-directory ancestor cannot be compared.
+    pub fn diff_at(&self, before: Id, after: Id, path: &[Vec<u8>]) -> Result<Vec<Difference>> {
+        let mut output = Vec::new();
+        self.diff_entry(
+            self.read(before, path)?,
+            self.read(after, path)?,
+            path,
+            &mut output,
+            1_000_000,
+        )?;
+        Ok(output)
+    }
+
     fn diff_entry(
         &self,
         before: Entry,

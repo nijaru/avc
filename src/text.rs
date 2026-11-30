@@ -14,7 +14,10 @@
 //! (or inside) a replacement/deletion also conflicts: its attachment is uncertain.
 //! Adjacent nonempty base ranges, however, are disjoint. Exact same hunks coalesce.
 
-use std::cmp::Ordering;
+use std::{
+    cmp::Ordering,
+    fmt::{self, Write as _},
+};
 
 const TEXT_LIMIT: usize = 8 * 1024 * 1024;
 const WORK_LIMIT: &str = "text merge work limit";
@@ -95,6 +98,131 @@ pub fn merge(base: &[u8], left: &[u8], right: &[u8], budget: Budget) -> Outcome 
         Ok(Some(bytes)) => Outcome::Clean(bytes),
         Ok(None) => Outcome::Conflict,
         Err(reason) => Outcome::Pending(reason),
+    }
+}
+
+/// Bounded, terminal-safe line review, not a patch you can apply. Reuse the
+/// budget for every file comparison in one command.
+pub struct Review {
+    work: Work,
+    remaining: usize,
+}
+
+impl Default for Review {
+    fn default() -> Self {
+        Self {
+            work: Work(Budget::default().work),
+            remaining: 1024 * 1024,
+        }
+    }
+}
+
+impl Review {
+    /// Return changed line ranges and escaped lines or an explicit reason the
+    /// bytes could not be reviewed. No partial rendering is returned on error.
+    pub fn compare(&mut self, before: &[u8], after: &[u8]) -> Limited<String> {
+        self.compare_inner(before, after)
+            .map_err(|error| match error {
+                WORK_LIMIT => "text review work limit",
+                ALLOCATION => "text review allocation failed",
+                _ => error,
+            })
+    }
+
+    fn compare_inner(&mut self, before: &[u8], after: &[u8]) -> Limited<String> {
+        if self.remaining == 0 {
+            return Err("text review output limit");
+        }
+        if before.len().max(after.len()) > TEXT_LIMIT {
+            return Err("file exceeds the text review size limit");
+        }
+        for bytes in [before, after] {
+            self.work.take(1 + 2 * bytes.len().div_ceil(64))?;
+            if bytes.contains(&0) || std::str::from_utf8(bytes).is_err() {
+                return Err("binary or non-UTF-8 content");
+            }
+        }
+        let left = lines(before, &mut self.work)?;
+        let right = lines(after, &mut self.work)?;
+        let hunks = diff(&left, &right, after, &mut self.work)?;
+        let mut output = ReviewOutput {
+            text: String::new(),
+            remaining: &mut self.remaining,
+        };
+        let (mut i, mut j) = (0, 0);
+        for hunk in hunks {
+            let new_start = j + (hunk.start - i);
+            let new_end_offset = offset(&right, new_start, after.len()) + hunk.replacement.len();
+            let new_end = new_start
+                + right[new_start..]
+                    .iter()
+                    .take_while(|line| line.offset < new_end_offset)
+                    .count();
+            output
+                .hunk(
+                    hunk.start,
+                    &left[hunk.start..hunk.end],
+                    new_start,
+                    &right[new_start..new_end],
+                )
+                .map_err(|_| "text review output limit")?;
+            i = hunk.end;
+            j = new_end;
+        }
+        Ok(output.text)
+    }
+}
+
+struct ReviewOutput<'a> {
+    text: String,
+    remaining: &'a mut usize,
+}
+
+impl fmt::Write for ReviewOutput<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let Some(left) = self.remaining.checked_sub(text.len()) else {
+            *self.remaining = 0;
+            return Err(fmt::Error);
+        };
+        *self.remaining = left;
+        self.text.push_str(text);
+        Ok(())
+    }
+}
+
+impl ReviewOutput<'_> {
+    fn hunk(
+        &mut self,
+        old: usize,
+        left: &[Line<'_>],
+        new: usize,
+        right: &[Line<'_>],
+    ) -> fmt::Result {
+        let old = old + usize::from(!left.is_empty());
+        let new = new + usize::from(!right.is_empty());
+        writeln!(self, "@@ -{old},{} +{new},{} @@", left.len(), right.len())?;
+        for (prefix, lines) in [('-', left), ('+', right)] {
+            for line in lines {
+                self.write_char(prefix)?;
+                let (bytes, ending) = if let Some(body) = line.bytes.strip_suffix(b"\r\n") {
+                    (body, "\\r\\n\n")
+                } else if let Some(body) = line.bytes.strip_suffix(b"\r") {
+                    (body, "\\r\n")
+                } else if let Some(body) = line.bytes.strip_suffix(b"\n") {
+                    (body, "\n")
+                } else {
+                    (line.bytes, "\n\\ No line ending\n")
+                };
+                for ch in std::str::from_utf8(bytes)
+                    .expect("lines split at ASCII endings")
+                    .escape_debug()
+                {
+                    self.write_char(ch)?;
+                }
+                self.write_str(ending)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -543,6 +671,41 @@ fn merge_text(base: &[u8], left: &[u8], right: &[u8], budget: Budget) -> Limited
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_ranges_account_for_earlier_insertions_and_distinguish_endings() {
+        let mut review = Review::default();
+        assert_eq!(
+            review.compare(b"top\rkeep\nend", b"inserted\ntop\r\nkeep\nend\n"),
+            Ok("@@ -1,1 +1,2 @@\n-top\\r\n+inserted\n+top\\r\\n\n@@ -3,1 +4,1 @@\n-end\n\\ No line ending\n+end\n".to_owned()),
+        );
+    }
+
+    #[test]
+    fn review_budget_is_shared_and_never_returns_a_partial_file() {
+        let mut review = Review {
+            work: Work(1000),
+            remaining: 40,
+        };
+        let shown = review.compare(b"a\n", b"b\n").unwrap();
+        assert!(shown.ends_with("-a\n+b\n"));
+        assert_eq!(
+            review.compare(b"c\n", b"very long replacement\n"),
+            Err("text review output limit")
+        );
+        assert_eq!(
+            review.compare(b"d\n", b"e\n"),
+            Err("text review output limit")
+        );
+        let mut limited = Review {
+            work: Work(1),
+            remaining: 1024,
+        };
+        assert_eq!(
+            limited.compare(b"a\n", b"b\n"),
+            Err("text review work limit")
+        );
+    }
 
     fn clean(base: &[u8], left: &[u8], right: &[u8], expected: &[u8]) {
         for (l, r) in [(left, right), (right, left)] {

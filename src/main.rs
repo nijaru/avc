@@ -82,6 +82,12 @@ struct Show {
 struct Diff {
     left: Id,
     right: Id,
+    /// Also show escaped changed lines where bounded UTF-8 review is available.
+    #[usage(long)]
+    text: bool,
+    /// Limit the comparison to one source path or subtree.
+    #[usage(long)]
+    path: Option<PathBuf>,
 }
 /// Verify the selected source or an explicit source/revision owning closure.
 #[derive(Args)]
@@ -708,6 +714,37 @@ fn entry_text(entry: &Entry) -> String {
         Entry::Conflict(id) => format!("conflict {id}"),
     }
 }
+fn print_text_review(
+    engine: &Engine,
+    review: &mut avc::text::Review,
+    before: &Entry,
+    after: &Entry,
+) -> Result<()> {
+    match (before, after) {
+        (Entry::File { blob: a, .. }, Entry::File { blob: b, .. }) if a == b => return Ok(()),
+        (Entry::File { .. } | Entry::Absent, Entry::File { .. } | Entry::Absent) => {}
+        _ => {
+            println!("  No text review for this entry type.");
+            return Ok(());
+        }
+    }
+    fn file_bytes<'a>(engine: &'a Engine, entry: &Entry) -> Result<&'a [u8]> {
+        match entry {
+            Entry::Absent => Ok(b""),
+            Entry::File { blob, .. } => match engine.object(*blob)? {
+                Object::Blob(bytes) => Ok(bytes),
+                _ => Err("non-Blob regular file during review".into()),
+            },
+            _ => unreachable!("checked file types"),
+        }
+    }
+    match review.compare(file_bytes(engine, before)?, file_bytes(engine, after)?) {
+        Ok(rendered) => print!("{rendered}"),
+        Err(reason) => println!("  Text review omitted: {reason}."),
+    }
+    Ok(())
+}
+
 fn display_path(path: &[Vec<u8>]) -> String {
     path.iter()
         .map(|s| s.escape_ascii().to_string())
@@ -1506,13 +1543,23 @@ fn run(cli: CommandLine) -> Result<()> {
                 args.right,
                 Limits::default(),
             )?;
-            for change in engine.diff(args.left, args.right)? {
+            let changes = if let Some(path) = args.path {
+                let paths = scope_paths(vec![path])?;
+                engine.diff_at(args.left, args.right, &paths[0])?
+            } else {
+                engine.diff(args.left, args.right)?
+            };
+            let mut review = avc::text::Review::default();
+            for change in changes {
                 println!(
                     "{}\t{} -> {}",
                     display_path(&change.path),
                     entry_text(&change.before),
                     entry_text(&change.after)
                 );
+                if args.text {
+                    print_text_review(&engine, &mut review, &change.before, &change.after)?;
+                }
             }
         }
         Command::Verify(args) => {
@@ -1652,7 +1699,7 @@ fn run(cli: CommandLine) -> Result<()> {
                 "Pinned selected source; no revision authored and no live files written. Unselected source retained. Not an atomic filesystem snapshot."
             );
             println!(
-                "Review in the same repository: avc diff {} {}; commit uses selected bytes without rereading files.",
+                "Review in the same repository: avc diff --text {} {}; commit uses selected bytes without rereading files.",
                 receipt.before.root, receipt.after.root
             );
             println!(

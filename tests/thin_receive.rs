@@ -318,6 +318,46 @@ fn ref_file_proof_verifies_exact_revision_path_and_payload() {
 }
 
 #[test]
+fn ref_absence_is_about_the_pinned_revision_not_the_live_name() {
+    let mut holder = Holder::new();
+    let Holder {
+        repo, name, lease, ..
+    } = &mut holder;
+    // asset-95 exists in the ancestor but not in the pinned tip.
+    let target = path(95);
+    let proof = repo.prove_ref_absence(name, *lease, &target).unwrap();
+    let spare = "spare".parse().unwrap();
+    let ancestor = repo.reference(&spare).unwrap().unwrap();
+    assert!(repo.prove_ref_absence(&spare, ancestor, &target).is_err());
+    assert!(repo.prove_ref_absence(name, *lease, &path(1)).is_err());
+    let wrong_pin = repo.prove_ref_absence(name, *lease, &target).unwrap();
+    assert!(
+        matches!(wrong_pin.verify(ancestor.revision, &target), Err(e) if e.to_string().contains("pinned revision"))
+    );
+
+    let before = repo.status().unwrap();
+    let next = repo
+        .set_reference(name, ancestor.revision, lease.generation, "move")
+        .unwrap()
+        .after;
+    assert!(matches!(
+        repo.prove_ref_absence(name, *lease, &target),
+        Err(Error::StaleReference {
+            expected: 1,
+            actual: 2,
+            ..
+        })
+    ));
+    assert!(repo.prove_ref_absence(name, next, &target).is_err());
+    assert_eq!(
+        repo.prove_ref_file(name, next, &target).unwrap().bytes,
+        vec![95; 1024]
+    );
+    proof.verify(lease.revision, &target).unwrap();
+    assert_eq!(repo.status().unwrap(), before);
+}
+
+#[test]
 fn thin_receive_refuses_wrong_preconditions_and_rolls_back_a_denied_receipt() {
     let mut holder = Holder::new();
     let selected = holder.repo.status().unwrap();
@@ -423,6 +463,10 @@ fn thin_receive_does_not_skip_a_damaged_ancestor_outside_the_current_source() {
         holder.repo.prove_ref_file(&holder.name, holder.lease, &path(7)),
         Err(e) if e.to_string().contains("object hash mismatch")
     ));
+    assert!(matches!(
+        holder.repo.prove_ref_absence(&holder.name, holder.lease, &path(95)),
+        Err(e) if e.to_string().contains("object hash mismatch")
+    ));
     let error = proposal
         .apply(&mut holder.repo, &holder.name, holder.lease, "edit")
         .unwrap_err();
@@ -444,7 +488,7 @@ fn thin_receive_does_not_skip_a_damaged_ancestor_outside_the_current_source() {
         1
     );
     assert!(matches!(
-        holder.repo.prove_ref_file(&holder.name, holder.lease, &path(7)),
+        holder.repo.prove_ref_absence(&holder.name, holder.lease, &path(95)),
         Err(Error::MissingObject(id)) if id == old_blob
     ));
 }

@@ -1,6 +1,6 @@
 use avc::{
     BLOB_KIND, Entry, Error, Id, MAP_BRANCH_KIND, Object,
-    engine::{Edit, Engine, VerifiedFilePath},
+    engine::{Edit, Engine, VerifiedFilePath, verify_absent_path},
     repository::{Error as RepoError, Repository},
 };
 use std::sync::Barrier;
@@ -108,6 +108,78 @@ fn exact_file_proof_rewrites_branch_terminals_without_their_siblings() {
     assert!(engine.prove_file_path(base, &path(&[b"dir00"])).is_err());
     assert!(engine.prove_file_path(base, &path(&[b"dir"])).is_err());
     assert!(engine.prove_file_path(base, &[]).is_err());
+}
+
+#[test]
+fn absence_proofs_cover_radix_misses_and_require_every_node_on_the_route() {
+    let mut engine = Engine::new();
+    let empty = engine.empty().unwrap();
+    let file = Entry::File {
+        blob: engine.blob(b"present".to_vec()).unwrap(),
+        executable: false,
+    };
+    // A branch with prefix "file", no terminal, children 4/5/6, and sparse
+    // child 6. Exercise each way a radix lookup can prove non-membership.
+    let edits: Vec<_> = (0x40..=0x60)
+        .map(|suffix| Edit {
+            path: path(&[&[b'f', b'i', b'l', b'e', suffix]]),
+            expected: Entry::Absent,
+            value: file.clone(),
+        })
+        .collect();
+    let subdir = engine.edit(empty, &edits).unwrap();
+    assert_eq!(subdir.kind, MAP_BRANCH_KIND);
+    let base = engine
+        .edit(
+            empty,
+            &[Edit {
+                path: path(&[b"dir"]),
+                expected: Entry::Absent,
+                value: Entry::Directory(subdir),
+            }],
+        )
+        .unwrap();
+    for (target, count) in [
+        (path(&[b"missing", b"below"]), 1),
+        (path(&[b"dir", b"other"]), 2),
+        (path(&[b"dir", b"file"]), 2),
+        (path(&[b"dir", b"filez"]), 2),
+        (path(&[b"dir", b"filea"]), 3),
+    ] {
+        assert_eq!(engine.read(base, &target).unwrap(), Entry::Absent);
+        let nodes = engine.prove_absent_path(base, &target).unwrap();
+        assert_eq!(nodes.len(), count);
+        verify_absent_path(base, &target, &nodes).unwrap();
+        assert!(matches!(
+            verify_absent_path(base, &target, &nodes[..count - 1]),
+            Err(Error::NeedObjects(_))
+        ));
+        assert!(VerifiedFilePath::verify(base, &target, &nodes).is_err());
+        let mut surplus = nodes.clone();
+        surplus.push(nodes[0].clone());
+        assert!(
+            matches!(verify_absent_path(base, &target, &surplus), Err(Error::Invalid(e)) if e.contains("surplus"))
+        );
+        let mut corrupt = nodes;
+        corrupt[count - 1][0] ^= 1;
+        assert!(
+            matches!(verify_absent_path(base, &target, &corrupt), Err(Error::Invalid(e)) if e.contains("hash mismatch"))
+        );
+    }
+    for target in [
+        path(&[b"dir"]),
+        path(&[b"dir", b"file@"]),
+        path(&[b"dir", b"file@", b"blocked"]),
+    ] {
+        assert!(engine.prove_absent_path(base, &target).is_err());
+    }
+    let existing = path(&[b"dir", b"file@"]);
+    let nodes = engine.prove_file_path(base, &existing).unwrap();
+    assert!(verify_absent_path(base, &existing, &nodes).is_err());
+    assert!(
+        matches!(verify_absent_path(base, &path(&[b"dir", b"file@", b"blocked"]), &nodes), Err(Error::Invalid(e)) if e.contains("non-directory ancestor"))
+    );
+    assert!(engine.prove_absent_path(base, &[]).is_err());
 }
 
 #[test]

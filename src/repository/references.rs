@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     BLOB_KIND, Revision,
-    engine::VerifiedFilePath,
+    engine::{VerifiedFilePath, verify_absent_path},
     git::{GitOid, GitUpstream},
 };
 use std::str::FromStr;
@@ -53,10 +53,7 @@ impl RefFileProof {
     /// revision. A content ID does not authenticate the ref name, generation,
     /// author, or availability of any off-path objects.
     pub fn verify(self, revision: Id, path: &[Vec<u8>]) -> Result<(VerifiedFilePath, Vec<u8>)> {
-        let root = self.revision.root;
-        if Object::Revision(self.revision).id()? != revision {
-            return Err(invalid("file proof does not match the pinned revision"));
-        }
+        let root = verified_proof_root(self.revision, revision)?;
         bounded_length(self.bytes.len() as u64)?;
         let path = VerifiedFilePath::verify(root, path, &self.map_payloads)?;
         let actual = Id::hash(BLOB_KIND, &self.bytes)?;
@@ -65,6 +62,30 @@ impl RefFileProof {
         }
         Ok((path, self.bytes))
     }
+}
+
+/// Read-only evidence of a missing path component. Canonical map nodes may
+/// reveal sibling bindings. This is not a wire format or write capability.
+pub struct RefAbsenceProof {
+    pub revision: Revision,
+    pub map_payloads: Vec<Vec<u8>>,
+}
+
+impl RefAbsenceProof {
+    /// Check absence at an independently pinned revision, not at the live
+    /// name. No conclusion is drawn if necessary proof nodes are missing.
+    pub fn verify(self, revision: Id, path: &[Vec<u8>]) -> Result<()> {
+        let root = verified_proof_root(self.revision, revision)?;
+        verify_absent_path(root, path, &self.map_payloads).map_err(Error::from)
+    }
+}
+
+fn verified_proof_root(revision: Revision, pin: Id) -> Result<Id> {
+    let root = revision.root;
+    if Object::Revision(revision).id()? != pin {
+        return Err(invalid("path proof does not match the pinned revision"));
+    }
+    Ok(root)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -236,15 +257,7 @@ impl Repository {
         expected: RefValue,
         path: &[Vec<u8>],
     ) -> Result<RefFileProof> {
-        if path.is_empty() {
-            return Err(invalid("file proof requires a nonempty path"));
-        }
-        crate::validate_path(path)?;
-        RefLease::Exact(expected).check(name, self.reference(name)?)?;
-        let engine = self.load_root(expected.revision)?;
-        let Object::Revision(revision) = engine.object(expected.revision)? else {
-            return Err(invalid("file proof requires a Revision lease"));
-        };
+        let (engine, revision) = self.proof_revision(name, expected, path)?;
         let Entry::File { blob, .. } = engine.read(revision.root, path)? else {
             return Err(invalid(
                 "file proof requires an existing file at the exact path",
@@ -254,10 +267,45 @@ impl Repository {
             return Err(invalid("file proof requires a blob"));
         };
         Ok(RefFileProof {
-            revision: revision.clone(),
             map_payloads: engine.prove_file_path(revision.root, path)?,
+            revision,
             bytes: bytes.clone(),
         })
+    }
+
+    /// Prove a missing component at an exact name lease. As for a file
+    /// proof, the holder checks the full retained revision, not merely the
+    /// returned path. Conflict and non-directory traversal are errors.
+    pub fn prove_ref_absence(
+        &self,
+        name: &RefName,
+        expected: RefValue,
+        path: &[Vec<u8>],
+    ) -> Result<RefAbsenceProof> {
+        let (engine, revision) = self.proof_revision(name, expected, path)?;
+        Ok(RefAbsenceProof {
+            map_payloads: engine.prove_absent_path(revision.root, path)?,
+            revision,
+        })
+    }
+
+    fn proof_revision(
+        &self,
+        name: &RefName,
+        expected: RefValue,
+        path: &[Vec<u8>],
+    ) -> Result<(Engine, Revision)> {
+        if path.is_empty() {
+            return Err(invalid("path proof requires a nonempty path"));
+        }
+        crate::validate_path(path)?;
+        RefLease::Exact(expected).check(name, self.reference(name)?)?;
+        let engine = self.load_root(expected.revision)?;
+        let Object::Revision(revision) = engine.object(expected.revision)? else {
+            return Err(invalid("path proof requires a Revision lease"));
+        };
+        let revision = revision.clone();
+        Ok((engine, revision))
     }
 
     /// The binding and most recent accepted snapshot, from one SQL snapshot.

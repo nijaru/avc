@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod merge;
 mod proof;
 pub use merge::{Candidate, MergeBudget, Merged};
-pub use proof::{ConditionalFileRoot, VerifiedFilePath};
+pub use proof::{ConditionalFileRoot, VerifiedFilePath, verify_absent_path};
 
 pub type Path = Vec<Vec<u8>>;
 

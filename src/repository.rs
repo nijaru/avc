@@ -60,7 +60,8 @@ use restack_scope::RestackScope;
 pub use restack_scope::RevisionRewrite;
 mod references;
 pub use references::{
-    NamedRef, RefFileProof, RefName, RefOperation, RefReceipt, RefValue, TrackedGit,
+    NamedRef, RefAbsenceProof, RefFileProof, RefName, RefOperation, RefReceipt, RefValue,
+    TrackedGit,
 };
 mod transfer;
 pub use transfer::{FileReplacement, ForkPoint};

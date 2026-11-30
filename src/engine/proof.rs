@@ -38,18 +38,38 @@ impl Engine {
     /// file, in traversal order. Does not include either file or sibling blob
     /// bytes. Nodes can reveal sibling bindings; this is not an ACL boundary.
     pub fn prove_file_path(&self, root: Id, path: &[Vec<u8>]) -> Result<Vec<Vec<u8>>> {
-        self.root(root)?;
-        let mut payloads = Vec::new();
-        trace(root, path, |id| {
-            let object = self.object(id)?;
-            let Object::Map(node) = object else {
-                return Err(invalid("file proof requires map nodes"));
-            };
-            payloads.push(object.encode()?);
-            Ok(node.clone())
-        })?;
+        let (entry, payloads) = self.path_witness(root, path)?;
+        require_file(&entry)?;
         Ok(payloads)
     }
+
+    /// Collect the canonical route to the first missing component. A
+    /// conflict or a non-directory ancestor is not an absence witness.
+    /// Map nodes may disclose sibling bindings.
+    pub fn prove_absent_path(&self, root: Id, path: &[Vec<u8>]) -> Result<Vec<Vec<u8>>> {
+        let (entry, payloads) = self.path_witness(root, path)?;
+        require_absence(&entry)?;
+        Ok(payloads)
+    }
+
+    fn path_witness(&self, root: Id, path: &[Vec<u8>]) -> Result<(Entry, Vec<Vec<u8>>)> {
+        self.root(root)?;
+        let mut payloads = Vec::new();
+        let (entry, _) = trace(root, path, |id| {
+            let node = self.node(id)?;
+            payloads.push(self.object(id)?.encode()?);
+            Ok(node.clone())
+        })?;
+        Ok((entry, payloads))
+    }
+}
+
+/// Verify that at least one component is absent against an independent source
+/// pin. This does not attest the full map context or authorize an insertion.
+/// A truncated or surplus route is not a proof.
+pub fn verify_absent_path(base: Id, path: &[Vec<u8>], payloads: &[Vec<u8>]) -> Result<()> {
+    let (entry, _) = verify_witness(base, path, payloads)?;
+    require_absence(&entry)
 }
 
 impl VerifiedFilePath {
@@ -58,20 +78,8 @@ impl VerifiedFilePath {
     /// the referenced file bytes. There is no wire framing. Absent paths,
     /// conflicts and non-file targets are unsupported.
     pub fn verify(base: Id, path: &[Vec<u8>], payloads: &[Vec<u8>]) -> Result<Self> {
-        let mut payloads = payloads.iter();
-        let (entry, route) = trace(base, path, |id| {
-            let bytes = payloads.next().ok_or(Error::NeedObjects(id))?;
-            let limits = DecodeLimits {
-                max_payload_bytes: MAX_MAP_PAYLOAD,
-            };
-            let Object::Map(node) = Object::decode_with_limits(id, bytes, limits)? else {
-                return Err(invalid("file proof requires map nodes"));
-            };
-            Ok(node)
-        })?;
-        if payloads.next().is_some() {
-            return Err(invalid("surplus map nodes in file proof"));
-        }
+        let (entry, route) = verify_witness(base, path, payloads)?;
+        require_file(&entry)?;
         Ok(Self { base, entry, route })
     }
 
@@ -135,6 +143,24 @@ impl Frame {
     }
 }
 
+fn verify_witness(base: Id, path: &[Vec<u8>], payloads: &[Vec<u8>]) -> Result<(Entry, Vec<Frame>)> {
+    let mut payloads = payloads.iter();
+    let outcome = trace(base, path, |id| {
+        let bytes = payloads.next().ok_or(Error::NeedObjects(id))?;
+        let limits = DecodeLimits {
+            max_payload_bytes: MAX_MAP_PAYLOAD,
+        };
+        let Object::Map(node) = Object::decode_with_limits(id, bytes, limits)? else {
+            return Err(invalid("path proof requires map nodes"));
+        };
+        Ok(node)
+    })?;
+    if payloads.next().is_some() {
+        return Err(invalid("surplus map nodes in path proof"));
+    }
+    Ok(outcome)
+}
+
 fn trace(
     base: Id,
     path: &[Vec<u8>],
@@ -152,14 +178,16 @@ fn trace(
             match map.kind {
                 MAP_LEAF_KIND | MAP_BRANCH_KIND => {}
                 CONFLICT_KIND => return Err(Error::Conflict(map)),
-                _ => return Err(invalid("file proof requires a map root")),
+                _ => return Err(invalid("path proof requires a map root")),
             }
             let node = load(map)?;
             let (slot, entry) = match &node {
                 Node::Leaf(entries) => {
-                    let index = entries
-                        .binary_search_by(|(suffix, _)| suffix.as_slice().cmp(key))
-                        .map_err(|_| missing_file())?;
+                    let Ok(index) =
+                        entries.binary_search_by(|(suffix, _)| suffix.as_slice().cmp(key))
+                    else {
+                        return Ok((Entry::Absent, route));
+                    };
                     (Slot::Leaf(index), entries[index].1.clone())
                 }
                 Node::Branch {
@@ -168,11 +196,14 @@ fn trace(
                     children,
                     ..
                 } => {
-                    let remaining = key
-                        .strip_prefix(prefix.as_slice())
-                        .ok_or_else(missing_file)?;
+                    let Some(remaining) = key.strip_prefix(prefix.as_slice()) else {
+                        return Ok((Entry::Absent, route));
+                    };
                     if let Some((&slot, suffix)) = remaining.split_first() {
-                        map = *children.get(&slot).ok_or_else(missing_file)?;
+                        let Some(&child) = children.get(&slot) else {
+                            return Ok((Entry::Absent, route));
+                        };
+                        map = child;
                         key = suffix;
                         route.push(Frame {
                             node,
@@ -180,22 +211,39 @@ fn trace(
                         });
                         continue;
                     }
-                    (Slot::Terminal, terminal.clone().ok_or_else(missing_file)?)
+                    let Some(entry) = terminal.clone() else {
+                        return Ok((Entry::Absent, route));
+                    };
+                    (Slot::Terminal, entry)
                 }
             };
             route.push(Frame { node, slot });
             break entry;
         };
         match entry {
-            Entry::File { .. } if index + 1 == path.len() => return Ok((entry, route)),
-            Entry::Directory(id) if index + 1 < path.len() => map = id,
             Entry::Conflict(id) => return Err(Error::Conflict(id)),
-            _ => return Err(missing_file()),
+            _ if index + 1 == path.len() => return Ok((entry, route)),
+            Entry::Directory(id) => map = id,
+            _ => return Err(invalid("non-directory ancestor")),
         }
     }
     unreachable!("nonempty path returns at final component")
 }
 
-fn missing_file() -> Error {
-    invalid("file proof requires an existing file at the exact path")
+fn require_file(entry: &Entry) -> Result<()> {
+    if matches!(entry, Entry::File { .. }) {
+        Ok(())
+    } else {
+        Err(invalid(
+            "file proof requires an existing file at the exact path",
+        ))
+    }
+}
+
+fn require_absence(entry: &Entry) -> Result<()> {
+    if *entry == Entry::Absent {
+        Ok(())
+    } else {
+        Err(invalid("absence proof requires a missing path component"))
+    }
 }

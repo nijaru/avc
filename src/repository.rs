@@ -40,7 +40,7 @@ pub const MAX_OBJECTS: usize = 100_000;
 const MAX_REQUEST_BYTES: usize = 1024;
 const APPLICATION_ID: i64 = 0x41564331;
 // Schema 24 records both ends of a linked-worktree Git branch update.
-const SCHEMA_VERSION: i64 = 25;
+const SCHEMA_VERSION: i64 = 26;
 const PRIMARY_WORKTREE: i64 = 1;
 
 mod backup;
@@ -57,7 +57,7 @@ pub use git_bridge::GitOrigin;
 mod git_push;
 pub use git_push::{GitPushObservation, GitPushReceipt, GitPushResult};
 mod git_update;
-pub use git_update::{GitBranchUpdate, GitUpdateReplay};
+pub use git_update::{GitBranchUpdate, GitUpdateMode, GitUpdateReplay};
 mod history;
 pub use history::SelectionOperation;
 mod merge_base;
@@ -1160,7 +1160,8 @@ CREATE TABLE git_branch_updates (
     generation INTEGER NOT NULL,
     destination_argument BLOB NOT NULL CHECK(length(destination_argument) BETWEEN 1 AND 65536),
     replay_scope BLOB CHECK(replay_scope IS NULL OR length(replay_scope) BETWEEN 176 AND 4334),
-    CHECK(departure != arrival),
+    merged INTEGER NOT NULL CHECK(merged IN (0, 1)),
+    CHECK(departure != arrival AND (merged = 0 OR replay_scope IS NULL)),
     FOREIGN KEY(upstream, generation) REFERENCES operations(ref_name, after_ref_generation)
 ) STRICT;
 CREATE TRIGGER git_branch_updates_no_update BEFORE UPDATE ON git_branch_updates BEGIN SELECT RAISE(ABORT, 'immutable Git branch update'); END;

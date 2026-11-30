@@ -402,7 +402,17 @@ impl Repository {
         git: &GitStore,
         revision: Id,
     ) -> Result<PreparedExport> {
-        let records = collect_closure([revision], |id| self.read_object(id))?;
+        self.plan_git_export(git, revision, |id| self.read_object(id), |_| Ok(()))
+    }
+
+    pub(super) fn plan_git_export(
+        &self,
+        git: &GitStore,
+        revision: Id,
+        read: impl FnMut(Id) -> Result<Vec<u8>>,
+        check_tip_parents: impl Fn(&[GitOid]) -> Result<()>,
+    ) -> Result<PreparedExport> {
+        let records = collect_closure([revision], read)?;
         let mut engine = Engine::new();
         engine.import(records, revision, limits())?;
         let scope = OriginScope::load(&self.connection)?;
@@ -427,6 +437,9 @@ impl Repository {
                             .ok_or_else(|| invalid("unmapped Git parent"))
                     })
                     .collect::<Result<Vec<_>>>()?;
+                if id == revision {
+                    check_tip_parents(&parents)?;
+                }
                 // Source trees were prepared before descending into parents.
                 let oid = plan.commit(git, id, value, &parents)?;
                 check_export_mapping(&self.connection, id, oid)?;

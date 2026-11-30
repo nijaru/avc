@@ -157,7 +157,7 @@ impl Repository {
     }
 
     /// Advance an attached branch to a proven Git descendant in a fresh worktree.
-    /// `rebase` replays a linear local range not present in the observed branch.
+    /// Replay retains change identities; merge retains the original native history.
     /// The remote and old worktree files stay unchanged.
     pub fn update_git_worktree(
         source: &Path,
@@ -165,7 +165,7 @@ impl Repository {
         destination: &Path,
         request_key: &str,
         https: &crate::git::GitHttpsOptions,
-        rebase: bool,
+        mode: GitUpdateMode<'_>,
     ) -> Result<SelectionReceipt> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
@@ -181,7 +181,7 @@ impl Repository {
                     upstream,
                     request_key,
                     https,
-                    rebase,
+                    mode,
                 },
                 &argument,
             )? {
@@ -191,7 +191,7 @@ impl Repository {
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            let _ = (source, upstream, destination, request_key, https, rebase);
+            let _ = (source, upstream, destination, request_key, https, mode);
             Err(invalid("linked worktrees require Linux or macOS"))
         }
     }
@@ -349,7 +349,7 @@ enum Start<'a> {
         upstream: &'a RefName,
         request_key: &'a str,
         https: &'a crate::git::GitHttpsOptions,
-        rebase: bool,
+        mode: GitUpdateMode<'a>,
     },
 }
 
@@ -390,12 +390,12 @@ fn add(source: &Path, start: Start<'_>, destination: &Path) -> Result<Added> {
     if let Start::Update {
         upstream,
         request_key,
-        rebase,
+        mode,
         ..
     } = start
     {
         let replay = |repo: &Repository| {
-            git_update::PreparedUpdate::replay(repo, upstream, request_key, destination, rebase)
+            git_update::PreparedUpdate::replay(repo, upstream, request_key, destination, mode)
                 .map(|result| result.map(|receipt| Added::Update(Box::new(receipt))))
         };
         if let Some(prior) = replay(&repo)? {
@@ -457,7 +457,7 @@ fn install(
             upstream,
             request_key,
             https,
-            rebase,
+            mode,
         } => {
             let prepared = git_update::PreparedUpdate::prepare(
                 repo,
@@ -465,7 +465,7 @@ fn install(
                 request_key,
                 https,
                 argument,
-                rebase,
+                mode,
             )?;
             let revision = prepared.revision;
             update = Some(prepared);

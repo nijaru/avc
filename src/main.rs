@@ -6,8 +6,8 @@ use avc::git::{
 };
 use avc::repository::{
     BranchAction, BranchLocation, BranchName, CaptureScope, GitPushObservation, GitPushReceipt,
-    GitPushResult, RefName, RefOperation, RefReceipt, RefValue, Repository, Selection,
-    SelectionReceipt,
+    GitPushResult, GitUpdateMode, RefName, RefOperation, RefReceipt, RefValue, Repository,
+    Selection, SelectionReceipt,
 };
 use avc::{Entry, Id, Object};
 use std::{
@@ -554,9 +554,18 @@ struct GitUpdate {
     #[usage(long)]
     to: PathBuf,
     /// Replay linear local commits not already in the upstream history; refuse conflicts.
-    #[usage(long)]
+    #[usage(long, conflicts("--merge"))]
     rebase: bool,
-    /// Retry a committed update with the same worktree, upstream, destination and mode.
+    /// Record a merge commit if the upstream already contains the current native head.
+    #[usage(long)]
+    merge: bool,
+    /// Merge author (Name <email>); defaults to AVC_AUTHOR.
+    #[usage(long, requires("--merge"))]
+    author: Option<String>,
+    /// Merge commit message; defaults to "Merge UPSTREAM".
+    #[usage(long, short = 'm', requires("--merge"))]
+    message: Option<String>,
+    /// Retry a committed update with the same options and merge metadata.
     #[usage(long)]
     request_key: Option<String>,
 }
@@ -1417,12 +1426,18 @@ fn print_receipt(receipt: &SelectionReceipt) {
             println!("Rewrite: {} -> {}", pair.before, pair.after);
         }
     }
-    if let avc::repository::Operation::GitBranchUpdate(update) = &receipt.operation
-        && let Some(replay) = &update.replay
-    {
-        println!("Replayed onto {}:", replay.onto);
-        for pair in &replay.rewrites {
-            println!("Rewrite: {} -> {}", pair.before, pair.after);
+    if let avc::repository::Operation::GitBranchUpdate(update) = &receipt.operation {
+        if let Some(replay) = &update.replay {
+            println!("Replayed onto {}:", replay.onto);
+            for pair in &replay.rewrites {
+                println!("Rewrite: {} -> {}", pair.before, pair.after);
+            }
+        }
+        if let Some(parent) = update.merge_parent {
+            println!(
+                "Merge: {} parents={} {parent}",
+                update.revision, update.previous
+            );
         }
     }
     if let avc::repository::Operation::Capture { scope } = &receipt.operation {
@@ -2098,6 +2113,25 @@ fn run(cli: CommandLine) -> Result<()> {
                 }
                 GitCommand::Fetch(args) => print_ref_receipt(&fetch_git(&mut repo, args, &https)?),
                 GitCommand::Update(args) => {
+                    let author;
+                    let message;
+                    let mode = if args.merge {
+                        author = args
+                            .author
+                            .or_else(|| std::env::var("AVC_AUTHOR").ok())
+                            .ok_or("git update --merge needs --author or AVC_AUTHOR")?;
+                        message = args
+                            .message
+                            .unwrap_or_else(|| format!("Merge {}", args.upstream.as_str()));
+                        GitUpdateMode::Merge {
+                            author: &author,
+                            message: &message,
+                        }
+                    } else if args.rebase {
+                        GitUpdateMode::Rebase
+                    } else {
+                        GitUpdateMode::Advance
+                    };
                     let key = match args.request_key {
                         Some(key) => key,
                         None => new_request_key()?,
@@ -2110,7 +2144,7 @@ fn run(cli: CommandLine) -> Result<()> {
                         &args.to,
                         &key,
                         &https,
-                        args.rebase,
+                        mode,
                     )?;
                     print_receipt(&receipt);
                     println!(

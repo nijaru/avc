@@ -2249,6 +2249,266 @@ fn git_update_replays_local_commits_without_overwriting_work_or_duplicating_upst
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
+fn git_update_merges_a_peers_advance_without_rewriting_native_history() {
+    let f = Fixture::with_raw_name(false);
+    let root = f._temp.path().canonicalize().unwrap();
+    let native = root.join("native");
+    let next = root.join("next");
+    let peer = root.join("peer");
+    let remote = f.git.canonicalize().unwrap();
+    success(
+        Command::new(env!("CARGO_BIN_EXE_avc"))
+            .current_dir(&root)
+            .args(["--experimental", "git", "clone"])
+            .arg(&remote)
+            .arg(&native)
+            .args(["--branch", "main"])
+            .output()
+            .unwrap(),
+    );
+    let who = "Ada <ada@example.test>";
+    fs::write(native.join("README"), b"shared native edit\n").unwrap();
+    success(cli(
+        &native,
+        &[
+            "--experimental",
+            "commit",
+            "--author",
+            who,
+            "-m",
+            "Native edit",
+        ],
+    ));
+    let repo = Repository::open(&native).unwrap();
+    let original = repo.status().unwrap();
+    let head = original.revision.unwrap();
+    let publish = |project: &Path| {
+        success(cli(
+            project,
+            &["--experimental", "git", "push", "--upstream", "origin/main"],
+        ))
+    };
+    publish(&native);
+    let tip = || text(git(&f.git, &["rev-parse", "refs/heads/main"], b""));
+    let published = tip();
+    git(
+        &root,
+        &[
+            "clone",
+            "--branch",
+            "main",
+            remote.to_str().unwrap(),
+            peer.to_str().unwrap(),
+        ],
+        b"",
+    );
+    let peer_advance = |name: &str, bytes: &[u8]| {
+        fs::write(peer.join(name), bytes).unwrap();
+        git(&peer, &["add", "--", name], b"");
+        git(
+            &peer,
+            &[
+                "-c",
+                "user.name=Peer",
+                "-c",
+                "user.email=peer@example.test",
+                "commit",
+                "-m",
+                name,
+            ],
+            b"",
+        );
+        git(&peer, &["push", "origin", "main"], b"");
+        tip()
+    };
+    let branch: RefName = "origin/main".parse().unwrap();
+    let fetch = |project: &Path| {
+        success(cli(
+            project,
+            &[
+                "--experimental",
+                "git",
+                "fetch",
+                "--upstream",
+                "origin/main",
+            ],
+        ));
+        repo.git_upstream(&branch).unwrap().unwrap().tip.revision
+    };
+    let update = |project: &Path, to: &Path, key: &str, extras: &[&str]| {
+        let mut command = cli_command(
+            project,
+            &[
+                "--experimental",
+                "git",
+                "update",
+                "--upstream",
+                "origin/main",
+                "--to",
+                to.to_str().unwrap(),
+                "--request-key",
+                key,
+            ],
+        );
+        command
+            .env("AVC_AUTHOR", who)
+            .args(extras)
+            .output()
+            .unwrap()
+    };
+    let refuses = |output: std::process::Output, reason: &str| {
+        assert!(!output.status.success(), "{output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains(reason), "{stderr}");
+    };
+    fetch(&native);
+    let before = counts(&native);
+    refuses(
+        update(&native, &next, "equal-tip", &["--merge"]),
+        "upstream already matches the branch head",
+    );
+    assert_eq!(counts(&native), before);
+    assert!(!next.exists());
+    let advanced = peer_advance("peer-file", b"peer edit\n");
+    let anchor = fetch(&native);
+    let local = root.join("local");
+    Repository::add_worktree(&native, Some(head), &local).unwrap();
+    success(cli(&local, &["--experimental", "branch", "new", "local"]));
+    fs::write(local.join("README"), b"not shared\n").unwrap();
+    success(cli(
+        &local,
+        &[
+            "--experimental",
+            "commit",
+            "--author",
+            who,
+            "-m",
+            "Not shared",
+        ],
+    ));
+    let unpublished = Repository::open(&local).unwrap();
+    let local_context = unpublished.branch_context().unwrap();
+    let before = counts(&native);
+    let remote_objects = objects(&f.git);
+    refuses(
+        update(&local, &next, "not-shared", &["--merge"]),
+        "not a proven fast-forward",
+    );
+    assert_eq!(unpublished.branch_context().unwrap(), local_context);
+    assert_eq!(counts(&native), before);
+    assert!(!next.exists());
+    refuses(
+        update(&native, &next, "incompatible", &["--merge", "--rebase"]),
+        "cannot be used with",
+    );
+    refuses(
+        update(
+            &native,
+            &next,
+            "invalid-author",
+            &["--merge", "--author", "Not a Git identity"],
+        ),
+        "Git",
+    );
+    assert_eq!(counts(&native), before);
+    assert!(!next.exists());
+
+    fs::write(native.join("README"), b"untouched live edit").unwrap();
+    let output = success(update(&native, &next, "integrate", &["--merge"]));
+    let next_repo = Repository::open(&next).unwrap();
+    let (selection, name) = next_repo.branch_context().unwrap();
+    assert_eq!(name.unwrap().as_str(), "main");
+    let merged = selection.revision.unwrap();
+    let merge = repo.revision(merged).unwrap();
+    assert_eq!(merge.parents, [head, anchor]);
+    assert_eq!(merge.root, repo.revision(anchor).unwrap().root);
+    assert_eq!(merge.author, who);
+    assert_eq!(merge.message, "Merge origin/main");
+    assert!(output.contains(&format!("Merge: {merged} parents={head} {anchor}")));
+    let (detached, name) = repo.branch_context().unwrap();
+    assert!(name.is_none());
+    assert_eq!(
+        (detached.root, detached.revision),
+        (original.root, Some(head))
+    );
+    assert_eq!(
+        fs::read(native.join("README")).unwrap(),
+        b"untouched live edit"
+    );
+    assert_eq!(
+        fs::read(next.join("README")).unwrap(),
+        b"shared native edit\n"
+    );
+    assert_eq!(fs::read(next.join("peer-file")).unwrap(), b"peer edit\n");
+    assert_eq!(tip(), advanced);
+    assert_eq!(objects(&f.git), remote_objects);
+
+    // Exact metadata binds retries, but the remote and destination need not exist.
+    let parked = root.join("offline.git");
+    let moved = root.join("parked-next");
+    fs::rename(&f.git, &parked).unwrap();
+    fs::rename(&next, &moved).unwrap();
+    assert_eq!(
+        success(update(&native, &next, "integrate", &["--merge"])),
+        output
+    );
+    refuses(
+        update(&native, &next, "integrate", &["--merge", "-m", "Different"]),
+        "request key reused",
+    );
+    refuses(
+        update(
+            &native,
+            &next,
+            "integrate",
+            &["--merge", "--author", "Other <other@example.test>"],
+        ),
+        "request key reused",
+    );
+    refuses(
+        update(&native, &next, "integrate", &[]),
+        "request key reused",
+    );
+    assert!(!next.exists());
+    fs::rename(&parked, &f.git).unwrap();
+    fs::rename(&moved, &next).unwrap();
+    publish(&next);
+    assert_eq!(
+        text(git(&f.git, &["rev-parse", "refs/heads/main^1"], b"")),
+        published
+    );
+    assert_eq!(
+        text(git(&f.git, &["rev-parse", "refs/heads/main^2"], b"")),
+        advanced
+    );
+    git(&peer, &["pull", "--ff-only"], b"");
+    assert_eq!(fs::read(peer.join("peer-file")).unwrap(), b"peer edit\n");
+
+    // A previous native merge is not a special boundary on the next round.
+    let advanced = peer_advance("next-file", b"second peer edit\n");
+    let anchor = fetch(&next);
+    let third = root.join("third");
+    success(update(
+        &next,
+        &third,
+        "second-round",
+        &["--merge", "-m", "Preserve both histories"],
+    ));
+    let third_repo = Repository::open(&third).unwrap();
+    let revision = third_repo
+        .revision(third_repo.status().unwrap().revision.unwrap())
+        .unwrap();
+    assert_eq!(revision.parents, [merged, anchor]);
+    assert_eq!(revision.message, "Preserve both histories");
+    assert_eq!(
+        fs::read(third.join("next-file")).unwrap(),
+        b"second peer edit\n"
+    );
+    assert_eq!(tip(), advanced);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
 fn git_divergence_can_be_replayed_and_resolved_without_touching_live_files() {
     let f = Fixture::with_raw_name(false);
     let (native, mut repo) = f.native();

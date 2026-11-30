@@ -218,6 +218,72 @@ fn cli_capture_reuses_only_objects_verified_in_the_current_base() {
     }
 }
 #[test]
+fn cli_capture_rejects_validly_hashed_but_invalid_off_path_map() {
+    use avc::Node;
+
+    let project = tempfile::tempdir().unwrap();
+    let dir = project.path();
+    let repo = Repository::init(dir).unwrap();
+    let empty = repo.status().unwrap().root;
+    drop(repo);
+    let db = database(dir);
+    let insert = |object: Object| {
+        let id = object.id().unwrap();
+        let payload = object.encode().unwrap();
+        assert_eq!(Object::decode(id, &payload).unwrap(), object);
+        db.execute(
+            "INSERT INTO objects VALUES (?1, ?2, ?3)",
+            rusqlite::params![
+                id.to_bytes().unwrap().as_slice(),
+                payload.len() as i64,
+                payload
+            ],
+        )
+        .unwrap();
+        id
+    };
+    // A one-nibble radix suffix is legal in the codec but not as a complete
+    // name at the root of a directory. Both forged rows own existing objects.
+    let off_path = insert(Object::Map(Node::Leaf(vec![(
+        vec![6],
+        Entry::Directory(empty),
+    )])));
+    let root = insert(Object::Map(Node::Leaf(vec![(
+        vec![6, 2],
+        Entry::Directory(off_path),
+    )])));
+    db.execute(
+        "UPDATE selection SET root = ?1",
+        [root.to_bytes().unwrap().as_slice()],
+    )
+    .unwrap();
+
+    fs::write(dir.join("a"), b"new file").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_avc"))
+        .arg("--repository")
+        .arg(dir)
+        .args([
+            "--experimental",
+            "capture",
+            "--expected-generation",
+            "0",
+            "--request-key",
+            "bad-base",
+            "a",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("invalid complete nibble key"),
+        "{out:?}"
+    );
+    let repo = Repository::open(dir).unwrap();
+    let selection = repo.status().unwrap();
+    assert_eq!((selection.root, selection.generation), (root, 0));
+    assert!(repo.receipt("bad-base").unwrap().is_none());
+}
+#[test]
 fn cancel_capture_restores_source_not_live_files_and_authors_nothing() {
     let project = tempfile::tempdir().unwrap();
     let mut repo = Repository::init(project.path()).unwrap();

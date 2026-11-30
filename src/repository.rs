@@ -565,10 +565,22 @@ impl Repository {
 
     pub fn load_root(&self, root: Id) -> Result<Engine> {
         self.ensure_idle()?;
-        let records = collect_closure([root], |id| self.read_object(id))?;
-        let mut engine = Engine::new();
-        engine.import(records, root, limits())?;
-        Ok(engine)
+        // This walk reads every owning dependency, so a separate existence
+        // query for each edge would be redundant. Decode the borrowed SQLite
+        // bytes directly into the objects that the engine will verify in context.
+        let (objects, _) = gather_closure(
+            [root],
+            &BTreeMap::new(),
+            0,
+            |id| {
+                with_object_payload(&self.connection, id, |payload| {
+                    Ok((payload.len(), Object::decode(id, payload)?))
+                })?
+                .ok_or(Error::MissingObject(id))
+            },
+            |_, object| Ok(owning_refs(object)),
+        )?;
+        Engine::from_decoded_closure(objects, root, limits()).map_err(Error::from)
     }
 
     /// Durably admits only the exact owning closure, then atomically advances
@@ -1369,36 +1381,54 @@ impl ClosureBuilder {
         roots: impl IntoIterator<Item = Id>,
         mut fetch: impl FnMut(Id) -> Result<Vec<u8>>,
     ) -> Result<()> {
-        let mut discovered: BTreeSet<_> = roots
-            .into_iter()
-            .filter(|id| !self.records.contains_key(id))
-            .collect();
-        if self.records.len() + discovered.len() > MAX_OBJECTS {
-            return Err(Error::Limit("closure objects"));
-        }
-        let mut pending: Vec<_> = discovered.iter().copied().collect();
-        let mut additions = BTreeMap::new();
-        let mut bytes = self.bytes;
-        while let Some(id) = pending.pop() {
-            let payload = fetch(id)?;
-            bounded_length(payload.len() as u64)?;
-            budget(&mut bytes, payload.len())?;
-            let object = Object::decode(id, &payload)?;
-            for child in owning_refs(&object) {
-                if !self.records.contains_key(&child) && discovered.insert(child) {
-                    if self.records.len() + discovered.len() > MAX_OBJECTS {
-                        return Err(Error::Limit("closure objects"));
-                    }
-                    pending.push(child);
-                }
-            }
-            additions.insert(id, payload);
-        }
+        let (mut additions, bytes) = gather_closure(
+            roots,
+            &self.records,
+            self.bytes,
+            |id| fetch(id).map(|payload| (payload.len(), payload)),
+            |id, payload| Ok(owning_refs(&Object::decode(id, payload)?)),
+        )?;
         self.records.append(&mut additions);
         self.bytes = bytes;
         Ok(())
     }
 }
+
+/// Collect each newly needed record exactly once, without changing the
+/// caller's previously gathered records if an edge fails or a bound is hit.
+fn gather_closure<T>(
+    roots: impl IntoIterator<Item = Id>,
+    retained: &BTreeMap<Id, T>,
+    mut bytes: usize,
+    mut fetch: impl FnMut(Id) -> Result<(usize, T)>,
+    mut references: impl FnMut(Id, &T) -> Result<Vec<Id>>,
+) -> Result<(BTreeMap<Id, T>, usize)> {
+    let mut discovered: BTreeSet<_> = roots
+        .into_iter()
+        .filter(|id| !retained.contains_key(id))
+        .collect();
+    if retained.len() + discovered.len() > MAX_OBJECTS {
+        return Err(Error::Limit("closure objects"));
+    }
+    let mut pending: Vec<_> = discovered.iter().copied().collect();
+    let mut additions = BTreeMap::new();
+    while let Some(id) = pending.pop() {
+        let (length, record) = fetch(id)?;
+        bounded_length(length as u64)?;
+        budget(&mut bytes, length)?;
+        for child in references(id, &record)? {
+            if !retained.contains_key(&child) && discovered.insert(child) {
+                if retained.len() + discovered.len() > MAX_OBJECTS {
+                    return Err(Error::Limit("closure objects"));
+                }
+                pending.push(child);
+            }
+        }
+        additions.insert(id, record);
+    }
+    Ok((additions, bytes))
+}
+
 fn entry_ref(entry: &Entry) -> Option<Id> {
     match entry {
         Entry::File { blob, .. } | Entry::Symlink(blob) => Some(*blob),
@@ -1432,6 +1462,30 @@ fn owning_refs(object: &Object) -> Vec<Id> {
 }
 
 fn read_object_optional(connection: &Connection, id: Id) -> Result<Option<Vec<u8>>> {
+    with_object_payload(connection, id, |payload| {
+        // A caller reading a single object must still check each direct
+        // dependency exists. Never treat damage as a missing admission slot.
+        for reference in owning_refs(&Object::decode(id, payload)?) {
+            let exists: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM objects WHERE id = ?1)",
+                [reference.to_bytes()?.as_slice()],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Err(Error::MissingObject(reference));
+            }
+        }
+        Ok(payload.to_vec())
+    })
+}
+
+/// Check the row framing before using its borrowed payload. Callers must
+/// validate object identity and dependency presence before trusting the result.
+fn with_object_payload<T>(
+    connection: &Connection,
+    id: Id,
+    use_payload: impl FnOnce(&[u8]) -> Result<T>,
+) -> Result<Option<T>> {
     let mut statement = connection.prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
     let mut rows = statement.query([id.to_bytes()?.as_slice()])?;
     let Some(row) = rows.next()? else {
@@ -1445,20 +1499,7 @@ fn read_object_optional(connection: &Connection, id: Id) -> Result<Option<Vec<u8
     if payload.len() != length {
         return Err(invalid("object payload length"));
     }
-    // Retained objects must already own a complete closure. A missing dependency
-    // is damaged storage, not a cache miss that admission may silently repair.
-    let references = owning_refs(&Object::decode(id, payload)?);
-    for reference in references {
-        let exists: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM objects WHERE id = ?1)",
-            [reference.to_bytes()?.as_slice()],
-            |row| row.get(0),
-        )?;
-        if !exists {
-            return Err(Error::MissingObject(reference));
-        }
-    }
-    Ok(Some(payload.to_vec()))
+    Ok(Some(use_payload(payload)?))
 }
 fn require_file(path: &Path) -> Result<()> {
     if !fs::symlink_metadata(path)?.file_type().is_file() {

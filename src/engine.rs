@@ -204,9 +204,35 @@ impl Engine {
                 }
             }
         }
+        self.install_objects(objects, roots, limits, false)
+    }
+
+    /// Build an engine from one decoded owning graph. Recheck identity and
+    /// context inside the engine and refuse any surplus objects, so no bytes
+    /// can enter its authority just because a caller decoded a row.
+    pub(crate) fn from_decoded_closure(
+        objects: BTreeMap<Id, Object>,
+        root: Id,
+        limits: Limits,
+    ) -> Result<Self> {
+        let mut engine = Self::new();
+        engine.install_objects(objects, [root], limits, true)?;
+        Ok(engine)
+    }
+
+    fn install_objects(
+        &mut self,
+        objects: BTreeMap<Id, Object>,
+        roots: impl IntoIterator<Item = Id>,
+        limits: Limits,
+        exact: bool,
+    ) -> Result<()> {
         let mut verifier = Verifier::new(&objects, limits);
         for root in roots {
             verifier.verify(root)?;
+        }
+        if exact && verifier.visited.len() != objects.len() {
+            return Err(invalid("surplus objects in decoded closure"));
         }
         for (id, object) in &objects {
             if let Some(prior) = self.objects.get(id)

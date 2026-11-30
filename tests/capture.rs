@@ -3,7 +3,7 @@ use avc::{
     Entry, Object,
     repository::{CaptureScope, Error, Operation, Repository},
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use std::{
     fs,
     path::Path,
@@ -118,6 +118,104 @@ fn recapture_preserves_authored_head_and_unselected_native_bytes() {
             .parents,
         vec![authored.after.revision.unwrap()]
     );
+}
+#[test]
+fn cli_capture_reuses_only_objects_verified_in_the_current_base() {
+    for (damage_bytes, remove, reason) in [
+        (b"sibling  ", false, "object hash mismatch"),
+        (b"sibling  ", true, "missing retained object"),
+        (b"old bytes", false, "object hash mismatch"),
+    ] {
+        let project = tempfile::tempdir().unwrap();
+        let dir = project.path();
+        fs::write(dir.join("a"), b"old bytes").unwrap();
+        fs::write(dir.join("b"), b"sibling  ").unwrap();
+        let mut repo = Repository::init(dir).unwrap();
+        repo.capture(&scope(dir, &["a", "b"]), 0, "initial")
+            .unwrap();
+        fs::write(dir.join("a"), b"new bytes").unwrap();
+        drop(repo);
+
+        let run = |generation: &str, key: &str| {
+            Command::new(env!("CARGO_BIN_EXE_avc"))
+                .arg("--repository")
+                .arg(dir)
+                .args([
+                    "--experimental",
+                    "capture",
+                    "--expected-generation",
+                    generation,
+                    "--request-key",
+                    key,
+                    "a",
+                ])
+                .output()
+                .unwrap()
+        };
+        let edit = run("1", "edit");
+        assert!(edit.status.success(), "{edit:?}");
+        let repo = Repository::open(dir).unwrap();
+        let before = repo.status().unwrap();
+        assert_eq!(before.generation, 2);
+        assert_eq!(bytes(&repo, before.root, "a"), b"new bytes");
+        assert_eq!(bytes(&repo, before.root, "b"), b"sibling  ");
+        drop(repo);
+
+        // Damage either an unedited base sibling or a prior (still retained)
+        // blob that will be referenced by the new candidate but not the base.
+        let id = Object::Blob(damage_bytes.to_vec())
+            .id()
+            .unwrap()
+            .to_bytes()
+            .unwrap();
+        let corrupt = Object::Blob(b"bad bytes".to_vec()).encode().unwrap();
+        let db = database(dir);
+        db.execute_batch("DROP TRIGGER objects_no_update; DROP TRIGGER objects_no_delete")
+            .unwrap();
+        let changed = if remove {
+            db.execute("DELETE FROM objects WHERE id = ?1", [id.as_slice()])
+        } else {
+            db.execute(
+                "UPDATE objects SET payload = ?2 WHERE id = ?1",
+                rusqlite::params![id.as_slice(), corrupt],
+            )
+        };
+        assert_eq!(changed.unwrap(), 1);
+        let count = || {
+            db.query_row("SELECT count(*) FROM objects", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        let objects = count();
+        fs::write(dir.join("a"), b"old bytes").unwrap();
+        let refused = run("2", "refused");
+        assert!(!refused.status.success(), "{refused:?}");
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains(reason),
+            "{refused:?}"
+        );
+        assert_eq!(count(), objects);
+        let payload: Option<Vec<u8>> = db
+            .query_row(
+                "SELECT payload FROM objects WHERE id = ?1",
+                [id.as_slice()],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(payload.as_deref(), (!remove).then_some(corrupt.as_slice()));
+        let repo = Repository::open(dir).unwrap();
+        assert_eq!(repo.status().unwrap(), before);
+        assert!(repo.receipt("refused").unwrap().is_none());
+        drop(repo);
+
+        fs::remove_file(dir.join("a")).unwrap();
+        let retry = run("1", "edit");
+        assert!(retry.status.success(), "{retry:?}");
+        assert_eq!(retry.stdout, edit.stdout);
+        assert_eq!(count(), objects);
+    }
 }
 #[test]
 fn cancel_capture_restores_source_not_live_files_and_authors_nothing() {

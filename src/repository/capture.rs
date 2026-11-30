@@ -177,6 +177,10 @@ impl Repository {
             });
         }
         let mut engine = self.load_root(before.root)?;
+        // Only IDs loaded and verified from this store before observation can
+        // bypass admission's retained-row read. The store cannot overwrite or
+        // delete them, and the engine cannot bind their IDs to different bytes.
+        let verified: BTreeSet<_> = engine.objects().map(|(id, _)| id).collect();
         // Resolve the explicitly supplied root only, after retry reconciliation.
         // Trusted roots such as macOS /var commonly contain symlink aliases.
         // The reader rejects physical admin roots and anchors every descendant.
@@ -191,8 +195,10 @@ impl Repository {
         if observation.witnesses.is_empty() || observation.witnesses.len() > MAX_WITNESS_BYTES {
             return Err(Error::Limit("capture observation witness bytes"));
         }
-        let records = collect_closure([observation.root], |id| encode_bounded(engine.object(id)?))?;
+        let mut records =
+            collect_closure([observation.root], |id| encode_bounded(engine.object(id)?))?;
         engine.verify(observation.root, limits())?;
+        records.retain(|id, _| !verified.contains(id));
         let prepared = self.prepare_objects(records)?;
         self.publish(
             expected,

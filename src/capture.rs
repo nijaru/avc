@@ -1411,9 +1411,11 @@ mod unix {
                 match named {
                     Ok(raw) => Some(FileType::from_raw_mode(raw.st_mode).is_dir()),
                     Err(rustix::io::Errno::NOENT)
-                        if mode == CaptureMode::RecursiveRemovingMissing
-                            && prior != Entry::Absent =>
+                        if mode == CaptureMode::RecursiveRemovingMissing =>
                     {
+                        if prior == Entry::Absent {
+                            return Err(refused(&context, "missing untracked path"));
+                        }
                         None
                     }
                     Err(rustix::io::Errno::NOENT)

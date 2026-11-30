@@ -43,7 +43,7 @@ const SCHEMA_VERSION: i64 = 19;
 
 mod backup;
 mod capture;
-pub use capture::{CaptureScope, CapturedSource};
+pub use capture::{CaptureScope, CapturedSource, WorktreeStatus};
 mod git_bridge;
 pub use git_bridge::GitOrigin;
 mod git_push;
@@ -484,12 +484,7 @@ impl Repository {
     /// Opens only a recognized existing database; never creates a missing DB.
     pub fn open(project_dir: &Path) -> Result<Self> {
         let directory = project_dir.join(".avc");
-        require_directory(&directory)?;
-        require_file(&directory.join("store.sqlite"))?;
-        let connection = Connection::open_with_flags(
-            directory.join("store.sqlite"),
-            OpenFlags::SQLITE_OPEN_READ_WRITE,
-        )?;
+        let connection = open_existing(project_dir, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         require_database_format(&connection, APPLICATION_ID, "unknown database format")?;
         configure(&connection, false)?;
         require_repository_instance(&connection)?;
@@ -1068,6 +1063,28 @@ fn durability_fence(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn open_existing(project: &Path, flags: OpenFlags) -> Result<Connection> {
+    let directory = project.join(".avc");
+    require_directory(&directory)?;
+    let database = directory.join("store.sqlite");
+    require_file(&database)?;
+    Ok(Connection::open_with_flags(database, flags)?)
+}
+
+// Read committed state without performing the installation/durability fence
+// needed before acknowledging operations. SQLite may still manage WAL sidecars.
+fn open_read_only(project: &Path) -> Result<Connection> {
+    let connection = open_existing(project, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    configure_bounds(&connection)?;
+    Ok(connection)
+}
+
+fn require_live_format(connection: &Connection) -> Result<()> {
+    require_database_format(connection, APPLICATION_ID, "unknown database format")?;
+    require_wal(connection)?;
+    require_repository_instance(connection)
+}
+
 fn require_database_format(
     connection: &Connection,
     application: i64,
@@ -1111,15 +1128,20 @@ fn configure_bounds(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn require_wal(connection: &Connection) -> Result<()> {
+    let mode: String = connection.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(invalid("SQLite WAL unavailable"));
+    }
+    Ok(())
+}
+
 fn configure(connection: &Connection, initialize: bool) -> Result<()> {
     configure_bounds(connection)?;
     if initialize {
         connection.pragma_update(None, "journal_mode", "WAL")?;
     }
-    let mode: String = connection.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
-    if !mode.eq_ignore_ascii_case("wal") {
-        return Err(invalid("SQLite WAL unavailable"));
-    }
+    require_wal(connection)?;
     connection.pragma_update(None, "synchronous", "FULL")?;
     connection.pragma_update(None, "foreign_keys", true)?;
     #[cfg(target_os = "macos")]

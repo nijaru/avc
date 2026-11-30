@@ -14,7 +14,7 @@ The **experimental repository and CLI** support explicit filesystem leaf and rec
 
 The discarded v0 implementation and prior studies remain available at [the pinned pre-cleanup commit](https://github.com/nijaru/avc/tree/af66a63898f383b596e4828199dc625a80e28a72), as historical evidence rather than current contracts.
 
-A [small local Git round trip](docs/git.md#available-local-round-trip) is available: import an exact Git tip, author natively, then export candidate objects with the exact original Git parent. Native-born history can also export into an empty Git store without a prior import. `git fetch` admits an updated exact tip from a local Git store or remote branch to a native name without moving the selected source. [Guarded push](docs/git.md#guarded-publication-to-a-local-bare-upstream) can fast-forward the exact branch of a bound local bare or smart HTTPS repository. Explicit file/symlink and recursive directory capture supports edit/review/commit without rereading live files. Opt-in removal of missing bindings requires complete parent-directory coverage; directly selected missing paths leave sibling payloads untouched.
+A [small local Git round trip](docs/git.md#available-local-round-trip) is available: import an exact Git tip, author natively, then export candidate objects with the exact original Git parent. Native-born history can also export into an empty Git store without a prior import. `git fetch` admits an updated exact tip from a local Git store or remote branch to a native name without moving the selected source. [Guarded push](docs/git.md#guarded-publication-to-a-local-bare-upstream) can fast-forward the exact branch of a bound local bare or smart HTTPS repository. Use [`status --worktree`](docs/ux.md#inspect-live-paths) to see live differences before choosing what to capture. Explicit file/symlink and recursive directory capture supports edit/review/commit without rereading live files. Opt-in removal of missing bindings requires complete parent-directory coverage; directly selected missing paths leave sibling payloads untouched.
 
 Use [`git foreign status`, `list` and `show`](docs/git.md#b-foreign-git-partial-view) to read an exact commit in a local SHA-1 Git store, including a blobless clone. These commands need neither `.avc` nor a checkout. They report Git OIDs and refuse unavailable bytes without downloading them. `--experimental git foreign edit` can also add, replace, or remove one witnessed leaf, writing an unreferenced Git commit without hydrating sibling blobs. [`git foreign push`](docs/git.md#publish-a-foreign-candidate-to-a-local-bare-repository) can publish that exact one-leaf candidate to a separate local bare receiver under an exact old-OID lease.
 
@@ -26,6 +26,7 @@ Use a current stable Rust toolchain. Run from this checkout with fresh demo path
 cargo build --locked
 mkdir -p tmp/demo tmp/restored
 ./target/debug/avc --repository tmp/demo --experimental init
+./target/debug/avc --repository tmp/demo status --worktree --from . README.md src
 ./target/debug/avc --repository tmp/demo --experimental capture --from . --recursive \
   --expected-generation 0 --request-key demo-source README.md src
 ./target/debug/avc --repository tmp/demo show README.md

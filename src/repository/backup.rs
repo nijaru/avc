@@ -11,14 +11,9 @@ impl Repository {
     /// This is not a portable export or a backup of live working files.
     pub fn backup_to(project: &Path, output: &Path) -> Result<Selection> {
         require_absent(output)?;
-        let admin = project.join(".avc");
-        require_directory(&admin)?;
-        let database = admin.join("store.sqlite");
-        require_file(&database)?;
-        let input = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let input = open_read_only(project)?;
         let snapshot = input.unchecked_transaction()?;
-        require_database_format(&snapshot, APPLICATION_ID, "unknown database format")?;
-        require_journal_mode(&snapshot, "wal")?;
+        require_live_format(&snapshot)?;
         let (staged, saved) = stage_copy(&snapshot, parent(output), BACKUP_ID)?;
         snapshot.commit()?;
         install(staged, output)?;

@@ -50,6 +50,18 @@ Remote: origin/main last seen at abc1234 (not checked now)
 
 An unknown remote/recovery state is shown as unknown, never as safely synchronized. Unreadable source/changed-during-scan is shown as incomplete, never clean.
 
+### Inspect live paths
+
+```sh
+avc status
+avc status --worktree src README.md
+avc status --worktree --from ../editor-copy src/deleted.rs
+```
+
+Plain `status` does not scan live files. `--worktree` compares files and recursively scanned directories with the selected source at the reported root and generation, not necessarily with the authored revision. Paths are relative to `--from`, which defaults to the project directory. With no paths, it scans `.`. Use explicit paths to leave unrelated directories out; ignore rules do not apply. New and removed directory bindings are listed as units, including their descendants. A missing selected path is reported only when its existing parent establishes its absence.
+
+The comparison neither stores observed bytes nor modifies selection or live files. It reports skipped paths such as `.avc` and `.git`, and refuses unreadable, unsupported, or detectably changing input instead of reporting it as clean. It is not an atomic snapshot or a comparison outside the named scopes. A later capture reads live bytes anew. Review the captured before/after roots before authoring.
+
 ## 3. Exact authoring and change editing
 
 **Available now:** `avc --experimental commit --author 'Name <email>' -m MESSAGE --expected-generation N --request-key KEY` authors the already-selected source, without scanning or changing files. `AVC_AUTHOR` can supply author identity. Init authors nothing; explicit empty/unchanged-source commits are allowed. Source edits preserve the last authored head, while commit advances it under the same generation. Identical retries return the original Revision/ChangeId/time; changed identity or cross-operation key reuse refuses. `avc log [--revision ID] [--limit N]` shows newest-first first-parent metadata (default 20); `status` shows root, authored head/unborn and generation, never a fabricated filesystem-clean claim. Metadata output escapes terminal controls. Default source `export`/`import` does not transfer this history. Explicit `export --history --output FILE` and `--experimental import --history --input FILE --request-key KEY` preserve the selected source and optional authored head with all native owning ancestry. Import requires an untouched initialized store. Reachable retained Git origins transfer with history; named refs, local generations, old receipts, instance identity, workspaces and derived Git maps do not. Selected-but-uncommitted source is preserved separately, not silently authored. See [storage §8](storage.md#8-export-backup-and-disaster-recovery) for wire scope and limits.

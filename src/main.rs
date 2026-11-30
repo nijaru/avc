@@ -5,8 +5,8 @@ use avc::git::{
     push_foreign,
 };
 use avc::repository::{
-    GitPushObservation, GitPushReceipt, GitPushResult, RefName, RefOperation, RefReceipt, RefValue,
-    Repository, Selection, SelectionReceipt,
+    CaptureScope, GitPushObservation, GitPushReceipt, GitPushResult, RefName, RefOperation,
+    RefReceipt, RefValue, Repository, Selection, SelectionReceipt,
 };
 use avc::{Entry, Id, Object};
 use std::{
@@ -57,9 +57,19 @@ enum Command {
 /// Initialize without reading or changing existing project files.
 #[derive(Args)]
 struct InitArgs;
-/// Inspect local selection metadata; does not scan or checkpoint files.
+/// Inspect local selection metadata, optionally comparing live paths.
 #[derive(Args)]
-struct StatusArgs;
+struct StatusArgs {
+    /// Compare live files with selected source. Does not capture, write or author.
+    #[usage(long)]
+    worktree: bool,
+    /// Directory to scan (default: the repository project directory).
+    #[usage(long, requires("--worktree"))]
+    from: Option<PathBuf>,
+    /// Relative files or directory scopes, recursive, without ignore rules (default: .).
+    #[usage(requires("--worktree"))]
+    paths: Vec<PathBuf>,
+}
 /// Inspect exact source without a checkout. Omit path to list the root.
 #[derive(Args)]
 struct Show {
@@ -704,6 +714,100 @@ fn display_path(path: &[Vec<u8>]) -> String {
         .collect::<Vec<_>>()
         .join("/")
 }
+fn scope_paths(paths: Vec<PathBuf>) -> Result<Vec<Vec<Vec<u8>>>> {
+    paths
+        .into_iter()
+        .map(|path| {
+            if path.as_os_str().is_empty() {
+                return Err("scope paths must not be empty (use '.' for a recursive scan)".into());
+            }
+            let mut parts = Vec::new();
+            for component in path.components() {
+                match component {
+                    std::path::Component::Normal(name) => {
+                        parts.push(name.as_encoded_bytes().to_vec())
+                    }
+                    std::path::Component::CurDir => {}
+                    _ => {
+                        return Err("scope paths must be relative and must not contain '..'".into());
+                    }
+                }
+            }
+            Ok(parts)
+        })
+        .collect()
+}
+
+fn print_status(selected: Selection, filesystem: &str) {
+    let Selection {
+        root,
+        generation,
+        revision,
+    } = selected;
+    let revision = revision.map_or_else(|| "unborn".to_owned(), |id| id.to_string());
+    println!(
+        "Experimental native repository\nRoot: {root}\nRevision: {revision}\nGeneration: {generation}\nFilesystem: {filesystem}\nGit ancestry: not inspected (use git origins)"
+    );
+}
+
+fn inspect_worktree(project: &Path, args: StatusArgs) -> Result<()> {
+    let paths = if args.paths.is_empty() {
+        vec![vec![]]
+    } else {
+        scope_paths(args.paths)?
+    };
+    let scope =
+        CaptureScope::recursive_removing_missing(args.from.as_deref().unwrap_or(project), paths)?;
+    let status = Repository::inspect_worktree(project, &scope)?;
+    print_status(
+        status.selected,
+        "compared requested scopes (not an atomic snapshot)",
+    );
+    println!(
+        "From: {}",
+        scope
+            .directory()
+            .as_os_str()
+            .as_encoded_bytes()
+            .escape_ascii()
+    );
+    for path in scope.paths() {
+        println!(
+            "Scope: {}",
+            if path.is_empty() {
+                ".".to_owned()
+            } else {
+                display_path(path)
+            }
+        );
+    }
+    let observed = status.observed;
+    println!(
+        "Observed: files={} symlinks={} directories={} (no ignore rules)",
+        observed.files, observed.symlinks, observed.directories
+    );
+    for path in observed.excluded {
+        println!("Unobserved: {} (not read)", display_path(&path));
+    }
+    if status.differences.is_empty() {
+        println!("No differences in observed scopes.");
+    }
+    for change in status.differences {
+        let label = match (&change.before, &change.after) {
+            (Entry::Absent, _) => "Added",
+            (_, Entry::Absent) => "Removed",
+            _ => "Modified",
+        };
+        println!(
+            "{label}: {}\t{} -> {}",
+            display_path(&change.path),
+            entry_text(&change.before),
+            entry_text(&change.after)
+        );
+    }
+    Ok(())
+}
+
 fn print_reference(name: &RefName, value: RefValue) {
     println!(
         "ref={} revision={} generation={}",
@@ -1260,22 +1364,17 @@ fn run(cli: CommandLine) -> Result<()> {
         println!("Same-schema database snapshot; working files are not included.");
         return Ok(());
     }
+    if let Command::Status(args) = cli.command {
+        return if args.worktree {
+            inspect_worktree(&cli.repository, args)
+        } else {
+            print_status(Repository::open(&cli.repository)?.status()?, "not scanned");
+            Ok(())
+        };
+    }
     let mut repo = Repository::open(&cli.repository)?;
     match cli.command {
-        Command::Init(_) | Command::Backup(_) => unreachable!(),
-        Command::Status(_) => {
-            let Selection {
-                root,
-                generation,
-                revision,
-            } = repo.status()?;
-            let revision = revision
-                .map(|id| id.to_string())
-                .unwrap_or_else(|| "unborn".to_owned());
-            println!(
-                "Experimental native repository\nRoot: {root}\nRevision: {revision}\nGeneration: {generation}\nFilesystem: not scanned\nGit ancestry: not inspected (use git origins)"
-            );
-        }
+        Command::Init(_) | Command::Backup(_) | Command::Status(_) => unreachable!(),
         Command::Git(args) => {
             let https = args.https_options()?;
             match args.command {
@@ -1535,37 +1634,14 @@ fn run(cli: CommandLine) -> Result<()> {
         },
         Command::Source(args) => source(&mut repo, args.command)?,
         Command::Capture(args) => {
-            let mut paths = Vec::with_capacity(args.paths.len());
-            for path in args.paths {
-                if path.as_os_str().is_empty() {
-                    return Err(
-                        "capture paths must not be empty (use '.' with --recursive for the root)"
-                            .into(),
-                    );
-                }
-                let mut parts = Vec::new();
-                for component in path.components() {
-                    match component {
-                        std::path::Component::Normal(name) => {
-                            parts.push(name.as_encoded_bytes().to_vec())
-                        }
-                        std::path::Component::CurDir => {}
-                        _ => {
-                            return Err(
-                                "capture paths must be relative and must not contain '..'".into()
-                            );
-                        }
-                    }
-                }
-                paths.push(parts);
-            }
+            let paths = scope_paths(args.paths)?;
             let directory = args.from.as_deref().unwrap_or(&cli.repository);
             let scope = if args.remove_missing {
-                avc::repository::CaptureScope::recursive_removing_missing(directory, paths)?
+                CaptureScope::recursive_removing_missing(directory, paths)?
             } else if args.recursive {
-                avc::repository::CaptureScope::recursive(directory, paths)?
+                CaptureScope::recursive(directory, paths)?
             } else {
-                avc::repository::CaptureScope::new(directory, paths)?
+                CaptureScope::new(directory, paths)?
             };
             let receipt = repo.capture(&scope, args.expected_generation, &args.request_key)?;
             print_receipt(&receipt);

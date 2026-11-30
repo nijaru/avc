@@ -1,6 +1,9 @@
 //! Explicit capture selects pinned bytes; it does not author or write live files.
 use super::*;
-use crate::capture::{CaptureMode, MAX_WITNESS_BYTES};
+use crate::{
+    capture::{CaptureMode, CaptureReport, MAX_WITNESS_BYTES, Observation},
+    engine::Difference,
+};
 
 /// Exact requested filesystem scope and inclusion/removal policy. Recursive
 /// scopes include new descendants; removal requires explicit consent and complete
@@ -157,7 +160,44 @@ pub struct CapturedSource {
     pub after: Selection,
 }
 
+/// An ephemeral comparison against one pinned selection. Never a receipt or a
+/// claim that live files were observed at one instant.
+#[derive(Debug)]
+pub struct WorktreeStatus {
+    pub selected: Selection,
+    pub differences: Vec<Difference>,
+    pub observed: CaptureReport,
+}
+
+fn observe_scope(
+    engine: &mut Engine,
+    base: Id,
+    scope: &CaptureScope,
+) -> Result<(Observation, BTreeSet<Id>)> {
+    // Resolve the explicitly supplied root only. Trusted roots such as macOS
+    // /var commonly contain aliases. The observer anchors every descendant.
+    let directory = scope.directory().canonicalize()?;
+    crate::capture::observe_verified(engine, base, &directory, scope.paths(), scope.mode())
+}
+
 impl Repository {
+    /// Compare a bounded live scope to the exact selected source using capture's
+    /// observation policy. Neither repository state nor live files are updated.
+    /// A later capture is a new observation, not confirmation of these bytes.
+    pub fn inspect_worktree(project: &Path, scope: &CaptureScope) -> Result<WorktreeStatus> {
+        let connection = open_read_only(project)?;
+        require_live_format(&connection)?;
+        let (selected, mut engine) = Self { connection }.load()?;
+        let (observation, _) = observe_scope(&mut engine, selected.root, scope)?;
+        let differences = engine.diff(selected.root, observation.root)?;
+        let observed = crate::capture::report(&observation.witnesses)?;
+        Ok(WorktreeStatus {
+            selected,
+            differences,
+            observed,
+        })
+    }
+
     /// List retained captures by exact request key from one SQL snapshot.
     /// Neither the live filesystem nor source payloads are read.
     pub fn captured_sources(
@@ -234,17 +274,7 @@ impl Repository {
         // bypass admission's retained-row read. The store cannot overwrite or
         // delete them, and the engine cannot bind their IDs to different bytes.
         let verified: BTreeSet<_> = engine.objects().map(|(id, _)| id).collect();
-        // Resolve the explicitly supplied root only, after retry reconciliation.
-        // Trusted roots such as macOS /var commonly contain symlink aliases.
-        // The reader rejects physical admin roots and anchors every descendant.
-        let directory = scope.directory().canonicalize()?;
-        let (observation, owning) = crate::capture::observe_verified(
-            &mut engine,
-            before.root,
-            &directory,
-            scope.paths(),
-            scope.mode(),
-        )?;
+        let (observation, owning) = observe_scope(&mut engine, before.root, scope)?;
         if observation.witnesses.is_empty() || observation.witnesses.len() > MAX_WITNESS_BYTES {
             return Err(Error::Limit("capture observation witness bytes"));
         }

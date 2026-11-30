@@ -208,6 +208,23 @@ impl GitStore {
         input: &[u8],
         read: impl FnOnce(&mut BufReader<std::process::ChildStdout>) -> Result<T>,
     ) -> Result<(T, ExitStatus)> {
+        self.run_io(args, |mut stdin, mut stdout| {
+            // Only hash-object receives a large input in this mode. It emits
+            // one OID after stdin; single-object cat-file receives one OID.
+            stdin.write_all(input)?;
+            drop(stdin);
+            read(&mut stdout)
+        })
+    }
+
+    fn run_io<T>(
+        &self,
+        args: &[impl AsRef<OsStr>],
+        exchange: impl FnOnce(
+            std::process::ChildStdin,
+            BufReader<std::process::ChildStdout>,
+        ) -> Result<T>,
+    ) -> Result<(T, ExitStatus)> {
         std::thread::scope(|scope| {
             let mut child = Reap(self.command().args(args).spawn()?);
             let mut stderr = child
@@ -234,21 +251,17 @@ impl GitStore {
                     }
                 })?;
             let result = (|| {
-                let mut stdin = child
+                let stdin = child
                     .0
                     .stdin
                     .take()
                     .ok_or_else(|| invalid("Git stdin unavailable"))?;
-                // Only hash-object receives a large input. Its output is one
-                // OID after stdin; cat-file receives one 41-byte request.
-                stdin.write_all(input)?;
-                drop(stdin);
                 let stdout = child
                     .0
                     .stdout
                     .take()
                     .ok_or_else(|| invalid("Git stdout unavailable"))?;
-                let value = read(&mut BufReader::new(stdout))?;
+                let value = exchange(stdin, BufReader::new(stdout))?;
                 Ok((value, child.0.wait()?))
             })();
             // On EVERY error, kill/reap before joining the stderr reader. In
@@ -303,44 +316,9 @@ impl GitStore {
             &["cat-file", "--batch", "--no-use-mailmap"],
             format!("{}\n", oid.hex()).as_bytes(),
             |reader| {
-                let mut header = Vec::new();
-                reader.by_ref().take(129).read_until(b'\n', &mut header)?;
-                if header.len() > 128 || !header.ends_with(b"\n") {
-                    return Err(invalid("invalid or overlong Git object header"));
-                }
-                let header = std::str::from_utf8(&header)
-                    .map_err(|_| invalid("invalid Git object header"))?;
-                // Missing is a protocol response, not an interpretation of an
-                // I/O, type, hash, or subprocess failure. Require EOF as well;
-                // run also requires a successful exit with no diagnostics.
-                if header == format!("{} missing\n", oid.hex()) {
-                    let mut end = [0];
-                    if reader.read(&mut end)? != 0 {
-                        return Err(invalid("Git missing-object framing"));
-                    }
-                    return Ok(None);
-                }
-                let fields: Vec<_> = header.trim_end_matches('\n').split(' ').collect();
-                if fields.len() != 3 || fields[0] != oid.hex() || fields[1] != expected.name() {
-                    return Err(invalid("missing Git object or incorrect object type"));
-                }
-                if fields[2].is_empty() || !fields[2].bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(invalid("invalid Git object size"));
-                }
-                let length: usize = fields[2]
-                    .parse()
-                    .map_err(|_| Error::Limit("Git object size"))?;
-                if length > MAX_OBJECT_BYTES || length > remaining {
-                    return Err(Error::Limit("Git payload budget"));
-                }
-                let mut data = vec![0; length];
-                reader.read_exact(&mut data)?;
-                let mut end = [0];
-                reader.read_exact(&mut end)?;
-                if end != *b"\n" || reader.read(&mut end)? != 0 {
-                    return Err(invalid("Git payload framing"));
-                }
-                Ok(Some(data))
+                let data = read_object_frame(reader, oid, expected, remaining)?;
+                require_batch_eof(reader)?;
+                Ok(data)
             },
         )?;
         let Some(raw) = raw else {
@@ -353,6 +331,38 @@ impl GitStore {
             return Err(invalid("Git object hash mismatch"));
         }
         Ok(Some(raw))
+    }
+
+    fn missing_planned_slots<'a>(
+        &self,
+        objects: impl Iterator<Item = (GitOid, Kind, &'a [u8])>,
+    ) -> Result<Vec<GitOid>> {
+        let (missing, status) = self.run_io(
+            &["cat-file", "--batch", "--no-use-mailmap"],
+            |mut stdin, mut stdout| {
+                let mut missing = Vec::new();
+                for (oid, kind, raw) in objects {
+                    // One request in flight: --batch flushes each reply, and
+                    // neither pipe must hold the full input or output.
+                    writeln!(stdin, "{}", oid.hex())?;
+                    match read_object_frame(&mut stdout, oid, kind, MAX_OBJECT_BYTES)? {
+                        // The plan has already checked these exact bytes with
+                        // both AVC's collision-detecting hash and stock Git.
+                        // Equality validates the stored payload against both.
+                        Some(actual) if actual == raw => {}
+                        Some(_) => return Err(invalid("stored Git candidate differs from plan")),
+                        None => missing.push(oid),
+                    }
+                }
+                drop(stdin);
+                require_batch_eof(&mut stdout)?;
+                Ok(missing)
+            },
+        )?;
+        if !status.success() {
+            return Err(invalid("Git plumbing subprocess failed"));
+        }
+        Ok(missing)
     }
 
     fn object(&self, oid: GitOid, expected: Kind, remaining: usize) -> Result<Vec<u8>> {
@@ -1065,40 +1075,100 @@ impl PlannedObjects {
         // Preflight every planned object, not just the candidate commit. Do
         // not treat a corrupt slot or failed read as missing. References to
         // opaque OIDs outside a plan are not an availability claim.
-        let mut missing = Vec::new();
         for (oid, (kind, raw)) in &self.objects {
             if store.hash(*kind, raw, false)? != *oid {
                 return Err(invalid("Git admission hash mismatch"));
             }
-            match store.optional_object(*oid, *kind, MAX_OBJECT_BYTES)? {
-                Some(actual) if actual != *raw => {
-                    return Err(invalid("stored Git candidate differs from plan"));
+        }
+        let mut missing = store.missing_planned_slots(
+            self.objects
+                .iter()
+                .map(|(&oid, (kind, raw))| (oid, *kind, raw.as_slice())),
+        )?;
+        for (oid, (kind, raw)) in &self.objects {
+            if *kind == Kind::Tree && raw.is_empty() && !store.stored_empty_tree(*oid)? {
+                // The batch reader normally sees Git's synthesized empty
+                // tree even if its physical slot is missing.
+                if let Err(index) = missing.binary_search(oid) {
+                    missing.insert(index, *oid);
                 }
-                Some(_) => {
-                    if *kind == Kind::Tree && raw.is_empty() && !store.stored_empty_tree(*oid)? {
-                        missing.push(*oid);
-                    }
-                }
-                None => missing.push(*oid),
             }
         }
-        for oid in missing {
-            let (kind, raw) = &self.objects[&oid];
-            if store.hash(*kind, raw, true)? != oid {
+        let installed = || {
+            missing.iter().map(|&oid| {
+                let (kind, raw) = &self.objects[&oid];
+                (oid, *kind, raw.as_slice())
+            })
+        };
+        for (oid, kind, raw) in installed() {
+            if store.hash(kind, raw, true)? != oid {
                 return Err(invalid("Git write hash mismatch"));
             }
-            // hash-object -w may succeed without replacing an existing corrupt
-            // loose object. Read and independently hash the actual stored bytes.
-            let actual = store.object(oid, *kind, MAX_OBJECT_BYTES)?;
-            if actual != *raw {
-                return Err(invalid("stored Git candidate differs from plan"));
-            }
-            if *kind == Kind::Tree && raw.is_empty() && !store.stored_empty_tree(oid)? {
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        // hash-object -w can succeed without replacing a corrupt loose slot.
+        // Read back every installed object and check bytes against the plan
+        // before the caller may publish a ref.
+        if !store.missing_planned_slots(installed())?.is_empty() {
+            return Err(invalid("missing written Git object"));
+        }
+        for (oid, kind, raw) in installed() {
+            if kind == Kind::Tree && raw.is_empty() && !store.stored_empty_tree(oid)? {
                 return Err(invalid("written Git empty tree is not physically stored"));
             }
         }
         Ok(())
     }
+}
+
+fn read_object_frame(
+    reader: &mut impl BufRead,
+    oid: GitOid,
+    kind: Kind,
+    remaining: usize,
+) -> Result<Option<Vec<u8>>> {
+    let mut header = Vec::new();
+    reader.by_ref().take(129).read_until(b'\n', &mut header)?;
+    if header.len() > 128 || !header.ends_with(b"\n") {
+        return Err(invalid("invalid or overlong Git object header"));
+    }
+    let header = std::str::from_utf8(&header).map_err(|_| invalid("invalid Git object header"))?;
+    let hex = oid.hex();
+    // Only the exact protocol response is missing, and the caller must
+    // still check the subprocess's complete output, diagnostics and status.
+    if header == format!("{hex} missing\n") {
+        return Ok(None);
+    }
+    let fields: Vec<_> = header.trim_end_matches('\n').split(' ').collect();
+    if fields.len() != 3 || fields[0] != hex || fields[1] != kind.name() {
+        return Err(invalid("missing Git object or incorrect object type"));
+    }
+    if fields[2].is_empty() || !fields[2].bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid("invalid Git object size"));
+    }
+    let length: usize = fields[2]
+        .parse()
+        .map_err(|_| Error::Limit("Git object size"))?;
+    if length > MAX_OBJECT_BYTES || length > remaining {
+        return Err(Error::Limit("Git payload budget"));
+    }
+    let mut data = vec![0; length];
+    reader.read_exact(&mut data)?;
+    let mut end = [0];
+    reader.read_exact(&mut end)?;
+    if end != *b"\n" {
+        return Err(invalid("Git payload framing"));
+    }
+    Ok(Some(data))
+}
+
+fn require_batch_eof(reader: &mut impl Read) -> Result<()> {
+    if reader.read(&mut [0; 1])? != 0 {
+        return Err(invalid("unexpected trailing Git batch output"));
+    }
+    Ok(())
 }
 
 fn parse_commit(oid: GitOid, raw: Vec<u8>) -> Result<GitCommit> {

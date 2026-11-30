@@ -305,6 +305,47 @@ fn corrupt_late_target_object_prevents_all_early_writes() {
 }
 
 #[test]
+fn target_preflight_streams_present_and_missing_objects() {
+    let (source_dir, source) = init();
+    // Larger than a pipe buffer and includes newlines and NUL bytes. Only the
+    // framing header and the byte after the payload are line-oriented.
+    let large: Vec<_> = (0..256 * 1024).map(|i| (i % 256) as u8).collect();
+    let present = put(source_dir.path(), "blob", &large);
+    let absent = put(source_dir.path(), "blob", b"initially missing\n");
+    let mut raw = Vec::new();
+    tree_entry(&mut raw, b"100644", b"large", present);
+    tree_entry(&mut raw, b"100644", b"small", absent);
+    let tree = put(source_dir.path(), "tree", &raw);
+    let mut engine = Engine::new();
+    let root = source.import_source(tree, &mut engine).unwrap();
+
+    let (target_dir, target) = init();
+    assert_eq!(put(target_dir.path(), "blob", &large), present);
+    let mut plan = GitPlan::new();
+    assert_eq!(plan.tree(&target, &engine, root).unwrap(), tree);
+    plan.write(&target).unwrap();
+    assert_eq!(
+        git(
+            target_dir.path(),
+            &["cat-file", "blob", &bare(present)],
+            &[]
+        ),
+        large
+    );
+    assert_eq!(
+        git(target_dir.path(), &["cat-file", "blob", &bare(absent)], &[]),
+        b"initially missing\n"
+    );
+    assert_eq!(
+        git(target_dir.path(), &["cat-file", "tree", &bare(tree)], &[]),
+        raw
+    );
+    let written = object_files(target_dir.path());
+    plan.write(&target).unwrap();
+    assert_eq!(object_files(target_dir.path()), written);
+}
+
+#[test]
 fn malformed_loose_objects_are_errors_not_missing_and_prevent_all_writes() {
     let (source_dir, source) = init();
     let blob_raw = b"planned blob";

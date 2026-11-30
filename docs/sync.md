@@ -32,6 +32,12 @@ Authentication of a remote root is **not** local availability of its closure. A 
 
 A path-restricted principal must **not** receive raw Merkle parent nodes that reveal unauthorized sibling names or values. The holder can instead perform the path-scoped conditional update and return only permitted output. Without authenticated root/proofs, return `NeedObjects` or an explicitly pending edit; never invent a locally complete new root.
 
+### Exercised locally: one witnessed file replacement
+
+`Engine::prove_file_path` returns only the canonical map nodes on the route to an existing regular or executable file. `VerifiedFilePath::verify` checks each node against its expected typed ID, starting at a root pinned independently of the proof. It verifies the binding, not the blob bytes; if the caller reads the file, those bytes must match the binding's blob ID. Given a fully validated base and the exact old binding (including mode), replacing that file preserves all names, radix counts and splits. Rehashing the route yields a `ConditionalFileRoot` without loading sibling blobs or adding partial objects to the engine.
+
+The local gate uses a complete SQLite holder to replay and verify the replacement. A 4,096-file fixture compares thin and full roots, races two disjoint edits through the existing **selection** CAS, and refreshes the losing proof before retry. Corrupt, missing, surplus or mispinned proof nodes cannot yield a candidate; an off-path corrupt blob also prevents the holder from publishing, even with a valid proof. Proof nodes may expose sibling bindings, so this is for callers already allowed to see them. There is no proof wire format, persisted thin state, authorization, insertion/removal proof or named remote publication.
+
 ## 3. Native transport
 
 **Initial protocol:** TLS-authenticated HTTP/2, versioned control requests, bounded JSON control schema and streamed binary object records. HTTP/3, gRPC or other transports can be added behind the same semantics. The transport does not determine canonical source identities. A record includes protocol version, exact typed ObjectId, canonical uncompressed length, transfer codec, encoded length, checksum and payload; physical batching/packaging is not identity. Verify final decompressed bytes against the ID before admitting them. Partial ranges are not independently whole-Blob-verified unless an authorized proof or complete stream establishes that fact.

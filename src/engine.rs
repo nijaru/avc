@@ -2,7 +2,9 @@
 use crate::codec::{Entry, Error, Id, Node, Object, Result};
 use std::collections::{BTreeMap, BTreeSet};
 mod merge;
+mod proof;
 pub use merge::{Candidate, MergeBudget, Merged};
+pub use proof::{ConditionalFileRoot, VerifiedFilePath};
 
 pub type Path = Vec<Vec<u8>>;
 

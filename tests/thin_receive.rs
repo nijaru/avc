@@ -1,7 +1,9 @@
 use avc::{
     BLOB_KIND, Entry, Id, Object, Revision,
-    engine::{Edit, Engine, VerifiedFilePath},
-    repository::{Error, FileReplacement, RefName, RefOperation, RefValue, Repository},
+    engine::{Edit, Engine},
+    repository::{
+        Error, FileReplacement, RefFileProof, RefName, RefOperation, RefValue, Repository,
+    },
 };
 use rusqlite::Connection;
 use std::{fs, sync::Barrier};
@@ -87,23 +89,16 @@ struct Proposal {
 }
 
 impl Proposal {
-    fn make(repo: &Repository, lease: RefValue, file: u8, change: u8) -> Self {
-        let base = repo.revision(lease.revision).unwrap().root;
-        let path = path(file);
-        let packets = repo
-            .load_root(lease.revision)
-            .unwrap()
-            .prove_file_path(base, &path)
-            .unwrap();
-        // The proposing client gets only a pin, the proof route and its own
-        // replacement bytes. The public holder call receives no other object.
-        let proven = VerifiedFilePath::verify(base, &path, &packets).unwrap();
-        let bytes = vec![file, 0, 255];
+    fn make(pin: Id, path: Vec<Vec<u8>>, packet: RefFileProof, file: u8, change: u8) -> Self {
+        // The proposer receives a pin and a bounded proof response, not an
+        // Engine, database handle or access to any other file's bytes.
+        let (proven, mut bytes) = packet.verify(pin, &path).unwrap();
+        bytes.extend([file, 0, 255]);
         let expected = proven.entry().clone();
         let root = proven.replace(&expected, &bytes, true).unwrap().root();
         let child = Revision {
             root,
-            parents: vec![lease.revision],
+            parents: vec![pin],
             change: [change; 16],
             author: "Peer <peer@example.test>".to_owned(),
             message: format!("Edit file {file}"),
@@ -142,6 +137,18 @@ impl Proposal {
     }
 }
 
+fn read_proposal(
+    repo: &Repository,
+    name: &RefName,
+    lease: RefValue,
+    file: u8,
+    change: u8,
+) -> Proposal {
+    let path = path(file);
+    let packet = repo.prove_ref_file(name, lease, &path).unwrap();
+    Proposal::make(lease.revision, path, packet, file, change)
+}
+
 fn path(file: u8) -> Vec<Vec<u8>> {
     vec![format!("asset-{file:02}").into_bytes()]
 }
@@ -159,8 +166,8 @@ fn thin_agents_race_a_named_tip_and_only_the_ref_moves() {
     let other = repo.reference(&spare).unwrap();
     let files = [5, 68];
     let candidates = [
-        Proposal::make(&repo, lease, files[0], 1),
-        Proposal::make(&repo, lease, files[1], 2),
+        read_proposal(&repo, &name, lease, files[0], 1),
+        read_proposal(&repo, &name, lease, files[1], 2),
     ];
     let barrier = Barrier::new(2);
     let keys = ["left", "right"];
@@ -210,7 +217,15 @@ fn thin_agents_race_a_named_tip_and_only_the_ref_moves() {
     assert!(repo.load_root(candidates[loser].id()).is_err());
     assert!(repo.load_root(candidates[loser].child.root).is_err());
 
-    let retry = Proposal::make(&repo, accepted.after, files[loser], 3);
+    assert!(matches!(
+        repo.prove_ref_file(&name, lease, &path(files[loser])),
+        Err(Error::StaleReference {
+            expected: 1,
+            actual: 2,
+            ..
+        })
+    ));
+    let retry = read_proposal(&repo, &name, accepted.after, files[loser], 3);
     assert_eq!(retry.expected, candidates[loser].expected);
     let received = retry
         .apply(&mut repo, &name, accepted.after, keys[loser])
@@ -263,11 +278,51 @@ fn thin_agents_race_a_named_tip_and_only_the_ref_moves() {
 }
 
 #[test]
+fn ref_file_proof_verifies_exact_revision_path_and_payload() {
+    let holder = Holder::new();
+    let Holder {
+        repo, name, lease, ..
+    } = &holder;
+    let target = path(7);
+    let fetch = || repo.prove_ref_file(name, *lease, &target).unwrap();
+    let (verified, bytes) = fetch().verify(lease.revision, &target).unwrap();
+    assert_eq!(bytes, vec![7; 1024]);
+    assert_eq!(
+        verified.entry(),
+        &Entry::File {
+            blob: Id::hash(BLOB_KIND, &bytes).unwrap(),
+            executable: false,
+        }
+    );
+    let spare = "spare".parse().unwrap();
+    let other_pin = repo.reference(&spare).unwrap().unwrap().revision;
+    assert!(matches!(
+        repo.prove_ref_file(&spare, *lease, &target),
+        Err(e) if e.to_string().contains("revision does not match the lease")
+    ));
+    assert!(matches!(
+        fetch().verify(other_pin, &target),
+        Err(e) if e.to_string().contains("pinned revision")
+    ));
+    let mut bytes_changed = fetch();
+    bytes_changed.bytes[0] ^= 1;
+    assert!(matches!(
+        bytes_changed.verify(lease.revision, &target),
+        Err(e) if e.to_string().contains("blob hash mismatch")
+    ));
+    let mut map_changed = fetch();
+    map_changed.map_payloads[0][0] ^= 1;
+    assert!(map_changed.verify(lease.revision, &target).is_err());
+    assert!(fetch().verify(lease.revision, &path(8)).is_err());
+    assert!(repo.prove_ref_file(name, *lease, &path(95)).is_err());
+}
+
+#[test]
 fn thin_receive_refuses_wrong_preconditions_and_rolls_back_a_denied_receipt() {
     let mut holder = Holder::new();
     let selected = holder.repo.status().unwrap();
     let lease = holder.lease;
-    let proposal = Proposal::make(&holder.repo, lease, 7, 1);
+    let proposal = read_proposal(&holder.repo, &holder.name, lease, 7, 1);
     let name = holder.name.clone();
     let repo = &mut holder.repo;
     let mut wrong = proposal.child.clone();
@@ -349,23 +404,25 @@ fn thin_receive_refuses_wrong_preconditions_and_rolls_back_a_denied_receipt() {
 #[test]
 fn thin_receive_does_not_skip_a_damaged_ancestor_outside_the_current_source() {
     let mut holder = Holder::new();
-    let proposal = Proposal::make(&holder.repo, holder.lease, 7, 1);
+    let proposal = read_proposal(&holder.repo, &holder.name, holder.lease, 7, 1);
     let base = holder.repo.revision(holder.lease.revision).unwrap().root;
     let db = holder.database();
     db.execute_batch("DROP TRIGGER objects_no_update").unwrap();
-    let old_blob = Id::hash(BLOB_KIND, &vec![95; 1024])
-        .unwrap()
-        .to_bytes()
-        .unwrap();
+    let old_blob = Id::hash(BLOB_KIND, &vec![95; 1024]).unwrap();
+    let raw_id = old_blob.to_bytes().unwrap();
     assert_eq!(
         db.execute(
             "UPDATE objects SET payload = zeroblob(length) WHERE id = ?1",
-            [old_blob.as_slice()]
+            [raw_id.as_slice()]
         )
         .unwrap(),
         1
     );
     holder.repo.load_root(base).unwrap(); // Current source is healthy in isolation.
+    assert!(matches!(
+        holder.repo.prove_ref_file(&holder.name, holder.lease, &path(7)),
+        Err(e) if e.to_string().contains("object hash mismatch")
+    ));
     let error = proposal
         .apply(&mut holder.repo, &holder.name, holder.lease, "edit")
         .unwrap_err();
@@ -379,4 +436,15 @@ fn thin_receive_does_not_skip_a_damaged_ancestor_outside_the_current_source() {
     );
     assert!(holder.repo.receipt("edit").unwrap().is_none());
     assert!(holder.repo.revision(proposal.id()).is_err());
+
+    db.execute_batch("DROP TRIGGER objects_no_delete").unwrap();
+    assert_eq!(
+        db.execute("DELETE FROM objects WHERE id = ?1", [raw_id.as_slice()])
+            .unwrap(),
+        1
+    );
+    assert!(matches!(
+        holder.repo.prove_ref_file(&holder.name, holder.lease, &path(7)),
+        Err(Error::MissingObject(id)) if id == old_blob
+    ));
 }

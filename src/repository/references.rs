@@ -1,6 +1,10 @@
 //! Native revision references are independent chains in the immutable journal.
 use super::*;
-use crate::git::{GitOid, GitUpstream};
+use crate::{
+    BLOB_KIND, Revision,
+    engine::VerifiedFilePath,
+    git::{GitOid, GitUpstream},
+};
 use std::str::FromStr;
 
 /// Exact UTF-8 bytes; slash segments have no filesystem interpretation.
@@ -34,6 +38,33 @@ impl RefName {
 pub struct RefValue {
     pub revision: Id,
     pub generation: u64,
+}
+
+/// In-process proof response, not a wire format or path-authorization boundary.
+/// Map nodes may expose sibling bindings. Only the requested file's blob is sent.
+pub struct RefFileProof {
+    pub revision: Revision,
+    pub map_payloads: Vec<Vec<u8>>,
+    pub bytes: Vec<u8>,
+}
+
+impl RefFileProof {
+    /// Verify the binding and file bytes against an independently pinned
+    /// revision. A content ID does not authenticate the ref name, generation,
+    /// author, or availability of any off-path objects.
+    pub fn verify(self, revision: Id, path: &[Vec<u8>]) -> Result<(VerifiedFilePath, Vec<u8>)> {
+        let root = self.revision.root;
+        if Object::Revision(self.revision).id()? != revision {
+            return Err(invalid("file proof does not match the pinned revision"));
+        }
+        bounded_length(self.bytes.len() as u64)?;
+        let path = VerifiedFilePath::verify(root, path, &self.map_payloads)?;
+        let actual = Id::hash(BLOB_KIND, &self.bytes)?;
+        if !matches!(path.entry(), Entry::File { blob, .. } if *blob == actual) {
+            return Err(invalid("file proof blob hash mismatch"));
+        }
+        Ok((path, self.bytes))
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -105,6 +136,22 @@ impl RefLease {
             Self::Exact(expected) => before == Some(*expected),
         }
     }
+
+    fn check(&self, name: &RefName, before: Option<RefValue>) -> Result<u64> {
+        let actual = before.map_or(0, |value| value.generation);
+        let expected = self.generation();
+        if actual != expected {
+            return Err(Error::StaleReference {
+                name: name.clone(),
+                expected,
+                actual,
+            });
+        }
+        if !self.matches(before) {
+            return Err(invalid("named reference revision does not match the lease"));
+        }
+        Ok(actual)
+    }
 }
 
 pub(super) struct RefUpdate<'a> {
@@ -140,18 +187,7 @@ impl RefUpdate<'_> {
     pub(super) fn check_before(&self, connection: &Connection) -> Result<(Option<RefValue>, i64)> {
         let state = current(connection, self.name)?;
         let before = state.map(|(value, _)| value);
-        let actual = before.map_or(0, |value| value.generation);
-        let expected = self.lease.generation();
-        if actual != expected {
-            return Err(Error::StaleReference {
-                name: self.name.clone(),
-                expected,
-                actual,
-            });
-        }
-        if !self.lease.matches(before) {
-            return Err(invalid("named reference revision does not match the lease"));
-        }
+        let actual = self.lease.check(self.name, before)?;
         let tracked = state.is_some_and(|(_, tracked)| tracked);
         match &self.operation {
             RefOperation::RefreshGit { .. } if !tracked => {
@@ -188,6 +224,40 @@ impl Repository {
     pub fn reference(&self, name: &RefName) -> Result<Option<RefValue>> {
         self.ensure_idle()?;
         Ok(current(&self.connection, name)?.map(|(value, _)| value))
+    }
+
+    /// Read one existing regular or executable file at an exact name lease.
+    /// Check the lease at the initial observation, then verify the complete
+    /// immutable revision closure. A later ref move does not change the proof;
+    /// the lease still needs rechecking at publication. No checkout is read.
+    pub fn prove_ref_file(
+        &self,
+        name: &RefName,
+        expected: RefValue,
+        path: &[Vec<u8>],
+    ) -> Result<RefFileProof> {
+        if path.is_empty() {
+            return Err(invalid("file proof requires a nonempty path"));
+        }
+        crate::validate_path(path)?;
+        RefLease::Exact(expected).check(name, self.reference(name)?)?;
+        let engine = self.load_root(expected.revision)?;
+        let Object::Revision(revision) = engine.object(expected.revision)? else {
+            return Err(invalid("file proof requires a Revision lease"));
+        };
+        let Entry::File { blob, .. } = engine.read(revision.root, path)? else {
+            return Err(invalid(
+                "file proof requires an existing file at the exact path",
+            ));
+        };
+        let Object::Blob(bytes) = engine.object(blob)? else {
+            return Err(invalid("file proof requires a blob"));
+        };
+        Ok(RefFileProof {
+            revision: revision.clone(),
+            map_payloads: engine.prove_file_path(revision.root, path)?,
+            bytes: bytes.clone(),
+        })
     }
 
     /// The binding and most recent accepted snapshot, from one SQL snapshot.

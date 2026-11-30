@@ -54,6 +54,45 @@ fn fixture() -> (tempfile::TempDir, Repository, Vec<u8>) {
     repo.export_history(&mut wire).unwrap();
     (project, repo, wire)
 }
+#[test]
+fn receive_refuses_a_new_ancestry_root_even_when_its_source_is_shared() {
+    let sender = tempfile::tempdir().unwrap();
+    let receiver = tempfile::tempdir().unwrap();
+    let mut sender = Repository::init(sender.path()).unwrap();
+    let mut receiver = Repository::init(receiver.path()).unwrap();
+    let source = b"identical source, distinct history";
+    let root = select(&mut sender, source, "source");
+    assert_eq!(select(&mut receiver, source, "source"), root);
+    let head = sender
+        .commit("Sender", "Sender root", 1, "sender")
+        .unwrap()
+        .after
+        .revision
+        .unwrap();
+    let before = receiver
+        .commit("Recipient", "Local root", 1, "local")
+        .unwrap()
+        .after;
+    assert_ne!(before.revision, Some(head));
+
+    let mut wire = Vec::new();
+    sender.export_history(&mut wire).unwrap();
+    let name = "incoming".parse().unwrap();
+    let error = receiver
+        .receive_history(wire.as_slice(), &name, head, 0, "return")
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("requires shared native ancestry roots"),
+        "{error}"
+    );
+    assert_eq!(receiver.status().unwrap(), before);
+    assert!(receiver.revision(head).is_err());
+    assert_eq!(receiver.reference(&name).unwrap(), None);
+    assert_eq!(receiver.receipt("return").unwrap(), None);
+}
+
 // Literal independent framing, not the production transfer writer.
 fn wire(root: Id, head: Option<Id>, records: &[(Id, Vec<u8>)]) -> Vec<u8> {
     let mut out = b"AVCHIS01".to_vec();

@@ -1000,6 +1000,32 @@ fn exact_git_empty_directories_rehydrate_but_native_unchanged_child_still_obeys_
 }
 
 #[test]
+fn native_receive_keeps_git_ancestry_out_even_if_the_claim_is_omitted() {
+    let mut f = Fixture::new();
+    let root = f.repo.revision(f.head).unwrap().root;
+    let records = origin_records(&f.repo, root, Some(f.head));
+    let before = durable_rows(&db(&f.native));
+    let name = "incoming".parse().unwrap();
+    for (claims, reason) in [
+        (Some([fixture_claim(&f)]), "does not admit Git origins"),
+        (None, "requires shared native ancestry roots"),
+    ] {
+        let wire = literal(
+            root,
+            Some(f.head),
+            &records,
+            claims.as_ref().map(|c| c.as_slice()),
+        );
+        let error = f
+            .repo
+            .receive_history(wire.as_slice(), &name, f.head, 0, "return")
+            .unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+        assert_eq!(durable_rows(&db(&f.native)), before);
+    }
+}
+
+#[test]
 fn portable_git_origin_history_survives_both_original_stores_and_actual_offline_cli() {
     let mut f = Fixture::new();
     let selected = f.repo.status().unwrap();

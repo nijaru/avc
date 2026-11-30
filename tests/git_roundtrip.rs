@@ -1344,6 +1344,22 @@ fn actual_cli_tracks_one_branch_and_refreshes_only_the_pinned_snapshot() {
         repo.fetch_git(&missing, f.commit, &name, 1, "ad-hoc"),
         Err(Error::GitUpstreamRequiresFetch(_))
     ));
+    let sender = tempfile::tempdir().unwrap();
+    let mut sender = Repository::init(sender.path()).unwrap();
+    let tip = sender
+        .commit("Native", "Return", 0, "commit")
+        .unwrap()
+        .after
+        .revision
+        .unwrap();
+    let mut bundle = Vec::new();
+    sender.export_history(&mut bundle).unwrap();
+    assert!(matches!(
+        repo.receive_history(bundle.as_slice(), &name, tip, 1, "native-receive"),
+        Err(Error::GitUpstreamRequiresFetch(_))
+    ));
+    assert_eq!(repo.receipt("native-receive").unwrap(), None);
+    assert_eq!(repo.git_upstream(&name).unwrap(), Some(initial.clone()));
     let other: RefName = "ordinary".parse().unwrap();
     repo.set_reference(&other, initial.tip.revision, 0, "ordinary")
         .unwrap();

@@ -339,6 +339,78 @@ impl Repository {
         self.import_transfer(reader, request_key, Format::History)
     }
 
+    /// Admit one complete, clean authored native history at an exact pin into
+    /// an explicit untracked name. All parentless revisions must already be
+    /// known native roots here. Selection and files are never changed.
+    pub fn receive_history(
+        &mut self,
+        reader: impl Read,
+        name: &RefName,
+        revision: Id,
+        expected_generation: u64,
+        request_key: &str,
+    ) -> Result<RefReceipt> {
+        self.ensure_idle()?;
+        check_request_key(request_key)?;
+        if revision.kind != crate::REVISION_KIND {
+            return Err(invalid("history receive requires an exact Revision ID"));
+        }
+        let bundle = Bundle::read(reader, Format::History)?;
+        if !bundle.origins.is_empty() {
+            return Err(invalid("history receive does not admit Git origins"));
+        }
+        if bundle.revision != Some(revision) {
+            return Err(invalid(
+                "history bundle does not match the pinned authored revision",
+            ));
+        }
+        let head = bundle_revision(&bundle.records, revision)?;
+        if bundle.root != head.root {
+            return Err(invalid("history receive requires clean authored source"));
+        }
+
+        // A verified clean native bundle has exactly the owning graph of the
+        // pinned revision and no extra metadata to bind into the request key.
+        let update = references::RefUpdate {
+            name,
+            expected: expected_generation,
+            key: request_key,
+            operation: RefOperation::ReceiveHistory { revision },
+        };
+        if let Some(prior) = update.recover_committed(&self.connection)? {
+            return Ok(prior);
+        }
+        let prepared = (|| -> Result<_> {
+            update.check_before(&self.connection)?;
+            let mut roots = Vec::new();
+            for &id in bundle
+                .records
+                .keys()
+                .filter(|id| id.kind == crate::REVISION_KIND)
+            {
+                if bundle_revision(&bundle.records, id)?.parents.is_empty() {
+                    roots.push(id);
+                }
+            }
+            Ok((self.prepare_objects(bundle.records)?, roots))
+        })();
+        let (objects, roots) = match prepared {
+            Ok(value) => value,
+            Err(error) => {
+                // Preflight may race an identical request that commits first.
+                return update.recover_committed(&self.connection)?.ok_or(error);
+            }
+        };
+        self.publish_reference(update, |tx| {
+            // Check against the receiver under the same lock as publication,
+            // before installing anything. Concurrent Git admission can add an
+            // origin claim even for a revision whose bytes were already here.
+            require_shared_native_roots(tx, &roots)?;
+            insert_objects(tx, objects)?;
+            Ok(revision)
+        })
+    }
+
     fn import_transfer(
         &mut self,
         reader: impl Read,
@@ -375,6 +447,33 @@ impl Repository {
         let prepared = self.prepare_objects(bundle.records)?;
         self.publish(0, request_key, prepared, mutation)
     }
+}
+
+fn bundle_revision(records: &BTreeMap<Id, Vec<u8>>, id: Id) -> Result<crate::Revision> {
+    let payload = records.get(&id).ok_or(Error::MissingObject(id))?;
+    let Object::Revision(revision) = Object::decode(id, payload)? else {
+        return Err(invalid("history ancestry requires revisions"));
+    };
+    Ok(revision)
+}
+
+fn require_shared_native_roots(connection: &Connection, roots: &[Id]) -> Result<()> {
+    let scope = OriginScope::load(connection)?;
+    for &id in roots {
+        // Existing object slots have already been verified. A missing root
+        // in the store is a new ancestry boundary, not shared history.
+        let present: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM objects WHERE id = ?1)",
+            [id.to_bytes()?.as_slice()],
+            |row| row.get(0),
+        )?;
+        if !present || git_bridge::read_origin(connection, id, scope.as_ref())?.is_some() {
+            return Err(invalid(
+                "history receive requires shared native ancestry roots",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn check_roots(root: Id, revision: Option<Id>) -> Result<()> {

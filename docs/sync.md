@@ -2,6 +2,8 @@
 
 **Implementation contract (2026-11-04).** This document owns native object availability, remote requests and publication. Canonical source and proof rules live in [format](format.md), durable local ownership in [storage](storage.md), and [foreign Git interoperability](git.md) has its own adapter boundary. Native source control does **not** require a server.
 
+**Available offline:** `history receive` admits a complete, pinned native history bundle into an explicit name under its local generation. It requires shared native ancestry and commits the objects and receipt together without moving selection or writing files. See the [independent return workflow](ux.md#return-a-finished-native-revision). It does not implement remote authentication, promise-aware reads or transfer negotiation; the remote protocol below is still a target.
+
 ## 1. The four independent axes of a clone
 
 A clone chooses (1) exact requested ref/revision, (2) history horizon, (3) which immutable tree/blob/revision objects are locally present, and (4) which files are materialized in a directory. These must never be conflated.

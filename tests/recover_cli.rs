@@ -31,7 +31,7 @@ fn refused(out: Output, diagnostic: &str) {
 }
 
 #[test]
-fn capture_history_can_resume_and_commit_independently_in_a_fresh_repository() {
+fn captured_work_can_resume_independently_and_return_for_native_merge() {
     let scratch = tempfile::tempdir().unwrap();
     let root = scratch.path().canonicalize().unwrap();
     let original = root.join("original");
@@ -114,8 +114,8 @@ fn capture_history_can_resume_and_commit_independently_in_a_fresh_repository() {
             "park",
         ],
     );
-    fs::write(&note, b"different task").unwrap();
-    capture(&original, &original, "4", "different", &["note"]);
+    fs::write(original.join("different"), b"different task").unwrap();
+    capture(&original, &original, "4", "different", &["different"]);
     commit(&original, "5", "different-commit");
     fs::write(&note, b"keep these live edits").unwrap();
     capture(&original, &original, "6", "dirty-original", &["note"]);
@@ -204,9 +204,217 @@ fn capture_history_can_resume_and_commit_independently_in_a_fresh_repository() {
     assert_eq!(status(&original), original_now);
     assert_eq!(fs::read(&note).unwrap(), b"keep these live edits");
 
+    let returned = root.join("return.avc");
+    run(
+        &resumed,
+        &[
+            "export",
+            "--history",
+            "--output",
+            returned.to_str().unwrap(),
+        ],
+    );
+    let revision = result.revision.unwrap();
+    let pin = revision.to_string();
+    let receive = |path: &Path, expected: &str, generation: &str, key: &str| {
+        cli(
+            &original,
+            &[
+                "--experimental",
+                "history",
+                "receive",
+                "--input",
+                path.to_str().unwrap(),
+                "--into",
+                "incoming/task",
+                "--revision",
+                expected,
+                "--expected-generation",
+                generation,
+                "--request-key",
+                key,
+            ],
+        )
+    };
+    let corrupt = root.join("corrupt.avc");
+    let mut bytes = fs::read(&returned).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&corrupt, bytes).unwrap();
+    refused(receive(&corrupt, &pin, "0", "return"), "export checksum");
+    refused(
+        receive(&bundle, &parent.to_string(), "0", "return"),
+        "requires clean authored source",
+    );
+    refused(
+        receive(&returned, &parent.to_string(), "0", "return"),
+        "does not match the pinned authored revision",
+    );
+    refused(receive(&returned, &pin, "1", "return"), "stale reference");
+
+    // Deny the journal insert after object installation. Both must roll back.
+    let db = rusqlite::Connection::open(original.join(".avc/store.sqlite")).unwrap();
+    let count = || {
+        db.query_row("SELECT count(*) FROM objects", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    let before = count();
+    db.execute_batch("CREATE TRIGGER deny_return BEFORE INSERT ON operations WHEN NEW.kind = 'receive-history' BEGIN SELECT RAISE(ABORT, 'deny return receipt'); END;").unwrap();
+    refused(
+        receive(&returned, &pin, "0", "return"),
+        "deny return receipt",
+    );
+    assert_eq!(count(), before);
+    assert_eq!(status(&original), original_now);
+    let repo = Repository::open(&original).unwrap();
+    let incoming = "incoming/task".parse().unwrap();
+    assert!(repo.reference(&incoming).unwrap().is_none());
+    assert!(repo.receipt("return").unwrap().is_none());
+    assert!(repo.revision(revision).is_err());
+    drop(repo);
+    db.execute_batch("DROP TRIGGER deny_return").unwrap();
+
+    let receipt = success(receive(&returned, &pin, "0", "return"));
+    assert!(receipt.contains(&format!(
+        "ref=incoming/task revision={pin} generation=1 request=return operation=receive-history"
+    )));
+    assert_eq!(status(&original), original_now);
+    assert_eq!(fs::read(&note).unwrap(), b"keep these live edits");
+    let mut repo = Repository::open(&original).unwrap();
+    assert_eq!(
+        repo.reference(&incoming).unwrap().unwrap().revision,
+        revision
+    );
+    assert_eq!(repo.revision(revision).unwrap().parents, [parent]);
+    assert_eq!(
+        repo.reference(&"main".parse().unwrap())
+            .unwrap()
+            .unwrap()
+            .revision,
+        parent
+    );
+    let left = original_now.revision.unwrap();
+    let left_root = repo.revision(left).unwrap().root;
+    let base_root = repo.revision(parent).unwrap().root;
+    repo.set_reference(&incoming, left, 1, "move-incoming")
+        .unwrap();
+    drop(repo);
+    assert_eq!(success(receive(&returned, &pin, "0", "return")), receipt);
+    assert_eq!(run(&original, &["receipt", "return"]), receipt);
+    refused(receive(&corrupt, &pin, "0", "return"), "export checksum");
+    refused(
+        receive(&returned, &pin, "1", "stale-return"),
+        "stale reference",
+    );
+    assert!(
+        Repository::open(&original)
+            .unwrap()
+            .receipt("stale-return")
+            .unwrap()
+            .is_none()
+    );
+    refused(
+        cli(
+            &original,
+            &[
+                "--experimental",
+                "ref",
+                "set",
+                "incoming/task",
+                "--revision",
+                &pin,
+                "--expected-generation",
+                "0",
+                "--request-key",
+                "return",
+            ],
+        ),
+        "request key reused",
+    );
+    assert!(
+        run(&original, &["ref", "show", "incoming/task"])
+            .contains(&format!("revision={left} generation=2"))
+    );
+
+    // Review the exact returned commit regardless of the incoming name's move.
+    let route = run(
+        &original,
+        &["history", "merge-base", &left.to_string(), &pin],
+    );
+    assert!(route.starts_with(&format!("base-revision={parent} base-root={base_root} ")));
+    assert!(
+        run(
+            &original,
+            &["diff", &base_root.to_string(), &result.root.to_string()]
+        )
+        .contains("note")
+    );
+    run(
+        &original,
+        &[
+            "--experimental",
+            "history",
+            "undo",
+            "dirty-original",
+            "--expected-generation",
+            "7",
+            "--request-key",
+            "park-original",
+        ],
+    );
+    run(
+        &original,
+        &[
+            "--experimental",
+            "source",
+            "merge",
+            &base_root.to_string(),
+            &left_root.to_string(),
+            &result.root.to_string(),
+            "--expected-generation",
+            "8",
+            "--request-key",
+            "merge-return",
+        ],
+    );
+    run(
+        &original,
+        &[
+            "--experimental",
+            "commit",
+            "--merge-parent",
+            &pin,
+            "--author",
+            "Example <example@test.invalid>",
+            "-m",
+            "Merge returned task",
+            "--expected-generation",
+            "9",
+            "--request-key",
+            "merge-authored",
+        ],
+    );
+    let after_merge = status(&original);
+    let repo = Repository::open(&original).unwrap();
+    assert_eq!(
+        repo.revision(after_merge.revision.unwrap())
+            .unwrap()
+            .parents,
+        [left, revision]
+    );
+    assert_eq!(
+        cli(&original, &["show", "different"]).stdout,
+        b"different task"
+    );
+    assert_eq!(
+        cli(&original, &["show", "note"]).stdout,
+        b"finished independently\n"
+    );
+    assert_eq!(fs::read(&note).unwrap(), b"keep these live edits");
+
     // Damage the captured head's authored source rather than the dirty root.
     // A history transfer needs both, and must refuse before producing output.
-    let db = rusqlite::Connection::open(original.join(".avc/store.sqlite")).unwrap();
     db.execute_batch("DROP TRIGGER objects_no_update").unwrap();
     let id = Object::Blob(base_bytes.to_vec()).id().unwrap();
     assert_eq!(
@@ -220,7 +428,7 @@ fn capture_history_can_resume_and_commit_independently_in_a_fresh_repository() {
     let damaged = root.join("damaged.avc");
     refused(exported(key, &damaged), "object hash mismatch");
     assert!(!damaged.exists());
-    assert_eq!(status(&original), original_now);
+    assert_eq!(status(&original), after_merge);
     assert_eq!(status(&resumed), result);
 }
 

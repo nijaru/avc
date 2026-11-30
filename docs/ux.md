@@ -160,6 +160,24 @@ avc --repository ../resumed --experimental commit --expected-generation 2 \
 
 Import verifies the full transferred history and preserves the original authored parent, if any, without authoring the captured source. Commits in the new repository do not advance the original selection or refs. This is an independent copy, not a linked workspace: names, receipts and later revisions outside the capture's history do not transfer. No files are overwritten and no unobserved live edits are captured. Normal export, import and fresh restore failure rules apply separately; this sequence is not one transaction.
 
+### Return a finished native revision
+
+After committing in the independent repository, check `status` there for its exact authored Revision ID and export the clean selection to a new file. In the original repository, use `ref show incoming/task` to check the name's generation if it exists:
+
+```sh
+avc --repository ../resumed export --history --output ../finished.avc
+avc --experimental history receive --input ../finished.avc \
+  --revision "$finished_revision" --into incoming/task \
+  --expected-generation 0 --request-key receive-task
+avc ref show incoming/task
+```
+
+Generation 0 creates the name; updating an existing name requires its current generation. A stale generation, corrupt input, mismatched revision, dirty bundle or Git-tracked destination refuses without changing the ref or admitting objects. The bundle must be native-only and every parentless revision must already exist here without a retained Git origin. A newly authored root from an unborn capture does not share history and will be refused.
+
+Use the same bundle, pin, name, generation and key after an uncertain response. The bundle is verified again, but the receipt describes the original update, not the current tip or a fresh verification of stored objects. Read `receipt KEY` to inspect the recorded update or `ref show NAME` to see where the name points now.
+
+Receiving is local and offline. It moves only the named reference, without requiring a fast-forward. It does not select, materialize or merge anything; dirty selections and live files stay as they were. The pin identifies the revision's content, not the author or sender. Review against exact revision IDs, then [compose and author a merge](#compose-a-native-merge-from-exact-revisions) separately when ready.
+
 ### Open an authored snapshot beside current work
 
 ```sh

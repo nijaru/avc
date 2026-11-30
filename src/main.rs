@@ -499,8 +499,27 @@ enum HistoryCommand {
     Select(SelectRevision),
     /// Restore the exact current operation's before-source/head under a new generation.
     Undo(Undo),
+    /// Admit a pinned clean native history bundle into a name, without selecting it.
+    Receive(ReceiveHistory),
     /// Find the unique best common ancestor and pinned source roots; does not merge.
     MergeBase(MergeBaseArgs),
+}
+#[derive(Args)]
+struct ReceiveHistory {
+    /// Explicit local history bundle with shared native ancestry.
+    #[usage(long)]
+    input: PathBuf,
+    /// Exact authored revision expected in the bundle.
+    #[usage(long)]
+    revision: Id,
+    /// Native name to update independently of selected source. Not a Git upstream.
+    #[usage(long)]
+    into: String,
+    /// Generation of the native name (zero if absent).
+    #[usage(long)]
+    expected_generation: u64,
+    #[usage(long)]
+    request_key: String,
 }
 #[derive(Args)]
 struct MergeBaseArgs {
@@ -668,8 +687,9 @@ fn print_reference(name: &RefName, value: RefValue) {
     );
 }
 fn print_ref_receipt(receipt: &RefReceipt) {
-    let foreign = match &receipt.operation {
+    let details = match &receipt.operation {
         RefOperation::Set { .. } => String::new(),
+        RefOperation::ReceiveHistory { .. } => " operation=receive-history".to_owned(),
         RefOperation::FetchGit { commit } => format!(" foreign={commit} ancestry=foreign"),
         RefOperation::TrackGit { commit, upstream } => format!(
             " foreign={commit} ancestry=foreign remote={:?} branch={:?}",
@@ -681,7 +701,7 @@ fn print_ref_receipt(receipt: &RefReceipt) {
         }
     };
     println!(
-        "ref={} revision={} generation={} request={}{foreign}",
+        "ref={} revision={} generation={} request={}{details}",
         receipt.name.as_str().escape_debug(),
         receipt.after.revision,
         receipt.after.generation,
@@ -1164,7 +1184,9 @@ fn run(cli: CommandLine) -> Result<()> {
             | Command::Rebase(_)
             | Command::Restack(_)
             | Command::History(History {
-                command: HistoryCommand::Select(_) | HistoryCommand::Undo(_)
+                command: HistoryCommand::Select(_)
+                    | HistoryCommand::Undo(_)
+                    | HistoryCommand::Receive(_)
             })
             | Command::Ref(References {
                 command: RefCommand::Set(_)
@@ -1587,6 +1609,18 @@ fn run(cli: CommandLine) -> Result<()> {
                 eprintln!(
                     "Local source/head selection restored under a new generation; filesystem and remotes unchanged."
                 );
+            }
+            HistoryCommand::Receive(args) => {
+                let name = args.into.parse()?;
+                let input = avc::capture::open_input(&args.input)?;
+                let receipt = repo.receive_history(
+                    input,
+                    &name,
+                    args.revision,
+                    args.expected_generation,
+                    &args.request_key,
+                )?;
+                print_ref_receipt(&receipt);
             }
             HistoryCommand::MergeBase(args) => {
                 let base = repo.merge_base(args.left.parse()?, args.right.parse()?)?;

@@ -130,7 +130,7 @@ fn worktree_status_reads_new_wal_selection_and_reports_only_requested_changes() 
 }
 
 #[test]
-fn tracked_status_uses_selected_bindings_and_does_not_open_untracked_content() {
+fn tracked_status_and_capture_share_scope_without_opening_untracked_content() {
     let temp = tempfile::tempdir().unwrap();
     let project = temp.path();
     let live = tempfile::tempdir().unwrap();
@@ -201,9 +201,139 @@ fn tracked_status_uses_selected_bindings_and_does_not_open_untracked_content() {
         cli(project, &tracked),
         "tracked leaf replaced by a directory",
     );
+    let capture = [
+        "--experimental",
+        "capture",
+        "--tracked",
+        "--from",
+        from,
+        "--expected-generation",
+        "3",
+        "--request-key",
+        "tracked",
+    ];
+    refused(
+        cli(project, &capture),
+        "tracked leaf replaced by a directory",
+    );
+    refused(
+        cli(project, &[capture.as_slice(), &["src"]].concat()),
+        "--tracked",
+    );
+    refused(
+        cli(project, &[capture.as_slice(), &["--recursive"]].concat()),
+        "--tracked",
+    );
+    refused(
+        cli(
+            project,
+            &[capture.as_slice(), &["--remove-missing"]].concat(),
+        ),
+        "--tracked",
+    );
+    refused(
+        cli(
+            project,
+            &[
+                "--experimental",
+                "capture",
+                "--expected-generation",
+                "3",
+                "--request-key",
+                "unspecified",
+            ],
+        ),
+        "PATHS",
+    );
     assert_eq!(counts(&db), before);
     assert_eq!(repo.status().unwrap(), selected);
+
+    fs::remove_dir(live.join("src/changed")).unwrap();
+    fs::write(live.join("src/changed"), "tracked edit").unwrap();
+    let saved = ok(cli(project, &capture));
+    assert!(
+        saved
+            .contains("Capture mode: tracked (untracked paths omitted; includes proven deletions)")
+    );
+    for path in ["src/deleted", "src/deleted-dir", "src/spelling"] {
+        assert!(
+            saved.contains(&format!("Removed from selected source: {path} (")),
+            "{saved}"
+        );
+    }
+    for omitted in ["SPELLING", "ignored-fifo", "src/new", "build"] {
+        assert!(!saved.contains(omitted), "{saved}");
+    }
+    let after = repo.status().unwrap();
+    assert_eq!(after.generation, 4);
+    assert_eq!(after.revision, selected.revision);
+    assert_ne!(after.root, selected.root);
+    assert!(
+        repo.capture_observation("tracked")
+            .unwrap()
+            .unwrap()
+            .starts_with(b"AVCOBS03\x03")
+    );
+    assert!(ok(cli(project, &tracked)).contains("No differences in observed scopes."));
     assert_eq!(fs::read(live.join("src/new")).unwrap(), b"private edit");
+
+    // Replay without touching even the source directory, and do not allow the
+    // same request key to stand for "include and read all descendants".
+    fs::write(live.join("src/changed"), b"later unsaved edit").unwrap();
+    let parked = live.with_extension("parked");
+    fs::rename(live, &parked).unwrap();
+    let replay = cli(project, &capture);
+    fs::rename(parked, live).unwrap();
+    assert_eq!(ok(replay), saved);
+    let other_mode = [
+        "--experimental",
+        "capture",
+        "--recursive",
+        "--remove-missing",
+        "--from",
+        from,
+        "--expected-generation",
+        "3",
+        "--request-key",
+        "tracked",
+        ".",
+    ];
+    refused(cli(project, &other_mode), "request key reused");
+    let restored = project.canonicalize().unwrap().join("restored");
+    ok(cli(
+        project,
+        &[
+            "--experimental",
+            "recover",
+            "capture",
+            "tracked",
+            "--to",
+            restored.to_str().unwrap(),
+        ],
+    ));
+    assert_eq!(
+        fs::read(restored.join("src/changed")).unwrap(),
+        b"tracked edit"
+    );
+    assert_eq!(
+        fs::read(restored.join("selected-only")).unwrap(),
+        b"second edit"
+    );
+    for omitted in [
+        "src/new",
+        "src/SPELLING",
+        "src/ignored-fifo",
+        "build",
+        "src/deleted-dir",
+        "src/deleted",
+    ] {
+        assert!(!restored.join(omitted).exists());
+    }
+    assert_eq!(
+        fs::read(live.join("src/changed")).unwrap(),
+        b"later unsaved edit"
+    );
+    assert_eq!(repo.status().unwrap(), after);
 }
 
 #[test]
@@ -255,6 +385,22 @@ fn worktree_status_refuses_partial_or_corrupt_observation_instead_of_reporting_c
     );
     refused(
         cli(project, &["status", "--worktree", "--tracked"]),
+        "object hash mismatch",
+    );
+    assert_eq!(counts(&db), before);
+    refused(
+        cli(
+            project,
+            &[
+                "--experimental",
+                "capture",
+                "--tracked",
+                "--expected-generation",
+                "1",
+                "--request-key",
+                "damaged",
+            ],
+        ),
         "object hash mismatch",
     );
     assert_eq!(counts(&db), before);

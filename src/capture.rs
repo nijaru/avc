@@ -5,8 +5,9 @@
 //! NOFOLLOW directory descriptors and raw basenames. Administrative `.avc`/`.git`
 //! names (ASCII case-insensitive) and directory identity aliases are unobserved:
 //! no descendant is opened, and existing excluded Source bindings are preserved.
-//! Missing ordinary Source bindings refuse unless RecursiveRemovingMissing
-//! observes their absence in a fully scanned existing parent. Explicit missing
+//! Missing ordinary Source bindings refuse unless RecursiveRemovingMissing or
+//! Tracked observes their absence in a fully enumerated existing parent. Tracked
+//! scans the selected root without opening or descending into new names. Explicit missing
 //! scopes may prune tracked bindings using membership-only parent enumeration:
 //! unselected siblings contribute names, never payload observations. Missing
 //! parents/root and directory-to-leaf changes refuse. Non-directory Source
@@ -32,8 +33,8 @@
 //! hostile same-user actor is outside this contract. No database file is opened.
 //!
 //! Private witness v3 grammar (all integers little-endian; strict EOF):
-//! `AVCOBS03`, mode u8 (0=Leaves, 1=Recursive, 2=RecursiveRemovingMissing), raw
-//! absolute root (u32 length + bytes), root-chain count u32, that many 72-byte
+//! `AVCOBS03`, mode u8 (0=Leaves, 1=Recursive, 2=RecursiveRemovingMissing,
+//! 3=Tracked), raw absolute root (u32 length + bytes), root-chain count u32, that many 72-byte
 //! stats (from `/` through root), files/symlinks/scanned-directories/removed counts
 //! (four u64), record count u32, then records. Each record is path (u32 component
 //! count, each u32 length + raw bytes), kind u8, then kind-specific data:
@@ -41,7 +42,7 @@
 //! 3=scanned directory: stat + u32 raw child-name count + each u32 length/raw name
 //! (sorted, unique, including excluded live names, from enumeration through EOF);
 //! 4=UNOBSERVED exclusion, 5=absent old binding: no further data. Kind 5 requires
-//! mode 2, a nonempty nonadministrative path, and a scanned immediate parent whose
+//! mode 2 or 3, a nonempty nonadministrative path, and a scanned immediate parent whose
 //! full name list lacks that raw basename. Records follow sorted-scope,
 //! sorted-live-child depth-first traversal; Base-only exclusions/absences follow
 //! that directory's live children. Ancestor records may repeat. Exclusions also
@@ -52,6 +53,7 @@
 //! Equal checks are encoded once; ancestor stats assert only identity/mode.
 //! Directory counts describe enumerations, not complete child-payload capture;
 //! file/link counts describe observations, not preserved excluded Source entries.
+//! Tracked records full raw membership but no payload records for new names.
 //! `report` validates framing and derives diagnostics, not Source authority.
 //! Payload bytes belong only to Native Blobs and are never repeated in evidence.
 
@@ -67,6 +69,13 @@ pub enum CaptureMode {
     Leaves = 0,
     Recursive = 1,
     RecursiveRemovingMissing = 2,
+    Tracked = 3,
+}
+
+impl CaptureMode {
+    fn removes_missing(self) -> bool {
+        matches!(self, Self::RecursiveRemovingMissing | Self::Tracked)
+    }
 }
 
 impl TryFrom<u8> for CaptureMode {
@@ -77,6 +86,7 @@ impl TryFrom<u8> for CaptureMode {
             0 => Ok(Self::Leaves),
             1 => Ok(Self::Recursive),
             2 => Ok(Self::RecursiveRemovingMissing),
+            3 => Ok(Self::Tracked),
             _ => Err(refused("mode", "unknown capture mode")),
         }
     }
@@ -101,6 +111,12 @@ pub(crate) fn administrative(name: &[u8]) -> bool {
 /// Validate the entire scope without filesystem access. The caller may retain
 /// its own sorted representation; this function owns the shared scope policy.
 pub(crate) fn validate_paths(paths: &[Vec<Vec<u8>>], mode: CaptureMode) -> Result<()> {
+    if mode == CaptureMode::Tracked && !matches!(paths, [root] if root.is_empty()) {
+        return Err(refused(
+            "paths",
+            "tracked mode requires exactly the root scope",
+        ));
+    }
     if paths.is_empty() || paths.len() > 1024 {
         return Err(refused("paths", "requires 1..=1024 explicit paths"));
     }
@@ -135,8 +151,8 @@ pub struct Observation {
 
 /// Observe explicit leaves or recursive directory scopes without changing live
 /// files or persisting anything. On refusal, unpublished immutable engine objects may
-/// remain, but no observation root is returned. Only mode 2 may prune old bindings,
-/// using complete parent enumeration and successful directory guards.
+/// remain, but no observation root is returned. Removal modes may prune old
+/// bindings using complete parent enumeration and successful directory guards.
 pub fn observe(
     engine: &mut Engine,
     base: Id,
@@ -156,51 +172,17 @@ pub(crate) fn observe_verified(
     paths: &[Vec<Vec<u8>>],
     mode: CaptureMode,
 ) -> Result<(Observation, BTreeSet<Id>)> {
-    verify_observation(engine, base, directory, paths, mode, Descendants::All)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Descendants {
-    All,
-    Tracked,
-}
-
-/// Return only a report and a temporary diff root, never a capture witness.
-pub(crate) fn inspect_tracked(
-    engine: &mut Engine,
-    base: Id,
-    directory: &Path,
-) -> Result<(Id, CaptureReport)> {
-    let (observation, _) = verify_observation(
-        engine,
-        base,
-        directory,
-        &[vec![]],
-        CaptureMode::RecursiveRemovingMissing,
-        Descendants::Tracked,
-    )?;
-    Ok((observation.root, report(&observation.witnesses)?))
-}
-
-fn verify_observation(
-    engine: &mut Engine,
-    base: Id,
-    directory: &Path,
-    paths: &[Vec<Vec<u8>>],
-    mode: CaptureMode,
-    descendants: Descendants,
-) -> Result<(Observation, BTreeSet<Id>)> {
     validate_paths(paths, mode)?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use crate::repository::{MAX_OBJECT_BYTES, limits};
-        let observation = unix::observe(engine, base, directory, paths, mode, descendants)?;
+        let observation = unix::observe(engine, base, directory, paths, mode)?;
         let owning = engine.verify_bounded_closure(observation.root, limits(), MAX_OBJECT_BYTES)?;
         Ok((observation, owning))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = (engine, base, directory, paths, mode, descendants);
+        let _ = (engine, base, directory, paths, mode);
         Err(crate::repository::Error::Invalid(
             "observation refused: unsupported platform (requires Linux or macOS dirfds)".into(),
         ))
@@ -347,6 +329,17 @@ pub fn report(witnesses: &[u8]) -> Result<CaptureReport> {
             return Err(refused("witnesses", "path byte limit"));
         }
         let kind = input.take(1)?[0];
+        if mode == CaptureMode::Tracked
+            && (kind == 0
+                || path
+                    .split_last()
+                    .is_some_and(|(_, parent)| !scanned.contains_key(parent)))
+        {
+            return Err(refused(
+                "witnesses",
+                "tracked evidence requires scanned parents",
+            ));
+        }
         if kind != 4 && path.iter().any(|name| administrative(name)) {
             return Err(refused("witnesses", "observed administrative path"));
         }
@@ -415,10 +408,10 @@ pub fn report(witnesses: &[u8]) -> Result<CaptureReport> {
                     .push(path.into_iter().map(<[u8]>::to_vec).collect());
             }
             5 => {
-                if mode != CaptureMode::RecursiveRemovingMissing || path.is_empty() {
+                if !mode.removes_missing() || path.is_empty() {
                     return Err(refused(
                         "witnesses",
-                        "absence requires mode 2 and nonempty path",
+                        "absence requires a removal mode and nonempty path",
                     ));
                 }
                 if expanded_names == MAX_ENTRIES || !absent.insert(path) {
@@ -440,6 +433,12 @@ pub fn report(witnesses: &[u8]) -> Result<CaptureReport> {
         {
             return Err(refused("witnesses", "expanded entry limit"));
         }
+    }
+    if mode == CaptureMode::Tracked && !scanned.contains_key(&Vec::new()) {
+        return Err(refused(
+            "witnesses",
+            "tracked evidence requires a scanned root",
+        ));
     }
     for path in &observed {
         for length in 1..=path.len() {
@@ -1220,7 +1219,6 @@ mod unix {
             chain: &mut Vec<Directory>,
             path: crate::engine::Path,
             prior: Entry,
-            descendants: Descendants,
         ) -> Result<Entry> {
             // One frame and descriptor per directory depth; no Rust recursion.
             let mut stack = vec![self.frame(chain, path, prior)?];
@@ -1234,7 +1232,7 @@ mod unix {
                     let prior = frame.prior.remove(&name).unwrap_or(Entry::Absent);
                     // Raw names still establish membership, but untracked
                     // content must not be statted, opened or descended into.
-                    if descendants == Descendants::Tracked
+                    if self.mode == CaptureMode::Tracked
                         && prior == Entry::Absent
                         && !administrative(&name)
                     {
@@ -1263,12 +1261,12 @@ mod unix {
                         &context,
                     )?;
                     if FileType::from_raw_mode(raw.st_mode).is_dir() {
-                        if descendants == Descendants::Tracked
+                        if self.mode == CaptureMode::Tracked
                             && matches!(prior, Entry::File { .. } | Entry::Symlink(_))
                         {
                             return Err(refused(
                                 &context,
-                                "tracked leaf replaced by a directory; inspect this path explicitly",
+                                "tracked leaf replaced by a directory; select this path explicitly",
                             ));
                         }
                         let child = open_directory(
@@ -1294,11 +1292,11 @@ mod unix {
                     // administrative aliases get a special metadata-only lookup.
                     let fd = &chain.last().expect("scan directory present").fd;
                     let excluded = administrative(&name)
-                        || (self.mode == CaptureMode::RecursiveRemovingMissing
+                        || (self.mode.removes_missing()
                             && missing_administrative_alias(fd, &name)?);
                     let kind = if excluded {
                         4
-                    } else if self.mode == CaptureMode::RecursiveRemovingMissing {
+                    } else if self.mode.removes_missing() {
                         self.require_prunable(&entry)?;
                         5
                     } else {
@@ -1366,7 +1364,6 @@ mod unix {
         directory: &Path,
         paths: &[Vec<Vec<u8>>],
         mode: CaptureMode,
-        descendants: Descendants,
     ) -> Result<Observation> {
         let request = preflight(directory, paths)?;
         // Resolve only the explicitly trusted root to exclude physical admin
@@ -1462,9 +1459,7 @@ mod unix {
                 );
                 match named {
                     Ok(raw) => Some(FileType::from_raw_mode(raw.st_mode).is_dir()),
-                    Err(rustix::io::Errno::NOENT)
-                        if mode == CaptureMode::RecursiveRemovingMissing =>
-                    {
+                    Err(rustix::io::Errno::NOENT) if mode.removes_missing() => {
                         if prior == Entry::Absent {
                             return Err(refused(&context, "missing untracked path"));
                         }
@@ -1493,7 +1488,7 @@ mod unix {
                     )?;
                     chain.push(child);
                 }
-                let value = scanner.subtree(&mut chain, path.clone(), prior, descendants)?;
+                let value = scanner.subtree(&mut chain, path.clone(), prior)?;
                 if !path.is_empty() {
                     chain.pop();
                 }
@@ -1653,7 +1648,7 @@ mod unix {
                     };
                     assert_eq!(
                         scanner
-                            .subtree(&mut chain, vec![], Entry::Directory(base), Descendants::All)
+                            .subtree(&mut chain, vec![], Entry::Directory(base))
                             .is_err(),
                         remaining == 1
                     );

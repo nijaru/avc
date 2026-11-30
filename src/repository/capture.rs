@@ -5,9 +5,10 @@ use crate::{
     engine::Difference,
 };
 
-/// Exact requested filesystem scope and inclusion/removal policy. Recursive
-/// scopes include new descendants; removal requires explicit consent and complete
-/// directory coverage. Relative directory inputs become absolute lexically;
+/// Exact requested filesystem scope and inclusion/removal policy. Ordinary
+/// recursive scopes include new descendants; tracked scope omits new names.
+/// Removal requires a removal mode and guarded raw parent membership.
+/// Relative directory inputs become absolute lexically;
 /// constructing retry identity never opens the source.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CaptureScope {
@@ -31,6 +32,11 @@ impl CaptureScope {
     /// still refuse; unselected sibling payloads are not captured.
     pub fn recursive_removing_missing(directory: &Path, paths: Vec<Vec<Vec<u8>>>) -> Result<Self> {
         Self::with_mode(directory, paths, CaptureMode::RecursiveRemovingMissing)
+    }
+    /// Capture the whole selected source, excluding untracked live names.
+    /// Includes removals proved by successful parent enumeration.
+    pub fn tracked(directory: &Path) -> Result<Self> {
+        Self::with_mode(directory, vec![vec![]], CaptureMode::Tracked)
     }
     fn with_mode(
         directory: &Path,
@@ -185,37 +191,21 @@ impl Repository {
     /// observation policy. Neither repository state nor live files are updated.
     /// A later capture is a new observation, not confirmation of these bytes.
     pub fn inspect_worktree(project: &Path, scope: &CaptureScope) -> Result<WorktreeStatus> {
-        Self::compare_worktree(project, |engine, base| {
-            let (observation, _) = observe_scope(engine, base, scope)?;
-            Ok((
-                observation.root,
-                crate::capture::report(&observation.witnesses)?,
-            ))
+        let connection = open_read_only(project)?;
+        require_live_format(&connection)?;
+        let (selected, mut engine) = Self { connection }.load()?;
+        let (observation, _) = observe_scope(&mut engine, selected.root, scope)?;
+        Ok(WorktreeStatus {
+            selected,
+            differences: engine.diff(selected.root, observation.root)?,
+            observed: crate::capture::report(&observation.witnesses)?,
         })
     }
 
     /// Inspect only bindings in the selected source. Raw names in tracked
     /// directories still establish absence; new live payloads are not read.
     pub fn inspect_tracked_worktree(project: &Path, directory: &Path) -> Result<WorktreeStatus> {
-        Self::compare_worktree(project, |engine, base| {
-            crate::capture::inspect_tracked(engine, base, &directory.canonicalize()?)
-        })
-    }
-
-    fn compare_worktree(
-        project: &Path,
-        observe: impl FnOnce(&mut Engine, Id) -> Result<(Id, CaptureReport)>,
-    ) -> Result<WorktreeStatus> {
-        let connection = open_read_only(project)?;
-        require_live_format(&connection)?;
-        let (selected, mut engine) = Self { connection }.load()?;
-        let (root, observed) = observe(&mut engine, selected.root)?;
-        let differences = engine.diff(selected.root, root)?;
-        Ok(WorktreeStatus {
-            selected,
-            differences,
-            observed,
-        })
+        Self::inspect_worktree(project, &CaptureScope::tracked(directory)?)
     }
 
     /// List retained captures by exact request key from one SQL snapshot.
@@ -412,12 +402,18 @@ mod tests {
         assert_ne!(removing, root);
         assert!(removing.encode().starts_with(b"AVCCAP03\x02"));
         assert_eq!(CaptureScope::decode(&removing.encode()).unwrap(), removing);
+        let tracked = CaptureScope::tracked(directory).unwrap();
+        assert!(tracked.encode().starts_with(b"AVCCAP03\x03"));
+        assert_eq!(CaptureScope::decode(&tracked.encode()).unwrap(), tracked);
+        let mut nonroot = recursive.encode();
+        nonroot[8] = CaptureMode::Tracked as u8;
+        assert!(CaptureScope::decode(&nonroot).is_err());
     }
 
     #[test]
     fn stored_scope_rejects_unknown_mode_old_version_and_trailing_or_noncanonical_data() {
         let root = CaptureScope::recursive(Path::new("/input"), vec![Vec::new()]).unwrap();
-        for mode in [0, 3, 255] {
+        for mode in [0, 4, 255] {
             let mut bytes = root.encode();
             bytes[8] = mode;
             assert!(CaptureScope::decode(&bytes).is_err());

@@ -256,7 +256,7 @@ struct AuthorArgs {
     #[usage(long)]
     request_key: String,
 }
-/// Pin explicit source scopes for review; never author or write live files.
+/// Pin tracked changes or explicit source paths for review; never author or write live files.
 #[derive(Args)]
 struct Capture {
     /// Source directory; defaults to the project directory.
@@ -268,12 +268,15 @@ struct Capture {
     /// Remove absent raw-name bindings only within fully scanned existing directories.
     #[usage(long, requires("--recursive"))]
     remove_missing: bool,
+    /// Capture all selected bindings, including proven deletions; do not read new paths.
+    #[usage(long, conflicts("--recursive", "--remove-missing"))]
+    tracked: bool,
     #[usage(long)]
     expected_generation: u64,
     #[usage(long)]
     request_key: String,
     /// Relative scopes; missing tracked paths need --remove-missing and an existing parent.
-    #[usage(required)]
+    #[usage(required_unless("--tracked"), conflicts("--tracked"))]
     paths: Vec<PathBuf>,
 }
 /// Replay one clean selected change onto an exact native revision; no restacking.
@@ -805,24 +808,24 @@ fn print_status(selected: Selection, filesystem: &str) {
 }
 
 fn inspect_worktree(project: &Path, args: StatusArgs) -> Result<()> {
-    let paths = if args.paths.is_empty() {
-        vec![vec![]]
-    } else {
-        scope_paths(args.paths)?
-    };
-    let scope =
-        CaptureScope::recursive_removing_missing(args.from.as_deref().unwrap_or(project), paths)?;
-    let (status, description) = if args.tracked {
+    let directory = args.from.as_deref().unwrap_or(project);
+    let (scope, description) = if args.tracked {
         (
-            Repository::inspect_tracked_worktree(project, scope.directory())?,
+            CaptureScope::tracked(directory)?,
             "compared selected bindings (untracked paths omitted; not an atomic snapshot)",
         )
     } else {
+        let paths = if args.paths.is_empty() {
+            vec![vec![]]
+        } else {
+            scope_paths(args.paths)?
+        };
         (
-            Repository::inspect_worktree(project, &scope)?,
+            CaptureScope::recursive_removing_missing(directory, paths)?,
             "compared requested scopes (not an atomic snapshot)",
         )
     };
+    let status = Repository::inspect_worktree(project, &scope)?;
     print_status(status.selected, description);
     println!(
         "From: {}",
@@ -1002,6 +1005,8 @@ fn print_receipt(receipt: &SelectionReceipt) {
                     "recursive (no ignore rules; missing selected paths refuse)",
                 avc::capture::CaptureMode::RecursiveRemovingMissing =>
                     "recursive with removal of proven-missing bindings (parent coverage required)",
+                avc::capture::CaptureMode::Tracked =>
+                    "tracked (untracked paths omitted; includes proven deletions)",
             }
         );
         for path in scope.paths() {
@@ -1728,7 +1733,9 @@ fn run(cli: CommandLine) -> Result<()> {
         Command::Capture(args) => {
             let paths = scope_paths(args.paths)?;
             let directory = args.from.as_deref().unwrap_or(&cli.repository);
-            let scope = if args.remove_missing {
+            let scope = if args.tracked {
+                CaptureScope::tracked(directory)?
+            } else if args.remove_missing {
                 CaptureScope::recursive_removing_missing(directory, paths)?
             } else if args.recursive {
                 CaptureScope::recursive(directory, paths)?

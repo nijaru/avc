@@ -103,6 +103,7 @@ enum BranchCommand {
     /// Free a branch held by a lost linked directory. Run in the primary project.
     Release(BranchTarget),
     List(BranchList),
+    Path(BranchPath),
 }
 #[derive(Args)]
 struct BranchTarget {
@@ -110,6 +111,14 @@ struct BranchTarget {
 }
 #[derive(Args)]
 struct BranchDetach;
+/// Print the verified directory of an attached branch.
+#[derive(Args)]
+struct BranchPath {
+    name: BranchName,
+    /// Print exact path bytes followed by a NUL, for scripts.
+    #[usage(long)]
+    print0: bool,
+}
 /// List local branches and where they are attached.
 #[derive(Args)]
 struct BranchList {
@@ -1957,6 +1966,24 @@ fn run(cli: CommandLine) -> Result<()> {
         return Ok(());
     }
     if let Command::Branch(Branches {
+        command: BranchCommand::Path(args),
+    }) = &cli.command
+    {
+        let path = Repository::branch_path(project, &args.name)?;
+        if args.print0 {
+            let mut out = std::io::stdout().lock();
+            out.write_all(path.as_os_str().as_encoded_bytes())?;
+            out.write_all(b"\0")?;
+        } else {
+            let plain = path
+                .to_str()
+                .filter(|s| !s.chars().any(char::is_control))
+                .ok_or("branch path is not plain text; use --print0 to read the exact path")?;
+            println!("{plain}");
+        }
+        return Ok(());
+    }
+    if let Command::Branch(Branches {
         command: BranchCommand::Release(args),
     }) = &cli.command
     {
@@ -2035,7 +2062,9 @@ fn run(cli: CommandLine) -> Result<()> {
                     current.ok_or("This worktree is already detached.")?,
                     "Detached",
                 ),
-                BranchCommand::List(_) | BranchCommand::Release(_) => unreachable!(),
+                BranchCommand::List(_) | BranchCommand::Path(_) | BranchCommand::Release(_) => {
+                    unreachable!()
+                }
             };
             let receipt =
                 repo.change_branch(action, &name, selection.generation, &new_request_key()?)?;

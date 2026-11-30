@@ -193,6 +193,21 @@ impl Repository {
         }
     }
 
+    /// Locate an attached branch by its registered directory and store identity.
+    /// This is a read-only observation, not a lease on the returned path.
+    pub fn branch_path(source: &Path, name: &BranchName) -> Result<PathBuf> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return branch_path(source, name);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let repo = Self::open_for_inspection(source)?;
+            if repo.branch_context()?.1.as_ref() != Some(name) {
+                return Err(invalid("branch is not attached"));
+            }
+            Ok(source.canonicalize()?)
+        }
+    }
+
     /// Freeze a branch whose linked worktree can no longer open this store.
     /// Run from the primary project; never remove or rewrite any working files.
     pub fn release_lost_branch(
@@ -208,6 +223,56 @@ impl Repository {
             Err(invalid("linked worktrees require Linux or macOS"))
         }
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn branch_path(source: &Path, name: &BranchName) -> Result<PathBuf> {
+    let source = source.canonicalize()?;
+    let target = OpenTarget::resolve(&source)?;
+    let database = database_identity(&target.primary)?;
+    let connection = open_existing(&target.primary, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    configure_bounds(&connection)?;
+    require_live_format(&connection)?;
+    target.worktree(&connection)?;
+    let tx = connection.unchecked_transaction()?;
+    let (owner, path): (Option<i64>, Option<Vec<u8>>) = tx
+        .query_row(
+            "SELECT b.worktree, w.project FROM branches b LEFT JOIN worktrees w ON w.worktree = b.worktree
+             WHERE b.name = ?1",
+            [name.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .ok_or_else(|| invalid("unknown branch"))?;
+    let owner = owner
+        .ok_or_else(|| invalid("branch is not attached; open it with worktree add --branch"))?;
+    if selection(&tx, owner)?.revision.is_none() {
+        return Err(invalid("attached branch has no authored revision"));
+    }
+    let path = match (owner, path) {
+        (PRIMARY_WORKTREE, None) => target.primary.clone(),
+        (owner, Some(bytes)) if owner > PRIMARY_WORKTREE => {
+            let path = PathBuf::from(OsStr::from_bytes(&bytes));
+            if !path.is_absolute() || path.canonicalize().ok().as_ref() != Some(&path) {
+                return Err(invalid("branch's registered directory is missing or moved"));
+            }
+            path
+        }
+        _ => return Err(invalid("invalid branch worktree registration")),
+    };
+    // Reopen the visible marker, not merely the recorded path. A copied,
+    // replaced or redirected directory must not be returned as this branch.
+    let result = OpenTarget::resolve(&path)?;
+    if result.primary != target.primary
+        || result.worktree(&tx)? != owner
+        || database_identity(&target.primary)? != database
+    {
+        return Err(invalid(
+            "branch directory no longer names its registered worktree and store",
+        ));
+    }
+    tx.commit()?;
+    Ok(path)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

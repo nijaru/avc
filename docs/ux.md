@@ -34,7 +34,13 @@ Keep both directories at their original locations. An interrupted add may leave 
 
 ### Name a local branch
 
-In a detached worktree with a commit, run `avc --experimental branch new NAME`. The branch follows this worktree's authored head when you commit, amend, rebase or undo. `avc status` shows its name; `avc branch list` shows the exact tips and which branches are attached. Branches are separate from `ref set` aliases and Git upstream bindings.
+In a detached worktree with a commit, run `avc --experimental branch new NAME`. The branch follows this worktree's authored head when you commit, amend, rebase or undo. `avc status` shows its name; `avc branch list` shows the exact tips and which branches are attached. `avc branch path NAME` prints the directory where a branch is open after checking that the registration still matches. For example:
+
+```sh
+dir=$(avc branch path feature) && cd -- "$dir"
+```
+
+Use `--print0` for paths that cannot be printed as one plain text line. A detached branch has no directory to return; use `worktree add --branch` to open it. Branches are separate from `ref set` aliases and Git upstream bindings.
 
 Run `avc --experimental branch detach` before giving up a worktree. It keeps the branch's last tip and leaves saved and live edits where they are. To resume in a new directory, run `avc --experimental worktree add ../task --branch NAME`. It publishes the directory before attaching; if attachment loses a race or isn't acknowledged, inspect the new directory with `status`. To attach in an existing detached worktree, run `avc --experimental branch attach NAME`. Attach refuses a different authored revision or a branch held by another worktree. Attach and detach never update files. `history select` requires a detached worktree, and `history undo` does not reverse attachments.
 

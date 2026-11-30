@@ -353,6 +353,66 @@ fn a_branch_tracks_authoring_and_undo_without_touching_other_worktrees() {
 }
 
 #[test]
+fn branch_path_finds_the_live_owner_not_a_copied_or_restored_registration() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let primary = root.join("main");
+    let linked = root.join("feature branch\nnext line");
+    let later = root.join("moved");
+    let repo = seed(&primary);
+    cli(&primary, &["--experimental", "branch", "new", "main"]);
+    Repository::add_worktree(&primary, None, &linked).unwrap();
+    cli(&linked, &["--experimental", "branch", "new", "feature"]);
+    let before = repo.status().unwrap();
+    assert_eq!(
+        cli(&linked, &["branch", "path", "main"]),
+        format!("{}\n", primary.display())
+    );
+    refuse(&primary, &["branch", "path", "missing"], "unknown branch");
+    refuse(&primary, &["branch", "path", "feature"], "use --print0");
+    let exact = cli(&primary, &["branch", "path", "feature", "--print0"]);
+    assert_eq!(exact, format!("{}\0", linked.display()));
+
+    let backup = root.join("backup.sqlite");
+    let restored = root.join("restored");
+    Repository::backup_to(&primary, &backup).unwrap();
+    Repository::restore_backup(&backup, &restored).unwrap();
+    refuse(
+        &restored,
+        &["branch", "path", "feature", "--print0"],
+        "no longer names its registered worktree and store",
+    );
+    assert_eq!(
+        cli(&restored, &["branch", "path", "main"]),
+        format!("{}\n", restored.display())
+    );
+    fs::rename(&linked, &later).unwrap();
+    refuse(
+        &primary,
+        &["branch", "path", "feature"],
+        "registered directory is missing or moved",
+    );
+    fs::create_dir_all(linked.join(".avc")).unwrap();
+    fs::copy(later.join(".avc/link"), linked.join(".avc/link")).unwrap();
+    refuse(
+        &primary,
+        &["branch", "path", "feature"],
+        "worktree link is not registered",
+    );
+    cli(
+        &primary,
+        &["--experimental", "branch", "release", "feature"],
+    );
+    refuse(
+        &primary,
+        &["branch", "path", "feature"],
+        "branch is not attached",
+    );
+    assert_eq!(repo.status().unwrap(), before);
+    assert_eq!(fs::read(later.join("note")).unwrap(), b"authored\n");
+}
+
+#[test]
 fn two_worktrees_cannot_both_attach_the_same_frozen_branch() {
     let temp = tempfile::tempdir().unwrap();
     let primary = temp.path().join("main");

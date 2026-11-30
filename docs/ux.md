@@ -84,18 +84,20 @@ avc status
 avc status --no-worktree
 avc status --worktree src README.md
 avc status --worktree --from ../editor-copy src/deleted.rs
-avc status --worktree --tracked
+avc status --tracked
 ```
 
-`status` has two sections: **Saved but uncommitted** compares selected source to the last authored revision, or empty source before the first commit. **On disk, not saved** compares live files to that same selected source. A path can appear in both sections if you edited it again after capture. `--no-worktree` shows only saved changes, even when live files are unavailable. Both retained roots are verified within a single closure budget.
+`status` separates three kinds of changes. **Saved but uncommitted** compares selected source to the last authored revision, or empty source before the first commit. **On disk, not saved** compares live files to that same selected source. A path can appear in both sections if you edited it again after capture. `--no-worktree` shows only saved changes, even when live files are unavailable. Both retained roots are verified within a single closure budget.
 
-By default, status scans tracked paths only. It reads names in tracked directories to prove removals, but does not list new paths, read their contents, or descend into new directories. A spelling change can appear as removal of the old name, with the new name omitted. `--worktree PATH` inspects an explicit addition or a tracked file replaced by a directory; without paths, `--worktree` scans the entire directory including new files. `--worktree --tracked` keeps the tracked-only scope. Paths are relative to `--from`, which defaults to the project directory. A path scope limits the live comparison, not the saved section. Ignore rules do not apply. New and removed directory bindings are listed as units.
+**Untracked** lists new names under tracked directories. A new directory is listed as one name; AVC doesn't descend into it or open other untracked contents. Status uses UTF-8 `.gitignore` files in the scanned tree, with nested rules overriding outer rules and no reinclusion under an ignored parent. It doesn't follow symlinked rule files or load global or Git-local excludes. Rules are bounded to 256 KiB and 4,096 lines per scan. `--tracked` omits discovery and skips reading ignore rules as policy. Tracked changes are shown regardless of ignore rules.
+
+`--worktree PATH` inspects an explicit addition or a tracked file replaced by a directory; without paths, `--worktree` scans the entire directory including new files. These explicit scopes do not apply ignore rules. Paths are relative to `--from`, which defaults to the project directory. A path scope limits the live comparison, not the saved section.
 
 Status never captures or writes live files. It reports skipped paths such as `.avc` and `.git`, and refuses unreadable, unsupported, or detectably changing input instead of reporting it as clean. It is not an atomic snapshot. A later capture reads live bytes anew; use `diff --text --capture KEY` to review the exact proposed commit.
 
 ## 3. Exact authoring and change editing
 
-With `AVC_AUTHOR` set, use `avc --experimental commit -m MESSAGE` for tracked edits and deletions, or append relative paths to commit only those paths. New files must be named or be inside a named directory. A named directory includes all its descendants except administration paths; ignore rules are not implemented. A worktree commit refuses an unchanged candidate, unresolved conflicts, and outstanding saved changes. It observes files once for the commit, checks the selection generation, and publishes source and revision together. A preceding `diff` does not pin the bytes for a later commit.
+With `AVC_AUTHOR` set, use `avc --experimental commit -m MESSAGE` for tracked edits and deletions, or append relative paths to commit only those paths. New files must be named or be inside a named directory. A named directory includes all its descendants except administration paths; `.gitignore` only affects status discovery. A worktree commit refuses an unchanged candidate, unresolved conflicts, and outstanding saved changes. It observes files once for the commit, checks the selection generation, and publishes source and revision together. A preceding `diff` does not pin the bytes for a later commit.
 
 To record an already-saved selection, use `avc diff --saved` and then `avc --experimental commit --saved -m MESSAGE`. Neither reads live files. If other processes also change the selection between commands, use a capture key to pin what you reviewed. After an interrupted human command, check `avc history operations` for the outcome before running another command.
 

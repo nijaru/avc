@@ -357,9 +357,8 @@ fn plain_status_distinguishes_saved_and_live_edits_to_one_path() {
     fs::write(&file, b"original\n").unwrap();
     let scope = CaptureScope::new(project, vec![vec![b"parser".to_vec()]]).unwrap();
     let initial = ok(cli(project, &["status"]));
-    assert!(initial.contains("untracked paths omitted"));
     assert!(initial.contains("Saved but uncommitted:\nNone."));
-    assert!(!initial.contains("parser"));
+    assert!(initial.contains("Untracked (name only; include explicitly to commit):\nparser\n"));
     repo.capture(&scope, 0, "base").unwrap();
     repo.commit("Example", "Base", 1, "commit").unwrap();
     fs::write(&file, b"saved\n").unwrap();
@@ -376,7 +375,7 @@ fn plain_status_distinguishes_saved_and_live_edits_to_one_path() {
     );
     let (_, live) = report.split_once("On disk, not saved:\n").unwrap();
     assert!(live.contains("Modified: parser\n"), "{report}");
-    assert!(!report.contains("private"));
+    assert!(report.contains("Untracked (name only; include explicitly to commit):\nprivate\n"));
     let saved_only = ok(cli(project, &["status", "--no-worktree"]));
     assert!(saved_only.contains("Filesystem: not scanned"));
     assert!(saved_only.contains("Saved but uncommitted:\nModified: parser\n"));
@@ -405,6 +404,110 @@ fn plain_status_distinguishes_saved_and_live_edits_to_one_path() {
         "object hash mismatch",
     );
     assert_eq!(counts(&db), before);
+}
+
+#[test]
+fn plain_status_lists_new_names_and_applies_project_ignore_rules_only_to_discovery() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut repo = Repository::init(root).unwrap();
+    for path in ["src", "generated"] {
+        fs::create_dir(root.join(path)).unwrap();
+        fs::write(root.join(path).join("tracked.tmp"), b"base").unwrap();
+    }
+    let scope = CaptureScope::recursive(root, vec![vec![]]).unwrap();
+    repo.capture(&scope, 0, "base").unwrap();
+    repo.commit("Example", "Base", 1, "commit").unwrap();
+
+    fs::write(
+        root.join(".gitignore"),
+        b"build/\n/generated/\n*.tmp\n/root-only\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/.gitignore"), b"!keep.tmp\n/inner\n").unwrap();
+    // Rules under an ignored parent cannot make an untracked child visible.
+    fs::write(root.join("generated/.gitignore"), b"!show.tmp\n").unwrap();
+    for path in ["src/tracked.tmp", "generated/tracked.tmp"] {
+        fs::write(root.join(path), b"edited").unwrap();
+    }
+    for path in [
+        "src/keep.tmp",
+        "src/hide.tmp",
+        "src/root-only",
+        "root-only",
+        "src/inner",
+        "generated/show.tmp",
+    ] {
+        fs::write(root.join(path), b"new").unwrap();
+    }
+    for path in ["build", "new-dir"] {
+        fs::create_dir(root.join(path)).unwrap();
+        assert!(
+            Command::new("mkfifo")
+                .arg(root.join(path).join("not-inspected"))
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    assert!(
+        Command::new("mkfifo")
+            .arg(root.join("src/new\t\x1b"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    symlink("build", root.join("src/build")).unwrap(); // directory-only rules do not hide links
+    let db = Connection::open(root.join(".avc/store.sqlite")).unwrap();
+    let before = counts(&db);
+    let state = repo.status().unwrap();
+    let report = ok(cli(root, &["status"]));
+    assert!(
+        report.contains("Modified: generated/tracked.tmp\n"),
+        "{report}"
+    );
+    assert!(report.contains("Modified: src/tracked.tmp\n"), "{report}");
+    let (_, new_names) = report
+        .split_once("Untracked (name only; include explicitly to commit):\n")
+        .unwrap();
+    assert_eq!(
+        new_names,
+        ".gitignore\nnew-dir/\nsrc/.gitignore\nsrc/build\nsrc/keep.tmp\nsrc/new\\t\\x1b\nsrc/root-only\n"
+    );
+    assert_eq!(counts(&db), before);
+    assert_eq!(repo.status().unwrap(), state);
+
+    // A symlinked rule file is not loaded. Tracked-only also avoids loading a
+    // malformed rule file and still reports tracked changes.
+    fs::remove_file(root.join("src/.gitignore")).unwrap();
+    let outside = tempfile::NamedTempFile::new().unwrap();
+    fs::write(outside.path(), b"root-only\n").unwrap();
+    symlink(outside.path(), root.join("src/.gitignore")).unwrap();
+    let report = ok(cli(root, &["status"]));
+    assert!(report.contains("src/root-only\n"), "{report}");
+    assert!(!report.contains("src/keep.tmp"), "{report}");
+    fs::write(root.join(".gitignore"), b"\xff").unwrap();
+    refused(cli(root, &["status"]), "UTF-8 ignore rules");
+    let tracked = ok(cli(root, &["status", "--tracked"]));
+    assert!(tracked.contains("Modified: src/tracked.tmp"), "{tracked}");
+    assert!(!tracked.contains("Untracked ("), "{tracked}");
+    assert_eq!(counts(&db), before);
+    assert_eq!(repo.status().unwrap(), state);
+
+    ok(cli(
+        root,
+        &[
+            "--experimental",
+            "commit",
+            "--author",
+            "Example",
+            "-m",
+            "Explicit",
+            "src/hide.tmp",
+        ],
+    ));
+    assert_eq!(ok(cli(root, &["show", "src/hide.tmp"])), "new");
+    assert!(!cli(root, &["show", "src/keep.tmp"]).status.success());
 }
 
 #[test]

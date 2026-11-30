@@ -12,6 +12,9 @@ usage-rs = "7.1.5"
 rusqlite = { version = "=0.40.2", features = ["backup", "bundled", "limits"] }
 tempfile = "=3.27.0"
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+ignore = "=0.4.34"
+
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "=1.1.6", features = ["fs"] }
 

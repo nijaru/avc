@@ -149,6 +149,43 @@ pub struct Observation {
     pub witnesses: Vec<u8>,
 }
 
+/// A new raw pathname, not a captured binding. New directories stand for an
+/// entire uninspected subtree, even if empty.
+#[derive(Debug)]
+pub struct UntrackedPath {
+    pub path: crate::engine::Path,
+    pub directory: bool,
+}
+
+pub(crate) fn observe_project(
+    engine: &mut Engine,
+    base: Id,
+    directory: &Path,
+) -> Result<(Observation, Vec<UntrackedPath>)> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use crate::repository::{MAX_OBJECT_BYTES, limits};
+        let result = unix::observe(
+            engine,
+            base,
+            directory,
+            &[vec![]],
+            CaptureMode::Tracked,
+            true,
+        )?;
+        engine.verify_bounded_closure(result.0.root, limits(), MAX_OBJECT_BYTES)?;
+        Ok(result)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (engine, base, directory);
+        Err(refused(
+            "status",
+            "requires Linux or macOS directory descriptors",
+        ))
+    }
+}
+
 /// Observe explicit leaves or recursive directory scopes without changing live
 /// files or persisting anything. On refusal, unpublished immutable engine objects may
 /// remain, but no observation root is returned. Removal modes may prune old
@@ -176,7 +213,7 @@ pub(crate) fn observe_verified(
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use crate::repository::{MAX_OBJECT_BYTES, limits};
-        let observation = unix::observe(engine, base, directory, paths, mode)?;
+        let (observation, _) = unix::observe(engine, base, directory, paths, mode, false)?;
         let owning = engine.verify_bounded_closure(observation.root, limits(), MAX_OBJECT_BYTES)?;
         Ok((observation, owning))
     }
@@ -989,8 +1026,85 @@ mod unix {
         )
     }
 
+    #[derive(Default)]
+    struct Discovery {
+        paths: Vec<UntrackedPath>,
+        path_bytes: usize,
+        rule_bytes: usize,
+        rule_lines: usize,
+    }
+
+    fn match_path(path: &[Vec<u8>]) -> std::path::PathBuf {
+        // Only string matching; the matcher never gets filesystem authority.
+        let mut relative = std::path::PathBuf::from("/");
+        for name in path {
+            relative.push(OsStr::from_bytes(name));
+        }
+        relative
+    }
+
+    impl Discovery {
+        fn record(&mut self, path: crate::engine::Path, directory: bool) -> Result<()> {
+            self.path_bytes += size_of::<UntrackedPath>()
+                + path.len() * size_of::<Vec<u8>>()
+                + path.iter().map(Vec::len).sum::<usize>();
+            if self.path_bytes > 8 * 1024 * 1024 {
+                return Err(refused(
+                    "status",
+                    "untracked report exceeds 8 MiB; use status --tracked",
+                ));
+            }
+            self.paths.push(UntrackedPath { path, directory });
+            Ok(())
+        }
+
+        fn rules(
+            &mut self,
+            fd: &OwnedFd,
+            path: &[Vec<u8>],
+            names: &[Vec<u8>],
+        ) -> Result<Option<ignore::gitignore::Gitignore>> {
+            const RULE_FILE: &[u8] = b".gitignore";
+            const MAX_RULE_BYTES: usize = 256 * 1024;
+            if names
+                .binary_search_by(|name| name.as_slice().cmp(RULE_FILE))
+                .is_err()
+            {
+                return Ok(None);
+            }
+            let context =
+                format!("{path:?}/.gitignore (use status --tracked to skip ignore rules)");
+            let raw = lstat(fd, OsStr::from_bytes(RULE_FILE), &context)?;
+            let kind = FileType::from_raw_mode(raw.st_mode);
+            if kind.is_symlink() || kind.is_dir() {
+                return Ok(None);
+            }
+            let (bytes, symlink, _, witness) =
+                leaf(fd, RULE_FILE, &context, MAX_RULE_BYTES - self.rule_bytes)?;
+            require_same(&Stat::from(raw, &context)?, &witness, &context)?;
+            debug_assert!(!symlink);
+            self.rule_bytes += bytes.len();
+            let rules = checked(
+                &context,
+                "read UTF-8 ignore rules",
+                std::str::from_utf8(&bytes),
+            )?;
+            let mut builder = ignore::gitignore::GitignoreBuilder::new(match_path(path));
+            for line in rules.trim_start_matches('\u{feff}').lines() {
+                self.rule_lines += 1;
+                if self.rule_lines > 4096 {
+                    return Err(refused(&context, "ignore rule line limit exceeds 4096"));
+                }
+                checked(&context, "parse ignore rule", builder.add_line(None, line))?;
+            }
+            let rules = checked(&context, "compile ignore rules", builder.build())?;
+            Ok((!rules.is_empty()).then_some(rules))
+        }
+    }
+
     struct Scanner<'a> {
         engine: &'a mut Engine,
+        discovery: Option<Discovery>,
         evidence: Evidence,
         captured: usize,
         expanded: usize,
@@ -1016,7 +1130,27 @@ mod unix {
         entries: Vec<(Vec<u8>, Entry)>,
         prior: std::collections::BTreeMap<Vec<u8>, Entry>,
         before: Stat,
+        rules: Option<ignore::gitignore::Gitignore>,
+        ignored: bool,
     }
+
+    fn ignored(stack: &[Frame], path: &[Vec<u8>], directory: bool) -> bool {
+        if stack.last().is_some_and(|parent| parent.ignored) {
+            return true;
+        }
+        let mut candidate = None;
+        for rules in stack.iter().rev().filter_map(|frame| frame.rules.as_ref()) {
+            let matched = rules.matched(
+                candidate.get_or_insert_with(|| match_path(path)).as_path(),
+                directory,
+            );
+            if !matched.is_none() {
+                return matched.is_ignore();
+            }
+        }
+        false
+    }
+
     impl Scanner<'_> {
         fn entry_budget(&mut self) -> Result<()> {
             if self.expanded == MAX_ENTRIES {
@@ -1075,6 +1209,7 @@ mod unix {
             chain: &[Directory],
             path: crate::engine::Path,
             prior: Entry,
+            ignored: bool,
         ) -> Result<Frame> {
             let context = format!("{path:?}");
             let prior = match prior {
@@ -1088,12 +1223,21 @@ mod unix {
                 _ => std::collections::BTreeMap::new(),
             };
             let coverage = self.enumerate(chain, &path, Enumeration::CaptureChildren)?;
+            let rules = match self.discovery.as_mut() {
+                Some(discovery) if !ignored => {
+                    let fd = &chain.last().expect("scan directory present").fd;
+                    discovery.rules(fd, &path, &coverage.names)?
+                }
+                _ => None,
+            };
             Ok(Frame {
                 path,
                 names: coverage.names.into_iter(),
                 entries: Vec::new(),
                 prior,
                 before: coverage.before,
+                rules,
+                ignored,
             })
         }
         fn enumerate(
@@ -1221,7 +1365,7 @@ mod unix {
             prior: Entry,
         ) -> Result<Entry> {
             // One frame and descriptor per directory depth; no Rust recursion.
-            let mut stack = vec![self.frame(chain, path, prior)?];
+            let mut stack = vec![self.frame(chain, path, prior, false)?];
             loop {
                 let frame = stack.last_mut().expect("active scan frame");
                 if let Some(name) = frame.names.next() {
@@ -1230,27 +1374,43 @@ mod unix {
                     path.push(name.clone());
                     let context = format!("{path:?}");
                     let prior = frame.prior.remove(&name).unwrap_or(Entry::Absent);
-                    // Raw names still establish membership, but untracked
-                    // content must not be statted, opened or descended into.
-                    if self.mode == CaptureMode::Tracked
-                        && prior == Entry::Absent
+                    let untracked = self.mode == CaptureMode::Tracked && prior == Entry::Absent;
+                    // Stored tracked evidence remains names-only for untracked
+                    // paths. Plain status may report them separately using metadata.
+                    if untracked
                         && !administrative(&name)
+                        && (self.discovery.is_none() || frame.ignored)
                     {
                         continue;
                     }
                     let fd = &chain.last().expect("scan directory present").fd;
                     // Never stat/open a descendant of an excluded basename.
-                    let excluded = if administrative(&name) {
-                        true
+                    let (excluded, directory) = if administrative(&name) {
+                        (true, false)
                     } else {
                         let raw = lstat(fd, OsStr::from_bytes(&name), &context)?;
-                        FileType::from_raw_mode(raw.st_mode).is_dir()
-                            && administrative_identity(fd, &Stat::from(raw, &context)?, &context)?
+                        let directory = FileType::from_raw_mode(raw.st_mode).is_dir();
+                        (
+                            directory
+                                && administrative_identity(
+                                    fd,
+                                    &Stat::from(raw, &context)?,
+                                    &context,
+                                )?,
+                            directory,
+                        )
                     };
                     if excluded {
                         self.evidence.record(&path, 4, None, 0)?;
                         if prior != Entry::Absent {
                             frame.entries.push((name, prior));
+                        }
+                        continue;
+                    }
+                    if untracked {
+                        let discovery = self.discovery.as_mut().expect("discovery requested");
+                        if !ignored(&stack, &path, directory) {
+                            discovery.record(path, directory)?;
                         }
                         continue;
                     }
@@ -1275,7 +1435,8 @@ mod unix {
                             &context,
                         )?;
                         chain.push(child);
-                        stack.push(self.frame(chain, path, prior)?);
+                        let ignored = self.discovery.is_some() && ignored(&stack, &path, true);
+                        stack.push(self.frame(chain, path, prior, ignored)?);
                     } else {
                         let value = self.read_leaf(chain, &path, &prior)?;
                         stack
@@ -1364,7 +1525,9 @@ mod unix {
         directory: &Path,
         paths: &[Vec<Vec<u8>>],
         mode: CaptureMode,
-    ) -> Result<Observation> {
+        discover: bool,
+    ) -> Result<(Observation, Vec<UntrackedPath>)> {
+        debug_assert!(!discover || mode == CaptureMode::Tracked);
         let request = preflight(directory, paths)?;
         // Resolve only the explicitly trusted root to exclude physical admin
         // ancestors. Descendant selections never pass through canonicalize.
@@ -1399,6 +1562,7 @@ mod unix {
         evidence.append(&[0; 36])?; // four u64 counts and one u32 record count
         let mut scanner = Scanner {
             engine,
+            discovery: discover.then(Discovery::default),
             evidence,
             captured: 0,
             expanded: 0,
@@ -1520,10 +1684,15 @@ mod unix {
         // single owner of cross-record consistency; never return contradictory
         // evidence (or normalize Native paths to make it fit).
         super::report(&scanner.evidence.bytes)?;
-        Ok(Observation {
-            root,
-            witnesses: scanner.evidence.bytes,
-        })
+        Ok((
+            Observation {
+                root,
+                witnesses: scanner.evidence.bytes,
+            },
+            scanner
+                .discovery
+                .map_or_else(Vec::new, |discovery| discovery.paths),
+        ))
     }
 
     #[cfg(test)]
@@ -1581,6 +1750,7 @@ mod unix {
             let mut engine = Engine::new();
             let mut scanner = Scanner {
                 engine: &mut engine,
+                discovery: None,
                 evidence: Evidence {
                     bytes: Vec::new(),
                     reserved: 0,
@@ -1634,6 +1804,7 @@ mod unix {
                 for remaining in [1, 2] {
                     let mut scanner = Scanner {
                         engine: &mut engine,
+                        discovery: None,
                         evidence: Evidence {
                             bytes: Vec::new(),
                             reserved: 0,
@@ -1678,6 +1849,7 @@ mod unix {
                 .unwrap();
             let mut scanner = Scanner {
                 engine: &mut engine,
+                discovery: None,
                 evidence: Evidence {
                     bytes: Vec::new(),
                     reserved: 0,
@@ -1717,6 +1889,7 @@ mod unix {
             for short in [0, 1] {
                 let mut scanner = Scanner {
                     engine: &mut engine,
+                    discovery: None,
                     evidence: Evidence {
                         bytes: Vec::new(),
                         reserved: 0,
@@ -1733,7 +1906,7 @@ mod unix {
                     .evidence
                     .reserve(MAX_WITNESS_BYTES - required + short)
                     .unwrap();
-                let result = scanner.frame(&chain, vec![], Entry::Absent);
+                let result = scanner.frame(&chain, vec![], Entry::Absent, false);
                 assert_eq!(result.is_err(), short == 1);
                 assert_eq!(scanner.captured, 0);
                 if short == 0 {
@@ -1753,6 +1926,7 @@ mod unix {
         fn membership_scanner(engine: &mut Engine) -> Scanner<'_> {
             Scanner {
                 engine,
+                discovery: None,
                 evidence: Evidence {
                     bytes: Vec::new(),
                     reserved: 0,

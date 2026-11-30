@@ -1,7 +1,7 @@
 //! Explicit capture selects pinned bytes; it does not author or write live files.
 use super::*;
 use crate::{
-    capture::{CaptureMode, CaptureReport, MAX_WITNESS_BYTES, Observation},
+    capture::{CaptureMode, CaptureReport, MAX_WITNESS_BYTES, Observation, UntrackedPath},
     engine::Difference,
 };
 
@@ -189,6 +189,8 @@ pub struct StatusReport {
 pub struct LiveStatus {
     pub differences: Vec<Difference>,
     pub observed: CaptureReport,
+    /// Present only when untracked names were requested.
+    pub untracked: Option<Vec<UntrackedPath>>,
 }
 
 fn observe_scope(
@@ -219,11 +221,23 @@ struct PreparedObservation {
     objects: Vec<(Id, Vec<u8>)>,
 }
 
-fn compare_live(engine: &mut Engine, root: Id, scope: &CaptureScope) -> Result<LiveStatus> {
-    let (observation, _) = observe_scope(engine, root, scope)?;
+fn compare_live(
+    engine: &mut Engine,
+    root: Id,
+    scope: &CaptureScope,
+    discover: bool,
+) -> Result<LiveStatus> {
+    let (observation, untracked) = if discover {
+        let directory = scope.directory().canonicalize()?;
+        let (observed, untracked) = crate::capture::observe_project(engine, root, &directory)?;
+        (observed, Some(untracked))
+    } else {
+        (observe_scope(engine, root, scope)?.0, None)
+    };
     Ok(LiveStatus {
         differences: engine.diff(root, observation.root)?,
         observed: crate::capture::report(&observation.witnesses)?,
+        untracked,
     })
 }
 
@@ -238,12 +252,26 @@ impl Repository {
     /// and optionally inspect live paths against that same selection. Fully
     /// verify the union of both retained roots within one closure budget.
     pub fn inspect_status(project: &Path, live: Option<&CaptureScope>) -> Result<StatusReport> {
+        Self::inspect_status_inner(project, live, false)
+    }
+
+    /// Inspect tracked edits and discover untracked names against one selection.
+    pub fn inspect_project_status(project: &Path, directory: &Path) -> Result<StatusReport> {
+        let scope = CaptureScope::tracked(directory)?;
+        Self::inspect_status_inner(project, Some(&scope), true)
+    }
+
+    fn inspect_status_inner(
+        project: &Path,
+        live: Option<&CaptureScope>,
+        discover: bool,
+    ) -> Result<StatusReport> {
         let repo = Self::open_for_inspection(project)?;
         let (selected, branch) = repo.branch_context()?;
         let ([head, root], mut engine) = repo.load_saved_pair(selected)?;
         let saved = engine.diff(head, root)?;
         let live = live
-            .map(|scope| compare_live(&mut engine, root, scope))
+            .map(|scope| compare_live(&mut engine, root, scope, discover))
             .transpose()?;
         Ok(StatusReport {
             selected,
@@ -276,7 +304,8 @@ impl Repository {
         let LiveStatus {
             differences,
             observed,
-        } = compare_live(&mut engine, selected.root, scope)?;
+            ..
+        } = compare_live(&mut engine, selected.root, scope, false)?;
         Ok(WorktreeStatus {
             selected,
             differences,

@@ -38,9 +38,9 @@ avc diff
 avc --experimental commit -m 'Fix parser error handling'
 ```
 
-`status` shows saved changes separately from edits on disk. `diff` reviews tracked live edits; `diff --saved` reviews the saved selection. A plain `commit` records tracked edits and deletions, not untracked files. Pass paths to include new files or commit only part of the working directory. Commits require `--author` or `AVC_AUTHOR` and a message. Paths are relative to where you run AVC; it finds the nearest enclosing `.avc`. Use `--repository DIR` to select an exact root instead.
+`status` shows saved changes, edits on disk, and new paths. It uses project `.gitignore` rules for new names; use `status --tracked` to skip discovery. `diff` reviews tracked live edits; `diff --saved` reviews the saved selection. A plain `commit` records tracked edits and deletions, not untracked files. Pass paths to include new files or commit only part of the working directory. Commits require `--author` or `AVC_AUTHOR` and a message. Paths are relative to where you run AVC; it finds the nearest enclosing `.avc`. Use `--repository DIR` to select an exact root instead.
 
-To save exact bytes for review, run [`avc --experimental capture PATH`](docs/ux.md#review-an-exact-capture) or `capture --tracked` with `--experimental`. Follow the printed review and commit commands to work from that exact capture, even if you edit the files again. A plain commit refuses to replace a saved selection. Explicit directory scopes include all descendants except administration entries; **there are no ignore rules**. Name new files individually if you don't intend to include everything under a directory.
+To save exact bytes for review, run [`avc --experimental capture PATH`](docs/ux.md#review-an-exact-capture) or `capture --tracked` with `--experimental`. Follow the printed review and commit commands to work from that exact capture, even if you edit the files again. A plain commit refuses to replace a saved selection. Explicit directory scopes include all descendants except administration entries, even those hidden by `.gitignore`. Name files individually if you don't intend to include everything under a directory.
 
 ## Work on another task
 

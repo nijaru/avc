@@ -120,7 +120,7 @@ struct BranchList {
     #[usage(long, default = "100")]
     limit: usize,
 }
-/// Show saved and unsaved changes. By default, inspect tracked paths only.
+/// Show saved and unsaved changes, and list new paths.
 #[derive(Args)]
 struct StatusArgs {
     /// Inspect explicit paths, including new files (default scope: the whole directory).
@@ -1055,12 +1055,17 @@ fn status(location: &Project, args: StatusArgs) -> Result<()> {
     let project = &location.root;
     let directory = args.from.as_deref().unwrap_or(project);
     let tracked = args.tracked || !args.worktree;
+    let discover = !args.no_worktree && !args.tracked && !args.worktree;
     let (scope, description) = if args.no_worktree {
         (None, "not scanned")
     } else if tracked {
         (
             Some(CaptureScope::tracked(directory)?),
-            "compared selected bindings (untracked paths omitted; not an atomic snapshot)",
+            if discover {
+                "compared selected bindings and discovered new paths (not an atomic snapshot)"
+            } else {
+                "compared selected bindings (untracked paths omitted; not an atomic snapshot)"
+            },
         )
     } else {
         let paths = if args.paths.is_empty() {
@@ -1073,7 +1078,11 @@ fn status(location: &Project, args: StatusArgs) -> Result<()> {
             "compared requested scopes (not an atomic snapshot)",
         )
     };
-    let report = Repository::inspect_status(project, scope.as_ref())?;
+    let report = if discover {
+        Repository::inspect_project_status(project, directory)?
+    } else {
+        Repository::inspect_status(project, scope.as_ref())?
+    };
     print_status(report.selected, description);
     if let Some(name) = report.branch {
         println!("Branch: {}", name.as_str().escape_debug());
@@ -1118,6 +1127,16 @@ fn status(location: &Project, args: StatusArgs) -> Result<()> {
             println!("No differences in observed scopes.");
         } else {
             print_status_changes(&live.differences, args.worktree);
+        }
+        if let Some(paths) = live.untracked.filter(|paths| !paths.is_empty()) {
+            println!("\nUntracked (name only; include explicitly to commit):");
+            for path in paths {
+                println!(
+                    "{}{}",
+                    display_path(&path.path),
+                    if path.directory { "/" } else { "" }
+                );
+            }
         }
     }
     Ok(())

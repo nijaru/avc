@@ -1,12 +1,13 @@
-//! Stock Git fixtures exercise checked foreign reads without an AVC store.
+//! Stock Git fixtures exercise checked foreign reads and edits without an AVC store.
 use avc::{
     git::{ForeignView, GitObjectKind, GitUnavailable},
     repository::Error,
 };
 use std::{
+    collections::BTreeSet,
     fs,
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Output, Stdio},
 };
 
@@ -81,13 +82,35 @@ fn foreign(dir: &Path, repo: &Path, commit: &str, op: &str) -> Command {
     cmd
 }
 
+fn tree(dir: &Path, listing: &str) -> String {
+    oid(git(dir, &["mktree"], listing.as_bytes()))
+}
+
+fn thin_clone(root: &Path, origin: &Path, commit: &str) -> PathBuf {
+    git(origin, &["config", "uploadpack.allowFilter", "true"], b"");
+    git(origin, &["update-ref", "refs/heads/main", commit], b"");
+    git(origin, &["symbolic-ref", "HEAD", "refs/heads/main"], b"");
+    let thin = root.join("thin");
+    git(
+        root,
+        &[
+            "clone",
+            "--filter=blob:none",
+            "--no-checkout",
+            &format!("file://{}", origin.display()),
+            thin.to_str().unwrap(),
+        ],
+        b"",
+    );
+    thin
+}
+
 #[test]
 fn blobless_foreign_cli_lists_without_hydration_and_classifies_missing_objects() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let origin = root.join("origin.git");
     git(root, &["init", "--bare", origin.to_str().unwrap()], b"");
-    git(&origin, &["config", "uploadpack.allowFilter", "true"], b"");
     let known = blob(&origin, b"known\0raw\r\n");
     let unseen = blob(&origin, b"must not be downloaded");
     let link = blob(&origin, b"src/[known]");
@@ -102,20 +125,7 @@ fn blobless_foreign_cli_lists_without_hydration_and_classifies_missing_objects()
         format!("040000 tree {sub}\tsrc\n120000 blob {link}\tlink\n").as_bytes(),
     ));
     let commit = oid(git(&origin, &["commit-tree", &tree], b"pinned source\n"));
-    git(&origin, &["update-ref", "refs/heads/main", &commit], b"");
-    git(&origin, &["symbolic-ref", "HEAD", "refs/heads/main"], b"");
-    let thin = root.join("thin");
-    git(
-        root,
-        &[
-            "clone",
-            "--filter=blob:none",
-            "--no-checkout",
-            &format!("file://{}", origin.display()),
-            thin.to_str().unwrap(),
-        ],
-        b"",
-    );
+    let thin = thin_clone(root, &origin, &commit);
     let admin = thin.join(".git");
     let before = objects(&thin);
     for missing in [&known, &unseen, &link] {
@@ -274,6 +284,196 @@ fn blobless_foreign_cli_lists_without_hydration_and_classifies_missing_objects()
             .status
             .success()
     );
+}
+
+fn edit(root: &Path, admin: &Path, parent: &str, path: &str) -> Command {
+    let mut cmd = foreign(root, admin, parent, "edit");
+    cmd.args([
+        "--author",
+        "Fixture <fixture@example.test>",
+        "--time-seconds",
+        "1700000000",
+        "-m",
+        "A foreign candidate\n",
+        path,
+    ]);
+    cmd
+}
+
+fn candidate(output: Output) -> (String, String) {
+    let raw = text(successful(output));
+    assert!(raw.starts_with("mode=foreign-git "));
+    assert!(raw.trim_end().ends_with("publication=objects-only"));
+    let field = |prefix| {
+        raw.split_whitespace()
+            .find_map(|word| word.strip_prefix(prefix))
+            .unwrap()
+            .to_owned()
+    };
+    (field("commit=sha1:"), field("tree=sha1:"))
+}
+
+#[test]
+fn foreign_edit_reuses_blobless_sibling_oids_and_never_moves_refs() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let origin = root.join("origin.git");
+    git(root, &["init", "--bare", origin.to_str().unwrap()], b"");
+    let before_bytes = blob(&origin, b"original unavailable bytes");
+    let unchanged = blob(&origin, b"untouched unavailable bytes");
+    let raw_link = blob(&origin, b"../edit");
+    let nested = tree(&origin, &format!("120000 blob {raw_link}\tlink\n"));
+    let source = tree(
+        &origin,
+        &format!(
+            "100644 blob {before_bytes}\tedit\n040000 tree {nested}\tsub\n100644 blob {unchanged}\tuntouched\n"
+        ),
+    );
+    let original = tree(
+        &origin,
+        &format!("040000 tree {source}\tsrc\n100644 blob {unchanged}\tuntouched\n"),
+    );
+    let parent = oid(git(&origin, &["commit-tree", &original], b"base\n"));
+    let thin = thin_clone(root, &origin, &parent);
+    let admin = thin.join(".git");
+    let before = objects(&thin);
+    let ref_before = git(&thin, &["for-each-ref"], b"");
+    let payload = b"new foreign bytes\0\xff\r\n";
+    let supplier = root.join("provided");
+    fs::write(&supplier, payload).unwrap();
+    let file = supplier.to_str().unwrap();
+    let run_put = |commit: &str, path: &str, expected: &str, experimental| {
+        let mut cmd = edit(root, &admin, commit, path);
+        if experimental {
+            cmd.arg("--experimental");
+        }
+        cmd.args(["--expect", expected, "--file", file, "--mode", "100755"])
+            .output()
+            .unwrap()
+    };
+    let expected = format!("100644:sha1:{before_bytes}");
+    assert!(
+        !run_put(&parent, "src/edit", &expected, false)
+            .status
+            .success()
+    );
+    let stale = run_put(&parent, "src/edit", &format!("100755:{before_bytes}"), true);
+    assert!(!stale.status.success());
+    assert!(text(stale.stderr).contains("stale Git path binding"));
+    assert!(
+        !run_put(&parent, "src/edit", "absent", true)
+            .status
+            .success()
+    );
+    assert!(
+        !run_put(&parent, "new-parent/leaf", "absent", true)
+            .status
+            .success()
+    );
+    // Git's admission check rejects .git even with a correct absence witness.
+    assert!(
+        !run_put(&parent, "src/.git", "absent", true)
+            .status
+            .success()
+    );
+    assert_eq!(objects(&thin), before);
+
+    let (edited, root_tree) = candidate(run_put(&parent, "src/edit", &expected, true));
+    // Have Git independently compute both affected tree OIDs; oracle writes
+    // to the fixture origin, never the partial store being checked.
+    let changed_blob = blob(&origin, payload);
+    let expected_src = tree(
+        &origin,
+        &format!(
+            "100755 blob {changed_blob}\tedit\n040000 tree {nested}\tsub\n100644 blob {unchanged}\tuntouched\n"
+        ),
+    );
+    let expected_root = tree(
+        &origin,
+        &format!("040000 tree {expected_src}\tsrc\n100644 blob {unchanged}\tuntouched\n"),
+    );
+    assert_eq!(root_tree, expected_root);
+    assert_eq!(
+        oid(git(
+            &thin,
+            &["--no-lazy-fetch", "show", "-s", "--format=%P", &edited],
+            b""
+        )),
+        parent
+    );
+    assert_eq!(
+        git(
+            &thin,
+            &["--no-lazy-fetch", "cat-file", "blob", &changed_blob],
+            b""
+        ),
+        payload
+    );
+    let scanned = text(objects(&thin));
+    let before = text(before);
+    let before: BTreeSet<_> = before.lines().collect();
+    let added: BTreeSet<_> = scanned
+        .lines()
+        .filter(|oid| !before.contains(oid))
+        .collect();
+    assert_eq!(
+        added,
+        BTreeSet::from([
+            edited.as_str(),
+            root_tree.as_str(),
+            changed_blob.as_str(),
+            expected_src.as_str()
+        ])
+    );
+    assert_eq!(
+        candidate(run_put(&parent, "src/edit", &expected, true)),
+        (edited.clone(), root_tree)
+    );
+    assert!(
+        !run_put(&edited, "src/edit", &format!("100755:{changed_blob}"), true)
+            .status
+            .success()
+    );
+    assert_eq!(text(objects(&thin)), scanned);
+
+    let (added, _) = candidate(run_put(&edited, "src/sub.c", "absent", true));
+    let git_listing = text(git(
+        &thin,
+        &["--no-lazy-fetch", "ls-tree", &format!("{added}:src")],
+        b"",
+    ));
+    let names: Vec<_> = git_listing
+        .lines()
+        .map(|line| line.split_once('\t').unwrap().1)
+        .collect();
+    assert_eq!(names, ["edit", "sub.c", "sub", "untouched"]);
+    let remove = |path: &str, mode: &str| {
+        edit(root, &admin, &added, path)
+            .args(["--experimental", "--expect", mode, "--remove"])
+            .output()
+            .unwrap()
+    };
+    assert!(
+        !remove("src/sub", &format!("40000:{nested}"))
+            .status
+            .success()
+    );
+    let (removed, _) = candidate(remove("src/sub/link", &format!("120000:{raw_link}")));
+    let empty = oid(git(&origin, &["mktree"], b""));
+    let listing = text(git(
+        &thin,
+        &["--no-lazy-fetch", "ls-tree", &format!("{removed}:src")],
+        b"",
+    ));
+    assert!(listing.contains(&format!("040000 tree {empty}\tsub\n")));
+    let final_objects = text(objects(&thin));
+    for missing in [&before_bytes, &unchanged, &raw_link] {
+        assert!(!final_objects.lines().any(|oid| oid == missing));
+    }
+    assert_eq!(git(&thin, &["for-each-ref"], b""), ref_before);
+    assert!(!admin.join("index").exists());
+    assert!(!thin.join("src").exists());
+    assert!(!root.join("no-native-store").exists());
 }
 
 #[test]

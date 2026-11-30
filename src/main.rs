@@ -1,6 +1,8 @@
 //! Thin experimental CLI; source selection and authored history are explicit.
 use avc::engine::{Edit, Engine, Limits, MergeBudget, Relocate};
-use avc::git::{ForeignView, GitHttpsOptions, GitUpstream};
+use avc::git::{
+    ForeignChange, ForeignCommitMetadata, ForeignView, GitBinding, GitHttpsOptions, GitUpstream,
+};
 use avc::repository::{
     GitPushObservation, GitPushReceipt, GitPushResult, RefName, RefOperation, RefReceipt, RefValue,
     Repository, Selection, SelectionReceipt,
@@ -272,7 +274,7 @@ enum GitCommand {
     Push(GitPush),
     /// Inspect retained foreign boundaries; does not contact Git.
     Origins(GitOrigins),
-    /// Read a pinned Git view offline, without checkout or a native store.
+    /// Read or edit a pinned Git view offline, without checkout or a native store.
     Foreign(GitForeign),
 }
 #[derive(Args)]
@@ -392,6 +394,8 @@ enum GitForeignCommand {
     List(GitForeignList),
     /// Read an already available file or symlink target as raw bytes.
     Show(GitForeignShow),
+    /// Conditionally edit one leaf and write an unreferenced Git commit.
+    Edit(GitForeignEdit),
 }
 #[derive(Args)]
 struct GitForeignStatus {}
@@ -404,6 +408,31 @@ struct GitForeignList {
 struct GitForeignShow {
     /// Literal file or symlink path relative to the commit root.
     path: PathBuf,
+}
+#[derive(Args)]
+struct GitForeignEdit {
+    /// Literal leaf path under existing Git directories.
+    path: PathBuf,
+    /// Exact existing Git mode:OID, or absent to add a name.
+    #[usage(long)]
+    expect: GitBinding,
+    /// Regular file supplying exact new bytes.
+    #[usage(long, requires("--mode"))]
+    file: Option<PathBuf>,
+    /// Explicit mode of the new file.
+    #[usage(long, choices("100644", "100755"), requires("--file"))]
+    mode: Option<String>,
+    /// Remove the witnessed leaf instead of writing a file.
+    #[usage(long, conflicts("--file", "--mode"))]
+    remove: bool,
+    /// Explicit Git author and committer identity: Name <email>.
+    #[usage(long)]
+    author: String,
+    /// Explicit UTC timestamp in Unix seconds; retain this value on retry.
+    #[usage(long)]
+    time_seconds: u64,
+    #[usage(long, short = 'm')]
+    message: String,
 }
 /// Generation-checked local history operations; no filesystem or remote effects.
 #[derive(Args)]
@@ -962,6 +991,39 @@ fn run_git_foreign(args: &GitForeign) -> Result<()> {
         GitForeignCommand::Show(args) => {
             stdout.write_all(&view.show(&foreign_path(Some(&args.path))?)?)?
         }
+        GitForeignCommand::Edit(args) => {
+            let bytes;
+            let change = match (args.remove, args.file.as_deref(), args.mode.as_deref()) {
+                (true, None, None) => ForeignChange::Remove,
+                (false, Some(file), Some(mode @ ("100644" | "100755"))) => {
+                    bytes = file_bytes(file)?;
+                    ForeignChange::Put {
+                        bytes: &bytes,
+                        executable: mode == "100755",
+                    }
+                }
+                _ => {
+                    return Err(
+                        "choose --remove or supply --file with --mode 100644 or 100755".into(),
+                    );
+                }
+            };
+            let result = view.edit(
+                &foreign_path(Some(&args.path))?,
+                args.expect,
+                change,
+                ForeignCommitMetadata {
+                    author: &args.author,
+                    message: &args.message,
+                    time_seconds: args.time_seconds,
+                },
+            )?;
+            writeln!(
+                stdout,
+                "mode=foreign-git commit={} tree={} parent={} publication=objects-only",
+                result.commit, result.tree, result.parent
+            )?;
+        }
     }
     Ok(())
 }
@@ -970,6 +1032,9 @@ fn run(cli: CommandLine) -> Result<()> {
     if let Command::Git(git) = &cli.command
         && let GitCommand::Foreign(args) = &git.command
     {
+        if matches!(args.command, GitForeignCommand::Edit(_)) && !cli.experimental {
+            return Err("foreign Git object writes require --experimental".into());
+        }
         git.https_options()?;
         return run_git_foreign(args);
     }

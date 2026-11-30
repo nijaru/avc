@@ -1,8 +1,10 @@
-//! Checkout-free reads of a pinned SHA-1 commit. A missing Git object is not
+//! Checkout-free access to a pinned SHA-1 commit. A missing Git object is not
 //! absence of a name and never triggers hydration or native conversion.
 use super::{Budget, GitOid, GitStore, GitTreeEntry, Kind, Mode, header_oid, invalid, parse_tree};
 use crate::repository::{Error, MAX_CLOSURE_BYTES, MAX_OBJECT_BYTES, Result};
 use std::{ffi::OsString, path::Path};
+
+pub(super) mod edit;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GitUnavailable {
@@ -63,7 +65,7 @@ impl ForeignView {
     /// blobs are read on a successful listing.
     pub fn list<P: AsRef<[u8]>>(&self, path: &[P]) -> Result<GitTreeListing> {
         crate::validate_path(path)?;
-        self.directory(path, &mut Budget::default())
+        self.directory(path, &mut Budget::default(), |_, _| {})
     }
 
     /// Verify and return raw bytes for exactly one file or symlink (its target
@@ -74,8 +76,8 @@ impl ForeignView {
             .split_last()
             .ok_or_else(|| invalid("Git foreign show requires a file or symlink path"))?;
         let mut budget = Budget::default();
-        let parent = self.directory(parent, &mut budget)?;
-        let entry = lookup(&parent, last.as_ref())?;
+        let parent = self.directory(parent, &mut budget, |_, _| {})?;
+        let entry = &parent.entries[lookup(&parent, last.as_ref())?];
         match entry.mode {
             Mode::File | Mode::Executable | Mode::Symlink => self.read(
                 entry.oid,
@@ -90,16 +92,24 @@ impl ForeignView {
         }
     }
 
-    fn directory(&self, path: &[impl AsRef<[u8]>], budget: &mut Budget) -> Result<GitTreeListing> {
+    fn directory(
+        &self,
+        path: &[impl AsRef<[u8]>],
+        budget: &mut Budget,
+        mut on_parent: impl FnMut(GitTreeListing, usize),
+    ) -> Result<GitTreeListing> {
         let mut result = self.read_tree(self.tree, None, budget)?;
         for part in path {
-            let entry = lookup(&result, part.as_ref())?;
+            let index = lookup(&result, part.as_ref())?;
+            let entry = &result.entries[index];
             if entry.mode != Mode::Directory {
                 return Err(invalid(
                     "Git path component is not a directory; symlinks and gitlinks are not followed",
                 ));
             }
-            result = self.read_tree(entry.oid, Some((result.tree, &entry.name)), budget)?;
+            let child = self.read_tree(entry.oid, Some((result.tree, &entry.name)), budget)?;
+            on_parent(result, index);
+            result = child;
         }
         Ok(result)
     }
@@ -174,14 +184,15 @@ impl ForeignView {
     }
 }
 
-fn lookup<'a>(tree: &'a GitTreeListing, basename: &[u8]) -> Result<&'a GitTreeEntry> {
-    tree.entries
-        .iter()
-        .find(|entry| entry.name == basename)
-        .ok_or_else(|| Error::GitPathNotFound {
-            tree: tree.tree,
-            name: basename.to_vec(),
-        })
+fn entry_index(tree: &GitTreeListing, basename: &[u8]) -> Option<usize> {
+    tree.entries.iter().position(|entry| entry.name == basename)
+}
+
+fn lookup(tree: &GitTreeListing, basename: &[u8]) -> Result<usize> {
+    entry_index(tree, basename).ok_or_else(|| Error::GitPathNotFound {
+        tree: tree.tree,
+        name: basename.to_vec(),
+    })
 }
 
 fn raw_arg(raw: &[u8]) -> Option<OsString> {

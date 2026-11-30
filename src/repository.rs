@@ -91,6 +91,10 @@ pub enum Error {
         tree: crate::git::GitOid,
         name: Vec<u8>,
     },
+    StaleGitBinding {
+        expected: crate::git::GitBinding,
+        actual: crate::git::GitBinding,
+    },
     RequestKeyReuse(String),
     NotEmpty,
     RecoveryRequired,
@@ -158,6 +162,12 @@ impl fmt::Display for Error {
                     f,
                     "Git path component not found in tree {tree}: {}",
                     name.escape_ascii()
+                )
+            }
+            Self::StaleGitBinding { expected, actual } => {
+                write!(
+                    f,
+                    "stale Git path binding: expected {expected}, actual {actual}"
                 )
             }
             Self::RequestKeyReuse(key) => {

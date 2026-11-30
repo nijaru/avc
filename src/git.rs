@@ -29,6 +29,7 @@ const MAX_AUTHOR: usize = 4096;
 const MAX_MESSAGE: usize = 1024 * 1024;
 
 mod foreign;
+pub use foreign::edit::{ForeignCandidate, ForeignChange, ForeignCommitMetadata, GitBinding};
 pub use foreign::{ForeignView, GitTreeListing, GitUnavailable};
 mod push;
 pub(crate) use push::BarePush;
@@ -619,6 +620,17 @@ pub enum GitTreeMode {
 use GitTreeMode as Mode;
 
 impl GitTreeMode {
+    fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        match bytes {
+            b"40000" => Ok(Self::Directory),
+            b"100644" => Ok(Self::File),
+            b"100755" => Ok(Self::Executable),
+            b"120000" => Ok(Self::Symlink),
+            b"160000" => Ok(Self::Gitlink),
+            _ => Err(invalid("unsupported Git tree mode")),
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Directory => "40000",
@@ -655,14 +667,7 @@ fn parse_tree(mut raw: &[u8]) -> Result<Vec<GitTreeEntry>> {
             .iter()
             .position(|b| *b == b' ')
             .ok_or_else(|| invalid("Git tree mode framing"))?;
-        let mode = match &raw[..space] {
-            b"40000" => Mode::Directory,
-            b"100644" => Mode::File,
-            b"100755" => Mode::Executable,
-            b"120000" => Mode::Symlink,
-            b"160000" => Mode::Gitlink,
-            _ => return Err(invalid("unsupported Git tree mode")),
-        };
+        let mode = Mode::from_bytes(&raw[..space])?;
         raw = &raw[space + 1..];
         let nul = raw
             .iter()
@@ -691,6 +696,26 @@ fn parse_tree(mut raw: &[u8]) -> Result<Vec<GitTreeEntry>> {
         raw = &raw[nul + 21..];
     }
     Ok(entries)
+}
+
+/// Encode a Git-ordered directory. Producers establish order and uniqueness;
+/// planned writes check the emitted bytes with stock Git before installation.
+fn encode_tree(entries: &[GitTreeEntry]) -> Result<Vec<u8>> {
+    if entries.len() > MAX_ENTRIES {
+        return Err(Error::Limit("Git tree entries"));
+    }
+    let mut raw = Vec::new();
+    for entry in entries {
+        raw.extend_from_slice(entry.mode.as_str().as_bytes());
+        raw.push(b' ');
+        raw.extend_from_slice(&entry.name);
+        raw.push(0);
+        raw.extend_from_slice(&entry.oid.0);
+        if raw.len() > MAX_OBJECT_BYTES {
+            return Err(Error::Limit("Git tree payload"));
+        }
+    }
+    Ok(raw)
 }
 
 #[derive(Clone, Copy)]
@@ -786,22 +811,11 @@ impl SourceTrees {
                 }
             };
             bounds.entry(&name, child)?;
-            output.push((sort_key(&name, mode), name, mode, oid));
+            output.push(GitTreeEntry { name, mode, oid });
         }
-        output.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut raw = Vec::new();
-        for (_, name, mode, oid) in output {
-            raw.extend_from_slice(mode.as_str().as_bytes());
-            raw.push(b' ');
-            raw.extend_from_slice(&name);
-            raw.push(0);
-            raw.extend_from_slice(&oid.0);
-            if raw.len() > MAX_OBJECT_BYTES {
-                return Err(Error::Limit("Git tree payload"));
-            }
-        }
+        output.sort_by_cached_key(|entry| sort_key(&entry.name, entry.mode));
         let result = TreeInfo {
-            oid: add(root, Kind::Tree, &raw)?,
+            oid: add(root, Kind::Tree, &encode_tree(&output)?)?,
             bounds,
             native_candidate,
         };
@@ -1041,11 +1055,17 @@ impl GitPlan {
         if self.failed {
             return Err(invalid("Git preflight plan has failed"));
         }
-        // Read-only admission and slot validation for the ENTIRE closure. An
-        // existing commit says nothing about availability/integrity of its tree
-        // and blobs. Never repair a corrupt slot or treat an error as missing.
+        self.planned.write(store)
+    }
+}
+
+impl PlannedObjects {
+    fn write(&self, store: &GitStore) -> Result<()> {
+        // Preflight every planned object, not just the candidate commit. Do
+        // not treat a corrupt slot or failed read as missing. References to
+        // opaque OIDs outside a plan are not an availability claim.
         let mut missing = Vec::new();
-        for (oid, (kind, raw)) in &self.planned.objects {
+        for (oid, (kind, raw)) in &self.objects {
             if store.hash(*kind, raw, false)? != *oid {
                 return Err(invalid("Git admission hash mismatch"));
             }
@@ -1062,7 +1082,7 @@ impl GitPlan {
             }
         }
         for oid in missing {
-            let (kind, raw) = &self.planned.objects[&oid];
+            let (kind, raw) = &self.objects[&oid];
             if store.hash(*kind, raw, true)? != oid {
                 return Err(invalid("Git write hash mismatch"));
             }

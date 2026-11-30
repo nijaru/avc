@@ -175,6 +175,21 @@ pub struct WorktreeStatus {
     pub observed: CaptureReport,
 }
 
+/// Both comparisons use the same pinned source and head. `live` is absent
+/// when no filesystem observation was requested.
+#[derive(Debug)]
+pub struct StatusReport {
+    pub selected: Selection,
+    pub saved: Vec<Difference>,
+    pub live: Option<LiveStatus>,
+}
+
+#[derive(Debug)]
+pub struct LiveStatus {
+    pub differences: Vec<Difference>,
+    pub observed: CaptureReport,
+}
+
 fn observe_scope(
     engine: &mut Engine,
     base: Id,
@@ -186,7 +201,39 @@ fn observe_scope(
     crate::capture::observe_verified(engine, base, &directory, scope.paths(), scope.mode())
 }
 
+fn compare_live(engine: &mut Engine, root: Id, scope: &CaptureScope) -> Result<LiveStatus> {
+    let (observation, _) = observe_scope(engine, root, scope)?;
+    Ok(LiveStatus {
+        differences: engine.diff(root, observation.root)?,
+        observed: crate::capture::report(&observation.witnesses)?,
+    })
+}
+
 impl Repository {
+    /// Compare selected source to the authored head (or empty source at init),
+    /// and optionally inspect live paths against that same selection. Fully
+    /// verify the union of both retained roots within one closure budget.
+    pub fn inspect_status(project: &Path, live: Option<&CaptureScope>) -> Result<StatusReport> {
+        let connection = open_read_only(project)?;
+        require_live_format(&connection)?;
+        let repo = Self { connection };
+        let selected = repo.status()?;
+        let head = match selected.revision {
+            Some(head) => repo.revision(head)?.root,
+            None => Object::Map(crate::Node::Leaf(Vec::new())).id()?,
+        };
+        let mut engine = repo.load_roots([head, selected.root])?;
+        let saved = engine.diff(head, selected.root)?;
+        let live = live
+            .map(|scope| compare_live(&mut engine, selected.root, scope))
+            .transpose()?;
+        Ok(StatusReport {
+            selected,
+            saved,
+            live,
+        })
+    }
+
     /// Compare a bounded live scope to the exact selected source using capture's
     /// observation policy. Neither repository state nor live files are updated.
     /// A later capture is a new observation, not confirmation of these bytes.
@@ -194,11 +241,14 @@ impl Repository {
         let connection = open_read_only(project)?;
         require_live_format(&connection)?;
         let (selected, mut engine) = Self { connection }.load()?;
-        let (observation, _) = observe_scope(&mut engine, selected.root, scope)?;
+        let LiveStatus {
+            differences,
+            observed,
+        } = compare_live(&mut engine, selected.root, scope)?;
         Ok(WorktreeStatus {
             selected,
-            differences: engine.diff(selected.root, observation.root)?,
-            observed: crate::capture::report(&observation.witnesses)?,
+            differences,
+            observed,
         })
     }
 

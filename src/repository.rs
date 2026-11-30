@@ -44,7 +44,7 @@ const SCHEMA_VERSION: i64 = 20;
 
 mod backup;
 mod capture;
-pub use capture::{CaptureScope, CapturedSource, WorktreeStatus};
+pub use capture::{CaptureScope, CapturedSource, LiveStatus, StatusReport, WorktreeStatus};
 mod git_bridge;
 pub use git_bridge::GitOrigin;
 mod git_push;
@@ -578,12 +578,16 @@ impl Repository {
     }
 
     pub fn load_root(&self, root: Id) -> Result<Engine> {
+        self.load_roots([root])
+    }
+
+    fn load_roots<const N: usize>(&self, roots: [Id; N]) -> Result<Engine> {
         self.ensure_idle()?;
         // This walk reads every owning dependency, so a separate existence
         // query for each edge would be redundant. Decode the borrowed SQLite
         // bytes directly into the objects that the engine will verify in context.
         let (objects, _) = gather_closure(
-            [root],
+            roots,
             &BTreeMap::new(),
             0,
             |id| {
@@ -594,7 +598,7 @@ impl Repository {
             },
             |_, object| Ok(owning_refs(object)),
         )?;
-        Engine::from_decoded_closure(objects, root, limits()).map_err(Error::from)
+        Engine::from_decoded_closure(objects, roots, limits()).map_err(Error::from)
     }
 
     /// Durably admits only the exact owning closure, then atomically advances

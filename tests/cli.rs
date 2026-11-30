@@ -130,7 +130,7 @@ fn cli_source_edit_reopen_export_and_independent_restore() {
         .status
         .success()
     );
-    let status = success(project.path(), &["status"]);
+    let status = success(project.path(), &["status", "--no-worktree"]);
     assert!(String::from_utf8_lossy(&status.stdout).contains("not scanned"));
     success(project.path(), &["verify"]);
     success(project.path(), &["receipt", "first"]);

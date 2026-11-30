@@ -15,6 +15,14 @@ AVC has **source**, **changes**, **unfinished work**, and **sharing**.
 
 By default, `status`/`log` operate locally; `show`/`diff` can read-through-fetch promised immutable data under configured online policy. None of these read-only commands creates commits, checkpoints, moves refs, runs hooks or discloses private source. Use `--offline` to forbid fetches.
 
+### Release candidate: ordinary project work
+
+AVC owns the project’s local history. Git is the path to an existing Git team, not a requirement for local edits or recovery. The release candidate must cover starting or cloning a project, selective commit, amend/rebase and conflict resolution, task switching, fetch/update/push, and recovery from a mistaken local operation.
+
+- Keep live files, saved source, and the last commit distinct. `status` shows both comparisons. The routine commit path should record tracked edits or explicitly chosen paths without a mandatory capture step; it must refuse to replace an outstanding saved selection. An explicitly captured selection can still be reviewed and committed by key without reading disk again. New files require explicit inclusion; ignore rules make discovery manageable, not secret-safe.
+- Read the current generation at the start of a human command and still check it at publication. Keep explicit pins and retry keys for automation. Use the existing journal to identify and undo local operations; undo never reverts newer editor writes or remote publication.
+- Linked working directories share native history but own separate selections. Use them for parallel tasks; keep a fork for truly independent copies. Safe checkout is a separate filesystem operation and refuses if it cannot protect existing work. Do not make same-directory composed branches, native hosting, or sparse proofs release requirements.
+
 ## 2. Starting and cloning
 
 **Available local Git subset:** `git import --git-dir DIR --commit OID --request-key KEY` imports one exact SHA-1 tip into an untouched store; `git export --git-dir DIR [--revision ID]` writes candidate objects, not refs. Both require `--experimental`. Native-born parentless history exports as Git roots without a prior import; known foreign anchors still require exact retained origins. Without an exact `--revision`, export requires selected source equal to the authored head. `git origins` reports retained foreign boundaries without contacting Git. These do not implement the clone/fetch/push workflows below. See [Git](git.md#available-local-round-trip) for examples, metadata projection and portable Git-origin history. Selected-history restore needs neither Git nor network; subsequent export can reconstruct exact original current-source objects in an empty Git target without fetching foreign ancestors.
@@ -54,16 +62,17 @@ An unknown remote/recovery state is shown as unknown, never as safely synchroniz
 
 ```sh
 avc status
+avc status --no-worktree
 avc status --worktree src README.md
 avc status --worktree --from ../editor-copy src/deleted.rs
 avc status --worktree --tracked
 ```
 
-Use `--tracked` for a whole-project check that ignores new files, build outputs and private drafts not in selected source. It takes no positional paths and also works with `--from`. It lists raw names in tracked directories to prove removals, but does not open new file contents or walk new directories. A spelling change can appear as removal of the old binding, with the new name omitted. Use an explicit path (without `--tracked`) to inspect an addition or a tracked file replaced by a directory. To select that scope for authoring, use `capture --tracked`; `status` never selects anything.
+`status` has two sections: **Saved but uncommitted** compares selected source to the last authored revision, or empty source before the first commit. **On disk, not saved** compares live files to that same selected source. A path can appear in both sections if you edited it again after capture. `--no-worktree` shows only saved changes, even when live files are unavailable. Both retained roots are verified within a single closure budget.
 
-Plain `status` does not scan live files. `--worktree` compares files and recursively scanned directories with the selected source at the reported root and generation, not necessarily with the authored revision. Paths are relative to `--from`, which defaults to the project directory. With no paths, it scans `.`. Use explicit paths to leave unrelated directories out; ignore rules do not apply. New and removed directory bindings are listed as units, including their descendants. A missing selected path is reported only when its existing parent establishes its absence.
+By default, status scans tracked paths only. It reads names in tracked directories to prove removals, but does not list new paths, read their contents, or descend into new directories. A spelling change can appear as removal of the old name, with the new name omitted. `--worktree PATH` inspects an explicit addition or a tracked file replaced by a directory; without paths, `--worktree` scans the entire directory including new files. `--worktree --tracked` keeps the tracked-only scope. Paths are relative to `--from`, which defaults to the project directory. A path scope limits the live comparison, not the saved section. Ignore rules do not apply. New and removed directory bindings are listed as units.
 
-The comparison neither stores observed bytes nor modifies selection or live files. It reports skipped paths such as `.avc` and `.git`, and refuses unreadable, unsupported, or detectably changing input instead of reporting it as clean. It is not an atomic snapshot or a comparison outside the named scopes. A later capture reads live bytes anew. Review the captured before/after roots before authoring.
+Status never captures or writes live files. It reports skipped paths such as `.avc` and `.git`, and refuses unreadable, unsupported, or detectably changing input instead of reporting it as clean. It is not an atomic snapshot. A later capture reads live bytes anew; use `diff --text --capture KEY` to review the exact proposed commit.
 
 ## 3. Exact authoring and change editing
 

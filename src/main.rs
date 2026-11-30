@@ -1,5 +1,5 @@
 //! Thin experimental CLI; source selection and authored history are explicit.
-use avc::engine::{Edit, Engine, Limits, MergeBudget, Relocate};
+use avc::engine::{Difference, Edit, Engine, Limits, MergeBudget, Relocate};
 use avc::git::{
     ForeignChange, ForeignCommitMetadata, ForeignView, GitBinding, GitHttpsOptions, GitUpstream,
     push_foreign,
@@ -57,17 +57,20 @@ enum Command {
 /// Initialize without reading or changing existing project files.
 #[derive(Args)]
 struct InitArgs;
-/// Inspect local selection metadata, optionally comparing live paths.
+/// Show saved and unsaved changes. By default, inspect tracked paths only.
 #[derive(Args)]
 struct StatusArgs {
-    /// Compare live files with selected source. Does not capture, write or author.
+    /// Inspect explicit paths, including new files (default scope: the whole directory).
     #[usage(long)]
     worktree: bool,
-    /// Compare all tracked bindings; do not read new files. Takes no paths.
-    #[usage(long, requires("--worktree"))]
+    /// Inspect tracked paths only, even with --worktree. Takes no paths.
+    #[usage(long, conflicts("--no-worktree"))]
     tracked: bool,
+    /// Show saved changes without reading live files.
+    #[usage(long, conflicts("--worktree", "--from"))]
+    no_worktree: bool,
     /// Directory to scan (default: the repository project directory).
-    #[usage(long, requires("--worktree"))]
+    #[usage(long)]
     from: Option<PathBuf>,
     /// Relative files or directory scopes, recursive, without ignore rules (default: .).
     #[usage(requires("--worktree"), conflicts("--tracked"))]
@@ -823,11 +826,38 @@ fn print_status(selected: Selection, filesystem: &str) {
     );
 }
 
-fn inspect_worktree(project: &Path, args: StatusArgs) -> Result<()> {
+fn print_status_changes(changes: &[Difference], verbose: bool) {
+    for change in changes {
+        let label = match (&change.before, &change.after) {
+            (Entry::Absent, _) => "Added",
+            (_, Entry::Absent) => "Removed",
+            _ => "Modified",
+        };
+        let path = if change.path.is_empty() {
+            ".".to_owned()
+        } else {
+            display_path(&change.path)
+        };
+        if verbose {
+            println!(
+                "{label}: {path}\t{} -> {}",
+                entry_text(&change.before),
+                entry_text(&change.after)
+            );
+        } else {
+            println!("{label}: {path}");
+        }
+    }
+}
+
+fn status(project: &Path, args: StatusArgs) -> Result<()> {
     let directory = args.from.as_deref().unwrap_or(project);
-    let (scope, description) = if args.tracked {
+    let tracked = args.tracked || !args.worktree;
+    let (scope, description) = if args.no_worktree {
+        (None, "not scanned")
+    } else if tracked {
         (
-            CaptureScope::tracked(directory)?,
+            Some(CaptureScope::tracked(directory)?),
             "compared selected bindings (untracked paths omitted; not an atomic snapshot)",
         )
     } else {
@@ -837,53 +867,53 @@ fn inspect_worktree(project: &Path, args: StatusArgs) -> Result<()> {
             scope_paths(args.paths)?
         };
         (
-            CaptureScope::recursive_removing_missing(directory, paths)?,
+            Some(CaptureScope::recursive_removing_missing(directory, paths)?),
             "compared requested scopes (not an atomic snapshot)",
         )
     };
-    let status = Repository::inspect_worktree(project, &scope)?;
-    print_status(status.selected, description);
-    println!(
-        "From: {}",
-        scope
-            .directory()
-            .as_os_str()
-            .as_encoded_bytes()
-            .escape_ascii()
-    );
-    for path in scope.paths() {
-        println!(
-            "Scope: {}",
-            if path.is_empty() {
-                ".".to_owned()
-            } else {
-                display_path(path)
+    let report = Repository::inspect_status(project, scope.as_ref())?;
+    print_status(report.selected, description);
+    println!("\nSaved but uncommitted:");
+    if report.saved.is_empty() {
+        println!("None.");
+    } else {
+        print_status_changes(&report.saved, false);
+    }
+    if let Some(live) = report.live {
+        println!("\nOn disk, not saved:");
+        if args.worktree || args.from.is_some() {
+            let scope = scope.as_ref().expect("live report requires a scope");
+            println!(
+                "From: {}",
+                scope
+                    .directory()
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .escape_ascii()
+            );
+            for path in scope.paths() {
+                println!(
+                    "Scope: {}",
+                    if path.is_empty() {
+                        ".".to_owned()
+                    } else {
+                        display_path(path)
+                    }
+                );
             }
-        );
-    }
-    let observed = status.observed;
-    println!(
-        "Observed: files={} symlinks={} directories={} (no ignore rules)",
-        observed.files, observed.symlinks, observed.directories
-    );
-    for path in observed.excluded {
-        println!("Unobserved: {} (not read)", display_path(&path));
-    }
-    if status.differences.is_empty() {
-        println!("No differences in observed scopes.");
-    }
-    for change in status.differences {
-        let label = match (&change.before, &change.after) {
-            (Entry::Absent, _) => "Added",
-            (_, Entry::Absent) => "Removed",
-            _ => "Modified",
-        };
-        println!(
-            "{label}: {}\t{} -> {}",
-            display_path(&change.path),
-            entry_text(&change.before),
-            entry_text(&change.after)
-        );
+            println!(
+                "Observed: files={} symlinks={} directories={}",
+                live.observed.files, live.observed.symlinks, live.observed.directories
+            );
+        }
+        for path in live.observed.excluded {
+            println!("Unobserved: {} (not read)", display_path(&path));
+        }
+        if live.differences.is_empty() {
+            println!("No differences in observed scopes.");
+        } else {
+            print_status_changes(&live.differences, args.worktree);
+        }
     }
     Ok(())
 }
@@ -1448,12 +1478,7 @@ fn run(cli: CommandLine) -> Result<()> {
         return Ok(());
     }
     if let Command::Status(args) = cli.command {
-        return if args.worktree {
-            inspect_worktree(&cli.repository, args)
-        } else {
-            print_status(Repository::open(&cli.repository)?.status()?, "not scanned");
-            Ok(())
-        };
+        return status(&cli.repository, args);
     }
     if let Command::History(History {
         command: HistoryCommand::Fork(args),

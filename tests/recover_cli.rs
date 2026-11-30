@@ -801,7 +801,10 @@ fn discover_then_recover_old_captured_work_without_touching_current_source_or_fi
     );
     assert_eq!(run(&["recover", "list"]), listed);
     let damaged = root.join("must-stay-absent");
+    let store = Repository::open(&repo).unwrap();
+    let selected = store.status().unwrap();
     refused(recover(saved_key, &damaged), "object hash mismatch");
     assert!(!damaged.exists());
-    assert_eq!(run(&["status"]), current);
+    refused(cli(&repo, &["status"]), "object hash mismatch");
+    assert_eq!(store.status().unwrap(), selected);
 }

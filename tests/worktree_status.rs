@@ -64,7 +64,7 @@ fn worktree_status_reads_new_wal_selection_and_reports_only_requested_changes() 
     )
     .unwrap();
     let authored = repo.commit("Example", "Base", 1, "commit").unwrap().after;
-    assert!(ok(cli(&project, &["status"])).contains("Filesystem: not scanned"));
+    assert!(ok(cli(&project, &["status", "--no-worktree"])).contains("Filesystem: not scanned"));
     refused(cli(&project, &["status", "src"]), "--worktree");
 
     let db = Connection::open(project.join(".avc/store.sqlite")).unwrap();
@@ -108,7 +108,14 @@ fn worktree_status_reads_new_wal_selection_and_reports_only_requested_changes() 
     assert!(preview.contains("Added: src/new\\t\\x1b\tabsent -> file "));
     assert!(!preview.contains('\x1b'));
     assert!(!preview.contains("outside"));
-    assert!(!preview.contains("src/kept"));
+    assert!(preview.contains("Saved but uncommitted:\nModified: src/kept\n"));
+    assert!(
+        !preview
+            .split_once("On disk, not saved:")
+            .unwrap()
+            .1
+            .contains("src/kept")
+    );
     assert_eq!(generation(), 2);
     assert_eq!(repo.status().unwrap(), dirty);
     assert_eq!(counts(&db), before);
@@ -184,10 +191,15 @@ fn tracked_status_and_capture_share_scope_without_opening_untracked_content() {
     assert!(report.contains("Removed: src/spelling\tfile "));
     assert!(report.contains("Modified: src/changed\tfile "));
     assert!(report.contains("Modified: selected-only\tfile "));
+    assert!(report.contains("Saved but uncommitted:\nAdded: selected-only\n"));
+    let unsaved = report.split_once("On disk, not saved:").unwrap().1;
     for omitted in ["Added:", "SPELLING", "ignored-fifo", "src/new", "build"] {
-        assert!(!report.contains(omitted), "{report}");
+        assert!(!unsaved.contains(omitted), "{report}");
     }
-    refused(cli(project, &["status", "--tracked"]), "--worktree");
+    refused(
+        cli(project, &["status", "--no-worktree", "--tracked"]),
+        "--no-worktree",
+    );
     let with_path = [tracked.as_slice(), &["src"]].concat();
     refused(cli(project, &with_path), "--tracked");
     refused(
@@ -334,6 +346,65 @@ fn tracked_status_and_capture_share_scope_without_opening_untracked_content() {
         b"later unsaved edit"
     );
     assert_eq!(repo.status().unwrap(), after);
+}
+
+#[test]
+fn plain_status_distinguishes_saved_and_live_edits_to_one_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path();
+    let mut repo = Repository::init(project).unwrap();
+    let file = project.join("parser");
+    fs::write(&file, b"original\n").unwrap();
+    let scope = CaptureScope::new(project, vec![vec![b"parser".to_vec()]]).unwrap();
+    let initial = ok(cli(project, &["status"]));
+    assert!(initial.contains("untracked paths omitted"));
+    assert!(initial.contains("Saved but uncommitted:\nNone."));
+    assert!(!initial.contains("parser"));
+    repo.capture(&scope, 0, "base").unwrap();
+    repo.commit("Example", "Base", 1, "commit").unwrap();
+    fs::write(&file, b"saved\n").unwrap();
+    let draft = repo.capture(&scope, 2, "save").unwrap().after;
+    fs::write(&file, b"later\n").unwrap();
+    fs::write(project.join("private"), b"do not read").unwrap();
+
+    let db = Connection::open(project.join(".avc/store.sqlite")).unwrap();
+    let before = counts(&db);
+    let report = ok(cli(project, &["status"]));
+    assert!(
+        report.contains("Saved but uncommitted:\nModified: parser\n"),
+        "{report}"
+    );
+    let (_, live) = report.split_once("On disk, not saved:\n").unwrap();
+    assert!(live.contains("Modified: parser\n"), "{report}");
+    assert!(!report.contains("private"));
+    let saved_only = ok(cli(project, &["status", "--no-worktree"]));
+    assert!(saved_only.contains("Filesystem: not scanned"));
+    assert!(saved_only.contains("Saved but uncommitted:\nModified: parser\n"));
+    assert!(!saved_only.contains("On disk, not saved:"));
+    assert_eq!(repo.status().unwrap(), draft);
+    assert_eq!(counts(&db), before);
+    assert_eq!(fs::read(&file).unwrap(), b"later\n");
+
+    let id = Object::Blob(b"original\n".to_vec())
+        .id()
+        .unwrap()
+        .to_bytes()
+        .unwrap();
+    db.execute_batch("DROP TRIGGER objects_no_update").unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE objects SET payload=zeroblob(length) WHERE id=?1",
+            [id.as_slice()]
+        )
+        .unwrap(),
+        1
+    );
+    refused(cli(project, &["status"]), "object hash mismatch");
+    refused(
+        cli(project, &["status", "--no-worktree"]),
+        "object hash mismatch",
+    );
+    assert_eq!(counts(&db), before);
 }
 
 #[test]

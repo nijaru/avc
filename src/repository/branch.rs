@@ -72,6 +72,25 @@ impl Repository {
         Ok((selected, name))
     }
 
+    /// Pin a detached branch for materialization. A later attach must still
+    /// check its tip and ownership after the new directory is published.
+    pub(super) fn frozen_branch_tip(&self, name: &BranchName) -> Result<Id> {
+        self.ensure_idle()?;
+        let (owner, tip) =
+            stored(&self.connection, name)?.ok_or_else(|| invalid("unknown branch"))?;
+        if owner.is_some() {
+            return Err(invalid("branch is already attached to a worktree"));
+        }
+        let id = Id::from_bytes(
+            tip.as_deref()
+                .ok_or_else(|| invalid("detached branch has no tip"))?,
+        )?;
+        if id.kind != crate::REVISION_KIND {
+            return Err(invalid("branch tip is not a revision ID"));
+        }
+        Ok(id)
+    }
+
     /// Read one bounded page of local branches without scanning any worktree.
     pub fn branches(
         project: &Path,
@@ -146,6 +165,18 @@ pub(super) fn attached(connection: &Connection, worktree: i64) -> Result<Option<
         .transpose()
 }
 
+type StoredBranch = (Option<i64>, Option<Vec<u8>>);
+
+fn stored(connection: &Connection, name: &BranchName) -> Result<Option<StoredBranch>> {
+    Ok(connection
+        .query_row(
+            "SELECT worktree, detached_revision FROM branches WHERE name = ?1",
+            [name.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?)
+}
+
 pub(super) fn apply(
     connection: &Connection,
     worktree: i64,
@@ -175,13 +206,7 @@ pub(super) fn apply(
     if current.is_some() {
         return Err(invalid("detach the current branch first"));
     }
-    let stored: Option<(Option<i64>, Option<Vec<u8>>)> = connection
-        .query_row(
-            "SELECT worktree, detached_revision FROM branches WHERE name = ?1",
-            [name.as_str()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
+    let stored = stored(connection, name)?;
     let n = if action == BranchAction::New {
         if stored.is_some() {
             return Err(invalid("branch already exists"));

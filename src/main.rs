@@ -74,7 +74,7 @@ struct Worktrees {
 enum WorktreeCommand {
     Add(WorktreeAdd),
 }
-/// Open a new detached working directory without changing this one.
+/// Open a new working directory without changing this one.
 #[derive(Args)]
 struct WorktreeAdd {
     /// New directory; its parent must already exist outside an AVC project.
@@ -82,6 +82,9 @@ struct WorktreeAdd {
     /// Exact starting revision (default: the current authored revision, not saved edits).
     #[usage(long)]
     revision: Option<Id>,
+    /// Start at a detached local branch and attach it in the new directory.
+    #[usage(long, conflicts("--revision"))]
+    branch: Option<BranchName>,
 }
 /// Manage local branch tips and their worktree attachments.
 #[derive(Args)]
@@ -97,6 +100,8 @@ enum BranchCommand {
     Attach(BranchTarget),
     /// Freeze the current branch at its tip without changing files.
     Detach(BranchDetach),
+    /// Free a branch held by a lost linked directory. Run in the primary project.
+    Release(BranchTarget),
     List(BranchList),
 }
 #[derive(Args)]
@@ -1607,6 +1612,7 @@ fn run(cli: CommandLine) -> Result<()> {
                 command: BranchCommand::New(_)
                     | BranchCommand::Attach(_)
                     | BranchCommand::Detach(_)
+                    | BranchCommand::Release(_)
             })
             | Command::Import(_)
             | Command::Backup(Backups {
@@ -1679,8 +1685,20 @@ fn run(cli: CommandLine) -> Result<()> {
         command: WorktreeCommand::Add(args),
     }) = &cli.command
     {
-        let selected = Repository::add_worktree(project, args.revision, &args.path)?;
-        println!("Added detached worktree at {:?}.", args.path);
+        let selected = if let Some(name) = &args.branch {
+            let selected =
+                Repository::add_branch_worktree(project, name, &args.path, &new_request_key()?)?;
+            println!(
+                "Opened branch {} at {:?}.",
+                name.as_str().escape_debug(),
+                args.path
+            );
+            selected
+        } else {
+            let selected = Repository::add_worktree(project, args.revision, &args.path)?;
+            println!("Added detached worktree at {:?}.", args.path);
+            selected
+        };
         print_status(selected, "not scanned");
         return Ok(());
     }
@@ -1705,6 +1723,18 @@ fn run(cli: CommandLine) -> Result<()> {
                 location
             );
         }
+        return Ok(());
+    }
+    if let Command::Branch(Branches {
+        command: BranchCommand::Release(args),
+    }) = &cli.command
+    {
+        let receipt = Repository::release_lost_branch(project, &args.name, &new_request_key()?)?;
+        println!(
+            "Released branch {}. Files unchanged.",
+            args.name.as_str().escape_debug()
+        );
+        print_receipt(&receipt);
         return Ok(());
     }
     if let Command::Status(args) = cli.command {
@@ -1774,7 +1804,7 @@ fn run(cli: CommandLine) -> Result<()> {
                     current.ok_or("This worktree is already detached.")?,
                     "Detached",
                 ),
-                BranchCommand::List(_) => unreachable!(),
+                BranchCommand::List(_) | BranchCommand::Release(_) => unreachable!(),
             };
             let receipt =
                 repo.change_branch(action, &name, selection.generation, &new_request_key()?)?;

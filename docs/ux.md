@@ -36,9 +36,9 @@ Keep both directories at their original locations. An interrupted add may leave 
 
 In a detached worktree with a commit, run `avc --experimental branch new NAME`. The branch follows this worktree's authored head when you commit, amend, rebase or undo. `avc status` shows its name; `avc branch list` shows the exact tips and which branches are attached. Branches are separate from `ref set` aliases and Git upstream bindings.
 
-Run `avc --experimental branch detach` before giving up a worktree. It keeps the branch's last tip and leaves saved and live edits where they are. To resume the branch, open a worktree at the tip shown by `branch list`, then run `avc --experimental branch attach NAME`. Attach refuses a different authored revision or a branch held by another worktree. None of these commands updates files. `history select` requires a detached worktree, and `history undo` does not reverse attachments.
+Run `avc --experimental branch detach` before giving up a worktree. It keeps the branch's last tip and leaves saved and live edits where they are. To resume in a new directory, run `avc --experimental worktree add ../task --branch NAME`. It publishes the directory before attaching; if attachment loses a race or isn't acknowledged, inspect the new directory with `status`. To attach in an existing detached worktree, run `avc --experimental branch attach NAME`. Attach refuses a different authored revision or a branch held by another worktree. Attach and detach never update files. `history select` requires a detached worktree, and `history undo` does not reverse attachments.
 
-Detach important branches before moving or retiring a linked directory. A restored database retains linked attachments, but the old directories cannot open it and there is not yet a command to release an attachment from a lost directory.
+Detach before retiring a linked directory. If the directory is lost, or you restored its database backup, run `avc --experimental branch release NAME` from the primary project. It freezes the lost worktree's authored tip without changing either selection's source or any files. It refuses an intact original worktree. Use `worktree add --branch` to reopen the authored tip; this does not recover live edits or rebind the old directory.
 
 ## 2. Starting and cloning
 

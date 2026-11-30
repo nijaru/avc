@@ -155,12 +155,42 @@ fn a_link_cannot_be_copied_or_redirected_to_a_restored_store() {
     let expected = repo.status().unwrap();
     drop(repo);
     Repository::add_worktree(&primary, None, &task).unwrap();
+    cli(&task, &["--experimental", "branch", "new", "topic"]);
+    refuse(
+        &task,
+        &["--experimental", "branch", "release", "topic"],
+        "from the primary project",
+    );
+    refuse(
+        &primary,
+        &["--experimental", "branch", "release", "topic"],
+        "directory is still present",
+    );
+    fs::write(task.join("note"), b"stored task edit\n").unwrap();
+    cli(
+        &task,
+        &[
+            "--experimental",
+            "commit",
+            "--author",
+            "Ada",
+            "-m",
+            "authored task",
+        ],
+    );
+    let authored = Repository::open(&task).unwrap().status().unwrap().revision;
+    fs::write(task.join("note"), b"later uncommitted bytes\n").unwrap();
     let backup = root.join("backup.avc");
     assert_eq!(Repository::backup_to(&task, &backup).unwrap(), expected);
 
     let moved = root.join("moved");
     fs::rename(&task, &moved).unwrap();
     assert!(Repository::open(&moved).is_err());
+    cli(&primary, &["--experimental", "branch", "release", "topic"]);
+    assert_eq!(
+        Repository::branches(&primary, None, 5).unwrap()[0].location,
+        BranchLocation::Detached
+    );
     fs::create_dir_all(task.join(".avc")).unwrap();
     fs::copy(moved.join(".avc/link"), task.join(".avc/link")).unwrap();
     assert!(
@@ -170,6 +200,7 @@ fn a_link_cannot_be_copied_or_redirected_to_a_restored_store() {
     fs::remove_dir_all(&task).unwrap();
     fs::rename(&moved, &task).unwrap();
     assert!(Repository::open(&task).is_ok());
+    assert!(cli(&task, &["history", "operations"]).contains("operation=branch-detach"));
 
     let displaced_store = root.join("original-store");
     fs::rename(&primary, &displaced_store).unwrap();
@@ -180,7 +211,49 @@ fn a_link_cannot_be_copied_or_redirected_to_a_restored_store() {
     );
     assert!(Repository::open(&task).is_err());
     assert!(Repository::inspect_status(&task, None).is_err());
-    assert_eq!(fs::read(task.join("note")).unwrap(), b"authored\n");
+    cli(&primary, &["--experimental", "branch", "release", "topic"]);
+    let released = &Repository::branches(&primary, None, 5).unwrap()[0];
+    assert_eq!(released.location, BranchLocation::Detached);
+    assert_eq!(Some(released.revision), authored);
+    assert_eq!(
+        Repository::open(&primary).unwrap().status().unwrap(),
+        expected
+    );
+    let resumed = root.join("resumed");
+    cli(
+        &primary,
+        &[
+            "--experimental",
+            "worktree",
+            "add",
+            "../resumed",
+            "--branch",
+            "topic",
+        ],
+    );
+    assert!(cli(&resumed, &["status"]).contains("Branch: topic"));
+    refuse(
+        &primary,
+        &[
+            "--experimental",
+            "worktree",
+            "add",
+            "../held",
+            "--branch",
+            "topic",
+        ],
+        "already attached",
+    );
+    assert!(!root.join("held").exists());
+    assert_eq!(
+        fs::read(resumed.join("note")).unwrap(),
+        b"stored task edit\n"
+    );
+    assert_eq!(
+        fs::read(task.join("note")).unwrap(),
+        b"later uncommitted bytes\n"
+    );
+    assert!(Repository::open(&task).is_err());
 }
 
 #[test]

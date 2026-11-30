@@ -80,6 +80,10 @@ pub enum Error {
     Source(crate::Error),
     Materialize(crate::materialize::Error),
     AlreadyExists(PathBuf),
+    WorktreeAttach {
+        path: PathBuf,
+        error: Box<Error>,
+    },
     Invalid(String),
     Limit(&'static str),
     Stale {
@@ -127,6 +131,10 @@ impl fmt::Display for Error {
             Self::Source(e) => e.fmt(f),
             Self::Materialize(e) => e.fmt(f),
             Self::AlreadyExists(p) => write!(f, "repository path already exists: {}", p.display()),
+            Self::WorktreeAttach { path, error } => write!(
+                f,
+                "created worktree at {path:?}, but branch attachment was not acknowledged: {error}; inspect that worktree with status"
+            ),
             Self::Invalid(s) => write!(f, "invalid repository data: {s}"),
             Self::Limit(s) => write!(f, "repository resource limit: {s}"),
             Self::Stale { expected, actual } => {

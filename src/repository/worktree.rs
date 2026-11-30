@@ -131,17 +131,119 @@ impl Repository {
         destination: &Path,
     ) -> Result<Selection> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        return add(source, revision, destination);
+        return add(source, Start::Revision(revision), destination);
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (source, revision, destination);
             Err(invalid("linked worktrees require Linux or macOS"))
         }
     }
+
+    /// Open a frozen branch in a fresh directory. Publish the directory
+    /// before attaching, so interrupted creation cannot strand a branch.
+    pub fn add_branch_worktree(
+        source: &Path,
+        name: &BranchName,
+        destination: &Path,
+        request_key: &str,
+    ) -> Result<Selection> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return add(source, Start::Branch(name, request_key), destination);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (source, name, destination, request_key);
+            Err(invalid("linked worktrees require Linux or macOS"))
+        }
+    }
+
+    /// Freeze a branch whose linked worktree can no longer open this store.
+    /// Run from the primary project; never remove or rewrite any working files.
+    pub fn release_lost_branch(
+        primary: &Path,
+        name: &BranchName,
+        request_key: &str,
+    ) -> Result<SelectionReceipt> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return release_lost(primary, name, request_key);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (primary, name, request_key);
+            Err(invalid("linked worktrees require Linux or macOS"))
+        }
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn add(source: &Path, revision: Option<Id>, destination: &Path) -> Result<Selection> {
+fn release_lost(primary: &Path, name: &BranchName, request_key: &str) -> Result<SelectionReceipt> {
+    let repo = Repository::open(primary)?;
+    if repo.worktree != PRIMARY_WORKTREE {
+        return Err(invalid("release a lost branch from the primary project"));
+    }
+    // One snapshot binds this branch to an exact owner and generation; a
+    // concurrent commit or attachment transition invalidates the detach CAS.
+    let (owner, generation, project, directory, database) = repo
+        .connection
+        .query_row(
+            "SELECT w.worktree, s.generation, w.project, w.directory, w.database_file
+         FROM branches b JOIN worktrees w ON w.worktree = b.worktree
+                         JOIN selection s ON s.worktree = w.worktree
+         WHERE b.name = ?1 AND w.worktree != ?2",
+            params![name.as_str(), PRIMARY_WORKTREE],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, [u8; 16]>(3)?,
+                    row.get::<_, [u8; 16]>(4)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| invalid("branch is not attached to a linked worktree"))?;
+    let project = Path::new(OsStr::from_bytes(&project));
+    if !project.is_absolute() {
+        return Err(invalid(
+            "linked worktree registration needs an absolute path",
+        ));
+    }
+    if database == database_identity(primary)? && same_directory_with_marker(project, directory)? {
+        return Err(invalid(
+            "linked directory is still present; detach the branch there",
+        ));
+    }
+    let generation = u64::try_from(generation).map_err(|_| invalid("negative generation"))?;
+    let mut owner = Repository {
+        connection: repo.connection,
+        worktree: owner,
+    };
+    owner.change_branch(BranchAction::Detach, name, generation, request_key)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn same_directory_with_marker(project: &Path, directory: [u8; 16]) -> Result<bool> {
+    match fs::symlink_metadata(project) {
+        Ok(metadata) if metadata.is_dir() && identity(&metadata) == directory => {
+            match fs::symlink_metadata(project.join(".avc/link")) {
+                Ok(_) => Ok(true),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error.into()),
+            }
+        }
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+enum Start<'a> {
+    Revision(Option<Id>),
+    Branch(&'a BranchName, &'a str),
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn add(source: &Path, start: Start<'_>, destination: &Path) -> Result<Selection> {
     use rustix::fs::{RenameFlags, renameat_with};
 
     let Some(Component::Normal(name)) = destination.components().next_back() else {
@@ -171,12 +273,16 @@ fn add(source: &Path, revision: Option<Id>, destination: &Path) -> Result<Select
     let parent_fd = File::open(&parent)?;
     let database = database_identity(&primary)?;
     let mut repo = Repository::open_target(target)?;
-    let revision = match revision {
-        Some(id) => id,
-        None => repo
+    let revision = match start {
+        Start::Revision(Some(id)) => id,
+        Start::Revision(None) => repo
             .status()?
             .revision
             .ok_or_else(|| invalid("worktree add needs an authored revision"))?,
+        Start::Branch(name, request_key) => {
+            check_request_key(request_key)?;
+            repo.frozen_branch_tip(name)?
+        }
     };
     let root = repo.revision(revision)?.root;
     let engine = repo.load_root(root)?;
@@ -246,6 +352,19 @@ fn add(source: &Path, revision: Option<Id>, destination: &Path) -> Result<Select
     stage_fd.sync_all()?;
     staging.close()?;
     parent_fd.sync_all()?;
+    if let Start::Branch(name, key) = start {
+        // Use the registration we just created, not whatever might now be
+        // named by the path. Attach rechecks the frozen tip and owner, and
+        // refuses if another process advanced this worktree's generation.
+        repo.worktree = worktree;
+        return repo
+            .change_branch(BranchAction::Attach, name, 0, key)
+            .map(|receipt| receipt.after)
+            .map_err(|error| Error::WorktreeAttach {
+                path: destination,
+                error: Box::new(error),
+            });
+    }
     Ok(Selection {
         root,
         revision: Some(revision),

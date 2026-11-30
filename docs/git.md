@@ -95,7 +95,20 @@ avc git upstream show origin/main
 
 On Linux or macOS, this fetches the current snapshot of an explicit branch over the same smart HTTPS or trusted absolute bare-path transport as `git fetch`. Use `--commit OID` to refuse a fetched tip different from an expected SHA-1. The destination must not exist. AVC installs a complete native project with an attached local branch named `main`, an exact `origin/main` upstream binding, and no `.git` directory. It does not change the remote branch or convert its older history. Platform materialization rules apply, including macOS refusal of non-UTF-8 file names. Existing [Git subset](#available-local-round-trip) and authentication limits still apply.
 
-Commit normally and use [guarded Git push](#guarded-publication-to-a-local-bare-upstream) with the retained upstream observation. A failed fetch, import or materialization does not publish a project. If interrupted during installation, inspect the destination before retrying; it may already contain the complete checkout, and a retry will not replace it.
+A failed fetch, import or materialization does not publish a project. If interrupted during installation, inspect the destination before retrying; it may already contain the complete checkout, and a retry will not replace it.
+
+## Fetch and push a bound branch
+
+After cloning, commit your changes and use the upstream recorded at clone time:
+
+```sh
+avc --experimental git push --upstream origin/main
+avc --experimental git fetch --upstream origin/main
+```
+
+Push publishes the current commit, not saved changes or edits on disk. It uses the last locally accepted Git OID, and refuses if the remote has moved or the commit is not a fast-forward. It does not refresh the local observation after pushing. Fetch records a verified snapshot of the bound branch without changing your local branch or files. If someone else advanced the branch, fetching alone does not integrate their changes.
+
+Push prints a request key before attempting publication. If the reply is lost, run `avc --experimental git push --resume KEY` with the same HTTPS options if needed. Resume checks an existing intent and never sends another write. Use `avc receipt KEY` to inspect local journal state without contacting Git.
 
 ## Fetch an exact remote branch tip
 
@@ -126,13 +139,13 @@ avc --experimental git fetch --upstream upstream/main --commit "$new_pin" \
   --expected-generation 1 --request-key refresh-main
 ```
 
-`add` requires an unused name. It fetches the pinned tip and records the endpoint, fully qualified branch, Git OID and native anchor at generation 1 atomically. `fetch --upstream` only uses that binding; it takes an exact OID and expected local generation, never a replacement endpoint or branch. `upstream show` reports the last accepted snapshot offline, not the live branch. `ref show` and `ref list` can inspect the native anchor, but `ref set` and ad hoc fetch cannot advance a tracked name. There is no conversion, unbinding, rename or deletion; choose a new name for a different binding.
+`add` requires an unused name. It fetches the pinned tip and records the endpoint, fully qualified branch, Git OID and native anchor at generation 1 atomically. `fetch --upstream` only uses that binding, never a replacement endpoint or branch. For scripting, supply the OID, expected local generation and request key together as above. `upstream show` reports the last accepted snapshot offline, not the live branch. `ref show` and `ref list` can inspect the native anchor, but `ref set` and ad hoc fetch cannot advance a tracked name. There is no conversion, unbinding, rename or deletion; choose a new name for a different binding.
 
-Exact retries return the original receipt, even if the endpoint is unreachable or a subsequent refresh advanced the name. An `add` retry must match the original endpoint and branch. Bindings identify an exact configured address (an HTTPS URL or absolute local path), not an attestation of permanent Git repository identity. Refresh accepts only the explicitly pinned snapshot; it does not prove a Git fast-forward or establish a remote lease. These operations never move a Git ref or the native selection. Selected-history export keeps an anchor's origin if reachable from the selected history, but does not copy names, bindings or receipts.
+Exact retries return the original receipt, even if the endpoint is unreachable or a subsequent refresh advanced the name. An `add` retry must match the original endpoint and branch. Bindings identify an exact configured address (an HTTPS URL or absolute local path), not an attestation of permanent Git repository identity. A pinned refresh accepts only the specified snapshot. Neither fetch form proves a Git fast-forward or establishes a remote lease. These operations never move a Git ref or the native selection. Selected-history export keeps an anchor's origin if reachable from the selected history, but does not copy names, bindings or receipts.
 
 ## Guarded publication to a local bare upstream
 
-Given a [named upstream](#keep-a-named-upstream) bound to an absolute local bare Git directory, inspect its last accepted observation with `avc git upstream show`. Supply the exact native candidate revision, observation generation and expected old Git OID:
+Given a [named upstream](#keep-a-named-upstream) bound to an absolute local bare Git directory, inspect its last accepted observation with `avc git upstream show`. For scripting, supply the exact native candidate revision, observation generation and expected old Git OID:
 
 ```sh
 avc --experimental git push --upstream upstream/main --revision "$revision" \

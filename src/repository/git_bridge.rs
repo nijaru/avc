@@ -214,6 +214,33 @@ impl Repository {
         )
     }
 
+    /// Observe the configured branch without a caller-supplied Git pin. This
+    /// starts a new observation: use a new key, or look up the existing receipt.
+    /// A concurrent refresh invalidates the generation read before fetching.
+    pub fn observe_git_upstream(
+        &mut self,
+        name: &RefName,
+        request_key: &str,
+        https: &GitHttpsOptions,
+    ) -> Result<RefReceipt> {
+        self.ensure_idle()?;
+        check_request_key(request_key)?;
+        if self.receipt(request_key)?.is_some() {
+            return Err(Error::RequestKeyReuse(request_key.to_owned()));
+        }
+        let tracked = self
+            .git_upstream(name)?
+            .ok_or_else(|| Error::NotGitUpstream(name.clone()))?;
+        let (staged, commit) = StagedGit::fetch_snapshot(&tracked.upstream, https, false)?;
+        self.fetch_git_from(
+            name,
+            tracked.tip.generation,
+            request_key,
+            RefOperation::RefreshGit { commit },
+            |repo| repo.prepare_git_anchor(&staged.store, commit),
+        )
+    }
+
     fn fetch_git_from(
         &mut self,
         name: &RefName,

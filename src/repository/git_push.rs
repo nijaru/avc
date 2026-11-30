@@ -236,6 +236,18 @@ impl Repository {
         }
     }
 
+    /// Recover an existing intent by key without ever starting a publication.
+    pub fn resume_git_push(
+        &self,
+        request_key: &str,
+        https: &GitHttpsOptions,
+    ) -> Result<GitPushResult> {
+        match self.receipt(request_key)? {
+            Some(Receipt::GitPush(prior)) => self.retry_git_push(prior, https),
+            _ => Err(invalid("no Git push intent for this request key")),
+        }
+    }
+
     fn retry_git_push(
         &self,
         prior: GitPushReceipt,

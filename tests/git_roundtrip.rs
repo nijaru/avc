@@ -1643,7 +1643,7 @@ fn clone_opens_a_native_branch_and_binds_the_same_snapshot_for_push() {
         fs::read_link(native.join("link")).unwrap(),
         Path::new("README")
     );
-    let mut store = Repository::open(&native).unwrap();
+    let store = Repository::open(&native).unwrap();
     let name = "origin/main".parse().unwrap();
     let tracked = store.git_upstream(&name).unwrap().unwrap();
     let anchor = store.status().unwrap().revision.unwrap();
@@ -1662,13 +1662,46 @@ fn clone_opens_a_native_branch_and_binds_the_same_snapshot_for_push() {
             "Edit README",
         ],
     ));
-    let revision = store.status().unwrap().revision.unwrap();
-    let GitPushResult::Acknowledged(pushed) = store
-        .push_git(&name, 1, f.commit, revision, "publish clone")
-        .unwrap()
-    else {
-        panic!("push not acknowledged")
+    let selected = store.status().unwrap();
+    fs::write(native.join("README"), b"later live edit").unwrap();
+    let push = cli(
+        &native,
+        &["--experimental", "git", "push", "--upstream", "origin/main"],
+    );
+    let hint = String::from_utf8(push.stderr.clone()).unwrap();
+    let output = success(push);
+    let key = hint.split_whitespace().last().unwrap();
+    assert!(hint.contains("git push --resume"));
+    let Some(Receipt::GitPush(pushed)) = store.receipt(key).unwrap() else {
+        panic!("missing push intent for {key}");
     };
+    assert!(pushed.acknowledged);
+    assert_eq!(Some(pushed.revision), selected.revision);
+    assert_eq!(pushed.expected, f.commit);
+    assert_eq!(pushed.generation, 1);
+    assert_eq!(
+        success(cli(
+            &native,
+            &["--experimental", "git", "push", "--resume", key]
+        )),
+        output
+    );
+    assert!(
+        !cli(
+            &native,
+            &[
+                "--experimental",
+                "git",
+                "push",
+                "--resume",
+                key,
+                "--upstream",
+                "origin/main"
+            ]
+        )
+        .status
+        .success()
+    );
     let git_child = pushed.candidate.to_string();
     let git_child = git_child.strip_prefix("sha1:").unwrap();
     assert_eq!(
@@ -1683,6 +1716,21 @@ fn clone_opens_a_native_branch_and_binds_the_same_snapshot_for_push() {
         git(&f.git, &["show", &format!("{git_child}:README")], b""),
         b"native edit\r\n"
     );
+    success(cli(
+        &native,
+        &[
+            "--experimental",
+            "git",
+            "fetch",
+            "--upstream",
+            "origin/main",
+        ],
+    ));
+    let tracked = store.git_upstream(&name).unwrap().unwrap();
+    assert_eq!(tracked.tip.generation, 2);
+    assert_eq!(tracked.commit, pushed.candidate);
+    assert_eq!(store.status().unwrap(), selected);
+    assert_eq!(fs::read(native.join("README")).unwrap(), b"later live edit");
 }
 
 #[test]
@@ -1921,7 +1969,8 @@ fn authenticated_https_push_enforces_server_lease_and_reconciles_lost_reply() {
     let retry = run(&auth, &lost_args);
     assert!(!retry.status.success());
     assert!(String::from_utf8_lossy(&retry.stderr).contains("candidate observed, writer unknown"));
-    let unauthenticated_retry = run(&ca_only, &lost_args);
+    let resume = ["push", "--resume", "https-lost"];
+    let unauthenticated_retry = run(&ca_only, &resume);
     assert!(!unauthenticated_retry.status.success());
     assert!(String::from_utf8_lossy(&unauthenticated_retry.stderr).contains("branch unavailable"));
     git(
@@ -1929,7 +1978,7 @@ fn authenticated_https_push_enforces_server_lease_and_reconciles_lost_reply() {
         &["update-ref", "refs/heads/main", &published, &live()],
         b"",
     );
-    let retry = run(&auth, &lost_args);
+    let retry = run(&auth, &resume);
     assert!(!retry.status.success());
     assert!(String::from_utf8_lossy(&retry.stderr).contains(&published));
     assert_eq!(live(), published);

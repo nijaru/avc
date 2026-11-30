@@ -446,7 +446,7 @@ enum GitCommand {
     Clone(GitClone),
     /// Import an exact local Git commit into an untouched native store.
     Import(GitImport),
-    /// Admit an exact Git tip from a local store or a remote branch without selecting it.
+    /// Record a Git branch observation without changing your working files.
     Fetch(GitFetch),
     /// Bind and inspect named upstream snapshots.
     Upstream(UpstreamCommands),
@@ -495,20 +495,21 @@ struct GitFetch {
     /// Full remote branch name (refs/heads/NAME); the fetched tip must match --commit.
     #[usage(long, requires("--remote"))]
     branch: Option<String>,
-    /// Exact SHA-1 commit, optionally prefixed sha1:. Ref names are not accepted.
+    /// Exact SHA-1 commit for a pinned fetch, optionally prefixed sha1:.
     #[usage(long)]
-    commit: avc::git::GitOid,
+    commit: Option<avc::git::GitOid>,
     /// Unbound native name to create or move with --git-dir or --remote.
     #[usage(long)]
     into: Option<RefName>,
     /// Refresh this configured upstream using its retained endpoint and branch.
     #[usage(long, conflicts("--into", "--git-dir", "--remote", "--branch"))]
     upstream: Option<RefName>,
-    /// Expected native name generation; 0 creates an unbound name.
+    /// Expected native name generation for a pinned fetch; 0 creates an unbound name.
     #[usage(long)]
-    expected_generation: u64,
+    expected_generation: Option<u64>,
+    /// Retry key for a pinned fetch.
     #[usage(long)]
-    request_key: String,
+    request_key: Option<String>,
 }
 #[derive(Args)]
 struct UpstreamCommands {
@@ -553,18 +554,31 @@ struct GitExport {
 struct GitPush {
     /// Bound upstream name for a trusted local bare or HTTPS endpoint.
     #[usage(long)]
-    upstream: RefName,
-    /// Exact native revision to publish. Selected source is not used.
+    upstream: Option<RefName>,
+    /// Exact native revision for a pinned push; otherwise use the current commit.
     #[usage(long)]
-    revision: Id,
-    /// Generation of the accepted upstream snapshot.
+    revision: Option<Id>,
+    /// Generation of the accepted upstream snapshot for a pinned push.
     #[usage(long)]
-    expected_generation: u64,
-    /// Exact old SHA-1 Git OID: must match both the snapshot and the live branch.
+    expected_generation: Option<u64>,
+    /// Exact old SHA-1 Git OID for a pinned push.
     #[usage(long)]
-    expected_commit: avc::git::GitOid,
+    expected_commit: Option<avc::git::GitOid>,
+    /// Retry key for a pinned push.
     #[usage(long)]
-    request_key: String,
+    request_key: Option<String>,
+    /// Check a previous push by request key, without sending another write.
+    #[usage(
+        long,
+        conflicts(
+            "--upstream",
+            "--revision",
+            "--expected-generation",
+            "--expected-commit",
+            "--request-key"
+        )
+    )]
+    resume: Option<String>,
 }
 #[derive(Args)]
 struct GitOrigins {
@@ -1129,14 +1143,36 @@ fn print_git_push(receipt: &GitPushReceipt) {
 }
 
 fn push_git(repo: &mut Repository, args: GitPush, https: &GitHttpsOptions) -> Result<()> {
-    match repo.push_git_with_https(
-        &args.upstream,
-        args.expected_generation,
-        args.expected_commit,
-        args.revision,
-        &args.request_key,
-        https,
-    )? {
+    let result = if let Some(key) = args.resume {
+        repo.resume_git_push(&key, https)?
+    } else {
+        let name = args
+            .upstream
+            .ok_or("choose --upstream NAME or --resume KEY")?;
+        let (revision, generation, commit, key) = match (
+            args.revision,
+            args.expected_generation,
+            args.expected_commit,
+            args.request_key,
+        ) {
+            (None, None, None, None) => {
+                let revision = repo.status()?.revision.ok_or("no commit to push")?;
+                let tracked = repo.git_upstream(&name)?.ok_or_else(|| {
+                    format!("no Git upstream named {}", name.as_str().escape_debug())
+                })?;
+                let key = new_request_key()?;
+                // Print before the attempt: the process may not survive to print its receipt.
+                eprintln!("Push request {key}; check with: avc --experimental git push --resume {key}");
+                (revision, tracked.tip.generation, tracked.commit, key)
+            }
+            (Some(revision), Some(generation), Some(commit), Some(key)) => {
+                (revision, generation, commit, key)
+            }
+            _ => return Err("a pinned push requires --revision, --expected-generation, --expected-commit and --request-key together".into()),
+        };
+        repo.push_git_with_https(&name, generation, commit, revision, &key, https)?
+    };
+    match result {
         GitPushResult::Acknowledged(receipt) => print_git_push(&receipt),
         GitPushResult::Pending {
             receipt,
@@ -1477,30 +1513,29 @@ fn relocate(repo: &mut Repository, args: Move, copy: bool) -> Result<SelectionRe
     Ok(repo.commit_source(&engine, root, args.expected_generation, &args.request_key)?)
 }
 fn fetch_git(repo: &mut Repository, args: GitFetch, https: &GitHttpsOptions) -> Result<RefReceipt> {
+    let (commit, generation, key) = match (&args.upstream, args.commit, args.expected_generation, args.request_key) {
+        (Some(name), None, None, None) => {
+            return Ok(repo.observe_git_upstream(name, &new_request_key()?, https)?);
+        }
+        (_, Some(commit), Some(generation), Some(key)) => (commit, generation, key),
+        _ => return Err("a pinned fetch requires --commit, --expected-generation and --request-key together; use --upstream NAME to fetch without pins".into()),
+    };
     let provider = (&args.git_dir, &args.remote, &args.branch);
     let receipt = match (&args.into, &args.upstream, provider) {
-        (Some(name), None, (Some(dir), None, None)) => repo.fetch_git(
-            dir,
-            args.commit,
-            name,
-            args.expected_generation,
-            &args.request_key,
-        ),
+        (Some(name), None, (Some(dir), None, None)) => {
+            repo.fetch_git(dir, commit, name, generation, &key)
+        }
         (Some(name), None, (None, Some(remote), Some(branch))) => repo.fetch_git_remote_with_https(
             &GitUpstream::new(remote, branch)?,
-            args.commit,
+            commit,
             name,
-            args.expected_generation,
-            &args.request_key,
+            generation,
+            &key,
             https,
         ),
-        (None, Some(name), (None, None, None)) => repo.refresh_git_with_https(
-            name,
-            args.expected_generation,
-            args.commit,
-            &args.request_key,
-            https,
-        ),
+        (None, Some(name), (None, None, None)) => {
+            repo.refresh_git_with_https(name, generation, commit, &key, https)
+        }
         _ => {
             return Err(
                 "choose --upstream or use --into with --git-dir or --remote and --branch".into(),

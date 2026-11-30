@@ -82,6 +82,15 @@ pub enum Error {
         expected: crate::git::GitOid,
         actual: crate::git::GitOid,
     },
+    GitObjectUnavailable {
+        oid: crate::git::GitOid,
+        kind: crate::git::GitObjectKind,
+        availability: crate::git::GitUnavailable,
+    },
+    GitPathNotFound {
+        tree: crate::git::GitOid,
+        name: Vec<u8>,
+    },
     RequestKeyReuse(String),
     NotEmpty,
     RecoveryRequired,
@@ -125,6 +134,30 @@ impl fmt::Display for Error {
                 write!(
                     f,
                     "stale Git branch tip: expected {expected}, fetched {actual}"
+                )
+            }
+            Self::GitObjectUnavailable {
+                oid,
+                kind,
+                availability,
+            } => {
+                let state = match availability {
+                    crate::git::GitUnavailable::Promised => "promised but unavailable offline",
+                    crate::git::GitUnavailable::Unclassified => {
+                        "unavailable offline (no promise established)"
+                    }
+                };
+                write!(
+                    f,
+                    "foreign Git {} {oid} is {state}; no hydration attempted",
+                    kind.name()
+                )
+            }
+            Self::GitPathNotFound { tree, name } => {
+                write!(
+                    f,
+                    "Git path component not found in tree {tree}: {}",
+                    name.escape_ascii()
                 )
             }
             Self::RequestKeyReuse(key) => {

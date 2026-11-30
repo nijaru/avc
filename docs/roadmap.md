@@ -2,7 +2,7 @@
 
 **Updated 2026-11-29.** The architecture has been **selected and implementation has begun**. This is the single actionable plan for local development. There is no parallel research-first redesign track. Architecture [design](design.md); canonical bytes/conflicts [format](format.md); local durability [storage](storage.md); native sync [sync](sync.md); Git adapter [git](git.md); CLI [UX](ux.md); rationale [research](research.md).
 
-**Present state:** a new Rust library and experimental source/history repository and CLI now implement the current format in part. Independent Python vectors and current-format tests replace the retired prototype; this is not a migration of published data. The obsolete codec, old tests and studies remain intact in [the pinned previous repository revision](https://github.com/nijaru/avc/tree/af66a63898f383b596e4828199dc625a80e28a72), not as current normative code. Their old State/provenance kinds, 4 KiB leaves, driver and exact IDs remain superseded. Basic authored commits, first-parent log, selected-history transfer, tip amend, scoped metadata undo, single-change rebase and atomic linear restacking are implemented. The SHA-1 Git adapter imports and fetches exact tips and exports candidate objects with retained origins. Explicit existing leaf and recursive directory capture are implemented; workspace recovery, foreign partial Git views and a native sync service are not implemented.
+**Present state:** a new Rust library and experimental source/history repository and CLI now implement the current format in part. Independent Python vectors and current-format tests replace the retired prototype; this is not a migration of published data. The obsolete codec, old tests and studies remain intact in [the pinned previous repository revision](https://github.com/nijaru/avc/tree/af66a63898f383b596e4828199dc625a80e28a72), not as current normative code. Their old State/provenance kinds, 4 KiB leaves, driver and exact IDs remain superseded. Basic authored commits, first-parent log, selected-history transfer, tip amend, scoped metadata undo, single-change rebase and atomic linear restacking are implemented. The SHA-1 Git adapter imports and fetches exact tips and exports candidate objects with retained origins. Explicit existing leaf and recursive directory capture are implemented; workspace recovery, foreign partial edits and a native sync service are not implemented.
 
 ### Implemented slices and next implementation
 
@@ -24,7 +24,8 @@
 7. **Named Git upstreams — implemented:** bind an unused name and its first pinned tip atomically. Refresh only through that immutable endpoint and branch, under the name's CAS. Ordinary ref writes cannot bypass observation.
 8. **Guarded local bare push — implemented:** prove a Git fast-forward, reserve the exact intent, and update only the bound direct branch under Git's old-OID check. A retry of a pending key observes but never repeats the write.
 9. **Authenticated Git network publication — implemented:** use explicit HTTPS credentials, prove the fast-forward from a complete branch, and let the smart Git server check the exact old OID. Verify server races, lost responses and refusal of WebDAV fallback on loopback TLS.
-10. **Next: foreign partial Git views.** Keep Git OIDs and unavailable blobs explicit; start with checkout-free reads of an identified blobless tip before adding conditional edits. Do not require all current blobs or claim native custody.
+10. **Offline foreign Git reads — implemented:** verify an exact commit or path in a local SHA-1 Git store. List a blobless tree without hydrating, read available blob bytes, and report unavailable objects separately from missing paths.
+11. **Next: conditional foreign Git edits.** Reuse opaque sibling Git OIDs to form a candidate without hydrating unrelated blobs. Keep native conversion and publication separate.
 
 The stage numbers below group concerns, not a requirement to finish every feature in one stage before starting the next. SQLite-only remains the one backend; no hardware-certification, GC, compression or hosting prerequisite is added. Further checks follow the features they protect. Stages 3 and 4 are partial, Stages 5–7 unimplemented, and the format is not frozen.
 
@@ -135,7 +136,9 @@ Use mature Git subprocess/library support and the boundary in [git.md](git.md), 
 
 ### Foreign partial views and broader compatibility
 
-Add explicitly foreign filtered views for huge Git sources separately. Reuse unchanged Git OIDs without claiming native BLAKE3 IDs for unfetched bytes; hydration/conversion stays explicit. Cover both Git hash algorithms, merge ancestry and other representability cases as support is added; unsupported cases must remain explicit refusals.
+**Implemented read-only slice:** `git foreign status/list/show` work against an existing local SHA-1 partial clone without opening a native store. Stock Git fixtures verify that reads leave its object set unchanged and distinguish promised and unclassified absence, missing paths and corruption.
+
+Add conditional edits on those explicitly foreign filtered views separately. Reuse unchanged Git OIDs without claiming native BLAKE3 IDs for unfetched bytes; hydration/conversion stays explicit. Cover both Git hash algorithms, merge ancestry and other representability cases as support is added; unsupported cases must remain explicit refusals.
 
 A blobless foreign agent should eventually edit/push without a false native-root claim. The optional shared Git→AVC conversion cache remains deferred to demonstrated repeated conversion cost or hosted demand; it is not needed for ordinary local Git onboarding.
 

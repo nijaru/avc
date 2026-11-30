@@ -1,6 +1,6 @@
 # AVC ↔ Git interoperability contract
 
-**Design baseline 2026-11-04; guarded local and HTTPS publication available 2026-11-29.** Git is an **adoption and publication boundary**, not AVC's source storage, object format, conflict algebra, or native protocol. This document owns Git translation; native clone/partial semantics live in [sync](sync.md), canonical source in [format](format.md), and observable user behavior in [UX](ux.md).
+**Design baseline 2026-11-04; guarded publication and offline foreign reads available 2026-11-29.** Git is an **adoption and publication boundary**, not AVC's source storage, object format, conflict algebra, or native protocol. This document owns Git translation; native clone/partial semantics live in [sync](sync.md), canonical source in [format](format.md), and observable user behavior in [UX](ux.md).
 
 ## Available local round trip
 
@@ -82,7 +82,7 @@ test -z "$(git --git-dir "$demo/target.git" show -s --format=%P "$oid")"
 git --git-dir "$demo/target.git" show "$oid:hello"
 ```
 
-The export in this example leaves its candidate unreferenced and creates no Git branch. If Git later advances, run `avc --experimental git fetch` with the new exact OID and use the receipt's `revision=` as `avc rebase --onto` for a single native child (or `avc restack --base OLD_ANCHOR --onto NEW_ANCHOR` for an explicit linear range), with the usual selection generation and request key. Review the result before export. The comparison uses each change's native original parent; AVC does not infer a Git merge base or validate the upstream move. Foreign partial views and hosting remain unimplemented. Local native revision aliases are independent of Git refs ([UX](ux.md#local-named-revision-references)).
+The export in this example leaves its candidate unreferenced and creates no Git branch. If Git later advances, run `avc --experimental git fetch` with the new exact OID and use the receipt's `revision=` as `avc rebase --onto` for a single native child (or `avc restack --base OLD_ANCHOR --onto NEW_ANCHOR` for an explicit linear range), with the usual selection generation and request key. Review the result before export. The comparison uses each change's native original parent; AVC does not infer a Git merge base or validate the upstream move. [Offline foreign reads](#b-foreign-git-partial-view) are available separately; foreign edits and hosting remain unimplemented. Local native revision aliases are independent of Git refs ([UX](ux.md#local-named-revision-references)).
 
 ## Fetch an exact remote branch tip
 
@@ -173,7 +173,21 @@ Used for ordinary existing repositories and GitHub/GitLab onboarding.
 
 ## B. Foreign Git partial view
 
-For enormous monorepos, intermittent agents and situations where fetching all current blobs defeats the intended UX:
+**Available: read an existing local SHA-1 Git store without checkout or conversion.** A blobless clone is enough for status and directory listing when the requested commit and trees are present. Stock Git creates and hydrates the clone; AVC only reads it.
+
+```sh
+git clone --filter=blob:none --no-checkout "$url" thin
+pin=$(git -C thin rev-parse 'HEAD^{commit}')
+avc git foreign status --git-dir thin/.git --commit "$pin"
+avc git foreign list --git-dir thin/.git --commit "$pin" src
+avc git foreign show --git-dir thin/.git --commit "$pin" src/main.rs
+```
+
+`status` checks the exact commit and reports its Git tree OID, not closure availability. `list` verifies the trees along the literal path, then emits the immediate names, modes and Git OIDs in Git order without checking child availability. Names are escaped bytewise for display; pass literal path bytes on Unix. `show` checks one available blob and writes raw bytes, including a symlink's target bytes. It never traverses a symlink or gitlink. Gitlinks are visible as opaque commit OIDs. None of these commands reads or creates `.avc`, touches an index or worktree, or fetches missing payloads. `--commit` takes an exact OID, not a ref name.
+
+A verified tree with no matching binding gives a missing-path error. A known binding with unavailable bytes reports the missing Git OID and type. AVC says *promised* only when stock Git confirms the missing child from a verified parent; otherwise the absence is unclassified, not a promise or a clean path deletion. Bad framing, type or hash is an error, not a missing binding. Promise classification may consult Git's local promisor packs and is not a claim of constant-time lookup. Use an explicit Git operation to hydrate, then retry. Loaded payloads, entries and paths follow the adapter's existing object limits. No output is a native root, conversion, or backup claim.
+
+**Further partial workflows:**
 
 - Keep the selected Git commit and its tree/blob OIDs as **foreign**. A filtered/shallow Git repository and promisor semantics may provide path listing, Git-native diff, sparse checkout, Git-relative conditional patching, ref inspection, and on-demand Git object retrieval.
 - A new Git blob for an edited path has its Git hash computed from its actual bytes. Git tree objects can reuse *existing Git OIDs of unchanged paths*, allowing a partial view to form a foreign Git commit without downloading every unchanged blob. Use real Git's protocol and safety checks for this workflow.
@@ -241,7 +255,7 @@ The [roadmap](roadmap.md#stage-4--git-onboarding-early) owns cross-project order
 
 1. **Small local round trip (first):** import a verified complete Git tip into its deterministic native anchor, retain foreign-origin mapping, author a native child and export it with the exact original Git parent. Verify independently with stock Git. Declare the supported metadata/hash/source subset and refuse unsupported cases before effects. Existing native authoring is sufficient; advanced rewrite UX, filesystem capture, remote hosting and foreign partial mode are not prerequisites.
 2. **Ordinary remote collaboration:** pinned fetch, durable upstream bindings, explicit rebase/export and guarded bare/HTTPS publication are available. The HTTPS subset is tested against stock Git over an isolated TLS connection, including a competing server update and a lost response. Use isolated Git stores, not competing Git/AVC ownership of one working tree.
-3. **Foreign partial views and compatibility expansion:** support huge filtered Git sources separately, with explicit foreign identities and hydrate/convert boundaries. Add additional hash-algorithm, metadata and ancestry cases as supported; never present the initial subset as full Git parity.
+3. **Foreign partial views and compatibility expansion:** offline status, directory listing and exact blob reads are available in local SHA-1 views. Next add conditional edits that reuse opaque sibling OIDs; keep hydration, conversion, and publication explicit. Additional hash algorithms, metadata and ancestry cases remain separate.
 4. **Native hosting foundation:** native object/proof API, authenticated refs, durable owning closure and exact CAS. No Git smart protocol is required for native-only users.
 5. **Git fetch frontend (later):** necessary Git smart HTTP protocol v2 fetch/ls-refs, deterministic Git objects/packs, stable mappings, ref visibility and cache correctness. Validate with unmodified Git clients.
 6. **Git push frontend:** verify received Git objects, convert supported source/history and enforce native CAS plus Git old-OID/lease checks. Extend concurrency, response-loss and retention checks with this lifecycle.

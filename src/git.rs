@@ -12,6 +12,7 @@
 //! inherited environment, configuration-driven execution, and source bytes are not.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -27,6 +28,8 @@ const MAX_ENTRIES: usize = 100_000;
 const MAX_AUTHOR: usize = 4096;
 const MAX_MESSAGE: usize = 1024 * 1024;
 
+mod foreign;
+pub use foreign::{ForeignView, GitTreeListing, GitUnavailable};
 mod push;
 pub(crate) use push::BarePush;
 mod remote;
@@ -186,7 +189,7 @@ impl GitStore {
 
     fn run<T>(
         &self,
-        args: &[&str],
+        args: &[impl AsRef<OsStr>],
         input: &[u8],
         read: impl FnOnce(&mut BufReader<std::process::ChildStdout>) -> Result<T>,
     ) -> Result<T> {
@@ -199,7 +202,7 @@ impl GitStore {
 
     fn run_status<T>(
         &self,
-        args: &[&str],
+        args: &[impl AsRef<OsStr>],
         input: &[u8],
         read: impl FnOnce(&mut BufReader<std::process::ChildStdout>) -> Result<T>,
     ) -> Result<(T, ExitStatus)> {
@@ -259,7 +262,7 @@ impl GitStore {
         })
     }
 
-    fn small(&self, args: &[&str], input: &[u8], cap: usize) -> Result<Vec<u8>> {
+    fn small(&self, args: &[impl AsRef<OsStr>], input: &[u8], cap: usize) -> Result<Vec<u8>> {
         self.run(args, input, |reader| {
             let mut output = Vec::new();
             reader.take((cap + 1) as u64).read_to_end(&mut output)?;
@@ -447,13 +450,15 @@ impl Drop for Reap {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Kind {
+pub enum GitObjectKind {
     Blob,
     Tree,
     Commit,
 }
-impl Kind {
-    fn name(self) -> &'static str {
+use GitObjectKind as Kind;
+
+impl GitObjectKind {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Blob => "blob",
             Self::Tree => "tree",
@@ -572,7 +577,12 @@ impl Import<'_> {
         }
         let mut bindings = Vec::with_capacity(entries.len());
         let mut bounds = Bounds::default();
-        for (name, mode, child) in entries {
+        for GitTreeEntry {
+            name,
+            mode,
+            oid: child,
+        } in entries
+        {
             let (entry, child_bounds) = match mode {
                 Mode::Directory => {
                     let (id, bounds) = self.tree(child, depth + 1)?;
@@ -586,6 +596,7 @@ impl Import<'_> {
                     Bounds::default(),
                 ),
                 Mode::Symlink => (Entry::Symlink(self.blob(child)?), Bounds::default()),
+                Mode::Gitlink => return Err(invalid("unsupported Git mode (including gitlinks)")),
             };
             bounds.entry(&name, child_bounds)?;
             bindings.push((name, entry));
@@ -597,22 +608,33 @@ impl Import<'_> {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Mode {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GitTreeMode {
     Directory,
     File,
     Executable,
     Symlink,
+    Gitlink,
 }
-impl Mode {
-    fn bytes(self) -> &'static [u8] {
+use GitTreeMode as Mode;
+
+impl GitTreeMode {
+    pub fn as_str(self) -> &'static str {
         match self {
-            Self::Directory => b"40000",
-            Self::File => b"100644",
-            Self::Executable => b"100755",
-            Self::Symlink => b"120000",
+            Self::Directory => "40000",
+            Self::File => "100644",
+            Self::Executable => "100755",
+            Self::Symlink => "120000",
+            Self::Gitlink => "160000",
         }
     }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GitTreeEntry {
+    pub name: Vec<u8>,
+    pub mode: GitTreeMode,
+    pub oid: GitOid,
 }
 fn sort_key(name: &[u8], mode: Mode) -> Vec<u8> {
     let mut key = name.to_vec();
@@ -621,7 +643,7 @@ fn sort_key(name: &[u8], mode: Mode) -> Vec<u8> {
     }
     key
 }
-fn parse_tree(mut raw: &[u8]) -> Result<Vec<(Vec<u8>, Mode, GitOid)>> {
+fn parse_tree(mut raw: &[u8]) -> Result<Vec<GitTreeEntry>> {
     let mut entries = Vec::new();
     let mut names = BTreeSet::new();
     let mut previous = None;
@@ -638,7 +660,8 @@ fn parse_tree(mut raw: &[u8]) -> Result<Vec<(Vec<u8>, Mode, GitOid)>> {
             b"100644" => Mode::File,
             b"100755" => Mode::Executable,
             b"120000" => Mode::Symlink,
-            _ => return Err(invalid("unsupported Git mode (including gitlinks)")),
+            b"160000" => Mode::Gitlink,
+            _ => return Err(invalid("unsupported Git tree mode")),
         };
         raw = &raw[space + 1..];
         let nul = raw
@@ -660,7 +683,11 @@ fn parse_tree(mut raw: &[u8]) -> Result<Vec<(Vec<u8>, Mode, GitOid)>> {
             .ok_or_else(|| invalid("truncated Git tree OID"))?;
         let mut oid = [0; 20];
         oid.copy_from_slice(digest);
-        entries.push((name.to_vec(), mode, GitOid(oid)));
+        entries.push(GitTreeEntry {
+            name: name.to_vec(),
+            mode,
+            oid: GitOid(oid),
+        });
         raw = &raw[nul + 21..];
     }
     Ok(entries)
@@ -764,7 +791,7 @@ impl SourceTrees {
         output.sort_by(|a, b| a.0.cmp(&b.0));
         let mut raw = Vec::new();
         for (_, name, mode, oid) in output {
-            raw.extend_from_slice(mode.bytes());
+            raw.extend_from_slice(mode.as_str().as_bytes());
             raw.push(b' ');
             raw.extend_from_slice(&name);
             raw.push(0);

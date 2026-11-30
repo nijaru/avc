@@ -1,6 +1,6 @@
 //! Thin experimental CLI; source selection and authored history are explicit.
 use avc::engine::{Edit, Engine, Limits, MergeBudget, Relocate};
-use avc::git::{GitHttpsOptions, GitUpstream};
+use avc::git::{ForeignView, GitHttpsOptions, GitUpstream};
 use avc::repository::{
     GitPushObservation, GitPushReceipt, GitPushResult, RefName, RefOperation, RefReceipt, RefValue,
     Repository, Selection, SelectionReceipt,
@@ -272,6 +272,8 @@ enum GitCommand {
     Push(GitPush),
     /// Inspect retained foreign boundaries; does not contact Git.
     Origins(GitOrigins),
+    /// Read a pinned Git view offline, without checkout or a native store.
+    Foreign(GitForeign),
 }
 #[derive(Args)]
 struct GitImport {
@@ -370,6 +372,38 @@ struct GitPush {
 struct GitOrigins {
     #[usage(long)]
     revision: Option<Id>,
+}
+#[derive(Args)]
+struct GitForeign {
+    /// Explicit Git administration directory, such as a blobless clone's .git.
+    #[usage(long, global)]
+    git_dir: PathBuf,
+    /// Exact SHA-1 commit; no implicit ref resolution or hydration.
+    #[usage(long, global)]
+    commit: avc::git::GitOid,
+    #[usage(subcommand)]
+    command: GitForeignCommand,
+}
+#[derive(Subcommands)]
+enum GitForeignCommand {
+    /// Verify the commit and display its foreign identity and root tree OID.
+    Status(GitForeignStatus),
+    /// List one directory's exact names, modes and Git OIDs; does not load blobs.
+    List(GitForeignList),
+    /// Read an already available file or symlink target as raw bytes.
+    Show(GitForeignShow),
+}
+#[derive(Args)]
+struct GitForeignStatus {}
+#[derive(Args)]
+struct GitForeignList {
+    /// Literal path relative to the commit root; default is the root.
+    path: Option<PathBuf>,
+}
+#[derive(Args)]
+struct GitForeignShow {
+    /// Literal file or symlink path relative to the commit root.
+    path: PathBuf,
 }
 /// Generation-checked local history operations; no filesystem or remote effects.
 #[derive(Args)]
@@ -883,7 +917,62 @@ fn fetch_git(repo: &mut Repository, args: GitFetch, https: &GitHttpsOptions) -> 
     Ok(receipt)
 }
 
+fn foreign_path(path: Option<&Path>) -> Result<Vec<&[u8]>> {
+    let Some(path) = path else {
+        return Ok(Vec::new());
+    };
+    let raw = path.as_os_str().as_encoded_bytes();
+    if raw.len() > 4096 {
+        return Err("Git path exceeds 4096 bytes".into());
+    }
+    if raw == b"." {
+        return Ok(Vec::new());
+    }
+    Ok(raw.split(|&byte| byte == b'/').collect())
+}
+
+fn run_git_foreign(args: &GitForeign) -> Result<()> {
+    let view = ForeignView::open(&args.git_dir, args.commit)?;
+    let mut stdout = std::io::stdout().lock();
+    match &args.command {
+        GitForeignCommand::Status(_) => writeln!(
+            stdout,
+            "mode=foreign-git commit={} tree={} closure=unchecked hydration=disabled",
+            view.commit(),
+            view.tree()
+        )?,
+        GitForeignCommand::List(args) => {
+            let listing = view.list(&foreign_path(args.path.as_deref())?)?;
+            writeln!(
+                stdout,
+                "mode=foreign-git commit={} tree={} child-availability=unchecked",
+                view.commit(),
+                listing.tree
+            )?;
+            for entry in listing.entries {
+                writeln!(
+                    stdout,
+                    "{}\t{}\t{}",
+                    entry.mode.as_str(),
+                    entry.oid,
+                    entry.name.escape_ascii()
+                )?;
+            }
+        }
+        GitForeignCommand::Show(args) => {
+            stdout.write_all(&view.show(&foreign_path(Some(&args.path))?)?)?
+        }
+    }
+    Ok(())
+}
+
 fn run(cli: CommandLine) -> Result<()> {
+    if let Command::Git(git) = &cli.command
+        && let GitCommand::Foreign(args) = &git.command
+    {
+        git.https_options()?;
+        return run_git_foreign(args);
+    }
     let mutating = matches!(
         cli.command,
         Command::Init(_)
@@ -999,6 +1088,9 @@ fn run(cli: CommandLine) -> Result<()> {
                     );
                 }
                 GitCommand::Push(args) => push_git(&mut repo, args, &https)?,
+                GitCommand::Foreign(_) => {
+                    unreachable!("foreign views bypass native repository open")
+                }
                 GitCommand::Origins(args) => {
                     let head = args.revision.or(repo.status()?.revision);
                     let origins = match head {

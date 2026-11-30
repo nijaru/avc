@@ -1305,6 +1305,20 @@ fn optional_read_requires_exact_missing_framing_and_successful_exit() {
         }
         return;
     }
+    if std::env::var_os("AVC_OPTIONAL_READ_FIXTURE").is_none() {
+        // A concurrent test can fork while a script is open for writing. Its
+        // transient inherited fd can then make exec fail with ETXTBSY even
+        // after this thread closed the file. Prepare/execute this fake Git in
+        // an isolated invocation with no other test spawning processes.
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", CASE, "--nocapture"])
+            .env("AVC_OPTIONAL_READ_FIXTURE", "1")
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "isolated Git framing fixture failed");
+        return;
+    }
     let (dir, _) = init();
     let real_git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
         .map(|path| path.join("git"))

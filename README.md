@@ -64,7 +64,7 @@ Push sends the current commit, not later edits on disk or in the saved selection
 ## Recover work
 
 - `avc history operations` lists recent local changes. `avc --experimental history undo` restores the most recent saved source and commit without rewriting files or remotes.
-- [`avc recover list` and `recover capture`](docs/ux.md#recover-captured-work-into-a-fresh-directory) can read a saved capture after later edits or undo. Use `history fork --capture KEY --to NEW_DIR` to open it as a separate writable project.
+- [`avc recover list` and `recover capture`](docs/ux.md#recover-captured-work-into-a-fresh-directory) recover saved files after later edits or undo. From the primary worktree, add `--linked` to recover a capture even if its linked directory was lost. Use `history fork --capture KEY --to NEW_DIR` to open one of the current worktree’s captures as a separate writable project.
 - Use [`avc backup create --output FILE`](docs/ux.md#back-up-the-local-repository) for a checked database snapshot and `avc --experimental backup restore --input FILE --to NEW_DIR` to recover it. Back up live files separately. Do not copy `store.sqlite` alone while the store is active: committed data can still be in the WAL.
 
 ## Limits and compatibility

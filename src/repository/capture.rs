@@ -326,6 +326,26 @@ impl Repository {
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<CapturedSource>> {
+        self.list_captures(after, limit, false)
+    }
+
+    /// List capture metadata from linked worktrees, including lost registrations.
+    /// Only the primary can do this. No linked paths or source payloads are read.
+    pub fn linked_captured_sources(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<CapturedSource>> {
+        self.require_primary_recovery()?;
+        self.list_captures(after, limit, true)
+    }
+
+    fn list_captures(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+        linked: bool,
+    ) -> Result<Vec<CapturedSource>> {
         self.ensure_idle()?;
         if let Some(key) = after {
             check_request_key(key)?;
@@ -333,12 +353,19 @@ impl Repository {
         if limit > 1000 {
             return Err(Error::Limit("capture list (maximum 1000 records)"));
         }
-        let mut statement = self.connection.prepare(
+        let mut statement = self.connection.prepare(if linked {
             "SELECT request_key, after_root, after_generation, after_revision FROM operations
-             WHERE kind = 'capture' AND worktree = ?1 AND request_key > ?2 ORDER BY request_key LIMIT ?3",
-        )?;
-        let mut rows =
-            statement.query(params![self.worktree, after.unwrap_or(""), limit as i64])?;
+             WHERE kind = 'capture' AND worktree > ?1 AND request_key > ?2 ORDER BY request_key LIMIT ?3"
+        } else {
+            "SELECT request_key, after_root, after_generation, after_revision FROM operations
+             WHERE kind = 'capture' AND worktree = ?1 AND request_key > ?2 ORDER BY request_key LIMIT ?3"
+        })?;
+        let worktree = if linked {
+            PRIMARY_WORKTREE
+        } else {
+            self.worktree
+        };
+        let mut rows = statement.query(params![worktree, after.unwrap_or(""), limit as i64])?;
         let mut result = Vec::new();
         while let Some(row) = rows.next()? {
             let request_key: String = row.get(0)?;
@@ -356,7 +383,47 @@ impl Repository {
     /// receipt durability fence. Use `load_root` before trusting its source.
     pub fn captured_source(&self, key: &str) -> Result<Selection> {
         check_request_key(key)?;
-        match self.receipt(key)? {
+        Self::capture_after(self.receipt(key)?)
+    }
+
+    /// Resolve a linked worktree's committed capture for source recovery only.
+    /// This does not grant access to the owning selection or its mutations.
+    /// Use `load_root` to verify the recovered source before materializing it.
+    pub fn linked_captured_source(&self, key: &str) -> Result<Selection> {
+        self.ensure_idle()?;
+        self.require_primary_recovery()?;
+        check_request_key(key)?;
+        let owner: Option<i64> = self
+            .connection
+            .query_row(
+                "SELECT worktree FROM operations
+             WHERE request_key = ?1 AND kind = 'capture' AND worktree > ?2",
+                params![key, PRIMARY_WORKTREE],
+                |row| row.get(0),
+            )
+            .optional()?;
+        // The operation row is immutable. Decode it under its actual owner,
+        // without weakening the scope checks for ordinary receipt access.
+        let prior = match owner {
+            Some(owner) => receipt(&self.connection, key, Some(owner))?,
+            None => None,
+        };
+        let after = Self::capture_after(prior)?;
+        durability_fence(&self.connection)?;
+        Ok(after)
+    }
+
+    fn require_primary_recovery(&self) -> Result<()> {
+        if self.worktree != PRIMARY_WORKTREE {
+            return Err(invalid(
+                "linked capture recovery requires the primary worktree",
+            ));
+        }
+        Ok(())
+    }
+
+    fn capture_after(prior: Option<Receipt>) -> Result<Selection> {
+        match prior {
             Some(Receipt::Selection(SelectionReceipt {
                 operation: Operation::Capture { .. },
                 after,

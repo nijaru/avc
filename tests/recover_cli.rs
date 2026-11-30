@@ -808,3 +808,156 @@ fn discover_then_recover_old_captured_work_without_touching_current_source_or_fi
     refused(cli(&repo, &["status"]), "object hash mismatch");
     assert_eq!(store.status().unwrap(), selected);
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn primary_can_recover_a_lost_linked_capture_without_acquiring_its_selection() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let primary = root.join("primary");
+    let task = root.join("task");
+    let moved = root.join("moved-task");
+    fs::create_dir(&primary).unwrap();
+    success(cli(&primary, &["--experimental", "init"]));
+    fs::write(primary.join("note"), b"shared base\n").unwrap();
+    success(cli(
+        &primary,
+        &[
+            "--experimental",
+            "capture",
+            "note",
+            "--expected-generation",
+            "0",
+            "--request-key",
+            "primary-capture",
+        ],
+    ));
+    success(cli(
+        &primary,
+        &[
+            "--experimental",
+            "commit",
+            "--saved",
+            "--author",
+            "Ada",
+            "-m",
+            "base",
+        ],
+    ));
+    let store = Repository::open(&primary).unwrap();
+    let unchanged = store.status().unwrap();
+    Repository::add_worktree(&primary, None, &task).unwrap();
+    fs::write(task.join("note"), b"saved in task\n").unwrap();
+    let key = "task-capture";
+    success(cli(
+        &task,
+        &[
+            "--experimental",
+            "capture",
+            "note",
+            "--expected-generation",
+            "0",
+            "--request-key",
+            key,
+        ],
+    ));
+    let saved = Repository::open(&task).unwrap().status().unwrap();
+    let list = |dir: &Path| cli(dir, &["recover", "list", "--linked"]);
+    let recover = |dir: &Path, key: &str, to: &Path, linked: bool| {
+        let mut args = vec![
+            "--experimental",
+            "recover",
+            "capture",
+            key,
+            "--to",
+            to.to_str().unwrap(),
+        ];
+        if linked {
+            args.push("--linked");
+        }
+        cli(dir, &args)
+    };
+    let output = root.join("recovered-task");
+    refused(list(&task), "requires the primary worktree");
+    refused(
+        recover(&task, key, &output, true),
+        "requires the primary worktree",
+    );
+    assert!(!output.exists());
+    fs::write(task.join("note"), b"later unrecorded edit\n").unwrap();
+    fs::rename(&task, &moved).unwrap();
+    assert!(Repository::open(&moved).is_err());
+
+    let listed = success(list(&primary));
+    assert_eq!(
+        listed,
+        format!(
+            "capture={key:?} root={} generation=1 revision={}\n",
+            saved.root,
+            saved.revision.unwrap()
+        )
+    );
+    assert!(
+        success(cli(
+            &primary,
+            &["recover", "list", "--linked", "--after", key]
+        ))
+        .is_empty()
+    );
+    let local = success(cli(&primary, &["recover", "list"]));
+    assert!(local.contains("primary-capture") && !local.contains(key));
+    refused(cli(&primary, &["receipt", key]), "request key reused");
+    refused(recover(&primary, key, &output, false), "request key reused");
+    refused(
+        recover(&primary, "primary-capture", &output, true),
+        "requires a committed capture receipt",
+    );
+    assert!(!output.exists());
+    success(recover(&primary, key, &output, true));
+    assert_eq!(fs::read(output.join("note")).unwrap(), b"saved in task\n");
+    assert!(!output.join(".avc").exists());
+    fs::write(output.join("note"), b"keep recovery edits\n").unwrap();
+    refused(recover(&primary, key, &output, true), "exist");
+    assert_eq!(
+        fs::read(output.join("note")).unwrap(),
+        b"keep recovery edits\n"
+    );
+    assert_eq!(
+        fs::read(moved.join("note")).unwrap(),
+        b"later unrecorded edit\n"
+    );
+    assert_eq!(fs::read(primary.join("note")).unwrap(), b"shared base\n");
+    assert_eq!(store.status().unwrap(), unchanged);
+
+    let artifact = root.join("backup.sqlite");
+    let restored = root.join("restored");
+    Repository::backup_to(&primary, &artifact).unwrap();
+    Repository::restore_backup(&artifact, &restored).unwrap();
+    assert_eq!(success(list(&restored)), listed);
+    let copied = root.join("from-backup");
+    success(recover(&restored, key, &copied, true));
+    assert_eq!(fs::read(copied.join("note")).unwrap(), b"saved in task\n");
+    assert_eq!(
+        Repository::open(&restored).unwrap().status().unwrap(),
+        unchanged
+    );
+
+    let db = rusqlite::Connection::open(primary.join(".avc/store.sqlite")).unwrap();
+    let id = Object::Blob(b"saved in task\n".to_vec()).id().unwrap();
+    db.execute_batch("DROP TRIGGER objects_no_update").unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE objects SET payload = zeroblob(length) WHERE id = ?1",
+            [id.to_bytes().unwrap().as_slice()]
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(success(list(&primary)), listed);
+    let damaged = root.join("damaged");
+    refused(
+        recover(&primary, key, &damaged, true),
+        "object hash mismatch",
+    );
+    assert!(!damaged.exists());
+}

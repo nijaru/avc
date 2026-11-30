@@ -211,6 +211,15 @@ avc --experimental recover capture "$capture_key" --to ../recovered
 
 Recovery verifies the complete source the capture selected, including any previously selected siblings outside the capture scope. It uses the receipt's root even after undo, later edits or removal of the original directory. It cannot recover uncaptured live edits. Only an absent destination with non-symlink parents is allowed. Unresolved conflicts or damaged source refuse before creating it. If output fails partway, AVC leaves the new directory for inspection; it does not overwrite, resume or clean it up on retry. No commit, ref, current selection or workspace changes. The output is ordinary files, not a repository or history export.
 
+If you can no longer open a linked worktree, run these commands from the primary worktree (or a restored backup of its store):
+
+```sh
+avc recover list --linked
+avc --experimental recover capture "$capture_key" --linked --to ../recovered-task
+```
+
+`--linked` looks only at captures made in linked worktrees. It does not open or reattach the original directory, change branch ownership, or let the primary commit or undo another worktree's capture. Recovering a capture does not include edits made after it was recorded.
+
 ### Resume a capture in an independent repository
 
 Use a committed capture key from `recover list` to open its exact selected source and the authored ancestry it had at capture:

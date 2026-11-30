@@ -258,6 +258,9 @@ struct RecoveryList {
     /// Maximum records in this page (0..=1000).
     #[usage(long, default = "20")]
     limit: usize,
+    /// List only linked worktree captures, from the primary worktree.
+    #[usage(long)]
+    linked: bool,
 }
 #[derive(Args)]
 struct RecoverCapture {
@@ -266,6 +269,9 @@ struct RecoverCapture {
     /// Destination must not exist; parent directories must not be symlinks.
     #[usage(long)]
     to: PathBuf,
+    /// Recover a linked worktree capture, from the primary worktree.
+    #[usage(long)]
+    linked: bool,
 }
 /// Inspect an immutable request outcome after a lost response.
 #[derive(Args)]
@@ -2251,7 +2257,12 @@ fn run(cli: CommandLine) -> Result<()> {
         }
         Command::Recover(args) => match args.command {
             RecoverCommand::List(list) => {
-                for capture in repo.captured_sources(list.after.as_deref(), list.limit)? {
+                let captures = if list.linked {
+                    repo.linked_captured_sources(list.after.as_deref(), list.limit)?
+                } else {
+                    repo.captured_sources(list.after.as_deref(), list.limit)?
+                };
+                for capture in captures {
                     let revision = capture
                         .after
                         .revision
@@ -2263,7 +2274,11 @@ fn run(cli: CommandLine) -> Result<()> {
                 }
             }
             RecoverCommand::Capture(capture) => {
-                let after = repo.captured_source(&capture.request_key)?;
+                let after = if capture.linked {
+                    repo.linked_captured_source(&capture.request_key)?
+                } else {
+                    repo.captured_source(&capture.request_key)?
+                };
                 materialize_source(&repo, after.root, &capture.to)?;
                 println!(
                     "Recovered capture {:?} source={} into {}; selection unchanged, no workspace registered.",

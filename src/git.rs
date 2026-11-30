@@ -30,8 +30,8 @@ const MAX_MESSAGE: usize = 1024 * 1024;
 mod push;
 pub(crate) use push::BarePush;
 mod remote;
-pub use remote::GitUpstream;
-pub(crate) use remote::StagedGit;
+pub use remote::{GitHttpsOptions, GitUpstream};
+pub(crate) use remote::{StagedGit, StagedHttpsPush};
 
 #[cfg(test)]
 mod tests;

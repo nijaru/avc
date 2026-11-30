@@ -3,7 +3,7 @@
 use super::{references::RefUpdate, *};
 use crate::{
     Revision,
-    git::{GitCommit, GitOid, GitPlan, GitStore, GitUpstream, StagedGit},
+    git::{GitCommit, GitHttpsOptions, GitOid, GitPlan, GitStore, GitUpstream, StagedGit},
 };
 
 /// Exact foreign boundary of a deterministic, zero-native-parent import anchor.
@@ -87,7 +87,32 @@ impl Repository {
             expected_generation,
             request_key,
             RefOperation::FetchGit { commit },
-            |repo| repo.prepare_remote_anchor(&GitUpstream::new(remote, branch)?, commit),
+            |repo| {
+                repo.prepare_remote_anchor(
+                    &GitUpstream::new(remote, branch)?,
+                    commit,
+                    &GitHttpsOptions::default(),
+                )
+            },
+        )
+    }
+
+    /// Ad hoc fetch with per-invocation HTTPS settings, not part of its receipt.
+    pub fn fetch_git_remote_with_https(
+        &mut self,
+        upstream: &GitUpstream,
+        commit: GitOid,
+        name: &RefName,
+        expected_generation: u64,
+        request_key: &str,
+        https: &GitHttpsOptions,
+    ) -> Result<RefReceipt> {
+        self.fetch_git_from(
+            name,
+            expected_generation,
+            request_key,
+            RefOperation::FetchGit { commit },
+            |repo| repo.prepare_remote_anchor(upstream, commit, https),
         )
     }
 
@@ -100,6 +125,23 @@ impl Repository {
         commit: GitOid,
         request_key: &str,
     ) -> Result<RefReceipt> {
+        self.track_git_with_https(
+            name,
+            upstream,
+            commit,
+            request_key,
+            &GitHttpsOptions::default(),
+        )
+    }
+
+    pub fn track_git_with_https(
+        &mut self,
+        name: &RefName,
+        upstream: &GitUpstream,
+        commit: GitOid,
+        request_key: &str,
+        https: &GitHttpsOptions,
+    ) -> Result<RefReceipt> {
         self.fetch_git_from(
             name,
             0,
@@ -108,7 +150,7 @@ impl Repository {
                 commit,
                 upstream: upstream.clone(),
             },
-            |repo| repo.prepare_remote_anchor(upstream, commit),
+            |repo| repo.prepare_remote_anchor(upstream, commit, https),
         )
     }
 
@@ -121,6 +163,23 @@ impl Repository {
         commit: GitOid,
         request_key: &str,
     ) -> Result<RefReceipt> {
+        self.refresh_git_with_https(
+            name,
+            expected_generation,
+            commit,
+            request_key,
+            &GitHttpsOptions::default(),
+        )
+    }
+
+    pub fn refresh_git_with_https(
+        &mut self,
+        name: &RefName,
+        expected_generation: u64,
+        commit: GitOid,
+        request_key: &str,
+        https: &GitHttpsOptions,
+    ) -> Result<RefReceipt> {
         self.fetch_git_from(
             name,
             expected_generation,
@@ -130,7 +189,7 @@ impl Repository {
                 let tracked = repo
                     .git_upstream(name)?
                     .ok_or_else(|| Error::NotGitUpstream(name.clone()))?;
-                repo.prepare_remote_anchor(&tracked.upstream, commit)
+                repo.prepare_remote_anchor(&tracked.upstream, commit, https)
             },
         )
     }
@@ -179,8 +238,9 @@ impl Repository {
         &self,
         upstream: &GitUpstream,
         commit: GitOid,
+        https: &GitHttpsOptions,
     ) -> Result<PreparedAnchor> {
-        let staged = StagedGit::fetch(upstream, commit)?;
+        let staged = StagedGit::fetch(upstream, commit, https, false)?;
         self.prepare_git_anchor(&staged.store, commit)
     }
 

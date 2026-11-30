@@ -1,7 +1,9 @@
 //! At most one publication attempt per durably reserved key. A pending intent
 //! can only be observed on retry, never submitted again.
 use super::{references::read_upstream, *};
-use crate::git::{BarePush, GitOid, GitUpstream, StagedGit};
+use crate::git::{
+    BarePush, GitHttpsOptions, GitOid, GitPlan, GitUpstream, StagedGit, StagedHttpsPush,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GitPushReceipt {
@@ -77,6 +79,24 @@ impl Request<'_> {
     }
 }
 
+enum Attempt {
+    Local { endpoint: BarePush, plan: GitPlan },
+    Https(StagedHttpsPush),
+}
+
+impl Attempt {
+    fn publish(self, intent: &GitPushReceipt, https: &GitHttpsOptions) -> Result<()> {
+        match self {
+            Self::Local { endpoint, plan } => {
+                endpoint.publish(&plan, intent.expected, intent.candidate)
+            }
+            Self::Https(staged) => {
+                staged.publish(&intent.upstream, intent.expected, intent.candidate, https)
+            }
+        }
+    }
+}
+
 impl Repository {
     /// Publish an explicit native revision as a fast-forward of an existing
     /// branch in a trusted local bare Git repository. No native name or
@@ -89,6 +109,27 @@ impl Repository {
         revision: Id,
         request_key: &str,
     ) -> Result<GitPushResult> {
+        self.push_git_with_https(
+            name,
+            expected_generation,
+            expected,
+            revision,
+            request_key,
+            &GitHttpsOptions::default(),
+        )
+    }
+
+    /// Publish using the immutable bound endpoint, authenticating HTTPS with
+    /// transient credentials. Replay never requires credentials for an ACK.
+    pub fn push_git_with_https(
+        &mut self,
+        name: &RefName,
+        expected_generation: u64,
+        expected: GitOid,
+        revision: Id,
+        request_key: &str,
+        https: &GitHttpsOptions,
+    ) -> Result<GitPushResult> {
         self.ensure_idle()?;
         check_request_key(request_key)?;
         let request = Request {
@@ -99,25 +140,58 @@ impl Repository {
             revision,
         };
         if let Some(prior) = request.prior(&self.connection)? {
-            return self.retry_git_push(prior);
+            return self.retry_git_push(prior, https);
         }
 
         // No target writes or native locks during private qualification.
         let prepared = (|| -> Result<_> {
             let upstream = request.upstream(&self.connection)?;
-            let endpoint = BarePush::open(&upstream)?;
-            endpoint.require_tip(expected)?;
-            let staged = StagedGit::init()?;
-            let prepared = self.prepare_git_export(&staged.store, revision)?;
-            prepared.plan.write(&staged.store)?;
-            endpoint.verify_staged_fast_forward(staged, expected, prepared.commit)?;
-            Ok((endpoint, prepared))
+            if upstream.is_https() {
+                if !https.has_auth() {
+                    return Err(invalid(
+                        "fresh Git HTTPS push requires explicit authentication",
+                    ));
+                }
+                let staged = StagedGit::fetch(&upstream, expected, https, true)?;
+                let actual = staged.inspect_https(&upstream, https)?;
+                if actual != Some(expected) {
+                    let actual = actual.map_or_else(|| "missing".to_owned(), |oid| oid.to_string());
+                    return Err(invalid(&format!(
+                        "stale Git push target: expected {expected}, found {actual}"
+                    )));
+                }
+                let prepared = self.prepare_git_export(&staged.store, revision)?;
+                prepared.plan.write(&staged.store)?;
+                staged
+                    .store
+                    .verify_fast_forward(expected, prepared.commit)?;
+                Ok((prepared.commit, Attempt::Https(staged.into_https_push()?)))
+            } else {
+                if !https.is_empty() {
+                    return Err(invalid(
+                        "HTTPS options cannot be used with a local Git endpoint",
+                    ));
+                }
+                let endpoint = BarePush::open(&upstream)?;
+                endpoint.require_tip(expected)?;
+                let staged = StagedGit::init()?;
+                let prepared = self.prepare_git_export(&staged.store, revision)?;
+                prepared.plan.write(&staged.store)?;
+                endpoint.verify_staged_fast_forward(staged, expected, prepared.commit)?;
+                Ok((
+                    prepared.commit,
+                    Attempt::Local {
+                        endpoint,
+                        plan: prepared.plan,
+                    },
+                ))
+            }
         })();
-        let (endpoint, prepared) = match prepared {
+        let (candidate, attempt) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 return match request.prior(&self.connection)? {
-                    Some(prior) => self.retry_git_push(prior),
+                    Some(prior) => self.retry_git_push(prior, https),
                     None => Err(error),
                 };
             }
@@ -130,12 +204,12 @@ impl Repository {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(prior) = request.prior(&tx)? {
             tx.rollback()?;
-            return self.retry_git_push(prior);
+            return self.retry_git_push(prior, https);
         }
         let upstream = request.upstream(&tx)?;
         tx.execute(
             "INSERT INTO operations (request_key, kind, push_name, push_generation, push_revision, push_oid) VALUES (?1, 'push-git', ?2, ?3, ?4, ?5)",
-            params![request_key, name.as_str(), expected_generation as i64, revision.to_bytes()?.as_slice(), prepared.commit.to_bytes().as_slice()],
+            params![request_key, name.as_str(), expected_generation as i64, revision.to_bytes()?.as_slice(), candidate.to_bytes().as_slice()],
         )?;
         tx.commit()?;
         let mut intent = GitPushReceipt {
@@ -145,40 +219,47 @@ impl Repository {
             generation: expected_generation,
             expected,
             revision,
-            candidate: prepared.commit,
+            candidate,
             acknowledged: false,
         };
-        let result = endpoint
-            .publish(&prepared.plan, expected, intent.candidate)
-            .and_then(|()| {
-                self.connection
-                    .execute("INSERT INTO git_push_acks VALUES (?1)", [request_key])?;
-                Ok(())
-            });
+        let result = attempt.publish(&intent, https).and_then(|()| {
+            self.connection
+                .execute("INSERT INTO git_push_acks VALUES (?1)", [request_key])?;
+            Ok(())
+        });
         match result {
             Ok(()) => {
                 intent.acknowledged = true;
                 Ok(GitPushResult::Acknowledged(intent))
             }
-            Err(error) => Ok(observe(intent, endpoint.tip(), Some(error))),
+            Err(error) => Ok(observe(intent, https, Some(error))),
         }
     }
 
-    fn retry_git_push(&self, prior: GitPushReceipt) -> Result<GitPushResult> {
+    fn retry_git_push(
+        &self,
+        prior: GitPushReceipt,
+        https: &GitHttpsOptions,
+    ) -> Result<GitPushResult> {
         durability_fence(&self.connection)?;
         if prior.acknowledged {
             return Ok(GitPushResult::Acknowledged(prior));
         }
-        let current = BarePush::open(&prior.upstream).and_then(|endpoint| endpoint.tip());
-        Ok(observe(prior, current, None))
+        Ok(observe(prior, https, None))
     }
 }
 
 fn observe(
     receipt: GitPushReceipt,
-    current: Result<Option<GitOid>>,
+    https: &GitHttpsOptions,
     issue: Option<Error>,
 ) -> GitPushResult {
+    let upstream = &receipt.upstream;
+    let current = if upstream.is_https() {
+        StagedGit::init().and_then(|staged| staged.inspect_https(upstream, https))
+    } else {
+        BarePush::open(upstream).and_then(|endpoint| endpoint.tip())
+    };
     let observation = match current {
         Ok(Some(oid)) if oid == receipt.candidate => GitPushObservation::Candidate,
         Ok(Some(oid)) => GitPushObservation::Other(oid),

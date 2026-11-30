@@ -170,7 +170,7 @@ impl BarePush {
 }
 
 impl GitStore {
-    fn verify_fast_forward(&self, expected: GitOid, candidate: GitOid) -> Result<()> {
+    pub(crate) fn verify_fast_forward(&self, expected: GitOid, candidate: GitOid) -> Result<()> {
         if expected == candidate {
             return Err(invalid(
                 "Git push requires a distinct fast-forward candidate",

@@ -16,6 +16,9 @@ use std::{
     process::{Command, Stdio},
 };
 
+#[path = "support/git_https.rs"]
+mod https;
+
 fn git(dir: &Path, args: &[&str], input: &[u8]) -> Vec<u8> {
     let mut child = Command::new("git")
         .env_clear()
@@ -1623,6 +1626,183 @@ fn cli_push_then_refresh_and_push_again_preserves_ancestry_and_exact_source() {
     );
     fs::rename(&f.git, f.git.with_extension("offline")).unwrap();
     assert_eq!(success(cli(native.path(), &args)), output);
+}
+
+#[test]
+fn authenticated_https_push_enforces_server_lease_and_reconciles_lost_reply() {
+    let f = Fixture::new();
+    let server = https::HttpsServer::start(f.git.parent().unwrap());
+    let (native, mut repo) = f.native();
+    let ca = server.ca_file();
+    let remote = server.url("foreign.git");
+    let pin = f.commit.to_string();
+    let run = |options: &[&str], args: &[&str]| {
+        let mut cmd = cli_command(native.path(), &["--experimental", "git"]);
+        server.command(&mut cmd);
+        let result = cmd.args(options).args(args).output().unwrap();
+        for data in [&result.stdout, &result.stderr] {
+            assert!(!has_secret(data), "transport secret appeared in output");
+        }
+        result
+    };
+    let ca_only = ["--https-ca-file", ca.to_str().unwrap()];
+    let auth = ["--https-auth", "--https-ca-file", ca.to_str().unwrap()];
+    let add = |url| {
+        [
+            "upstream",
+            "add",
+            "network",
+            "--remote",
+            url,
+            "--branch",
+            "refs/heads/main",
+            "--commit",
+            &pin,
+            "--request-key",
+            "https-bind",
+        ]
+    };
+    assert!(!run(&ca_only, &add(&remote)).status.success()); // no implicit env auth
+    assert!(!run(&["--https-auth"], &add(&remote)).status.success()); // TLS is verified
+    let redirect = server.url("redirect.git");
+    assert!(!run(&auth, &add(&redirect)).status.success());
+    assert!(repo.receipt("https-bind").unwrap().is_none());
+    let initial = success(run(&auth, &add(&remote)));
+    assert_eq!(success(run(&[], &add(&remote))), initial); // durable, no cert/token needed
+
+    put(
+        &mut repo,
+        "net-edit",
+        b"network",
+        b"exact TLS publication\r\n",
+    );
+    let first = author(&mut repo, "Native <native@example.test>", "net-one").to_string();
+    let push = |revision, generation, expected, req| {
+        [
+            "push",
+            "--upstream",
+            "network",
+            "--revision",
+            revision,
+            "--expected-generation",
+            generation,
+            "--expected-commit",
+            expected,
+            "--request-key",
+            req,
+        ]
+    };
+    let first_push = push(&first, "1", &pin, "https-first");
+    assert!(!run(&ca_only, &first_push).status.success());
+    assert!(repo.receipt("https-first").unwrap().is_none());
+    let first_ack = success(run(&auth, &first_push));
+    assert!(first_ack.contains("publication=acknowledged"));
+    assert_eq!(server.receives(), 1);
+    let live = || text(git(&f.git, &["rev-parse", "refs/heads/main"], b""));
+    let published = live();
+    assert_eq!(
+        text(git(&f.git, &["show", "-s", "--format=%P", &published], b"")),
+        pin.strip_prefix("sha1:").unwrap()
+    );
+    assert_eq!(
+        git(&f.git, &["show", &format!("{published}:network")], b""),
+        b"exact TLS publication\r\n"
+    );
+    assert_eq!(success(run(&[], &first_push)), first_ack);
+    success(run(
+        &auth,
+        &[
+            "fetch",
+            "--upstream",
+            "network",
+            "--commit",
+            &published,
+            "--expected-generation",
+            "1",
+            "--request-key",
+            "https-refresh",
+        ],
+    ));
+
+    let second = author(&mut repo, "Native <native@example.test>", "net-two").to_string();
+    server.on_receive(
+        "dumb-receive",
+        format!("{published}\trefs/heads/main\n").as_bytes(),
+    );
+    let dumb = run(&auth, &push(&second, "2", &published, "https-dumb"));
+    assert!(!dumb.status.success());
+    assert!(String::from_utf8_lossy(&dumb.stdout).contains("publication=pending"));
+    assert!(
+        !server.saw_webdav(),
+        "implicit WebDAV fallback bypassed the lease protocol"
+    );
+    assert_eq!(server.receives(), 1);
+
+    let tree = text(git(&f.git, &["show", "-s", "--format=%T", &published], b""));
+    let competing = hash(
+        &f.git,
+        "commit",
+        &commit_bytes(&tree, Some(&published), b"upstream race\n"),
+    );
+    // Move the server branch after push advertising and before receive-pack's
+    // actual ref transaction. Only the old-OID check at the server can win.
+    server.on_receive("race-oid", competing.as_bytes());
+    let raced = run(&auth, &push(&second, "2", &published, "https-race"));
+    assert!(!raced.status.success(), "upstream race was overwritten");
+    assert!(String::from_utf8_lossy(&raced.stdout).contains("publication=pending"));
+    assert!(String::from_utf8_lossy(&raced.stderr).contains(&competing));
+    assert_eq!(live(), competing);
+    assert_eq!(server.receives(), 2);
+
+    git(
+        &f.git,
+        &["update-ref", "refs/heads/main", &published, &competing],
+        b"",
+    );
+    server.on_receive("drop-reply", b"");
+    let lost_args = push(&second, "2", &published, "https-lost");
+    let lost = run(&auth, &lost_args);
+    assert!(!lost.status.success());
+    assert!(String::from_utf8_lossy(&lost.stderr).contains("candidate observed, writer unknown"));
+    let Some(Receipt::GitPush(receipt)) = repo.receipt("https-lost").unwrap() else {
+        panic!("missing HTTPS intent")
+    };
+    assert!(!receipt.acknowledged);
+    assert_eq!(live().parse::<GitOid>().unwrap(), receipt.candidate);
+    assert_eq!(server.receives(), 3);
+    let retry = run(&auth, &lost_args);
+    assert!(!retry.status.success());
+    assert!(String::from_utf8_lossy(&retry.stderr).contains("candidate observed, writer unknown"));
+    let unauthenticated_retry = run(&ca_only, &lost_args);
+    assert!(!unauthenticated_retry.status.success());
+    assert!(String::from_utf8_lossy(&unauthenticated_retry.stderr).contains("branch unavailable"));
+    git(
+        &f.git,
+        &["update-ref", "refs/heads/main", &published, &live()],
+        b"",
+    );
+    let retry = run(&auth, &lost_args);
+    assert!(!retry.status.success());
+    assert!(String::from_utf8_lossy(&retry.stderr).contains(&published));
+    assert_eq!(live(), published);
+    assert_eq!(server.receives(), 3);
+    for file in fs::read_dir(native.path().join(".avc")).unwrap() {
+        let file = file.unwrap();
+        if file.file_type().unwrap().is_file() {
+            assert!(
+                !has_secret(&fs::read(file.path()).unwrap()),
+                "transport secret persisted"
+            );
+        }
+    }
+}
+
+fn has_secret(data: &[u8]) -> bool {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let basic = STANDARD.encode(format!("{}:{}", https::USER, https::TOKEN));
+    [https::TOKEN.as_bytes(), basic.as_bytes()]
+        .into_iter()
+        .any(|secret| data.windows(secret.len()).any(|part| part == secret))
 }
 
 #[test]

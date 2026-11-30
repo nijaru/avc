@@ -1,6 +1,6 @@
 //! Thin experimental CLI; source selection and authored history are explicit.
 use avc::engine::{Edit, Engine, Limits, MergeBudget, Relocate};
-use avc::git::GitUpstream;
+use avc::git::{GitHttpsOptions, GitUpstream};
 use avc::repository::{
     GitPushObservation, GitPushReceipt, GitPushResult, RefName, RefOperation, RefReceipt, RefValue,
     Repository, Selection, SelectionReceipt,
@@ -214,11 +214,49 @@ struct Restack {
     #[usage(long)]
     request_key: String,
 }
-/// Git translation, pinned fetch and guarded publication to a trusted local bare repo.
+/// Git translation, pinned fetch and guarded bare or HTTPS publication.
 #[derive(Args)]
 struct Git {
+    /// Use AVC_GIT_USERNAME and AVC_GIT_TOKEN over HTTPS for this invocation.
+    #[usage(long, global)]
+    https_auth: bool,
+    /// Explicit HTTPS CA bundle; verification remains enabled.
+    #[usage(long, global)]
+    https_ca_file: Option<PathBuf>,
     #[usage(subcommand)]
     command: GitCommand,
+}
+
+impl Git {
+    fn https_options(&self) -> Result<GitHttpsOptions> {
+        if (self.https_auth || self.https_ca_file.is_some())
+            && !matches!(
+                &self.command,
+                GitCommand::Fetch(GitFetch { git_dir: None, .. })
+                    | GitCommand::Upstream(UpstreamCommands {
+                        command: UpstreamCommand::Add(_)
+                    })
+                    | GitCommand::Push(_)
+            )
+        {
+            return Err(
+                "HTTPS options require git fetch, git upstream add, or git push over HTTPS".into(),
+            );
+        }
+        let mut opts = if self.https_auth {
+            let user = std::env::var("AVC_GIT_USERNAME")
+                .map_err(|_| "--https-auth requires AVC_GIT_USERNAME")?;
+            let token = std::env::var("AVC_GIT_TOKEN")
+                .map_err(|_| "--https-auth requires AVC_GIT_TOKEN")?;
+            GitHttpsOptions::basic(&user, &token)?
+        } else {
+            GitHttpsOptions::default()
+        };
+        if let Some(path) = &self.https_ca_file {
+            opts = opts.with_ca_file(path.clone());
+        }
+        Ok(opts)
+    }
 }
 #[derive(Subcommands)]
 enum GitCommand {
@@ -230,7 +268,7 @@ enum GitCommand {
     Upstream(UpstreamCommands),
     /// Export an authored snapshot as candidate objects, not a Git ref.
     Export(GitExport),
-    /// Fast-forward the exact branch of a bound local bare upstream.
+    /// Fast-forward the exact branch of a bound local bare or HTTPS upstream.
     Push(GitPush),
     /// Inspect retained foreign boundaries; does not contact Git.
     Origins(GitOrigins),
@@ -287,7 +325,7 @@ enum UpstreamCommand {
 #[derive(Args)]
 struct AddUpstream {
     name: RefName,
-    /// Anonymous HTTPS URL or absolute path to a trusted bare Git repository.
+    /// HTTPS URL or absolute path to a trusted bare Git repository.
     #[usage(long)]
     remote: String,
     /// Full remote branch name (refs/heads/NAME).
@@ -313,7 +351,7 @@ struct GitExport {
 }
 #[derive(Args)]
 struct GitPush {
-    /// Bound upstream name; only trusted local bare endpoints are supported.
+    /// Bound upstream name for a trusted local bare or HTTPS endpoint.
     #[usage(long)]
     upstream: RefName,
     /// Exact native revision to publish. Selected source is not used.
@@ -520,13 +558,14 @@ fn print_git_push(receipt: &GitPushReceipt) {
     );
 }
 
-fn push_git(repo: &mut Repository, args: GitPush) -> Result<()> {
-    match repo.push_git(
+fn push_git(repo: &mut Repository, args: GitPush, https: &GitHttpsOptions) -> Result<()> {
+    match repo.push_git_with_https(
         &args.upstream,
         args.expected_generation,
         args.expected_commit,
         args.revision,
         &args.request_key,
+        https,
     )? {
         GitPushResult::Acknowledged(receipt) => print_git_push(&receipt),
         GitPushResult::Pending {
@@ -810,7 +849,7 @@ fn relocate(repo: &mut Repository, args: Move, copy: bool) -> Result<SelectionRe
     let root = engine.transform(base, &[action], &[])?;
     Ok(repo.commit_source(&engine, root, args.expected_generation, &args.request_key)?)
 }
-fn fetch_git(repo: &mut Repository, args: GitFetch) -> Result<RefReceipt> {
+fn fetch_git(repo: &mut Repository, args: GitFetch, https: &GitHttpsOptions) -> Result<RefReceipt> {
     let provider = (&args.git_dir, &args.remote, &args.branch);
     let receipt = match (&args.into, &args.upstream, provider) {
         (Some(name), None, (Some(dir), None, None)) => repo.fetch_git(
@@ -820,19 +859,20 @@ fn fetch_git(repo: &mut Repository, args: GitFetch) -> Result<RefReceipt> {
             args.expected_generation,
             &args.request_key,
         ),
-        (Some(name), None, (None, Some(remote), Some(branch))) => repo.fetch_git_remote(
-            remote,
-            branch,
+        (Some(name), None, (None, Some(remote), Some(branch))) => repo.fetch_git_remote_with_https(
+            &GitUpstream::new(remote, branch)?,
             args.commit,
             name,
             args.expected_generation,
             &args.request_key,
+            https,
         ),
-        (None, Some(name), (None, None, None)) => repo.refresh_git(
+        (None, Some(name), (None, None, None)) => repo.refresh_git_with_https(
             name,
             args.expected_generation,
             args.commit,
             &args.request_key,
+            https,
         ),
         _ => {
             return Err(
@@ -866,7 +906,8 @@ fn run(cli: CommandLine) -> Result<()> {
                         command: UpstreamCommand::Add(_)
                     })
                     | GitCommand::Export(_)
-                    | GitCommand::Push(_)
+                    | GitCommand::Push(_),
+                ..
             })
     );
     if mutating && !cli.experimental {
@@ -898,87 +939,91 @@ fn run(cli: CommandLine) -> Result<()> {
                 "Experimental native repository\nRoot: {root}\nRevision: {revision}\nGeneration: {generation}\nFilesystem: not scanned\nGit ancestry: not inspected (use git origins)"
             );
         }
-        Command::Git(args) => match args.command {
-            GitCommand::Import(args) => {
-                let receipt = repo.import_git(&args.git_dir, args.commit, &args.request_key)?;
-                print_receipt(&receipt);
-                eprintln!(
-                    "Native import anchor with retained foreign Git ancestry boundary; no Git refs or files changed."
-                );
-            }
-            GitCommand::Fetch(args) => print_ref_receipt(&fetch_git(&mut repo, args)?),
-            GitCommand::Upstream(args) => match args.command {
-                UpstreamCommand::Add(args) => {
-                    let upstream = GitUpstream::new(&args.remote, &args.branch)?;
-                    print_ref_receipt(&repo.track_git(
-                        &args.name,
-                        &upstream,
-                        args.commit,
-                        &args.request_key,
-                    )?);
-                }
-                UpstreamCommand::Show(args) => {
-                    let tracked = repo
-                        .git_upstream(&args.name)?
-                        .ok_or(avc::repository::Error::NotGitUpstream(args.name.clone()))?;
-                    println!(
-                        "upstream={} remote={:?} branch={:?} git-tip={} revision={} generation={} state=last-observed",
-                        args.name.as_str().escape_debug(),
-                        tracked.upstream.remote(),
-                        tracked.upstream.branch(),
-                        tracked.commit,
-                        tracked.tip.revision,
-                        tracked.tip.generation
+        Command::Git(args) => {
+            let https = args.https_options()?;
+            match args.command {
+                GitCommand::Import(args) => {
+                    let receipt = repo.import_git(&args.git_dir, args.commit, &args.request_key)?;
+                    print_receipt(&receipt);
+                    eprintln!(
+                        "Native import anchor with retained foreign Git ancestry boundary; no Git refs or files changed."
                     );
                 }
-            },
-            GitCommand::Export(args) => {
-                let revision = match args.revision {
-                    Some(id) => id,
-                    None => {
-                        let current = repo.status()?;
-                        let id = current
-                            .revision
-                            .ok_or("Git export requires an authored revision")?;
-                        if repo.revision(id)?.root != current.root {
-                            return Err("Git export refuses selected-but-uncommitted source; commit it or select --revision explicitly".into());
+                GitCommand::Fetch(args) => print_ref_receipt(&fetch_git(&mut repo, args, &https)?),
+                GitCommand::Upstream(args) => match args.command {
+                    UpstreamCommand::Add(args) => {
+                        let upstream = GitUpstream::new(&args.remote, &args.branch)?;
+                        print_ref_receipt(&repo.track_git_with_https(
+                            &args.name,
+                            &upstream,
+                            args.commit,
+                            &args.request_key,
+                            &https,
+                        )?);
+                    }
+                    UpstreamCommand::Show(args) => {
+                        let tracked = repo
+                            .git_upstream(&args.name)?
+                            .ok_or(avc::repository::Error::NotGitUpstream(args.name.clone()))?;
+                        println!(
+                            "upstream={} remote={:?} branch={:?} git-tip={} revision={} generation={} state=last-observed",
+                            args.name.as_str().escape_debug(),
+                            tracked.upstream.remote(),
+                            tracked.upstream.branch(),
+                            tracked.commit,
+                            tracked.tip.revision,
+                            tracked.tip.generation
+                        );
+                    }
+                },
+                GitCommand::Export(args) => {
+                    let revision = match args.revision {
+                        Some(id) => id,
+                        None => {
+                            let current = repo.status()?;
+                            let id = current
+                                .revision
+                                .ok_or("Git export requires an authored revision")?;
+                            if repo.revision(id)?.root != current.root {
+                                return Err("Git export refuses selected-but-uncommitted source; commit it or select --revision explicitly".into());
+                            }
+                            id
                         }
-                        id
-                    }
-                };
-                let oid = repo.export_git(&args.git_dir, revision)?;
-                println!(
-                    "commit={oid} revision={revision} policy=avc.git.export/v1 publication=objects-only"
-                );
-                eprintln!(
-                    "Candidate objects only: no Git ref, index, worktree or network publication. Git timestamps use floor seconds; exact native nanoseconds remain in audit headers."
-                );
-            }
-            GitCommand::Push(args) => push_git(&mut repo, args)?,
-            GitCommand::Origins(args) => {
-                let head = args.revision.or(repo.status()?.revision);
-                let origins = match head {
-                    Some(id) => repo.git_origins(id)?,
-                    None => Vec::new(),
-                };
-                if origins.is_empty() {
+                    };
+                    let oid = repo.export_git(&args.git_dir, revision)?;
                     println!(
-                        "No retained foreign Git boundary; this does not certify an authentic Git root."
+                        "commit={oid} revision={revision} policy=avc.git.export/v1 publication=objects-only"
+                    );
+                    eprintln!(
+                        "Candidate objects only: no Git ref, index, worktree or network publication. Git timestamps use floor seconds; exact native nanoseconds remain in audit headers."
                     );
                 }
-                for origin in origins {
-                    println!(
-                        "anchor={} foreign={} foreign-parents={} ancestry=foreign",
-                        origin.revision,
-                        origin.commit,
-                        origin.parents.len()
-                    );
-                    for parent in origin.parents {
-                        println!("foreign-parent={parent}");
+                GitCommand::Push(args) => push_git(&mut repo, args, &https)?,
+                GitCommand::Origins(args) => {
+                    let head = args.revision.or(repo.status()?.revision);
+                    let origins = match head {
+                        Some(id) => repo.git_origins(id)?,
+                        None => Vec::new(),
+                    };
+                    if origins.is_empty() {
+                        println!(
+                            "No retained foreign Git boundary; this does not certify an authentic Git root."
+                        );
+                    }
+                    for origin in origins {
+                        println!(
+                            "anchor={} foreign={} foreign-parents={} ancestry=foreign",
+                            origin.revision,
+                            origin.commit,
+                            origin.parents.len()
+                        );
+                        for parent in origin.parents {
+                            println!("foreign-parent={parent}");
+                        }
                     }
                 }
             }
-        },
+        }
         Command::Show(args) => {
             let root = selected(&repo, args.root)?;
             let engine = repo.load_root(root)?;

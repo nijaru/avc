@@ -1,9 +1,57 @@
-//! Read-only transport and validated, exact endpoint/branch identities.
-use super::{GitOid, GitStore, invalid};
+//! Isolated Git transport and validated, exact endpoint/branch identities.
+use super::{GitOid, GitStore, Reap, invalid};
 use crate::repository::{Error, Result};
-use std::{ffi::OsString, path::Path, process::Stdio};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use std::{
+    ffi::OsString,
+    io::Read,
+    path::{Path, PathBuf},
+    process::{Command, ExitStatus, Stdio},
+};
 
 const STAGED_REF: &str = "refs/avc/fetched";
+
+/// Per-invocation HTTPS settings. Deliberately not Debug, serialized, or part
+/// of the endpoint identity or any receipt.
+#[derive(Default)]
+pub struct GitHttpsOptions {
+    authorization: Option<String>,
+    ca_file: Option<PathBuf>,
+}
+
+impl GitHttpsOptions {
+    pub fn basic(user: &str, token: &str) -> Result<Self> {
+        if user.is_empty()
+            || user.len() > 1024
+            || user.contains(':')
+            || token.is_empty()
+            || token.len() > 8192
+            || user.chars().chain(token.chars()).any(char::is_control)
+        {
+            return Err(invalid("invalid Git HTTPS username or token"));
+        }
+        Ok(Self {
+            authorization: Some(format!(
+                "Authorization: Basic {}",
+                STANDARD.encode(format!("{user}:{token}"))
+            )),
+            ca_file: None,
+        })
+    }
+
+    pub fn with_ca_file(mut self, path: PathBuf) -> Self {
+        self.ca_file = Some(path);
+        self
+    }
+
+    pub(crate) fn has_auth(&self) -> bool {
+        self.authorization.is_some()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.has_auth() && self.ca_file.is_none()
+    }
+}
 
 /// The configured transport and branch, not a permanent remote repository ID.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -46,11 +94,13 @@ impl GitUpstream {
         &self.branch
     }
 
+    pub(crate) fn is_https(&self) -> bool {
+        self.transport == Transport::Https
+    }
+
     pub(super) fn open_bare(&self) -> Result<GitStore> {
         if self.transport != Transport::Bare {
-            return Err(invalid(
-                "Git push requires a trusted local bare endpoint; network push is not supported",
-            ));
+            return Err(invalid("operation requires a trusted local bare endpoint"));
         }
         let store = GitStore::open(Path::new(&self.remote))?;
         if store.small(&["rev-parse", "--is-bare-repository"], &[], 16)? != b"true\n" {
@@ -70,6 +120,11 @@ impl GitUpstream {
 pub(crate) struct StagedGit {
     _directory: tempfile::TempDir,
     pub(crate) store: GitStore,
+}
+
+pub(crate) struct StagedHttpsPush {
+    staged: StagedGit,
+    exec: PathBuf,
 }
 
 impl StagedGit {
@@ -98,37 +153,36 @@ impl StagedGit {
         })
     }
 
-    pub(crate) fn fetch(upstream: &GitUpstream, expected: GitOid) -> Result<Self> {
+    /// Snapshots fetch depth one. Publication fetches the complete branch to
+    /// prove actual Git ancestry and prepare a connected pack without promises.
+    pub(crate) fn fetch(
+        upstream: &GitUpstream,
+        expected: GitOid,
+        https: &GitHttpsOptions,
+        full_history: bool,
+    ) -> Result<Self> {
         let branch = upstream.branch();
         let (endpoint, protocol) = upstream.endpoint()?;
+        if full_history && !upstream.is_https() {
+            return Err(invalid("full-history transport staging requires HTTPS"));
+        }
         let staged = Self::init()?;
         let store = &staged.store;
         store
             .small(&["check-ref-format", branch], &[], 0)
             .map_err(|_| invalid("invalid Git branch name"))?;
-        // The new store has no config beyond init, no hooks and no remotes.
-        // Widen the plumbing subprocess's protocol allowlist for this one call.
-        let status = store
-            .command()
-            .env("GIT_ALLOW_PROTOCOL", protocol)
+        let mut command = staged.transport_command(protocol, https)?;
+        command.args(["-c", "fetch.fsckObjects=true", "fetch", "--quiet"]);
+        // Git's INFINITE_DEPTH requests the entire history, but still requires
+        // smart HTTP. An ordinary unbounded fetch could fall back to a dumb
+        // object walk and follow http-alternates with our headers.
+        command.arg(if full_history {
+            "--depth=2147483647"
+        } else {
+            "--depth=1"
+        });
+        let status = command
             .args([
-                "-c",
-                "credential.helper=",
-                "-c",
-                "credential.interactive=never",
-                "-c",
-                "http.sslVerify=true",
-                "-c",
-                "http.followRedirects=false",
-                "-c",
-                "http.lowSpeedLimit=1",
-                "-c",
-                "http.lowSpeedTime=30",
-                "-c",
-                "fetch.fsckObjects=true",
-                "fetch",
-                "--quiet",
-                "--depth=1",
                 "--no-tags",
                 "--no-recurse-submodules",
                 "--no-write-fetch-head",
@@ -164,8 +218,235 @@ impl StagedGit {
         if actual != expected {
             return Err(Error::StaleGitTip { expected, actual });
         }
+        if full_history
+            && store.small(&["rev-parse", "--is-shallow-repository"], &[], 16)? != b"false\n"
+        {
+            return Err(invalid(
+                "Git HTTPS publication requires complete, non-shallow branch ancestry",
+            ));
+        }
         Ok(staged)
     }
+
+    fn transport_command(&self, protocol: &str, https: &GitHttpsOptions) -> Result<Command> {
+        // The isolated HOME also rules out incidental netrc credentials.
+        let mut command = self.store.command();
+        command
+            .env("GIT_ALLOW_PROTOCOL", protocol)
+            .env("HOME", &self.store.git_dir)
+            .args([
+                "-c",
+                "credential.helper=",
+                "-c",
+                "credential.interactive=never",
+                "-c",
+                "http.sslVerify=true",
+                "-c",
+                "http.followRedirects=false",
+                "-c",
+                "http.lowSpeedLimit=1",
+                "-c",
+                "http.lowSpeedTime=30",
+            ]);
+        if protocol != "https" && !https.is_empty() {
+            return Err(invalid(
+                "HTTPS options cannot be used with a local Git endpoint",
+            ));
+        }
+        if let Some(header) = &https.authorization {
+            // Env-scoped Git config avoids credentials in argv, the URL, files,
+            // and durable journal metadata. Never relay transport diagnostics.
+            command
+                .env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+                .env("GIT_CONFIG_VALUE_0", header);
+        }
+        if let Some(path) = &https.ca_file {
+            command.env("GIT_SSL_CAINFO", path.canonicalize()?);
+        }
+        Ok(command)
+    }
+
+    pub(crate) fn inspect_https(
+        &self,
+        upstream: &GitUpstream,
+        https: &GitHttpsOptions,
+    ) -> Result<Option<GitOid>> {
+        if !upstream.is_https() {
+            return Err(invalid("operation requires a Git HTTPS endpoint"));
+        }
+        let mut command = self.transport_command("https", https)?;
+        // --symref lets an advertised symbolic branch refuse. The server's
+        // later old-OID transaction, not this snapshot, owns the lease.
+        command.args([
+            "-c",
+            "protocol.version=2",
+            "ls-remote",
+            "--symref",
+            "--exit-code",
+            "--",
+            upstream.remote(),
+            upstream.branch(),
+        ]);
+        let (output, status) = transport_output(command)?;
+        if status.code() == Some(2) && output.is_empty() {
+            return Ok(None);
+        }
+        if !status.success() {
+            return Err(invalid("unable to inspect Git HTTPS branch"));
+        }
+        let line =
+            std::str::from_utf8(&output).map_err(|_| invalid("Git HTTPS ref response framing"))?;
+        if line.starts_with("ref: ") {
+            return Err(invalid(
+                "Git HTTPS publication refuses an advertised symbolic branch",
+            ));
+        }
+        let (oid, branch) = line
+            .strip_suffix('\n')
+            .and_then(|line| line.split_once('\t'))
+            .ok_or_else(|| invalid("Git HTTPS ref response framing"))?;
+        if branch != upstream.branch() {
+            return Err(invalid("unexpected Git HTTPS ref response"));
+        }
+        Ok(Some(oid.parse()?))
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn into_https_push(self) -> Result<StagedHttpsPush> {
+        use std::{
+            fs,
+            os::unix::fs::{PermissionsExt, symlink},
+        };
+        // Git's dumb HTTP push fallback (WebDAV) does not carry send-pack's
+        // explicit CAS lease. Only allow the stock HTTPS helper and builtins.
+        // Establish this isolation before any durable submission is reserved.
+        let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+        let git = std::env::split_paths(&path)
+            .map(|p| p.join("git"))
+            .find(|p| {
+                fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            })
+            .ok_or_else(|| invalid("Git executable is not on PATH"))?
+            .canonicalize()?;
+        let builtins = self.store.small(&["--list-cmds=builtins"], &[], 16384)?;
+        if builtins
+            .split(|b| b.is_ascii_whitespace())
+            .any(|name| name == b"http-push")
+        {
+            return Err(invalid("cannot isolate Git WebDAV publication"));
+        }
+        let git_exec = self.store.small(&["--exec-path"], &[], 8192)?;
+        let git_exec = std::str::from_utf8(
+            git_exec
+                .strip_suffix(b"\n")
+                .ok_or_else(|| invalid("Git exec-path framing"))?,
+        )
+        .map_err(|_| invalid("Git exec path is not UTF-8"))?;
+        let helper = Path::new(git_exec)
+            .join("git-remote-https")
+            .canonicalize()?;
+        let allowed = self.store.git_dir.join("avc-smart-http");
+        fs::create_dir(&allowed)?;
+        symlink(git, allowed.join("git"))?;
+        symlink(helper, allowed.join("git-remote-https"))?;
+        Ok(StagedHttpsPush {
+            staged: self,
+            exec: allowed,
+        })
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn into_https_push(self) -> Result<StagedHttpsPush> {
+        Err(invalid("isolated Git HTTPS publication requires Unix"))
+    }
+}
+
+impl StagedHttpsPush {
+    pub(crate) fn publish(
+        &self,
+        upstream: &GitUpstream,
+        expected: GitOid,
+        candidate: GitOid,
+        https: &GitHttpsOptions,
+    ) -> Result<()> {
+        let mut command = self.staged.transport_command("https", https)?;
+        command
+            .env("GIT_EXEC_PATH", &self.exec)
+            .env("PATH", &self.exec);
+        let spec = format!("{}:{}", candidate.hex(), upstream.branch());
+        let lease = format!(
+            "--force-with-lease={}:{}",
+            upstream.branch(),
+            expected.hex()
+        );
+        command.args([
+            "push",
+            "--porcelain",
+            "--no-follow-tags",
+            "--no-verify",
+            "--recurse-submodules=no",
+            &lease,
+            "--",
+            upstream.remote(),
+            &spec,
+        ]);
+        let (output, status) = transport_output(command)?;
+        if !status.success() || !confirmed_fast_forward(&output, &spec, expected, candidate) {
+            return Err(invalid(
+                "Git HTTPS push did not acknowledge the leased fast-forward",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn transport_output(mut cmd: Command) -> Result<(Vec<u8>, ExitStatus)> {
+    let mut child = Reap(cmd.stdin(Stdio::null()).stderr(Stdio::null()).spawn()?);
+    let output = child
+        .0
+        .stdout
+        .take()
+        .ok_or_else(|| invalid("Git transport stdout unavailable"))?;
+    let mut bytes = Vec::new();
+    output.take(8193).read_to_end(&mut bytes)?;
+    if bytes.len() > 8192 {
+        return Err(Error::Limit("Git transport response"));
+    }
+    Ok((bytes, child.0.wait()?))
+}
+
+fn confirmed_fast_forward(bytes: &[u8], spec: &str, expected: GitOid, candidate: GitOid) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let mut lines = text.split('\n');
+    let (Some(target), Some(update), Some("Done"), Some(""), None) = (
+        lines.next(),
+        lines.next(),
+        lines.next(),
+        lines.next(),
+        lines.next(),
+    ) else {
+        return false;
+    };
+    if !target.starts_with("To ") {
+        return false;
+    }
+    let mut fields = update.split('\t');
+    let (Some(" "), Some(refspec), Some(summary), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return false;
+    };
+    let Some((old, new)) = summary.split_once("..") else {
+        return false;
+    };
+    refspec == spec
+        && !old.is_empty()
+        && !new.is_empty()
+        && expected.hex().starts_with(old)
+        && candidate.hex().starts_with(new)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -226,6 +507,27 @@ fn is_https(remote: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn push_porcelain_acknowledges_only_the_exact_fast_forward() {
+        let old: GitOid = "1111111111111111111111111111111111111111".parse().unwrap();
+        let new: GitOid = "2222222222222222222222222222222222222222".parse().unwrap();
+        let spec = format!("{}:refs/heads/main", new.hex());
+        let check = |status: &str, summary: &str| {
+            confirmed_fast_forward(
+                format!("To https://example.test/repo\n{status}\t{spec}\t{summary}\nDone\n")
+                    .as_bytes(),
+                &spec,
+                old,
+                new,
+            )
+        };
+        assert!(check(" ", "1111111..2222222"));
+        assert!(!check("=", "[up to date]"));
+        assert!(!check("+", "1111111...2222222 (forced update)"));
+        assert!(!check(" ", "3333333..2222222"));
+        assert!(!confirmed_fast_forward(b"Done\n", &spec, old, new));
+    }
 
     #[test]
     fn https_endpoint_allowlist_never_selects_another_scheme_or_embedded_credentials() {

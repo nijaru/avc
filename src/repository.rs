@@ -47,6 +47,8 @@ mod backup;
 mod branch;
 pub use branch::{BranchAction, BranchInfo, BranchLocation, BranchName};
 mod capture;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod fresh_project;
 mod worktree;
 pub use capture::{CaptureScope, CapturedSource, LiveStatus, StatusReport, WorktreeStatus};
 use worktree::OpenTarget;

@@ -84,6 +84,19 @@ git --git-dir "$demo/target.git" show "$oid:hello"
 
 The export in this example leaves its candidate unreferenced and creates no Git branch. If Git later advances, run `avc --experimental git fetch` with the new exact OID and use the receipt's `revision=` as `avc rebase --onto` for a single native child (or `avc restack --base OLD_ANCHOR --onto NEW_ANCHOR` for an explicit linear range), with the usual selection generation and request key. Review the result before export. The comparison uses each change's native original parent; AVC does not infer a Git merge base or validate the upstream move. [Foreign Git reads, edits and local bare publication](#b-foreign-git-partial-view) are separate from this workflow. Native hosting remains unimplemented. Local native revision aliases are independent of Git refs ([UX](ux.md#local-named-revision-references)).
 
+## Clone one Git branch
+
+```sh
+avc --experimental git clone https://example.com/team/project.git project --branch main
+cd project
+avc status
+avc git upstream show origin/main
+```
+
+On Linux or macOS, this fetches the current snapshot of an explicit branch over the same smart HTTPS or trusted absolute bare-path transport as `git fetch`. Use `--commit OID` to refuse a fetched tip different from an expected SHA-1. The destination must not exist. AVC installs a complete native project with an attached local branch named `main`, an exact `origin/main` upstream binding, and no `.git` directory. It does not change the remote branch or convert its older history. Platform materialization rules apply, including macOS refusal of non-UTF-8 file names. Existing [Git subset](#available-local-round-trip) and authentication limits still apply.
+
+Commit normally and use [guarded Git push](#guarded-publication-to-a-local-bare-upstream) with the retained upstream observation. A failed fetch, import or materialization does not publish a project. If interrupted during installation, inspect the destination before retrying; it may already contain the complete checkout, and a retry will not replace it.
+
 ## Fetch an exact remote branch tip
 
 Use stock Git to inspect a fully qualified branch and supply its expected commit to AVC. For example, in an initialized AVC store:

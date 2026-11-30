@@ -161,6 +161,18 @@ impl StagedGit {
         https: &GitHttpsOptions,
         full_history: bool,
     ) -> Result<Self> {
+        let (staged, actual) = Self::fetch_snapshot(upstream, https, full_history)?;
+        if actual != expected {
+            return Err(Error::StaleGitTip { expected, actual });
+        }
+        Ok(staged)
+    }
+
+    pub(crate) fn fetch_snapshot(
+        upstream: &GitUpstream,
+        https: &GitHttpsOptions,
+        full_history: bool,
+    ) -> Result<(Self, GitOid)> {
         let branch = upstream.branch();
         let (endpoint, protocol) = upstream.endpoint()?;
         if full_history && !upstream.is_https() {
@@ -215,9 +227,6 @@ impl StagedGit {
         )
         .map_err(|_| invalid("Git staging ref is not a SHA-1 OID"))?
         .parse()?;
-        if actual != expected {
-            return Err(Error::StaleGitTip { expected, actual });
-        }
         if full_history
             && store.small(&["rev-parse", "--is-shallow-repository"], &[], 16)? != b"false\n"
         {
@@ -225,7 +234,7 @@ impl StagedGit {
                 "Git HTTPS publication requires complete, non-shallow branch ancestry",
             ));
         }
-        Ok(staged)
+        Ok((staged, actual))
     }
 
     fn transport_command(&self, protocol: &str, https: &GitHttpsOptions) -> Result<Command> {

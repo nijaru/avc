@@ -85,10 +85,14 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
+        Self::with_raw_name(true)
+    }
+
+    fn with_raw_name(include_raw_name: bool) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("foreign.git");
         git(temp.path(), &["init", "--bare", dir.to_str().unwrap()], b"");
-        let entries = vec![
+        let mut entries = vec![
             (b"README".to_vec(),false,false,b"line one\r\nline two\n".to_vec()),
             (b"bin".to_vec(),false,false,vec![0,255,1,13,10]),
             (b"run".to_vec(),true,false,b"#!/bin/sh\nexit 0\n".to_vec()),
@@ -97,6 +101,9 @@ impl Fixture {
             (vec![255],false,false,b"raw name".to_vec()),
             (b"a.c".to_vec(),false,false,b"directory-prefix sort".to_vec()),
         ];
+        if !include_raw_name {
+            entries.retain(|(name, ..)| std::str::from_utf8(name).is_ok());
+        }
         let mut listing = Vec::new();
         for (name, exec, link, bytes) in &entries {
             let oid = hash(&dir, "blob", bytes);
@@ -1578,6 +1585,104 @@ fn track_main(f: &Fixture, repo: &mut Repository) -> RefName {
     repo.track_git(&name, &endpoint, f.commit, "bind-for-push")
         .unwrap();
     name
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn clone_opens_a_native_branch_and_binds_the_same_snapshot_for_push() {
+    let f = Fixture::with_raw_name(false);
+    let root = f._temp.path().canonicalize().unwrap();
+    let native = root.join("native");
+    let remote = f.git.canonicalize().unwrap();
+    let args = [
+        "--experimental",
+        "git",
+        "clone",
+        remote.to_str().unwrap(),
+        native.to_str().unwrap(),
+        "--branch",
+        "main",
+    ];
+    let before = objects(&f.git);
+    let clone = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_avc"))
+            .current_dir(&root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let stale = clone(
+        &[
+            &args[..],
+            &["--commit", "0000000000000000000000000000000000000001"],
+        ]
+        .concat(),
+    );
+    assert!(!stale.status.success());
+    assert!(
+        String::from_utf8_lossy(&stale.stderr).contains("stale Git branch tip"),
+        "{stale:?}"
+    );
+    assert!(!native.exists());
+    fs::create_dir(&native).unwrap();
+    fs::write(native.join("keep"), b"leave me").unwrap();
+    assert!(!clone(&args).status.success());
+    assert_eq!(fs::read(native.join("keep")).unwrap(), b"leave me");
+    assert!(!native.join(".avc").exists());
+    fs::remove_dir_all(&native).unwrap();
+    let out = success(clone(&args));
+    assert!(out.contains(&f.commit.to_string()));
+    assert_eq!(objects(&f.git), before);
+    assert!(success(cli(&native, &["status"])).contains("Branch: main"));
+    assert!(!native.join(".git").exists());
+    assert_eq!(
+        fs::read(native.join("README")).unwrap(),
+        b"line one\r\nline two\n"
+    );
+    assert_eq!(
+        fs::read_link(native.join("link")).unwrap(),
+        Path::new("README")
+    );
+    let mut store = Repository::open(&native).unwrap();
+    let name = "origin/main".parse().unwrap();
+    let tracked = store.git_upstream(&name).unwrap().unwrap();
+    let anchor = store.status().unwrap().revision.unwrap();
+    assert_eq!(tracked.tip.revision, anchor);
+    assert_eq!(tracked.commit, f.commit);
+    assert_eq!(store.git_origin(anchor).unwrap().unwrap().raw_commit, f.raw);
+    fs::write(native.join("README"), b"native edit\r\n").unwrap();
+    success(cli(
+        &native,
+        &[
+            "--experimental",
+            "commit",
+            "--author",
+            "Ada <ada@example.test>",
+            "-m",
+            "Edit README",
+        ],
+    ));
+    let revision = store.status().unwrap().revision.unwrap();
+    let GitPushResult::Acknowledged(pushed) = store
+        .push_git(&name, 1, f.commit, revision, "publish clone")
+        .unwrap()
+    else {
+        panic!("push not acknowledged")
+    };
+    let git_child = pushed.candidate.to_string();
+    let git_child = git_child.strip_prefix("sha1:").unwrap();
+    assert_eq!(
+        text(git(&f.git, &["rev-parse", "refs/heads/main"], b"")),
+        git_child
+    );
+    assert_eq!(
+        text(git(&f.git, &["show", "-s", "--format=%P", git_child], b"")),
+        f.commit.to_string().strip_prefix("sha1:").unwrap()
+    );
+    assert_eq!(
+        git(&f.git, &["show", &format!("{git_child}:README")], b""),
+        b"native edit\r\n"
+    );
 }
 
 #[test]

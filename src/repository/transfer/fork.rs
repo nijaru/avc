@@ -31,24 +31,14 @@ impl Repository {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn publish(source: &Path, point: ForkPoint<'_>, destination: &Path) -> Result<Selection> {
-    use crate::repository::worktree::{check_administration_names, rename_error};
-    use rustix::fs::{RenameFlags, renameat_with};
-    use std::path::Component;
+    use crate::repository::fresh_project::FreshProject;
 
-    let Some(Component::Normal(name)) = destination.components().next_back() else {
-        return Err(invalid("fork destination must name a fresh directory"));
-    };
-    let parent = parent(destination).canonicalize()?;
-    require_directory(&parent)?;
-    if parent.starts_with(source.canonicalize()?) {
+    let project = FreshProject::new(destination)?;
+    if project.parent().starts_with(source.canonicalize()?) {
         return Err(invalid(
             "fork destination must be outside the source project",
         ));
     }
-    let destination = parent.join(name);
-    require_absent(&destination)?;
-    let parent_fd = File::open(&parent)?;
-
     let bundle = match point {
         ForkPoint::Revision(id) => {
             let repo = Repository::open_for_inspection(source)?;
@@ -62,51 +52,9 @@ fn publish(source: &Path, point: ForkPoint<'_>, destination: &Path) -> Result<Se
         }
     };
 
-    let staging = tempfile::Builder::new()
-        .prefix(".avc-fork-")
-        .tempdir_in(&parent)?;
-    let stage = staging.path();
-    let stage_fd = File::open(stage)?;
-    let mut repo = Repository::init(stage)?;
-    let saved = repo
-        .admit_bundle(bundle, Format::History, "fork", None)?
-        .after;
-    let engine = repo.load_root(saved.root)?;
-    let project = stage.join("project");
-    crate::materialize::restore_with_limits(&engine, saved.root, &project, limits())
-        .map_err(Error::Materialize)?;
-    check_administration_names(&project)?;
-
-    durability_fence(&repo.connection)?;
-    repo.connection.close().map_err(|(_, error)| error)?;
-    let project_fd = File::open(&project)?;
-    // Materialization treats .avc as ordinary content. Never replace it, even
-    // if it was an empty directory or a filesystem alias for this basename.
-    renameat_with(
-        &stage_fd,
-        ".avc",
-        &project_fd,
-        ".avc",
-        RenameFlags::NOREPLACE,
-    )
-    .map_err(|error| rename_error(&project.join(".avc"), error))?;
-    sync_directory(&project.join(".avc"))?;
-    project_fd.sync_all()?;
-    stage_fd.sync_all()?;
-    // SQLite is closed, and no other opener can see the staged database at
-    // the final path yet. Sync through this descriptor before publishing.
-    sync_file(&File::open(project.join(".avc/store.sqlite"))?)?;
-
-    renameat_with(
-        &stage_fd,
-        "project",
-        &parent_fd,
-        name,
-        RenameFlags::NOREPLACE,
-    )
-    .map_err(|error| rename_error(&destination, error))?;
-    stage_fd.sync_all()?;
-    staging.close()?;
-    parent_fd.sync_all()?;
-    Ok(saved)
+    project.publish(".avc-fork-", |repo| {
+        Ok(repo
+            .admit_bundle(bundle, Format::History, "fork", None)?
+            .after)
+    })
 }

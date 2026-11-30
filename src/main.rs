@@ -414,7 +414,8 @@ impl Git {
         if (self.https_auth || self.https_ca_file.is_some())
             && !matches!(
                 &self.command,
-                GitCommand::Fetch(GitFetch { git_dir: None, .. })
+                GitCommand::Clone(_)
+                    | GitCommand::Fetch(GitFetch { git_dir: None, .. })
                     | GitCommand::Upstream(UpstreamCommands {
                         command: UpstreamCommand::Add(_)
                     })
@@ -422,7 +423,7 @@ impl Git {
             )
         {
             return Err(
-                "HTTPS options require git fetch, git upstream add, or git push over HTTPS".into(),
+                "HTTPS options require git clone, git fetch, git upstream add, or git push over HTTPS".into(),
             );
         }
         let mut opts = if self.https_auth {
@@ -442,6 +443,7 @@ impl Git {
 }
 #[derive(Subcommands)]
 enum GitCommand {
+    Clone(GitClone),
     /// Import an exact local Git commit into an untouched native store.
     Import(GitImport),
     /// Admit an exact Git tip from a local store or a remote branch without selecting it.
@@ -456,6 +458,20 @@ enum GitCommand {
     Origins(GitOrigins),
     /// Read, edit or publish an exact Git commit without checkout or a native store.
     Foreign(GitForeign),
+}
+/// Open a fresh native project at one Git branch's current snapshot.
+#[derive(Args)]
+struct GitClone {
+    /// HTTPS URL or absolute path to a trusted bare Git repository.
+    remote: String,
+    /// Unused directory for the new native project.
+    path: PathBuf,
+    /// Git branch name, short or fully qualified as refs/heads/NAME.
+    #[usage(long)]
+    branch: String,
+    /// Require the fetched branch to match this exact SHA-1 commit.
+    #[usage(long)]
+    commit: Option<avc::git::GitOid>,
 }
 #[derive(Args)]
 struct GitImport {
@@ -1638,7 +1654,8 @@ fn run(cli: CommandLine) -> Result<()> {
                 command: RefCommand::Set(_)
             })
             | Command::Git(Git {
-                command: GitCommand::Import(_)
+                command: GitCommand::Clone(_)
+                    | GitCommand::Import(_)
                     | GitCommand::Fetch(_)
                     | GitCommand::Upstream(UpstreamCommands {
                         command: UpstreamCommand::Add(_)
@@ -1677,6 +1694,30 @@ fn run(cli: CommandLine) -> Result<()> {
                 .map_or_else(|| "unborn".to_owned(), |id| id.to_string())
         );
         println!("Same-schema database snapshot; working files are not included.");
+        return Ok(());
+    }
+    if let Command::Git(git) = &cli.command
+        && let GitCommand::Clone(args) = &git.command
+    {
+        if cli.repository.is_some() {
+            return Err("git clone creates a project at PATH; do not pass --repository".into());
+        }
+        let branch = if args.branch.starts_with("refs/heads/") {
+            args.branch.clone()
+        } else {
+            format!("refs/heads/{}", args.branch)
+        };
+        let upstream = GitUpstream::new(&args.remote, &branch)?;
+        let (selected, tip) =
+            Repository::clone_git(&upstream, args.commit, &git.https_options()?, &args.path)?;
+        let name = branch.strip_prefix("refs/heads/").unwrap();
+        println!(
+            "Cloned Git branch {} at {tip} into {:?}; upstream origin/{}.",
+            name.escape_debug(),
+            args.path,
+            name.escape_debug()
+        );
+        print_status(selected, "not scanned");
         return Ok(());
     }
     let location = Project::locate(cli.repository)?;
@@ -1817,6 +1858,7 @@ fn run(cli: CommandLine) -> Result<()> {
         Command::Git(args) => {
             let https = args.https_options()?;
             match args.command {
+                GitCommand::Clone(_) => unreachable!(),
                 GitCommand::Import(args) => {
                     let receipt = repo.import_git(&args.git_dir, args.commit, &args.request_key)?;
                     print_receipt(&receipt);

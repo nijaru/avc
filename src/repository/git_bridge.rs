@@ -9,6 +9,23 @@ use crate::{
     git::{GitCommit, GitHttpsOptions, GitOid, GitPlan, GitStore, GitUpstream, StagedGit},
 };
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod clone;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+impl Repository {
+    pub fn clone_git(
+        _: &GitUpstream,
+        _: Option<GitOid>,
+        _: &GitHttpsOptions,
+        _: &Path,
+    ) -> Result<(Selection, GitOid)> {
+        Err(invalid(
+            "Git clone requires Linux or macOS no-replace directory rename",
+        ))
+    }
+}
+
 /// Exact foreign boundary of a deterministic, zero-native-parent import anchor.
 /// `parents` are foreign OIDs, not native ancestry or a promise of availability.
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -38,33 +38,53 @@ impl HttpsServer {
             "openssl: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let child = Command::new("python3")
+        let python = std::env::var_os("AVC_TEST_PYTHON").unwrap_or_else(|| "python3".into());
+        let child = Command::new(&python)
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap())
+            .arg("-I")
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/git_https.py"))
             .args([root, path, &cert, &key])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
+            .stderr(fs::File::create(path.join("server.log")).unwrap())
             .spawn()
-            .unwrap();
+            .unwrap_or_else(|error| panic!("spawn HTTPS fixture with {python:?}: {error}"));
         let mut server = Self {
             controls,
             port: 0,
             child,
         };
         let deadline = Instant::now() + Duration::from_secs(10);
+        let port = server.controls.path().join("port");
         loop {
-            if let Ok(value) = fs::read_to_string(server.controls.path().join("port")) {
-                server.port = value.parse().unwrap();
-                return server;
+            match fs::read_to_string(&port) {
+                Ok(value) => {
+                    server.port = value.parse().expect("HTTPS fixture wrote invalid port");
+                    return server;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => panic!("HTTPS fixture port file {port:?}: {error}"),
+            }
+            if let Some(status) = server.child.try_wait().unwrap() {
+                panic!(
+                    "HTTPS fixture ({python:?}) exited with {status}:\n{}",
+                    server.log()
+                );
             }
             assert!(
-                server.child.try_wait().unwrap().is_none(),
-                "HTTPS fixture exited"
+                Instant::now() < deadline,
+                "HTTPS fixture ({python:?}) did not start (pid {}):\n{}",
+                server.child.id(),
+                server.log()
             );
-            assert!(Instant::now() < deadline, "HTTPS fixture did not start");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    fn log(&self) -> String {
+        fs::read_to_string(self.controls.path().join("server.log"))
+            .unwrap_or_else(|error| format!("cannot read fixture log: {error}"))
     }
 
     pub fn url(&self, repository: &str) -> String {

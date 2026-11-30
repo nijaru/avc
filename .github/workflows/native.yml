@@ -23,6 +23,11 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: uv run reference/check.py --vectors
+      - name: Select Python for the loopback Git HTTPS fixture
+        run: |
+          python=$(uv python find --offline --no-project 3.14)
+          "$python" -I -c 'import ssl; print(ssl.OPENSSL_VERSION)'
+          printf 'AVC_TEST_PYTHON=%s\n' "$python" >> "$GITHUB_ENV"
       - run: cargo test --workspace --locked
         env:
           AVC_REFERENCE_CHECK: '1'

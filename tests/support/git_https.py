@@ -1,5 +1,9 @@
 """Loopback TLS fixture using stock git http-backend, never an external host."""
 
+import sys
+
+print("HTTPS fixture: loading standard library", file=sys.stderr, flush=True)
+
 import base64
 import hmac
 import http.server
@@ -7,7 +11,6 @@ import os
 import socket
 import ssl
 import subprocess
-import sys
 import urllib.parse
 from pathlib import Path
 
@@ -145,10 +148,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+print("HTTPS fixture: binding 127.0.0.1", file=sys.stderr, flush=True)
 with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+    print("HTTPS fixture: loading TLS identity", file=sys.stderr, flush=True)
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(cert, key)
     server.socket = tls.wrap_socket(server.socket, server_side=True)
+    print("HTTPS fixture: publishing port", file=sys.stderr, flush=True)
     ready = controls / "port.tmp"
     ready.write_text(str(server.server_port))
     ready.replace(controls / "port")

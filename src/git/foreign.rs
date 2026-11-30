@@ -5,6 +5,7 @@ use crate::repository::{Error, MAX_CLOSURE_BYTES, MAX_OBJECT_BYTES, Result};
 use std::{ffi::OsString, path::Path};
 
 pub(super) mod edit;
+pub(super) mod publish;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GitUnavailable {
@@ -33,19 +34,8 @@ impl ForeignView {
     /// verified Git tree pointer, not a projection of its author or message.
     pub fn open(git_dir: &Path, commit: GitOid) -> Result<Self> {
         let store = GitStore::open(git_dir)?;
-        let raw = store
-            .optional_object(commit, Kind::Commit, MAX_OBJECT_BYTES)?
-            .ok_or(Error::GitObjectUnavailable {
-                oid: commit,
-                kind: Kind::Commit,
-                availability: GitUnavailable::Unclassified,
-            })?;
-        let first = raw.split(|&b| b == b'\n').next().unwrap_or_default();
-        let tree = header_oid(
-            first
-                .strip_prefix(b"tree ")
-                .ok_or_else(|| invalid("missing Git tree header"))?,
-        )?;
+        let raw = read_available(&store, commit, Kind::Commit, MAX_OBJECT_BYTES)?;
+        let tree = commit_tree(&raw)?;
         Ok(Self {
             store,
             commit,
@@ -182,6 +172,25 @@ impl ForeignView {
         query("--missing=print", &format!("{root}\n?{}\n", child.hex()))
             && query("--missing=allow-promisor", &format!("{root}\n"))
     }
+}
+
+fn read_available(store: &GitStore, oid: GitOid, kind: Kind, remaining: usize) -> Result<Vec<u8>> {
+    store
+        .optional_object(oid, kind, remaining)?
+        .ok_or(Error::GitObjectUnavailable {
+            oid,
+            kind,
+            availability: GitUnavailable::Unclassified,
+        })
+}
+
+fn commit_tree(raw: &[u8]) -> Result<GitOid> {
+    let first = raw.split(|&b| b == b'\n').next().unwrap_or_default();
+    header_oid(
+        first
+            .strip_prefix(b"tree ")
+            .ok_or_else(|| invalid("missing Git tree header"))?,
+    )
 }
 
 fn entry_index(tree: &GitTreeListing, basename: &[u8]) -> Option<usize> {

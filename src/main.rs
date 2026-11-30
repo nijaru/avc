@@ -2,6 +2,7 @@
 use avc::engine::{Edit, Engine, Limits, MergeBudget, Relocate};
 use avc::git::{
     ForeignChange, ForeignCommitMetadata, ForeignView, GitBinding, GitHttpsOptions, GitUpstream,
+    push_foreign,
 };
 use avc::repository::{
     GitPushObservation, GitPushReceipt, GitPushResult, RefName, RefOperation, RefReceipt, RefValue,
@@ -274,7 +275,7 @@ enum GitCommand {
     Push(GitPush),
     /// Inspect retained foreign boundaries; does not contact Git.
     Origins(GitOrigins),
-    /// Read or edit a pinned Git view offline, without checkout or a native store.
+    /// Read, edit or publish an exact Git commit without checkout or a native store.
     Foreign(GitForeign),
 }
 #[derive(Args)]
@@ -396,6 +397,8 @@ enum GitForeignCommand {
     Show(GitForeignShow),
     /// Conditionally edit one leaf and write an unreferenced Git commit.
     Edit(GitForeignEdit),
+    /// Publish one leaf change to an existing branch in a separate local bare SHA-1 repository.
+    Push(GitForeignPush),
 }
 #[derive(Args)]
 struct GitForeignStatus {}
@@ -433,6 +436,18 @@ struct GitForeignEdit {
     time_seconds: u64,
     #[usage(long, short = 'm')]
     message: String,
+}
+#[derive(Args)]
+struct GitForeignPush {
+    /// Absolute path to a separate trusted local bare Git repository.
+    #[usage(long)]
+    to: String,
+    /// Exact existing branch name (refs/heads/NAME).
+    #[usage(long)]
+    branch: String,
+    /// Exact old branch tip and sole parent of the candidate.
+    #[usage(long)]
+    expected_commit: avc::git::GitOid,
 }
 /// Generation-checked local history operations; no filesystem or remote effects.
 #[derive(Args)]
@@ -961,16 +976,20 @@ fn foreign_path(path: Option<&Path>) -> Result<Vec<&[u8]>> {
 }
 
 fn run_git_foreign(args: &GitForeign) -> Result<()> {
-    let view = ForeignView::open(&args.git_dir, args.commit)?;
+    let open = || ForeignView::open(&args.git_dir, args.commit);
     let mut stdout = std::io::stdout().lock();
     match &args.command {
-        GitForeignCommand::Status(_) => writeln!(
-            stdout,
-            "mode=foreign-git commit={} tree={} closure=unchecked hydration=disabled",
-            view.commit(),
-            view.tree()
-        )?,
+        GitForeignCommand::Status(_) => {
+            let view = open()?;
+            writeln!(
+                stdout,
+                "mode=foreign-git commit={} tree={} closure=unchecked hydration=disabled",
+                view.commit(),
+                view.tree()
+            )?;
+        }
         GitForeignCommand::List(args) => {
+            let view = open()?;
             let listing = view.list(&foreign_path(args.path.as_deref())?)?;
             writeln!(
                 stdout,
@@ -989,9 +1008,10 @@ fn run_git_foreign(args: &GitForeign) -> Result<()> {
             }
         }
         GitForeignCommand::Show(args) => {
-            stdout.write_all(&view.show(&foreign_path(Some(&args.path))?)?)?
+            stdout.write_all(&open()?.show(&foreign_path(Some(&args.path))?)?)?
         }
         GitForeignCommand::Edit(args) => {
+            let view = open()?;
             let bytes;
             let change = match (args.remove, args.file.as_deref(), args.mode.as_deref()) {
                 (true, None, None) => ForeignChange::Remove,
@@ -1024,6 +1044,15 @@ fn run_git_foreign(args: &GitForeign) -> Result<()> {
                 result.commit, result.tree, result.parent
             )?;
         }
+        GitForeignCommand::Push(push) => {
+            let target = GitUpstream::new(&push.to, &push.branch)?;
+            push_foreign(&args.git_dir, args.commit, &target, push.expected_commit)?;
+            writeln!(
+                stdout,
+                "mode=foreign-git commit={} parent={} branch={} publication=acknowledged",
+                args.commit, push.expected_commit, target.branch()
+            ).map_err(|error| format!("Git publication was acknowledged but reporting failed; inspect the target branch with git ls-remote: {error}"))?;
+        }
     }
     Ok(())
 }
@@ -1032,7 +1061,11 @@ fn run(cli: CommandLine) -> Result<()> {
     if let Command::Git(git) = &cli.command
         && let GitCommand::Foreign(args) = &git.command
     {
-        if matches!(args.command, GitForeignCommand::Edit(_)) && !cli.experimental {
+        if matches!(
+            args.command,
+            GitForeignCommand::Edit(_) | GitForeignCommand::Push(_)
+        ) && !cli.experimental
+        {
             return Err("foreign Git object writes require --experimental".into());
         }
         git.https_options()?;

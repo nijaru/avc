@@ -1,6 +1,6 @@
 //! Publication to a locally trusted bare SHA-1 repository. A prepared Git
 //! reference transaction holds the no-dereference lock while we check ref type.
-use super::{GitOid, GitPlan, GitStore, GitUpstream, Reap, StagedGit, invalid};
+use super::{GitOid, GitPlan, GitStore, GitUpstream, PlannedObjects, Reap, StagedGit, invalid};
 use crate::repository::Result;
 use std::{
     fs,
@@ -9,32 +9,18 @@ use std::{
 };
 
 pub(crate) struct BarePush {
-    store: GitStore,
+    pub(super) store: GitStore,
     branch: String,
 }
 
 impl BarePush {
     pub(crate) fn open(upstream: &GitUpstream) -> Result<Self> {
         let mut store = upstream.open_bare()?;
-        for path in [
-            "commondir",
-            "worktrees",
-            "shallow",
-            "objects/info/alternates",
-        ] {
-            match fs::symlink_metadata(store.git_dir.join(path)) {
-                Ok(_) => {
-                    return Err(invalid(
-                        "Git push requires a standalone, non-shallow bare repository without alternates or linked worktrees",
-                    ));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        if !fs::symlink_metadata(store.git_dir.join("objects"))?.is_dir() {
-            return Err(invalid("Git push requires a local object directory"));
-        }
+        store.require_local_objects()?;
+        store.require_absent(
+            &["worktrees", "shallow"],
+            "Git push requires a non-shallow bare repository without linked worktrees",
+        )?;
         store.sync_writes = true;
         Ok(Self {
             store,
@@ -113,8 +99,26 @@ impl BarePush {
         expected: GitOid,
         candidate: GitOid,
     ) -> Result<()> {
+        self.install_and_update(expected, candidate, |store| plan.write(store))
+    }
+
+    pub(super) fn publish_objects(
+        &self,
+        plan: &PlannedObjects,
+        expected: GitOid,
+        candidate: GitOid,
+    ) -> Result<()> {
+        self.install_and_update(expected, candidate, |store| plan.write(store))
+    }
+
+    fn install_and_update(
+        &self,
+        expected: GitOid,
+        candidate: GitOid,
+        install: impl FnOnce(&GitStore) -> Result<()>,
+    ) -> Result<()> {
         self.require_tip(expected)?;
-        plan.write(&self.store)?;
+        install(&self.store)?;
         // Confirm dependencies against the actual recipient after installing
         // the plan, not only against the working scratch store.
         self.store.connected(candidate)?;
@@ -140,6 +144,7 @@ impl BarePush {
             .take()
             .ok_or_else(|| invalid("Git ref stdout unavailable"))?;
         let mut output = BufReader::new(output);
+        let mut commit_sent = false;
         let result = (|| -> Result<()> {
             write!(
                 input,
@@ -153,6 +158,7 @@ impl BarePush {
             // no-deref alone would replace a symref resolving to the old OID.
             // With the named ref locked, reject that case before commit.
             self.require_tip(expected)?;
+            commit_sent = true;
             input.write_all(b"commit\n")?;
             expect_line(&mut output, b"commit: ok\n")?;
             Ok(())
@@ -160,16 +166,50 @@ impl BarePush {
         // EOF aborts an explicit transaction that never received commit. Wait
         // for Git to clean up the lock; a lost reply is not a rollback claim.
         drop(input);
-        let status = child.0.wait()?;
-        result?;
-        if !status.success() || output.read(&mut [0; 1])? != 0 {
-            return Err(invalid("Git ref transaction did not acknowledge commit"));
-        }
-        Ok(())
+        let status = child.0.wait();
+        let acknowledged = result.and_then(|()| {
+            if !status?.success() || output.read(&mut [0; 1])? != 0 {
+                return Err(invalid("Git ref transaction did not acknowledge commit"));
+            }
+            Ok(())
+        });
+        acknowledged.map_err(|err| {
+            if commit_sent {
+                invalid(&format!(
+                    "Git publication unconfirmed; inspect the target branch with git ls-remote before retrying: {err}"
+                ))
+            } else {
+                err
+            }
+        })
     }
 }
 
 impl GitStore {
+    // Inherited Git settings are already isolated. Reject on-disk sharing
+    // too, so writes to a separate receiver cannot populate the sender's ODB.
+    pub(super) fn require_local_objects(&self) -> Result<()> {
+        self.require_absent(
+            &["commondir", "objects/info/alternates"],
+            "Git publication requires standalone object storage without alternates",
+        )?;
+        if !fs::symlink_metadata(self.git_dir.join("objects"))?.is_dir() {
+            return Err(invalid("Git publication requires a local object directory"));
+        }
+        Ok(())
+    }
+
+    fn require_absent(&self, paths: &[&str], message: &str) -> Result<()> {
+        for path in paths {
+            match fs::symlink_metadata(self.git_dir.join(path)) {
+                Ok(_) => return Err(invalid(message)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn verify_fast_forward(&self, expected: GitOid, candidate: GitOid) -> Result<()> {
         if expected == candidate {
             return Err(invalid(
@@ -243,21 +283,54 @@ mod tests {
     use super::*;
     use crate::git::Kind;
 
+    fn commit(store: &GitStore, parent: Option<GitOid>, message: &str) -> GitOid {
+        let tree = parse_oid(&store.small(&["mktree"], &[], 41).unwrap()[..40]).unwrap();
+        let parent = parent.map_or_else(String::new, |oid| format!("parent {}\n", oid.hex()));
+        let identity = "Author <author@example.test> 1700000000 +0000";
+        let data = format!(
+            "tree {}\n{parent}author {identity}\ncommitter {identity}\n\n{message}\n",
+            tree.hex()
+        );
+        store.hash(Kind::Commit, data.as_bytes(), true).unwrap()
+    }
+
+    #[test]
+    fn ref_update_refuses_a_move_after_preflight() {
+        let target = StagedGit::init().unwrap();
+        let store = &target.store;
+        let old = commit(store, None, "base");
+        let candidate = commit(store, Some(old), "candidate");
+        let other = commit(store, Some(old), "concurrent update");
+        let branch = "refs/heads/main";
+        store
+            .small(&["update-ref", branch, &old.hex()], &[], 0)
+            .unwrap();
+        let endpoint = BarePush {
+            store: GitStore::open(&store.git_dir).unwrap(),
+            branch: branch.to_owned(),
+        };
+        endpoint.require_tip(old).unwrap();
+        store
+            .small(&["update-ref", branch, &other.hex(), &old.hex()], &[], 0)
+            .unwrap();
+        let refused = endpoint.update(old, candidate).unwrap_err();
+        assert!(
+            refused.to_string().contains("transaction refused"),
+            "{refused}"
+        );
+        assert_eq!(endpoint.tip().unwrap(), Some(other));
+        // A failed prepare leaves no lock behind.
+        store
+            .small(&["update-ref", "-d", branch, &other.hex()], &[], 0)
+            .unwrap();
+    }
+
     #[test]
     fn prepared_transaction_does_not_replace_or_follow_a_symbolic_branch() {
         let target = StagedGit::init().unwrap();
         let store = &target.store;
-        let tree = parse_oid(&store.small(&["mktree"], &[], 41).unwrap()[..40]).unwrap();
-        let identity = "Author <author@example.test> 1700000000 +0000";
-        let commit = |parent: String| {
-            let data = format!(
-                "tree {}\n{parent}author {identity}\ncommitter {identity}\n\nmessage\n",
-                tree.hex()
-            );
-            store.hash(Kind::Commit, data.as_bytes(), true).unwrap()
-        };
-        let old = commit(String::new());
-        let candidate = commit(format!("parent {}\n", old.hex()));
+        let old = commit(store, None, "base");
+        let candidate = commit(store, Some(old), "candidate");
         store
             .small(&["update-ref", "refs/heads/main", &old.hex()], &[], 0)
             .unwrap();

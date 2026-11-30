@@ -30,6 +30,7 @@ const MAX_MESSAGE: usize = 1024 * 1024;
 
 mod foreign;
 pub use foreign::edit::{ForeignCandidate, ForeignChange, ForeignCommitMetadata, GitBinding};
+pub use foreign::publish::push_foreign;
 pub use foreign::{ForeignView, GitTreeListing, GitUnavailable};
 mod push;
 pub(crate) use push::BarePush;

@@ -1,4 +1,4 @@
-//! Stock Git fixtures exercise checked foreign reads and edits without an AVC store.
+//! Stock Git fixtures exercise foreign reads, edits and publication without an AVC store.
 use avc::{
     git::{ForeignView, GitObjectKind, GitUnavailable},
     repository::Error,
@@ -474,6 +474,369 @@ fn foreign_edit_reuses_blobless_sibling_oids_and_never_moves_refs() {
     assert!(!admin.join("index").exists());
     assert!(!thin.join("src").exists());
     assert!(!root.join("no-native-store").exists());
+}
+
+fn push(root: &Path, source: &Path, commit: &str, target: &Path, old: &str) -> Command {
+    let mut cmd = foreign(root, source, commit, "push");
+    cmd.arg("--to")
+        .arg(target)
+        .args(["--branch", "refs/heads/main", "--expected-commit", old]);
+    cmd
+}
+
+fn refused(out: Output, reason: &str) {
+    assert!(!out.status.success(), "{}", text(out.stdout));
+    let stderr = text(out.stderr);
+    assert!(stderr.contains(reason), "{stderr}");
+}
+
+#[test]
+fn foreign_push_transfers_exact_candidate_from_blobless_clone() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let origin = root.join("origin.git");
+    git(root, &["init", "--bare", origin.to_str().unwrap()], b"");
+    let old_blob = blob(&origin, b"old file");
+    let sibling_bytes = b"opaque sibling\0\xff\r\n";
+    let sibling = blob(&origin, sibling_bytes);
+    let link = blob(&origin, b"../note");
+    let sub = tree(&origin, &format!("120000 blob {link}\tlink\n"));
+    let nested = tree(
+        &origin,
+        &format!("100644 blob {old_blob}\tnote\n040000 tree {sub}\tsub\n"),
+    );
+    let gitlink = "1111111111111111111111111111111111111111";
+    let base_tree = tree(
+        &origin,
+        &format!(
+            "160000 commit {gitlink}\tmodule\n040000 tree {nested}\tsrc\n100644 blob {sibling}\tuntouched\n"
+        ),
+    );
+    let old = oid(git(&origin, &["commit-tree", &base_tree], b"base\n"));
+    let thin = thin_clone(root, &origin, &old);
+    let admin = thin.join(".git");
+    // The clone's promisor is no longer reachable. The receiver already has
+    // these bytes independently of anything in the clone.
+    let receiver = root.join("receiver.git");
+    fs::rename(&origin, &receiver).unwrap();
+    git(&receiver, &["update-ref", "refs/heads/other", &old], b"");
+
+    let payload = b"exact new file\0\xff\n";
+    let file = root.join("input");
+    fs::write(&file, payload).unwrap();
+    let (commit, new_tree) = candidate(
+        edit(root, &admin, &old, "src/note")
+            .args([
+                "--experimental",
+                "--expect",
+                &format!("100644:{old_blob}"),
+                "--file",
+                file.to_str().unwrap(),
+                "--mode",
+                "100755",
+            ])
+            .output()
+            .unwrap(),
+    );
+    let sender_objects = objects(&thin);
+    let sender_refs = git(&thin, &["for-each-ref"], b"");
+    for absent in [&old_blob, &sibling, &link] {
+        assert!(
+            !text(sender_objects.clone())
+                .lines()
+                .any(|oid| oid == absent)
+        );
+    }
+    let receiver_objects = objects(&receiver);
+    let run = |candidate: &str, old: &str| {
+        push(root, &admin, candidate, &receiver, old)
+            .arg("--experimental")
+            .output()
+            .unwrap()
+    };
+    refused(
+        push(root, &admin, &commit, &receiver, &old)
+            .output()
+            .unwrap(),
+        "require --experimental",
+    );
+    refused(run(&commit, &commit), "stale Git push target");
+    assert_eq!(objects(&receiver), receiver_objects);
+
+    // Losing an unrelated object in the receiver must fail connectivity,
+    // without copying from the sender or installing anything in the receiver.
+    let loose = receiver
+        .join("objects")
+        .join(&sibling[..2])
+        .join(&sibling[2..]);
+    let moved = root.join("saved-sibling");
+    fs::rename(&loose, &moved).unwrap();
+    let incomplete_objects = objects(&receiver);
+    refused(
+        run(&commit, &old),
+        "requires a complete candidate object graph",
+    );
+    assert_eq!(objects(&receiver), incomplete_objects);
+    assert_eq!(
+        oid(git(&receiver, &["rev-parse", "refs/heads/main"], b"")),
+        old
+    );
+    fs::rename(moved, loose).unwrap();
+
+    assert_eq!(
+        text(successful(run(&commit, &old))),
+        format!(
+            "mode=foreign-git commit=sha1:{commit} parent=sha1:{old} branch=refs/heads/main publication=acknowledged\n"
+        )
+    );
+    assert_eq!(
+        oid(git(&receiver, &["rev-parse", "refs/heads/main"], b"")),
+        commit
+    );
+    assert_eq!(
+        oid(git(&receiver, &["rev-parse", "refs/heads/other"], b"")),
+        old
+    );
+    assert_eq!(
+        git(&receiver, &["cat-file", "commit", &commit], b""),
+        git(
+            &thin,
+            &["--no-lazy-fetch", "cat-file", "commit", &commit],
+            b""
+        )
+    );
+    let new_nested = oid(git(
+        &receiver,
+        &["rev-parse", &format!("{commit}:src")],
+        b"",
+    ));
+    let new_blob = oid(git(
+        &receiver,
+        &["rev-parse", &format!("{commit}:src/note")],
+        b"",
+    ));
+    let before = text(receiver_objects);
+    let after = text(objects(&receiver));
+    let before: BTreeSet<_> = before.lines().collect();
+    let added: BTreeSet<_> = after.lines().filter(|oid| !before.contains(oid)).collect();
+    assert_eq!(
+        added,
+        BTreeSet::from([
+            commit.as_str(),
+            new_tree.as_str(),
+            new_nested.as_str(),
+            new_blob.as_str()
+        ])
+    );
+    assert_eq!(
+        git(&receiver, &["cat-file", "blob", &new_blob], b""),
+        payload
+    );
+    assert_eq!(
+        git(
+            &receiver,
+            &["cat-file", "blob", &format!("{commit}:untouched")],
+            b""
+        ),
+        sibling_bytes
+    );
+    let entries = git(
+        &receiver,
+        &[
+            "ls-tree",
+            "-r",
+            &commit,
+            "--",
+            "module",
+            "src/sub",
+            "untouched",
+        ],
+        b"",
+    );
+    assert_eq!(
+        entries,
+        git(
+            &receiver,
+            &[
+                "ls-tree",
+                "-r",
+                &old,
+                "--",
+                "module",
+                "src/sub",
+                "untouched"
+            ],
+            b""
+        )
+    );
+    assert_eq!(objects(&thin), sender_objects);
+    assert_eq!(git(&thin, &["for-each-ref"], b""), sender_refs);
+    assert!(!admin.join("index").exists());
+    assert!(!thin.join("src").exists());
+    assert!(!root.join("no-native-store").exists());
+
+    refused(run(&commit, &old), "stale Git push target");
+    assert_eq!(text(objects(&receiver)), after);
+
+    // Mode-only changes may reuse a blob not present in the sender. Also
+    // verify that commit metadata is not rewritten into a native projection.
+    let mode_tree = oid(git(&thin, &["--no-lazy-fetch", "mktree", "--missing"], format!(
+        "160000 commit {gitlink}\tmodule\n040000 tree {new_nested}\tsrc\n100755 blob {sibling}\tuntouched\n"
+    ).as_bytes()));
+    let mut raw = format!("tree {mode_tree}\nparent {commit}\nauthor A <a@example.test> 1700000000 +0000\ncommitter A <a@example.test> 1700000000 +0000\nencoding ISO-8859-1\n\n").into_bytes();
+    raw.extend_from_slice(b"\xff\n");
+    let mode_commit = oid(git(
+        &thin,
+        &["hash-object", "-w", "-t", "commit", "--stdin"],
+        &raw,
+    ));
+    let before_mode = objects(&thin);
+    successful(run(&mode_commit, &commit));
+    assert_eq!(
+        git(&receiver, &["cat-file", "commit", "refs/heads/main"], b""),
+        raw
+    );
+    assert_eq!(
+        git(
+            &receiver,
+            &["ls-tree", &mode_commit, "--", "untouched"],
+            b""
+        ),
+        format!("100755 blob {sibling}\tuntouched\n").as_bytes()
+    );
+    assert_eq!(objects(&thin), before_mode);
+
+    // Deleting an opaque symlink can leave a real empty directory.
+    let (deleted, _) = candidate(
+        edit(root, &admin, &mode_commit, "src/sub/link")
+            .args([
+                "--experimental",
+                "--expect",
+                &format!("120000:{link}"),
+                "--remove",
+            ])
+            .output()
+            .unwrap(),
+    );
+    let before_delete = objects(&thin);
+    successful(run(&deleted, &mode_commit));
+    assert_eq!(
+        oid(git(&receiver, &["rev-parse", "refs/heads/main"], b"")),
+        deleted
+    );
+    assert!(git(&receiver, &["ls-tree", &format!("{deleted}:src/sub")], b"").is_empty());
+    assert_eq!(objects(&thin), before_delete);
+    assert_eq!(git(&thin, &["for-each-ref"], b""), sender_refs);
+}
+
+#[test]
+fn foreign_push_refuses_candidates_outside_one_leaf_scope() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let receiver = root.join("receiver.git");
+    git(root, &["init", "--bare", receiver.to_str().unwrap()], b"");
+    let original = blob(&receiver, b"old content");
+    let base_tree = tree(&receiver, &format!("100644 blob {original}\told\n"));
+    let old = oid(git(&receiver, &["commit-tree", &base_tree], b"base\n"));
+    let thin = thin_clone(root, &receiver, &old);
+    let source = thin.join(".git");
+    let fresh = blob(&thin, b"candidate content");
+    let new_tree = tree(&thin, &format!("100644 blob {fresh}\told\n"));
+    let multi = tree(
+        &thin,
+        &format!("100644 blob {fresh}\told\n100644 blob {fresh}\tnew\n"),
+    );
+    let directory = tree(&thin, &format!("040000 tree {new_tree}\told\n"));
+    let other = oid(git(&thin, &["commit-tree", &new_tree], b"other root\n"));
+    let commit = |args: &[&str]| oid(git(&thin, args, b"candidate\n"));
+    let valid = commit(&["commit-tree", &new_tree, "-p", &old]);
+    let incomplete = oid(git(
+        &thin,
+        &["--no-lazy-fetch", "mktree", "--missing"],
+        b"100644 blob 2222222222222222222222222222222222222222\told\n",
+    ));
+    let cases = [
+        (other.clone(), "exactly one parent"),
+        (
+            commit(&["commit-tree", &new_tree, "-p", &other]),
+            "exactly one parent",
+        ),
+        (
+            commit(&["commit-tree", &new_tree, "-p", &old, "-p", &other]),
+            "exactly one parent",
+        ),
+        (
+            commit(&["commit-tree", &multi, "-p", &old]),
+            "exactly one changed leaf path",
+        ),
+        (
+            commit(&["commit-tree", &base_tree, "-p", &old]),
+            "requires a changed leaf",
+        ),
+        (
+            commit(&["commit-tree", &directory, "-p", &old]),
+            "directory or gitlink",
+        ),
+        (
+            commit(&["commit-tree", &incomplete, "-p", &old]),
+            "unavailable",
+        ),
+    ];
+    let before = objects(&receiver);
+    let sender = objects(&thin);
+    for (candidate, reason) in cases {
+        refused(
+            push(root, &source, &candidate, &receiver, &old)
+                .arg("--experimental")
+                .output()
+                .unwrap(),
+            reason,
+        );
+    }
+    for (from, to, reason) in [
+        (
+            receiver.as_path(),
+            receiver.as_path(),
+            "separate source and receiver",
+        ),
+        (
+            source.as_path(),
+            Path::new("https://example.test/never-contact"),
+            "trusted local bare endpoint",
+        ),
+        (
+            source.as_path(),
+            source.as_path(),
+            "requires a bare repository",
+        ),
+    ] {
+        refused(
+            push(root, from, &valid, to, &old)
+                .arg("--experimental")
+                .output()
+                .unwrap(),
+            reason,
+        );
+    }
+    fs::write(
+        source.join("objects/info/alternates"),
+        format!("{}\n", receiver.join("objects").display()),
+    )
+    .unwrap();
+    refused(
+        push(root, &source, &valid, &receiver, &old)
+            .arg("--experimental")
+            .output()
+            .unwrap(),
+        "without alternates",
+    );
+    fs::remove_file(source.join("objects/info/alternates")).unwrap();
+    assert_eq!(objects(&receiver), before);
+    assert_eq!(objects(&thin), sender);
+    assert_eq!(
+        oid(git(&receiver, &["rev-parse", "refs/heads/main"], b"")),
+        old
+    );
 }
 
 #[test]

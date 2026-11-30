@@ -185,12 +185,32 @@ impl Repository {
     /// observation policy. Neither repository state nor live files are updated.
     /// A later capture is a new observation, not confirmation of these bytes.
     pub fn inspect_worktree(project: &Path, scope: &CaptureScope) -> Result<WorktreeStatus> {
+        Self::compare_worktree(project, |engine, base| {
+            let (observation, _) = observe_scope(engine, base, scope)?;
+            Ok((
+                observation.root,
+                crate::capture::report(&observation.witnesses)?,
+            ))
+        })
+    }
+
+    /// Inspect only bindings in the selected source. Raw names in tracked
+    /// directories still establish absence; new live payloads are not read.
+    pub fn inspect_tracked_worktree(project: &Path, directory: &Path) -> Result<WorktreeStatus> {
+        Self::compare_worktree(project, |engine, base| {
+            crate::capture::inspect_tracked(engine, base, &directory.canonicalize()?)
+        })
+    }
+
+    fn compare_worktree(
+        project: &Path,
+        observe: impl FnOnce(&mut Engine, Id) -> Result<(Id, CaptureReport)>,
+    ) -> Result<WorktreeStatus> {
         let connection = open_read_only(project)?;
         require_live_format(&connection)?;
         let (selected, mut engine) = Self { connection }.load()?;
-        let (observation, _) = observe_scope(&mut engine, selected.root, scope)?;
-        let differences = engine.diff(selected.root, observation.root)?;
-        let observed = crate::capture::report(&observation.witnesses)?;
+        let (root, observed) = observe(&mut engine, selected.root)?;
+        let differences = engine.diff(selected.root, root)?;
         Ok(WorktreeStatus {
             selected,
             differences,

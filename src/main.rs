@@ -63,11 +63,14 @@ struct StatusArgs {
     /// Compare live files with selected source. Does not capture, write or author.
     #[usage(long)]
     worktree: bool,
+    /// Compare all tracked bindings; do not read new files. Takes no paths.
+    #[usage(long, requires("--worktree"))]
+    tracked: bool,
     /// Directory to scan (default: the repository project directory).
     #[usage(long, requires("--worktree"))]
     from: Option<PathBuf>,
     /// Relative files or directory scopes, recursive, without ignore rules (default: .).
-    #[usage(requires("--worktree"))]
+    #[usage(requires("--worktree"), conflicts("--tracked"))]
     paths: Vec<PathBuf>,
 }
 /// Inspect exact source without a checkout. Omit path to list the root.
@@ -809,11 +812,18 @@ fn inspect_worktree(project: &Path, args: StatusArgs) -> Result<()> {
     };
     let scope =
         CaptureScope::recursive_removing_missing(args.from.as_deref().unwrap_or(project), paths)?;
-    let status = Repository::inspect_worktree(project, &scope)?;
-    print_status(
-        status.selected,
-        "compared requested scopes (not an atomic snapshot)",
-    );
+    let (status, description) = if args.tracked {
+        (
+            Repository::inspect_tracked_worktree(project, scope.directory())?,
+            "compared selected bindings (untracked paths omitted; not an atomic snapshot)",
+        )
+    } else {
+        (
+            Repository::inspect_worktree(project, &scope)?,
+            "compared requested scopes (not an atomic snapshot)",
+        )
+    };
+    print_status(status.selected, description);
     println!(
         "From: {}",
         scope

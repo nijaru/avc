@@ -156,17 +156,51 @@ pub(crate) fn observe_verified(
     paths: &[Vec<Vec<u8>>],
     mode: CaptureMode,
 ) -> Result<(Observation, BTreeSet<Id>)> {
+    verify_observation(engine, base, directory, paths, mode, Descendants::All)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Descendants {
+    All,
+    Tracked,
+}
+
+/// Return only a report and a temporary diff root, never a capture witness.
+pub(crate) fn inspect_tracked(
+    engine: &mut Engine,
+    base: Id,
+    directory: &Path,
+) -> Result<(Id, CaptureReport)> {
+    let (observation, _) = verify_observation(
+        engine,
+        base,
+        directory,
+        &[vec![]],
+        CaptureMode::RecursiveRemovingMissing,
+        Descendants::Tracked,
+    )?;
+    Ok((observation.root, report(&observation.witnesses)?))
+}
+
+fn verify_observation(
+    engine: &mut Engine,
+    base: Id,
+    directory: &Path,
+    paths: &[Vec<Vec<u8>>],
+    mode: CaptureMode,
+    descendants: Descendants,
+) -> Result<(Observation, BTreeSet<Id>)> {
     validate_paths(paths, mode)?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use crate::repository::{MAX_OBJECT_BYTES, limits};
-        let observation = unix::observe(engine, base, directory, paths, mode)?;
+        let observation = unix::observe(engine, base, directory, paths, mode, descendants)?;
         let owning = engine.verify_bounded_closure(observation.root, limits(), MAX_OBJECT_BYTES)?;
         Ok((observation, owning))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = (engine, base, directory, paths, mode);
+        let _ = (engine, base, directory, paths, mode, descendants);
         Err(crate::repository::Error::Invalid(
             "observation refused: unsupported platform (requires Linux or macOS dirfds)".into(),
         ))
@@ -1186,6 +1220,7 @@ mod unix {
             chain: &mut Vec<Directory>,
             path: crate::engine::Path,
             prior: Entry,
+            descendants: Descendants,
         ) -> Result<Entry> {
             // One frame and descriptor per directory depth; no Rust recursion.
             let mut stack = vec![self.frame(chain, path, prior)?];
@@ -1197,6 +1232,14 @@ mod unix {
                     path.push(name.clone());
                     let context = format!("{path:?}");
                     let prior = frame.prior.remove(&name).unwrap_or(Entry::Absent);
+                    // Raw names still establish membership, but untracked
+                    // content must not be statted, opened or descended into.
+                    if descendants == Descendants::Tracked
+                        && prior == Entry::Absent
+                        && !administrative(&name)
+                    {
+                        continue;
+                    }
                     let fd = &chain.last().expect("scan directory present").fd;
                     // Never stat/open a descendant of an excluded basename.
                     let excluded = if administrative(&name) {
@@ -1220,6 +1263,14 @@ mod unix {
                         &context,
                     )?;
                     if FileType::from_raw_mode(raw.st_mode).is_dir() {
+                        if descendants == Descendants::Tracked
+                            && matches!(prior, Entry::File { .. } | Entry::Symlink(_))
+                        {
+                            return Err(refused(
+                                &context,
+                                "tracked leaf replaced by a directory; inspect this path explicitly",
+                            ));
+                        }
                         let child = open_directory(
                             &chain.last().expect("scan directory present").fd,
                             &name,
@@ -1315,6 +1366,7 @@ mod unix {
         directory: &Path,
         paths: &[Vec<Vec<u8>>],
         mode: CaptureMode,
+        descendants: Descendants,
     ) -> Result<Observation> {
         let request = preflight(directory, paths)?;
         // Resolve only the explicitly trusted root to exclude physical admin
@@ -1441,7 +1493,7 @@ mod unix {
                     )?;
                     chain.push(child);
                 }
-                let value = scanner.subtree(&mut chain, path.clone(), prior)?;
+                let value = scanner.subtree(&mut chain, path.clone(), prior, descendants)?;
                 if !path.is_empty() {
                     chain.pop();
                 }
@@ -1601,7 +1653,7 @@ mod unix {
                     };
                     assert_eq!(
                         scanner
-                            .subtree(&mut chain, vec![], Entry::Directory(base))
+                            .subtree(&mut chain, vec![], Entry::Directory(base), Descendants::All)
                             .is_err(),
                         remaining == 1
                     );

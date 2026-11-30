@@ -130,6 +130,83 @@ fn worktree_status_reads_new_wal_selection_and_reports_only_requested_changes() 
 }
 
 #[test]
+fn tracked_status_uses_selected_bindings_and_does_not_open_untracked_content() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    let live = tempfile::tempdir().unwrap();
+    let live = live.path();
+    fs::create_dir_all(live.join("src/deleted-dir")).unwrap();
+    for name in [
+        "src/deleted",
+        "src/deleted-dir/child",
+        "src/spelling",
+        "src/changed",
+    ] {
+        fs::write(live.join(name), name).unwrap();
+    }
+    let mut repo = Repository::init(project).unwrap();
+    let scope = CaptureScope::recursive(live, vec![vec![]]).unwrap();
+    repo.capture(&scope, 0, "base").unwrap();
+    let authored = repo.commit("Example", "Base", 1, "commit").unwrap().after;
+    fs::write(live.join("selected-only"), "first edit").unwrap();
+    let scope = CaptureScope::new(live, vec![vec![b"selected-only".to_vec()]]).unwrap();
+    let selected = repo.capture(&scope, 2, "dirty").unwrap().after;
+
+    fs::write(live.join("selected-only"), "second edit").unwrap();
+    fs::remove_file(live.join("src/deleted")).unwrap();
+    fs::remove_dir_all(live.join("src/deleted-dir")).unwrap();
+    fs::rename(live.join("src/spelling"), live.join("src/SPELLING")).unwrap();
+    fs::write(live.join("src/changed"), "tracked edit").unwrap();
+    fs::write(live.join("src/new"), "private edit").unwrap();
+    fs::create_dir(live.join("src/.git")).unwrap();
+    fs::create_dir(live.join("build")).unwrap();
+    for path in ["src/ignored-fifo", "build/ignored-fifo"] {
+        assert!(
+            Command::new("mkfifo")
+                .arg(live.join(path))
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let from = live.to_str().unwrap();
+    let tracked = ["status", "--worktree", "--tracked", "--from", from];
+    let db = Connection::open(project.join(".avc/store.sqlite")).unwrap();
+    let before = counts(&db);
+    let report = ok(cli(project, &tracked));
+    assert!(report.contains(&format!("Root: {}", selected.root)));
+    assert!(report.contains(&format!("Revision: {}", authored.revision.unwrap())));
+    assert!(report.contains("untracked paths omitted"));
+    assert!(report.contains("Observed: files=2 symlinks=0 directories=2"));
+    assert!(report.contains("Unobserved: src/.git"));
+    assert!(report.contains("Removed: src/deleted\tfile "));
+    assert!(report.contains("Removed: src/deleted-dir\tdirectory "));
+    assert!(report.contains("Removed: src/spelling\tfile "));
+    assert!(report.contains("Modified: src/changed\tfile "));
+    assert!(report.contains("Modified: selected-only\tfile "));
+    for omitted in ["Added:", "SPELLING", "ignored-fifo", "src/new", "build"] {
+        assert!(!report.contains(omitted), "{report}");
+    }
+    refused(cli(project, &["status", "--tracked"]), "--worktree");
+    let with_path = [tracked.as_slice(), &["src"]].concat();
+    refused(cli(project, &with_path), "--tracked");
+    refused(
+        cli(project, &["status", "--worktree", "--from", from]),
+        "regular file or symlink leaf",
+    );
+
+    fs::remove_file(live.join("src/changed")).unwrap();
+    fs::create_dir(live.join("src/changed")).unwrap();
+    refused(
+        cli(project, &tracked),
+        "tracked leaf replaced by a directory",
+    );
+    assert_eq!(counts(&db), before);
+    assert_eq!(repo.status().unwrap(), selected);
+    assert_eq!(fs::read(live.join("src/new")).unwrap(), b"private edit");
+}
+
+#[test]
 fn worktree_status_refuses_partial_or_corrupt_observation_instead_of_reporting_clean() {
     let temp = tempfile::tempdir().unwrap();
     let project = temp.path();
@@ -174,6 +251,10 @@ fn worktree_status_refuses_partial_or_corrupt_observation_instead_of_reporting_c
     );
     refused(
         cli(project, &["status", "--worktree", "chosen"]),
+        "object hash mismatch",
+    );
+    refused(
+        cli(project, &["status", "--worktree", "--tracked"]),
         "object hash mismatch",
     );
     assert_eq!(counts(&db), before);

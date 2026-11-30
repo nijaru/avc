@@ -18,6 +18,17 @@ A [small local Git round trip](docs/git.md#available-local-round-trip) is availa
 
 Use [`git foreign status`, `list` and `show`](docs/git.md#b-foreign-git-partial-view) to read an exact commit in a local SHA-1 Git store, including a blobless clone. These commands need neither `.avc` nor a checkout. They report Git OIDs and refuse unavailable bytes without downloading them. `--experimental git foreign edit` can also add, replace, or remove one witnessed leaf, writing an unreferenced Git commit without hydrating sibling blobs. [`git foreign push`](docs/git.md#publish-a-foreign-candidate-to-a-local-bare-repository) can publish that exact one-leaf candidate to a separate local bare receiver under an exact old-OID lease.
 
+## Try the local daily loop
+
+Start with a disposable project or a copy of a [supported Git repository](docs/git.md#available-local-round-trip). Open a task in a fresh directory with [`history fork`](docs/ux.md#resume-a-capture-in-an-independent-repository), then:
+
+1. Edit normally. Use `avc status --worktree --tracked` to find changed tracked paths without reading build outputs or other new files. Inspect an intended addition by naming it explicitly without `--tracked`.
+2. Capture the paths you intend to keep. Review the two roots printed by capture with `avc diff --text BEFORE_ROOT AFTER_ROOT`; `commit` authors those bytes even if you edit the live files again.
+3. Before leaving unfinished work, capture it and save its request key. Later, `history fork --capture KEY --to NEW_DIR` opens those exact bytes without touching the old directory. [Back up the repository](docs/ux.md#back-up-the-local-repository) separately from live files.
+4. For Git-backed work, [verify or publish the exact child of the pinned Git tip](docs/git.md#guarded-publication-to-a-local-bare-upstream). For native work, [return an independently authored revision](docs/ux.md#return-a-finished-native-revision) without moving the original selection.
+
+This loop is experimental and uses separate directories, not an in-place checkout. Keep the original project and independent backups while trying it.
+
 ## Build and try
 
 Use a current stable Rust toolchain. Run from this checkout with fresh demo paths:
@@ -29,6 +40,7 @@ mkdir -p tmp/demo tmp/restored
 ./target/debug/avc --repository tmp/demo status --worktree --from . README.md src
 ./target/debug/avc --repository tmp/demo --experimental capture --from . --recursive \
   --expected-generation 0 --request-key demo-source README.md src
+./target/debug/avc --repository tmp/demo status --worktree --tracked --from .
 ./target/debug/avc --repository tmp/demo show README.md
 ./target/debug/avc --repository tmp/demo --experimental commit \
   --author 'Example <example@example.test>' -m 'Add README' \

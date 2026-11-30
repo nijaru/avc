@@ -1,6 +1,9 @@
 //! Git translation. Origin records are retained authority about a foreign
 //! boundary; generated export mappings are deterministic derived data, not refs.
-use super::{references::RefUpdate, *};
+use super::{
+    references::{RefLease, RefUpdate},
+    *,
+};
 use crate::{
     Revision,
     git::{GitCommit, GitHttpsOptions, GitOid, GitPlan, GitStore, GitUpstream, StagedGit},
@@ -206,7 +209,7 @@ impl Repository {
         check_request_key(request_key)?;
         let update = RefUpdate {
             name,
-            expected: expected_generation,
+            lease: RefLease::Generation(expected_generation),
             key: request_key,
             operation,
         };

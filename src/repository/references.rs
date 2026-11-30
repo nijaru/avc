@@ -86,21 +86,42 @@ pub struct RefReceipt {
     pub operation: RefOperation,
 }
 
+pub(super) enum RefLease {
+    Generation(u64),
+    Exact(RefValue),
+}
+
+impl RefLease {
+    fn generation(&self) -> u64 {
+        match self {
+            Self::Generation(generation) => *generation,
+            Self::Exact(value) => value.generation,
+        }
+    }
+
+    fn matches(&self, before: Option<RefValue>) -> bool {
+        match self {
+            Self::Generation(expected) => before.map_or(0, |v| v.generation) == *expected,
+            Self::Exact(expected) => before == Some(*expected),
+        }
+    }
+}
+
 pub(super) struct RefUpdate<'a> {
     pub name: &'a RefName,
-    pub expected: u64,
+    pub lease: RefLease,
     pub key: &'a str,
     pub operation: RefOperation,
 }
 
 impl RefUpdate<'_> {
-    fn recover(&self, connection: &Connection) -> Result<Option<RefReceipt>> {
+    pub(super) fn recover(&self, connection: &Connection) -> Result<Option<RefReceipt>> {
         match receipt(connection, self.key)? {
             None => Ok(None),
             Some(Receipt::Ref(prior))
                 if prior.name == *self.name
                     && prior.operation == self.operation
-                    && prior.before.map_or(0, |value| value.generation) == self.expected =>
+                    && self.lease.matches(prior.before) =>
             {
                 Ok(Some(prior))
             }
@@ -120,12 +141,16 @@ impl RefUpdate<'_> {
         let state = current(connection, self.name)?;
         let before = state.map(|(value, _)| value);
         let actual = before.map_or(0, |value| value.generation);
-        if actual != self.expected {
+        let expected = self.lease.generation();
+        if actual != expected {
             return Err(Error::StaleReference {
                 name: self.name.clone(),
-                expected: self.expected,
+                expected,
                 actual,
             });
+        }
+        if !self.lease.matches(before) {
+            return Err(invalid("named reference revision does not match the lease"));
         }
         let tracked = state.is_some_and(|(_, tracked)| tracked);
         match &self.operation {
@@ -205,7 +230,7 @@ impl Repository {
         self.publish_reference(
             RefUpdate {
                 name,
-                expected: expected_generation,
+                lease: RefLease::Generation(expected_generation),
                 key: request_key,
                 operation: RefOperation::Set { revision },
             },

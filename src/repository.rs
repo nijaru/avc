@@ -60,6 +60,7 @@ pub use restack_scope::RevisionRewrite;
 mod references;
 pub use references::{NamedRef, RefName, RefOperation, RefReceipt, RefValue, TrackedGit};
 mod transfer;
+pub use transfer::FileReplacement;
 
 #[derive(Debug)]
 pub enum Error {

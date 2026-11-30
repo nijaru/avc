@@ -4,8 +4,8 @@ use avc::{
     engine::{Edit, Engine, MergeBudget},
     git::{GitOid, GitUpstream},
     repository::{
-        Error, GitPushObservation, GitPushResult, Operation, Receipt, RefName, RefOperation,
-        Repository,
+        Error, FileReplacement, GitPushObservation, GitPushResult, Operation, Receipt, RefName,
+        RefOperation, Repository,
     },
 };
 use std::{
@@ -1359,6 +1359,33 @@ fn actual_cli_tracks_one_branch_and_refreshes_only_the_pinned_snapshot() {
         Err(Error::GitUpstreamRequiresFetch(_))
     ));
     assert_eq!(repo.receipt("native-receive").unwrap(), None);
+    let base_root = repo.revision(initial.tip.revision).unwrap().root;
+    let path = vec![b"README".to_vec()];
+    let engine = repo.load_root(base_root).unwrap();
+    let nodes = engine.prove_file_path(base_root, &path).unwrap();
+    let proof = avc::engine::VerifiedFilePath::verify(base_root, &path, &nodes).unwrap();
+    let bytes = b"candidate not observed upstream";
+    let root = proof.replace(proof.entry(), bytes, false).unwrap().root();
+    let child = avc::Revision {
+        root,
+        parents: vec![initial.tip.revision],
+        change: [0x45; 16],
+        author: "Local".to_owned(),
+        message: "not a fetch".to_owned(),
+        time_ns: 0,
+        timezone_minutes: 0,
+    };
+    let file = FileReplacement {
+        path: &path,
+        expected: proof.entry(),
+        bytes,
+        executable: false,
+    };
+    assert!(matches!(
+        repo.receive_file_replacement(&name, initial.tip, child, file, "thin-receive"),
+        Err(Error::GitUpstreamRequiresFetch(_))
+    ));
+    assert_eq!(repo.receipt("thin-receive").unwrap(), None);
     assert_eq!(repo.git_upstream(&name).unwrap(), Some(initial.clone()));
     let other: RefName = "ordinary".parse().unwrap();
     repo.set_reference(&other, initial.tip.revision, 0, "ordinary")

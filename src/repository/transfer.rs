@@ -1,7 +1,21 @@
 //! Explicit source-only and selected-history transfers. Canonical objects and
 //! optional exact Git origins use bounded owning closures and checked completion.
+use super::references::{RefLease, RefUpdate};
 use super::*;
-use crate::git::{GitCommit, GitOid, GitTreeHasher};
+use crate::{
+    Revision,
+    engine::Edit,
+    git::{GitCommit, GitOid, GitTreeHasher},
+};
+
+/// One existing regular file's exact old binding and its replacement bytes.
+/// This is an in-process input, not a serialized request or an access grant.
+pub struct FileReplacement<'a> {
+    pub path: &'a [Vec<u8>],
+    pub expected: &'a Entry,
+    pub bytes: &'a [u8],
+    pub executable: bool,
+}
 
 type RawOrigin = (Id, GitOid, Vec<u8>);
 
@@ -371,28 +385,114 @@ impl Repository {
 
         // A verified clean native bundle has exactly the owning graph of the
         // pinned revision and no extra metadata to bind into the request key.
-        let update = references::RefUpdate {
+        let update = RefUpdate {
             name,
-            expected: expected_generation,
+            lease: RefLease::Generation(expected_generation),
             key: request_key,
             operation: RefOperation::ReceiveHistory { revision },
         };
+        self.admit_verified_native_history(update, revision, bundle.records)
+    }
+
+    /// Reconstruct and receive an exact authored direct child of a named native
+    /// tip, from one changed file instead of a full history stream. Both the
+    /// tip revision and generation are leased; selection and files are untouched.
+    /// Author metadata comes from `child`, not from a holder identity or clock.
+    /// Even on retry, reconstruction needs the fully readable retained base.
+    pub fn receive_file_replacement(
+        &mut self,
+        name: &RefName,
+        base: RefValue,
+        child: Revision,
+        file: FileReplacement<'_>,
+        request_key: &str,
+    ) -> Result<RefReceipt> {
+        self.ensure_idle()?;
+        check_request_key(request_key)?;
+        if base.generation == 0 || child.parents.as_slice() != [base.revision] {
+            return Err(invalid(
+                "file receive requires one parent at the leased revision",
+            ));
+        }
+        if !matches!(file.expected, Entry::File { .. }) {
+            return Err(invalid(
+                "file receive requires an existing regular file witness",
+            ));
+        }
+        if file.path.is_empty() {
+            return Err(invalid("file receive requires a nonempty path"));
+        }
+        crate::validate_path(file.path)?;
+        bounded_length(file.bytes.len() as u64)?;
+        let claimed_root = child.root;
+        let child = Object::Revision(child);
+        let revision = child.id()?;
+        let update = RefUpdate {
+            name,
+            lease: RefLease::Exact(base),
+            key: request_key,
+            operation: RefOperation::ReceiveHistory { revision },
+        };
+        if let Err(error) = update.check_before(&self.connection)
+            && update.recover(&self.connection)?.is_none()
+        {
+            return Err(error);
+        }
+
+        // The client supplies neither reusable objects nor proof nodes. Read
+        // the complete retained base, including historical/off-path bytes, and
+        // recover the exact candidate independently from the witnessed intent.
+        let mut engine = self.load_root(base.revision)?;
+        let Object::Revision(parent) = engine.object(base.revision)? else {
+            return Err(invalid("file receive requires a Revision lease"));
+        };
+        let base_root = parent.root;
+        let blob = engine.blob(file.bytes.to_vec())?;
+        let root = engine.edit(
+            base_root,
+            &[Edit {
+                path: file.path.to_vec(),
+                expected: file.expected.clone(),
+                value: Entry::File {
+                    blob,
+                    executable: file.executable,
+                },
+            }],
+        )?;
+        if root == base_root || root != claimed_root {
+            return Err(invalid(
+                "file replacement does not match a changed authored root",
+            ));
+        }
+        engine.store(child)?;
+        let records = engine
+            .verify_bounded_closure(revision, limits(), MAX_OBJECT_BYTES)?
+            .into_iter()
+            .map(|id| Ok((id, encode_bounded(engine.object(id)?)?)))
+            .collect::<Result<_>>()?;
+        self.admit_verified_native_history(update, revision, records)
+    }
+
+    // Both receive forms commit the same effect: the exact pinned native graph
+    // and one scoped ref receipt. Call only after verifying the whole input.
+    fn admit_verified_native_history(
+        &mut self,
+        update: RefUpdate<'_>,
+        revision: Id,
+        records: BTreeMap<Id, Vec<u8>>,
+    ) -> Result<RefReceipt> {
         if let Some(prior) = update.recover_committed(&self.connection)? {
             return Ok(prior);
         }
         let prepared = (|| -> Result<_> {
             update.check_before(&self.connection)?;
             let mut roots = Vec::new();
-            for &id in bundle
-                .records
-                .keys()
-                .filter(|id| id.kind == crate::REVISION_KIND)
-            {
-                if bundle_revision(&bundle.records, id)?.parents.is_empty() {
+            for &id in records.keys().filter(|id| id.kind == crate::REVISION_KIND) {
+                if bundle_revision(&records, id)?.parents.is_empty() {
                     roots.push(id);
                 }
             }
-            Ok((self.prepare_objects(bundle.records)?, roots))
+            Ok((self.prepare_objects(records)?, roots))
         })();
         let (objects, roots) = match prepared {
             Ok(value) => value,

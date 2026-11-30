@@ -3,7 +3,7 @@ use avc::{
     Entry, Id, Object, Revision,
     engine::Edit,
     git::GitOid,
-    repository::{Error, Repository},
+    repository::{Error, FileReplacement, Repository},
 };
 use rusqlite::{Connection, params};
 use std::{
@@ -1023,6 +1023,53 @@ fn native_receive_keeps_git_ancestry_out_even_if_the_claim_is_omitted() {
         assert!(error.to_string().contains(reason), "{error}");
         assert_eq!(durable_rows(&db(&f.native)), before);
     }
+
+    let lease = f
+        .repo
+        .set_reference(&name, f.head, 0, "ordinary-ref")
+        .unwrap()
+        .after;
+    let path = vec![b"native".to_vec()];
+    let full = f.repo.load_root(f.head).unwrap();
+    let proof = full.prove_file_path(root, &path).unwrap();
+    let verified = avc::engine::VerifiedFilePath::verify(root, &path, &proof).unwrap();
+    let bytes = b"replacement";
+    let proposed = verified
+        .replace(verified.entry(), bytes, false)
+        .unwrap()
+        .root();
+    let child = Revision {
+        root: proposed,
+        parents: vec![f.head],
+        change: [0x42; 16],
+        author: "Author".to_owned(),
+        message: "replace a file".to_owned(),
+        time_ns: 0,
+        timezone_minutes: 0,
+    };
+    let before = durable_rows(&db(&f.native));
+    let error = f
+        .repo
+        .receive_file_replacement(
+            &name,
+            lease,
+            child,
+            FileReplacement {
+                path: &path,
+                expected: verified.entry(),
+                bytes,
+                executable: false,
+            },
+            "return-file",
+        )
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("requires shared native ancestry roots"),
+        "{error}"
+    );
+    assert_eq!(durable_rows(&db(&f.native)), before);
 }
 
 #[test]

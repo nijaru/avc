@@ -581,26 +581,27 @@ fn actual_cli_capture_review_commit_does_not_rescan_and_requires_opt_in() {
         .status
         .success()
     );
-    let capture = run(&[
-        "--experimental",
-        "capture",
-        "--expected-generation",
-        "0",
-        "--request-key",
-        "capture",
-        "a",
-    ]);
+    let capture = run(&["--experimental", "capture", "a"]);
     assert!(
         capture.status.success(),
         "{}",
         String::from_utf8_lossy(&capture.stderr)
     );
-    assert!(
-        String::from_utf8(capture.stdout)
-            .unwrap()
-            .contains("Captured: a")
-    );
+    let output = String::from_utf8(capture.stdout).unwrap();
+    assert!(output.contains("Captured: a"));
+    let key = output
+        .lines()
+        .find_map(|line| line.strip_prefix("Review: avc diff --text --capture "))
+        .unwrap();
+    assert!(key.starts_with("local-"));
     fs::write(project.path().join("a"), b"later").unwrap();
+    let review = run(&["diff", "--text", "--capture", key]);
+    assert!(review.status.success(), "{review:?}");
+    let review = String::from_utf8(review.stdout).unwrap();
+    assert!(
+        review.contains("+preview") && !review.contains("later"),
+        "{review}"
+    );
     assert!(
         run(&[
             "--experimental",
@@ -609,10 +610,8 @@ fn actual_cli_capture_review_commit_does_not_rescan_and_requires_opt_in() {
             "A <a@example.com>",
             "-m",
             "preview",
-            "--expected-generation",
-            "1",
-            "--request-key",
-            "commit"
+            "--capture",
+            key,
         ])
         .status
         .success()
@@ -620,6 +619,6 @@ fn actual_cli_capture_review_commit_does_not_rescan_and_requires_opt_in() {
     let repo = Repository::open(project.path()).unwrap();
     assert_eq!(bytes(&repo, repo.status().unwrap().root, "a"), b"preview");
     assert_eq!(fs::read(project.path().join("a")).unwrap(), b"later");
-    assert!(run(&["receipt", "capture"]).status.success());
+    assert!(run(&["receipt", key]).status.success());
     assert!(run(&["capture", "--help"]).status.success());
 }

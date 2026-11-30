@@ -40,7 +40,7 @@ avc --experimental commit -m 'Fix parser error handling'
 
 `status` shows saved changes separately from edits on disk. `diff` reviews tracked live edits; `diff --saved` reviews the saved selection. A plain `commit` records tracked edits and deletions, not untracked files. Pass paths to include new files or commit only part of the working directory. Commits require `--author` or `AVC_AUTHOR` and a message. Paths are relative to where you run AVC; it finds the nearest enclosing `.avc`. Use `--repository DIR` to select an exact root instead.
 
-To review exact bytes before authoring, use [`capture`](docs/ux.md#review-an-exact-capture) and `commit --saved`. A plain commit refuses to replace a saved selection. Explicit directory scopes include all descendants except administration entries; **there are no ignore rules**. Name new files individually if you don't intend to include everything under a directory.
+To save exact bytes for review, run [`avc --experimental capture PATH`](docs/ux.md#review-an-exact-capture) or `capture --tracked` with `--experimental`. Follow the printed review and commit commands to work from that exact capture, even if you edit the files again. A plain commit refuses to replace a saved selection. Explicit directory scopes include all descendants except administration entries; **there are no ignore rules**. Name new files individually if you don't intend to include everything under a directory.
 
 ## Work on another task
 

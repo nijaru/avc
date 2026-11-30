@@ -373,10 +373,12 @@ struct Capture {
     /// Capture all selected bindings, including proven deletions; do not read new paths.
     #[usage(long, conflicts("--recursive", "--remove-missing"))]
     tracked: bool,
+    /// Expected selection generation for a pinned capture.
     #[usage(long)]
-    expected_generation: u64,
+    expected_generation: Option<u64>,
+    /// Retry key for a pinned capture.
     #[usage(long)]
-    request_key: String,
+    request_key: Option<String>,
     /// Relative scopes; missing tracked paths need --remove-missing and an existing parent.
     #[usage(required_unless("--tracked"), conflicts("--tracked"))]
     paths: Vec<PathBuf>,
@@ -2236,6 +2238,9 @@ fn run(cli: CommandLine) -> Result<()> {
         },
         Command::Source(args) => source(&mut repo, args.command)?,
         Command::Capture(args) => {
+            let human = args.request_key.is_none();
+            let (generation, key) =
+                selection_operation(&repo, args.expected_generation, args.request_key)?;
             let paths = location.scope_paths(args.from.as_deref(), args.paths)?;
             let directory = args.from.as_deref().unwrap_or(project);
             let scope = if args.tracked {
@@ -2247,7 +2252,7 @@ fn run(cli: CommandLine) -> Result<()> {
             } else {
                 CaptureScope::new(directory, paths)?
             };
-            let receipt = repo.capture(&scope, args.expected_generation, &args.request_key)?;
+            let receipt = repo.capture(&scope, generation, &key)?;
             print_receipt(&receipt);
             if let Err(error) = capture_diagnostics(&repo, &receipt) {
                 eprintln!("Capture committed; observation diagnostics unavailable: {error}");
@@ -2255,17 +2260,24 @@ fn run(cli: CommandLine) -> Result<()> {
             println!(
                 "Pinned selected source; no revision authored and no live files written. Unselected source retained. Not an atomic filesystem snapshot."
             );
-            println!("Review: avc diff --text --capture CAPTURE_KEY");
-            println!(
-                "Author: avc --experimental commit --capture CAPTURE_KEY --request-key NEW_KEY --author AUTHOR -m MESSAGE"
-            );
-            println!(
-                "Cancel: avc --experimental history undo CAPTURE_KEY --expected-generation {} --request-key NEW_KEY",
-                receipt.after.generation
-            );
-            println!(
-                "Use the same --repository; replace CAPTURE_KEY with the request key above and NEW_KEY with a fresh key."
-            );
+            if human {
+                // Generated keys contain only shell-safe ASCII. Do not print
+                // arbitrary user-supplied keys as part of runnable commands.
+                println!("Review: avc diff --text --capture {key}");
+                println!("Commit: avc --experimental commit --capture {key} -m MESSAGE");
+            } else {
+                println!("Review: avc diff --text --capture CAPTURE_KEY");
+                println!(
+                    "Author: avc --experimental commit --capture CAPTURE_KEY --request-key NEW_KEY --author AUTHOR -m MESSAGE"
+                );
+                println!(
+                    "Cancel: avc --experimental history undo CAPTURE_KEY --expected-generation {} --request-key NEW_KEY",
+                    receipt.after.generation
+                );
+                println!(
+                    "Use the same --repository; replace CAPTURE_KEY with the request key above and NEW_KEY with a fresh key."
+                );
+            }
         }
         Command::Commit(args) => print_receipt(&commit(&mut repo, &location, args)?),
         Command::Amend(args) => {

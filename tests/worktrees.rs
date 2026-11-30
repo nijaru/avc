@@ -1,0 +1,173 @@
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+
+use avc::repository::{CaptureScope, Error, Repository};
+use std::{fs, path::Path, process::Command};
+
+fn cli(directory: &Path, args: &[&str]) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_avc"))
+        .current_dir(directory)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{args:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn seed(primary: &Path) -> Repository {
+    fs::create_dir(primary).unwrap();
+    cli(primary, &["--experimental", "init"]);
+    fs::write(primary.join("note"), b"authored\n").unwrap();
+    cli(
+        primary,
+        &[
+            "--experimental",
+            "commit",
+            "--author",
+            "Ada",
+            "-m",
+            "first",
+            "note",
+        ],
+    );
+    Repository::open(primary).unwrap()
+}
+
+#[test]
+fn linked_directories_share_history_without_sharing_selection_or_receipts() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let primary = base.join("main");
+    let task = base.join("task");
+    let other = base.join("other");
+    let mut repo = seed(&primary);
+    let authored = repo.status().unwrap();
+    fs::write(primary.join("note"), b"primary draft\n").unwrap();
+    let saved = repo
+        .capture(
+            &CaptureScope::tracked(&primary).unwrap(),
+            1,
+            "primary draft",
+        )
+        .unwrap();
+    cli(&primary, &["--experimental", "worktree", "add", "../task"]);
+    let initial = Repository::open(&task).unwrap().status().unwrap();
+    assert_eq!(initial.root, authored.root);
+    assert_eq!(initial.revision, authored.revision);
+    assert_eq!(initial.generation, 0);
+    assert_eq!(cli(&task, &["show", "note"]), "authored\n");
+    assert_eq!(fs::read(task.join("note")).unwrap(), b"authored\n");
+    assert!(!task.join(".avc/store.sqlite").exists());
+
+    // Adding from a link creates a sibling pointing to the same primary, not
+    // a chain. Both worktrees can independently reach the exact same selection.
+    let mut task_repo = Repository::open(&task).unwrap();
+    let mut other_repo = {
+        Repository::add_worktree(&task, authored.revision, &other).unwrap();
+        Repository::open(&other).unwrap()
+    };
+    for path in [&task, &other] {
+        fs::write(path.join("note"), b"parallel draft\n").unwrap();
+    }
+    let task_scope = CaptureScope::tracked(&task).unwrap();
+    let other_scope = CaptureScope::tracked(&other).unwrap();
+    let one = task_repo.capture(&task_scope, 0, "task draft").unwrap();
+    let two = other_repo.capture(&other_scope, 0, "other draft").unwrap();
+    assert_eq!(one.after, two.after);
+    assert!(matches!(
+        other_repo.undo("task draft", 1, "wrong undo"),
+        Err(Error::RequestKeyReuse(_))
+    ));
+    assert!(matches!(
+        other_repo.capture(&other_scope, 0, "task draft"),
+        Err(Error::RequestKeyReuse(_))
+    ));
+    assert!(other_repo.captured_source("task draft").is_err());
+    assert!(other_repo.capture_observation("task draft").is_err());
+    assert_eq!(
+        other_repo.captured_sources(None, 10).unwrap()[0].request_key,
+        "other draft"
+    );
+    assert_eq!(
+        Repository::selection_operations(&other, 10).unwrap()[0].request_key,
+        "other draft"
+    );
+    assert!(!cli(&task, &["history", "operations"]).contains("primary draft"));
+    assert_eq!(
+        task_repo.capture(&task_scope, 0, "task draft").unwrap(),
+        one
+    );
+
+    cli(
+        &task,
+        &[
+            "--experimental",
+            "commit",
+            "--saved",
+            "--author",
+            "Ada",
+            "-m",
+            "parallel",
+        ],
+    );
+    let task_head = task_repo.status().unwrap().revision.unwrap();
+    assert_eq!(
+        repo.revision(task_head).unwrap().parents,
+        vec![authored.revision.unwrap()]
+    );
+    assert_eq!(repo.status().unwrap(), saved.after);
+    assert_eq!(other_repo.status().unwrap(), two.after);
+    let name = "review/task".parse().unwrap();
+    let pinned = task_repo
+        .set_reference(&name, task_head, 0, "pin task")
+        .unwrap();
+    assert_eq!(repo.reference(&name).unwrap(), Some(pinned.after));
+    assert_eq!(other_repo.reference(&name).unwrap(), Some(pinned.after));
+    assert_eq!(fs::read(primary.join("note")).unwrap(), b"primary draft\n");
+    cli(&other, &["--experimental", "history", "undo"]);
+    assert_eq!(other_repo.status().unwrap().root, initial.root);
+    assert_eq!(fs::read(other.join("note")).unwrap(), b"parallel draft\n");
+    assert_eq!(task_repo.status().unwrap().revision, Some(task_head));
+
+    // A second add never overwrites an existing workspace or newer live bytes.
+    assert!(Repository::add_worktree(&primary, None, &task).is_err());
+    assert!(Repository::add_worktree(&primary, None, &primary.join("nested")).is_err());
+    assert_eq!(fs::read(task.join("note")).unwrap(), b"parallel draft\n");
+}
+
+#[test]
+fn a_link_cannot_be_copied_or_redirected_to_a_restored_store() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let primary = root.join("main");
+    let task = root.join("task");
+    let repo = seed(&primary);
+    let expected = repo.status().unwrap();
+    drop(repo);
+    Repository::add_worktree(&primary, None, &task).unwrap();
+    let backup = root.join("backup.avc");
+    assert_eq!(Repository::backup_to(&task, &backup).unwrap(), expected);
+
+    let moved = root.join("moved");
+    fs::rename(&task, &moved).unwrap();
+    assert!(Repository::open(&moved).is_err());
+    fs::create_dir_all(task.join(".avc")).unwrap();
+    fs::copy(moved.join(".avc/link"), task.join(".avc/link")).unwrap();
+    assert!(
+        Repository::open(&task).is_err(),
+        "same name is not the same directory"
+    );
+    fs::remove_dir_all(&task).unwrap();
+    fs::rename(&moved, &task).unwrap();
+    assert!(Repository::open(&task).is_ok());
+
+    let displaced_store = root.join("original-store");
+    fs::rename(&primary, &displaced_store).unwrap();
+    Repository::restore_backup(&backup, &primary).unwrap();
+    assert_eq!(
+        Repository::open(&primary).unwrap().status().unwrap(),
+        expected
+    );
+    assert!(Repository::open(&task).is_err());
+    assert!(Repository::inspect_status(&task, None).is_err());
+    assert_eq!(fs::read(task.join("note")).unwrap(), b"authored\n");
+}

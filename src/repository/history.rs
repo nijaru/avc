@@ -166,21 +166,20 @@ impl Repository {
         if !(1..=100).contains(&limit) {
             return Err(Error::Limit("selection operation list (1..=100 records)"));
         }
-        let connection = open_read_only(project)?;
-        require_live_format(&connection)?;
-        let tx = connection.unchecked_transaction()?;
-        let selected = selection(&tx)?;
+        let repo = Self::open_for_inspection(project)?;
+        let tx = repo.connection.unchecked_transaction()?;
+        let selected = selection(&tx, repo.worktree)?;
         let mut statement = tx.prepare(
-            "SELECT request_key FROM operations WHERE after_generation IS NOT NULL
-             ORDER BY after_generation DESC LIMIT ?1",
+            "SELECT request_key FROM operations WHERE worktree = ?1
+             ORDER BY after_generation DESC LIMIT ?2",
         )?;
-        let mut rows = statement.query([limit as i64])?;
+        let mut rows = statement.query(params![repo.worktree, limit as i64])?;
         let mut tip = selected;
         let mut operations = Vec::new();
         while let Some(row) = rows.next()? {
             let key: String = row.get(0)?;
             check_request_key(&key)?;
-            let prior = selection_receipt(&tx, &key)?
+            let prior = selection_receipt(&tx, &key, repo.worktree)?
                 .ok_or_else(|| invalid("missing selection operation"))?;
             if prior.after != tip {
                 return Err(invalid(
@@ -226,7 +225,7 @@ impl Repository {
                 actual: current.generation,
             });
         }
-        let restored = undo_selection(&self.connection, current, target)?;
+        let restored = undo_selection(&self.connection, self.worktree, current, target)?;
         // Undo is new protection, not a promise to select a corrupt departed source.
         self.load_root(restored.root)?;
         if let Some(head) = restored.revision {
@@ -307,10 +306,11 @@ pub(super) fn require_clean_selection(connection: &Connection, current: Selectio
 
 pub(super) fn undo_selection(
     connection: &Connection,
+    worktree: i64,
     current: Selection,
     target: &str,
 ) -> Result<Selection> {
-    let original = match receipt(connection, target)? {
+    let original = match receipt(connection, target, Some(worktree))? {
         Some(Receipt::Selection(original)) => original,
         Some(Receipt::Ref(_)) => {
             return Err(invalid(

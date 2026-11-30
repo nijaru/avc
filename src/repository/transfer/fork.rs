@@ -31,17 +31,14 @@ impl Repository {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn publish(source: &Path, point: ForkPoint<'_>, destination: &Path) -> Result<Selection> {
+    use crate::repository::worktree::{check_administration_names, rename_error};
     use rustix::fs::{RenameFlags, renameat_with};
     use std::path::Component;
 
     let Some(Component::Normal(name)) = destination.components().next_back() else {
         return Err(invalid("fork destination must name a fresh directory"));
     };
-    let parent = destination
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .canonicalize()?;
+    let parent = parent(destination).canonicalize()?;
     require_directory(&parent)?;
     if parent.starts_with(source.canonicalize()?) {
         return Err(invalid(
@@ -54,9 +51,7 @@ fn publish(source: &Path, point: ForkPoint<'_>, destination: &Path) -> Result<Se
 
     let bundle = match point {
         ForkPoint::Revision(id) => {
-            let connection = open_read_only(source)?;
-            require_live_format(&connection)?;
-            let repo = Repository { connection };
+            let repo = Repository::open_for_inspection(source)?;
             repo.prepare_export(repo.revision(id)?.root, Some(id))?
         }
         ForkPoint::Capture(key) => {
@@ -80,17 +75,7 @@ fn publish(source: &Path, point: ForkPoint<'_>, destination: &Path) -> Result<Se
     let project = stage.join("project");
     crate::materialize::restore_with_limits(&engine, saved.root, &project, limits())
         .map_err(Error::Materialize)?;
-    // A writable project reserves its top-level administration names. Also
-    // check .git through the target filesystem for non-ASCII aliases; the
-    // no-replace rename below already protects against any .avc alias.
-    for entry in fs::read_dir(&project)? {
-        if crate::capture::administrative(entry?.file_name().as_encoded_bytes()) {
-            return Err(invalid(
-                "fork source contains top-level .avc or .git administration content",
-            ));
-        }
-    }
-    require_absent(&project.join(".git"))?;
+    check_administration_names(&project)?;
 
     durability_fence(&repo.connection)?;
     repo.connection.close().map_err(|(_, error)| error)?;
@@ -124,16 +109,4 @@ fn publish(source: &Path, point: ForkPoint<'_>, destination: &Path) -> Result<Se
     staging.close()?;
     parent_fd.sync_all()?;
     Ok(saved)
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn rename_error(destination: &Path, error: rustix::io::Errno) -> Error {
-    if matches!(
-        error,
-        rustix::io::Errno::EXIST | rustix::io::Errno::NOTEMPTY
-    ) {
-        Error::AlreadyExists(destination.to_owned())
-    } else {
-        Error::Io(error.into())
-    }
 }

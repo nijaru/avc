@@ -227,12 +227,6 @@ fn compare_live(engine: &mut Engine, root: Id, scope: &CaptureScope) -> Result<L
 }
 
 impl Repository {
-    fn open_for_inspection(project: &Path) -> Result<Self> {
-        let connection = open_read_only(project)?;
-        require_live_format(&connection)?;
-        Ok(Self { connection })
-    }
-
     fn load_saved_pair(&self) -> Result<(Selection, [Id; 2], Engine)> {
         let selected = self.status()?;
         let head = history::authored_root(&self.connection, selected.revision)?;
@@ -309,9 +303,10 @@ impl Repository {
         }
         let mut statement = self.connection.prepare(
             "SELECT request_key, after_root, after_generation, after_revision FROM operations
-             WHERE kind = 'capture' AND request_key > ?1 ORDER BY request_key LIMIT ?2",
+             WHERE kind = 'capture' AND worktree = ?1 AND request_key > ?2 ORDER BY request_key LIMIT ?3",
         )?;
-        let mut rows = statement.query(params![after.unwrap_or(""), limit as i64])?;
+        let mut rows =
+            statement.query(params![self.worktree, after.unwrap_or(""), limit as i64])?;
         let mut result = Vec::new();
         while let Some(row) = rows.next()? {
             let request_key: String = row.get(0)?;

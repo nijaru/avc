@@ -56,11 +56,31 @@ enum Command {
     Restack(Restack),
     Git(Git),
     History(History),
+    Worktree(Worktrees),
     Log(Log),
 }
 /// Initialize without reading or changing existing project files.
 #[derive(Args)]
 struct InitArgs;
+/// Manage working directories that share native storage.
+#[derive(Args)]
+struct Worktrees {
+    #[usage(subcommand)]
+    command: WorktreeCommand,
+}
+#[derive(Subcommands)]
+enum WorktreeCommand {
+    Add(WorktreeAdd),
+}
+/// Open a new detached working directory without changing this one.
+#[derive(Args)]
+struct WorktreeAdd {
+    /// New directory; its parent must already exist outside an AVC project.
+    path: PathBuf,
+    /// Exact starting revision (default: the current authored revision, not saved edits).
+    #[usage(long)]
+    revision: Option<Id>,
+}
 /// Show saved and unsaved changes. By default, inspect tracked paths only.
 #[derive(Args)]
 struct StatusArgs {
@@ -1542,6 +1562,7 @@ fn run(cli: CommandLine) -> Result<()> {
     let mutating = matches!(
         cli.command,
         Command::Init(_)
+            | Command::Worktree(_)
             | Command::Import(_)
             | Command::Backup(Backups {
                 command: BackupCommand::Restore(_)
@@ -1609,6 +1630,15 @@ fn run(cli: CommandLine) -> Result<()> {
     }
     let location = Project::locate(cli.repository)?;
     let project = &location.root;
+    if let Command::Worktree(Worktrees {
+        command: WorktreeCommand::Add(args),
+    }) = &cli.command
+    {
+        let selected = Repository::add_worktree(project, args.revision, &args.path)?;
+        println!("Added detached worktree at {:?}.", args.path);
+        print_status(selected, "not scanned");
+        return Ok(());
+    }
     if let Command::Status(args) = cli.command {
         return status(&location, args);
     }
@@ -1659,7 +1689,11 @@ fn run(cli: CommandLine) -> Result<()> {
     }
     let mut repo = Repository::open(project)?;
     match cli.command {
-        Command::Init(_) | Command::Backup(_) | Command::Status(_) | Command::Diff(_) => {
+        Command::Init(_)
+        | Command::Backup(_)
+        | Command::Status(_)
+        | Command::Diff(_)
+        | Command::Worktree(_) => {
             unreachable!()
         }
         Command::Git(args) => {

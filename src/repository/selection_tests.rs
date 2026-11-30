@@ -188,7 +188,7 @@ fn select_sql_shape_requires_target_and_excludes_other_effects() {
             ("?2", format!(", {value}"))
         };
         let sql = format!(
-            "INSERT INTO operations (request_key, kind, before_root, before_generation, before_revision, after_root, after_generation, after_revision{extra}) VALUES (?1, 'select', ?3, 4, ?2, ?3, 5, {target_value}{extra_value})"
+            "INSERT INTO operations (request_key, kind, before_root, before_generation, before_revision, after_root, after_generation, after_revision, worktree{extra}) VALUES (?1, 'select', ?3, 4, ?2, ?3, 5, {target_value}, 1{extra_value})"
         );
         assert!(
             repo.connection

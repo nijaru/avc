@@ -170,7 +170,7 @@ fn sql_scope_iff_and_head_presence_are_enforced_and_decoder_binds_exact_endpoint
     {
         let key = format!("bad-{i}");
         let sql = format!(
-            "INSERT INTO operations (request_key, kind, before_root, before_generation, before_revision, after_root, after_generation, after_revision, restack_scope) SELECT ?1, {kind}, before_root, 100 + {i}, {before}, after_root, 101 + {i}, {after}, {scope} FROM operations WHERE request_key = 'restack'"
+            "INSERT INTO operations (request_key, kind, before_root, before_generation, before_revision, after_root, after_generation, after_revision, restack_scope, worktree) SELECT ?1, {kind}, before_root, 100 + {i}, {before}, after_root, 101 + {i}, {after}, {scope}, worktree FROM operations WHERE request_key = 'restack'"
         );
         assert!(repo.connection.execute(&sql, [&key]).is_err(), "SQL {i}");
         repo.connection
@@ -183,7 +183,7 @@ fn sql_scope_iff_and_head_presence_are_enforced_and_decoder_binds_exact_endpoint
             .unwrap();
     }
     // Both are legal revision FKs; the private scope still binds different heads.
-    repo.connection.execute("INSERT INTO operations (request_key, kind, before_root, before_generation, before_revision, after_root, after_generation, after_revision, restack_scope) SELECT 'wrong-endpoint', kind, before_root, 200, ?1, after_root, 201, after_revision, restack_scope FROM operations WHERE request_key = 'restack'", [base.to_bytes().unwrap().as_slice()]).unwrap();
+    repo.connection.execute("INSERT INTO operations (request_key, kind, before_root, before_generation, before_revision, after_root, after_generation, after_revision, restack_scope, worktree) SELECT 'wrong-endpoint', kind, before_root, 200, ?1, after_root, 201, after_revision, restack_scope, worktree FROM operations WHERE request_key = 'restack'", [base.to_bytes().unwrap().as_slice()]).unwrap();
     assert!(repo.receipt("wrong-endpoint").is_err());
     let scope: Vec<u8> = repo
         .connection

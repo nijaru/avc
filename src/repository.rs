@@ -39,12 +39,15 @@ pub const MAX_CLOSURE_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_OBJECTS: usize = 100_000;
 const MAX_REQUEST_BYTES: usize = 1024;
 const APPLICATION_ID: i64 = 0x41564331;
-// Schema 21 adds atomic worktree authoring to the private operation journal.
-const SCHEMA_VERSION: i64 = 21;
+// Schema 22 scopes saved source and operation receipts to worktrees.
+const SCHEMA_VERSION: i64 = 22;
+const PRIMARY_WORKTREE: i64 = 1;
 
 mod backup;
 mod capture;
+mod worktree;
 pub use capture::{CaptureScope, CapturedSource, LiveStatus, StatusReport, WorktreeStatus};
+use worktree::OpenTarget;
 mod git_bridge;
 pub use git_bridge::GitOrigin;
 mod git_push;
@@ -461,6 +464,7 @@ pub enum Receipt {
 
 pub struct Repository {
     connection: Connection,
+    worktree: i64,
 }
 
 impl Repository {
@@ -494,30 +498,57 @@ impl Repository {
             params![root.to_bytes()?.as_slice(), payload.len() as i64, payload],
         )?;
         tx.execute(
-            "INSERT INTO selection VALUES (1, ?1, 0, NULL)",
-            [root.to_bytes()?.as_slice()],
+            "INSERT INTO worktrees (worktree) VALUES (?1)",
+            [PRIMARY_WORKTREE],
+        )?;
+        tx.execute(
+            "INSERT INTO selection VALUES (?1, ?2, 0, NULL)",
+            params![PRIMARY_WORKTREE, root.to_bytes()?.as_slice()],
         )?;
         tx.commit()?;
         sync_repository_installation(&directory, project_dir)?;
         durability_fence(&connection)?;
-        Ok(Self { connection })
+        Ok(Self {
+            connection,
+            worktree: PRIMARY_WORKTREE,
+        })
     }
 
     /// Opens only a recognized existing database; never creates a missing DB.
     pub fn open(project_dir: &Path) -> Result<Self> {
-        let directory = project_dir.join(".avc");
-        let connection = open_existing(project_dir, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        require_database_format(&connection, APPLICATION_ID, "unknown database format")?;
+        Self::open_target(OpenTarget::resolve(project_dir)?)
+    }
+
+    fn open_target(target: OpenTarget) -> Result<Self> {
+        let connection = open_existing(&target.primary, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        configure_bounds(&connection)?;
+        require_live_format(&connection)?;
+        let worktree = target.worktree(&connection)?;
         configure(&connection, false)?;
-        require_repository_instance(&connection)?;
-        let repo = Self { connection };
+        let repo = Self {
+            connection,
+            worktree,
+        };
         repo.status()?;
         // A creator can fail or die after schema commit but before directory
         // installation is synced. Every opener completes that idempotent phase
         // before returning a handle that could acknowledge a new root.
-        sync_repository_installation(&directory, project_dir)?;
+        sync_repository_installation(&target.primary.join(".avc"), &target.primary)?;
+        target.sync_link_installation()?;
         durability_fence(&repo.connection)?;
         Ok(repo)
+    }
+
+    fn open_for_inspection(project: &Path) -> Result<Self> {
+        let target = OpenTarget::resolve(project)?;
+        let connection = open_existing(&target.primary, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        configure_bounds(&connection)?;
+        require_live_format(&connection)?;
+        let worktree = target.worktree(&connection)?;
+        Ok(Self {
+            connection,
+            worktree,
+        })
     }
 
     fn ensure_idle(&self) -> Result<()> {
@@ -530,14 +561,14 @@ impl Repository {
     /// Metadata only: does not assert physical availability or source custody.
     pub fn status(&self) -> Result<Selection> {
         self.ensure_idle()?;
-        selection(&self.connection)
+        selection(&self.connection, self.worktree)
     }
 
     /// A visible recovered WAL record is not by itself a durable acknowledgement.
     /// Complete the checked SQLite fence before reporting a committed receipt.
     pub fn receipt(&self, request_key: &str) -> Result<Option<Receipt>> {
         self.ensure_idle()?;
-        let prior = receipt(&self.connection, request_key)?;
+        let prior = receipt(&self.connection, request_key, Some(self.worktree))?;
         if prior.is_some() {
             durability_fence(&self.connection)?;
         }
@@ -546,7 +577,7 @@ impl Repository {
 
     fn selection_receipt(&self, request_key: &str) -> Result<Option<SelectionReceipt>> {
         self.ensure_idle()?;
-        let prior = selection_receipt(&self.connection, request_key)?;
+        let prior = selection_receipt(&self.connection, request_key, self.worktree)?;
         if prior.is_some() {
             durability_fence(&self.connection)?;
         }
@@ -564,7 +595,7 @@ impl Repository {
         self.ensure_idle()?;
         check_request_key(request_key)?;
         let tx = self.connection.unchecked_transaction()?;
-        let previous = match selection_receipt(&tx, request_key)? {
+        let previous = match selection_receipt(&tx, request_key, self.worktree)? {
             Some(prior) => {
                 if prior.operation != Operation::Source
                     || prior.before.generation != expected_generation
@@ -573,7 +604,7 @@ impl Repository {
                 }
                 prior.before
             }
-            None => selection(&tx)?,
+            None => selection(&tx, self.worktree)?,
         };
         if previous.generation != expected_generation {
             return Err(Error::Stale {
@@ -684,12 +715,12 @@ impl Repository {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(prior) = selection_receipt(&tx, request_key)? {
+        if let Some(prior) = selection_receipt(&tx, request_key, self.worktree)? {
             tx.rollback()?;
             durability_fence(&self.connection)?;
             return self.reconcile(prior, expected_generation, mutation);
         }
-        let before = selection(&tx)?;
+        let before = selection(&tx, self.worktree)?;
         if matches!(
             mutation,
             Mutation::Source {
@@ -697,7 +728,7 @@ impl Repository {
                 ..
             } | Mutation::ImportHistory { .. }
                 | Mutation::ImportGit { .. }
-        ) && before.generation != 0
+        ) && (self.worktree != PRIMARY_WORKTREE || before.generation != 0)
         {
             return Err(Error::NotEmpty);
         }
@@ -771,7 +802,7 @@ impl Repository {
                 revision: before.revision,
             },
             Mutation::Undo { target } => {
-                let restored = history::undo_selection(&tx, before, target)?;
+                let restored = history::undo_selection(&tx, self.worktree, before, target)?;
                 Selection {
                     generation: next as u64,
                     ..restored
@@ -813,18 +844,18 @@ impl Repository {
         let before_revision = before.revision.map(Id::to_bytes).transpose()?;
         let after_revision = after.revision.map(Id::to_bytes).transpose()?;
         let changed = tx.execute(
-            "UPDATE selection SET root = ?1, generation = ?2, revision = ?3 WHERE singleton = 1 AND generation = ?4",
-            params![after.root.to_bytes()?.as_slice(), next, after_revision.as_ref().map(|id| id.as_slice()), expected],
+            "UPDATE selection SET root = ?1, generation = ?2, revision = ?3 WHERE worktree = ?4 AND generation = ?5",
+            params![after.root.to_bytes()?.as_slice(), next, after_revision.as_ref().map(|id| id.as_slice()), self.worktree, expected],
         )?;
         if changed != 1 {
-            return Err(invalid("selection singleton/CAS invariant"));
+            return Err(invalid("worktree selection CAS invariant"));
         }
         let operation = mutation.operation();
         let onto = operation.rebase_onto().map(Id::to_bytes).transpose()?;
         let git_commit = operation.git_commit().map(|oid| oid.to_bytes());
         let merge_parent = operation.merge_parent().map(Id::to_bytes).transpose()?;
         tx.execute(
-            "INSERT INTO operations (request_key, kind, before_root, before_generation, before_revision, after_root, after_generation, after_revision, undo_target, onto_revision, git_commit, capture_scope, import_origins, merge_parent, restack_scope) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            "INSERT INTO operations (request_key, kind, before_root, before_generation, before_revision, after_root, after_generation, after_revision, undo_target, onto_revision, git_commit, capture_scope, import_origins, merge_parent, restack_scope, worktree) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 request_key,
                 operation.as_str(),
@@ -841,6 +872,7 @@ impl Repository {
                 match mutation { Mutation::ImportHistory { scope, .. } => Some(scope.bytes()), _ => None },
                 merge_parent.as_ref().map(|id| id.as_slice()),
                 match mutation { Mutation::Restack { scope, .. } => Some(scope.bytes()), _ => None },
+                self.worktree,
             ],
         )?;
         tx.commit()?;
@@ -936,11 +968,23 @@ CREATE TABLE objects (
     length INTEGER NOT NULL CHECK(length BETWEEN 0 AND 16777216),
     payload BLOB NOT NULL CHECK(length(payload) = length)
 ) STRICT;
+CREATE TABLE worktrees (
+    worktree INTEGER PRIMARY KEY CHECK(worktree > 0),
+    token BLOB UNIQUE CHECK(length(token) = 16),
+    project BLOB CHECK(length(project) BETWEEN 1 AND 65536),
+    directory BLOB CHECK(length(directory) = 16),
+    database_file BLOB CHECK(length(database_file) = 16),
+    CHECK((worktree = 1 AND token IS NULL AND project IS NULL AND directory IS NULL AND database_file IS NULL) OR
+          (worktree > 1 AND token IS NOT NULL AND project IS NOT NULL AND directory IS NOT NULL AND database_file IS NOT NULL))
+) STRICT;
+CREATE TRIGGER worktrees_no_update BEFORE UPDATE ON worktrees BEGIN SELECT RAISE(ABORT, 'immutable worktree registration'); END;
+CREATE TRIGGER worktrees_no_delete BEFORE DELETE ON worktrees BEGIN SELECT RAISE(ABORT, 'retained worktree registration'); END;
 CREATE TABLE selection (
-    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+    worktree INTEGER PRIMARY KEY REFERENCES worktrees(worktree),
     root BLOB NOT NULL REFERENCES objects(id),
     generation INTEGER NOT NULL CHECK(generation >= 0),
-    revision BLOB REFERENCES objects(id)
+    revision BLOB REFERENCES objects(id),
+    CHECK(worktree = 1 OR revision IS NOT NULL)
 ) STRICT;
 CREATE TABLE git_origins (
     revision BLOB PRIMARY KEY REFERENCES objects(id),
@@ -983,6 +1027,11 @@ CREATE TABLE operations (
     push_generation INTEGER CHECK(push_generation > 0),
     push_revision BLOB REFERENCES objects(id) CHECK(length(push_revision) = 33 AND substr(push_revision, 1, 1) = X'05'),
     push_oid BLOB CHECK(length(push_oid) = 21 AND substr(push_oid, 1, 1) = X'01'),
+    worktree INTEGER REFERENCES worktrees(worktree),
+    UNIQUE(worktree, request_key),
+    FOREIGN KEY(worktree, undo_target) REFERENCES operations(worktree, request_key),
+    CHECK((worktree IS NOT NULL) = (after_generation IS NOT NULL)),
+    CHECK(kind NOT IN ('import-history', 'import-git') OR worktree = 1),
     FOREIGN KEY(ref_name, before_ref_generation) REFERENCES operations(ref_name, after_ref_generation),
     FOREIGN KEY(push_name, push_generation) REFERENCES operations(ref_name, after_ref_generation),
     CHECK((kind NOT IN ('ref-set', 'receive-history', 'fetch-git', 'track-git', 'refresh-git', 'push-git') AND before_root IS NOT NULL AND before_generation IS NOT NULL AND after_root IS NOT NULL AND after_generation IS NOT NULL AND ref_name IS NULL AND before_ref_generation IS NULL AND after_ref_generation IS NULL AND after_ref_revision IS NULL) OR
@@ -1034,7 +1083,8 @@ WHEN (NEW.kind IN ('capture', 'commit-worktree')) != EXISTS(SELECT 1 FROM captur
 BEGIN SELECT RAISE(ABORT, 'capture observation/receipt mismatch'); END;
 CREATE TRIGGER capture_observations_no_update BEFORE UPDATE ON capture_observations BEGIN SELECT RAISE(ABORT, 'immutable capture observation'); END;
 CREATE TRIGGER capture_observations_no_delete BEFORE DELETE ON capture_observations BEGIN SELECT RAISE(ABORT, 'retained capture observation'); END;
-CREATE UNIQUE INDEX operations_selection_generation ON operations(after_generation) WHERE after_generation IS NOT NULL;
+CREATE UNIQUE INDEX operations_selection_generation ON operations(worktree, after_generation) WHERE worktree IS NOT NULL;
+CREATE INDEX operations_capture_list ON operations(worktree, request_key) WHERE kind = 'capture';
 CREATE UNIQUE INDEX operations_ref_generation ON operations(ref_name, after_ref_generation);
 CREATE UNIQUE INDEX operations_ref_birth ON operations(ref_name) WHERE ref_name IS NOT NULL AND before_ref_generation IS NULL;
 CREATE INDEX operations_git_anchor ON operations(after_revision) WHERE kind = 'import-git';
@@ -1096,14 +1146,6 @@ fn open_existing(project: &Path, flags: OpenFlags) -> Result<Connection> {
     let database = directory.join("store.sqlite");
     require_file(&database)?;
     Ok(Connection::open_with_flags(database, flags)?)
-}
-
-// Read committed state without performing the installation/durability fence
-// needed before acknowledging operations. SQLite may still manage WAL sidecars.
-fn open_read_only(project: &Path) -> Result<Connection> {
-    let connection = open_existing(project, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    configure_bounds(&connection)?;
-    Ok(connection)
 }
 
 fn require_live_format(connection: &Connection) -> Result<()> {
@@ -1224,22 +1266,35 @@ fn decode_selection((root, generation, revision): StoredSelection) -> Result<Sel
             .map_err(|_| invalid("negative generation"))?,
     })
 }
-fn selection(connection: &Connection) -> Result<Selection> {
+fn selection(connection: &Connection, worktree: i64) -> Result<Selection> {
     decode_selection(connection.query_row(
-        "SELECT root, generation, revision FROM selection WHERE singleton = 1",
-        [],
+        "SELECT root, generation, revision FROM selection WHERE worktree = ?1",
+        [worktree],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?)
 }
-fn receipt(connection: &Connection, key: &str) -> Result<Option<Receipt>> {
+// `None` permits only global (ref/push) receipts. A foreign key still
+// collides with this request, but never supplies a selection or its evidence.
+fn receipt(connection: &Connection, key: &str, worktree: Option<i64>) -> Result<Option<Receipt>> {
     let mut statement = connection.prepare(
-        "SELECT kind, before_root, before_generation, before_revision, after_root, after_generation, after_revision, undo_target, onto_revision, git_commit, capture_scope, import_origins, ref_name, before_ref_generation, after_ref_generation, after_ref_revision, merge_parent, restack_scope, git_remote, git_branch FROM operations WHERE request_key = ?1",
+        "SELECT kind, before_root, before_generation, before_revision, after_root, after_generation, after_revision, undo_target, onto_revision, git_commit, capture_scope, import_origins, ref_name, before_ref_generation, after_ref_generation, after_ref_revision, merge_parent, restack_scope, git_remote, git_branch, worktree FROM operations WHERE request_key = ?1",
     )?;
     let mut rows = statement.query([key])?;
     let Some(row) = rows.next()? else {
         return Ok(None);
     };
     let kind: String = row.get(0)?;
+    let owner: Option<i64> = row.get(20)?;
+    let global = matches!(
+        kind.as_str(),
+        "ref-set" | "receive-history" | "fetch-git" | "track-git" | "refresh-git" | "push-git"
+    );
+    if owner.is_none() != global {
+        return Err(invalid("receipt worktree ownership"));
+    }
+    if !global && owner != worktree {
+        return Err(Error::RequestKeyReuse(key.to_owned()));
+    }
     if kind == "push-git" {
         return Ok(Some(Receipt::GitPush(git_push::read_receipt(
             connection, key,
@@ -1416,8 +1471,12 @@ fn selection_receipt_value(prior: Option<Receipt>, key: &str) -> Result<Option<S
     }
 }
 
-fn selection_receipt(connection: &Connection, key: &str) -> Result<Option<SelectionReceipt>> {
-    selection_receipt_value(receipt(connection, key)?, key)
+fn selection_receipt(
+    connection: &Connection,
+    key: &str,
+    worktree: i64,
+) -> Result<Option<SelectionReceipt>> {
+    selection_receipt_value(receipt(connection, key, Some(worktree))?, key)
 }
 
 fn insert_objects(
@@ -1621,6 +1680,11 @@ fn require_absent(path: &Path) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
     }
+}
+fn parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
 }
 fn require_file(path: &Path) -> Result<()> {
     if !fs::symlink_metadata(path)?.file_type().is_file() {

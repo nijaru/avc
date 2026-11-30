@@ -8,11 +8,12 @@ const BACKUP_ID: i64 = 0x41564342; // AVCB, not an openable repository (AVC1).
 impl Repository {
     /// Copy one committed SQLite read snapshot, including WAL frames, into a
     /// private, standalone backup file. Never replace an existing path.
-    /// This is not a portable export or a backup of live working files.
+    /// A linked directory backs up the shared database; the returned selection
+    /// is the primary's. This is not a portable export or a copy of live files.
     pub fn backup_to(project: &Path, output: &Path) -> Result<Selection> {
         require_absent(output)?;
-        let input = open_read_only(project)?;
-        let snapshot = input.unchecked_transaction()?;
+        let repo = Self::open_for_inspection(project)?;
+        let snapshot = repo.connection.unchecked_transaction()?;
         require_live_format(&snapshot)?;
         let (staged, saved) = stage_copy(&snapshot, parent(output), BACKUP_ID)?;
         snapshot.commit()?;
@@ -134,7 +135,10 @@ fn stage_copy(
     // Normalize the private copy before publishing any standalone artifact.
     connection.pragma_update(None, "journal_mode", "DELETE")?;
     require_journal_mode(&connection, "delete")?;
-    let repo = Repository { connection };
+    let repo = Repository {
+        connection,
+        worktree: PRIMARY_WORKTREE,
+    };
     let saved = repo.check_snapshot()?;
     repo.connection
         .pragma_update(None, "application_id", application_id)?;
@@ -199,10 +203,4 @@ fn install(staged: TempPath, output: &Path) -> Result<()> {
 
 fn sync_standalone_file(path: &Path) -> Result<()> {
     sync_file(&fs::OpenOptions::new().write(true).open(path)?)
-}
-
-fn parent(path: &Path) -> &Path {
-    path.parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
 }

@@ -1,0 +1,280 @@
+//! A fresh linked working directory owns a selection, not a second store.
+use super::*;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::{
+    ffi::OsStr,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    path::Component,
+};
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const LINK_MAGIC: &[u8; 8] = b"AVCLNK01";
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const MAX_PATH: usize = 65_536;
+
+pub(super) struct OpenTarget {
+    pub(super) primary: PathBuf,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    link: Option<Link>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct Link {
+    token: [u8; 16],
+    project: PathBuf,
+    directory: [u8; 16],
+    database: [u8; 16],
+}
+
+impl OpenTarget {
+    pub(super) fn resolve(project: &Path) -> Result<Self> {
+        let admin = project.join(".avc");
+        require_directory(&admin)?;
+        let marker = admin.join("link");
+        match fs::symlink_metadata(&marker) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self {
+                primary: project.to_owned(),
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                link: None,
+            }),
+            Err(error) => Err(error.into()),
+            Ok(_) => Self::linked(project, &marker),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn linked(project: &Path, marker: &Path) -> Result<Self> {
+        require_absent(&project.join(".avc/store.sqlite"))?;
+        require_file(marker)?;
+        let mut bytes = Vec::new();
+        File::open(marker)?
+            .take((24 + MAX_PATH + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() <= 24 || bytes.len() > 24 + MAX_PATH || &bytes[..8] != LINK_MAGIC {
+            return Err(invalid("invalid AVC worktree link"));
+        }
+        let primary = PathBuf::from(OsStr::from_bytes(&bytes[24..]));
+        if !primary.is_absolute() || primary.canonicalize()? != primary {
+            return Err(invalid(
+                "worktree link needs the original primary project path",
+            ));
+        }
+        require_directory(&primary.join(".avc"))?;
+        require_absent(&primary.join(".avc/link"))?;
+        let project = project.canonicalize()?;
+        let directory = identity(&fs::metadata(&project)?);
+        let database = database_identity(&primary)?;
+        Ok(Self {
+            primary,
+            link: Some(Link {
+                token: bytes[8..24].try_into().expect("checked link prefix"),
+                project,
+                directory,
+                database,
+            }),
+        })
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn linked(_: &Path, _: &Path) -> Result<Self> {
+        Err(invalid("linked worktrees require Linux or macOS"))
+    }
+
+    pub(super) fn worktree(&self, _connection: &Connection) -> Result<i64> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(link) = &self.link {
+            return _connection.query_row(
+                "SELECT worktree FROM worktrees WHERE token = ?1 AND project = ?2 AND directory = ?3 AND database_file = ?4",
+                params![link.token.as_slice(), link.project.as_os_str().as_bytes(), link.directory.as_slice(), link.database.as_slice()],
+                |row| row.get(0),
+            ).optional()?.ok_or_else(|| invalid("worktree link is not registered at this directory and store"));
+        }
+        Ok(PRIMARY_WORKTREE)
+    }
+
+    // If a creator died after publication but before syncing the parent edge,
+    // finish that phase before allowing this worktree to acknowledge changes.
+    pub(super) fn sync_link_installation(&self) -> Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(link) = &self.link {
+            sync_directory(parent(&link.project))?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn identity(metadata: &fs::Metadata) -> [u8; 16] {
+    let mut result = [0; 16];
+    result[..8].copy_from_slice(&metadata.dev().to_le_bytes());
+    result[8..].copy_from_slice(&metadata.ino().to_le_bytes());
+    result
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn database_identity(primary: &Path) -> Result<[u8; 16]> {
+    let database = fs::symlink_metadata(primary.join(".avc/store.sqlite"))?;
+    if !database.is_file() {
+        return Err(invalid("expected a primary AVC store, not a link"));
+    }
+    Ok(identity(&database))
+}
+
+impl Repository {
+    /// Create a detached working directory at an exact authored revision. Share
+    /// the existing store and named refs, but not the source worktree's selection.
+    /// No existing filesystem entry is replaced. Linux/macOS only.
+    pub fn add_worktree(
+        source: &Path,
+        revision: Option<Id>,
+        destination: &Path,
+    ) -> Result<Selection> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return add(source, revision, destination);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (source, revision, destination);
+            Err(invalid("linked worktrees require Linux or macOS"))
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn add(source: &Path, revision: Option<Id>, destination: &Path) -> Result<Selection> {
+    use rustix::fs::{RenameFlags, renameat_with};
+
+    let Some(Component::Normal(name)) = destination.components().next_back() else {
+        return Err(invalid("worktree destination must name a fresh directory"));
+    };
+    let parent = parent(destination).canonicalize()?;
+    let destination = parent.join(name);
+    require_absent(&destination)?;
+    for ancestor in parent.ancestors() {
+        match fs::symlink_metadata(ancestor.join(".avc")) {
+            Ok(_) => {
+                return Err(invalid(
+                    "worktree destination must be outside existing AVC projects",
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let destination_bytes = destination.as_os_str().as_bytes();
+    let target = OpenTarget::resolve(source)?;
+    let primary = target.primary.canonicalize()?;
+    let primary_bytes = primary.as_os_str().as_bytes();
+    if primary_bytes.len() > MAX_PATH || destination_bytes.len() > MAX_PATH {
+        return Err(Error::Limit("worktree path bytes"));
+    }
+    let parent_fd = File::open(&parent)?;
+    let database = database_identity(&primary)?;
+    let mut repo = Repository::open_target(target)?;
+    let revision = match revision {
+        Some(id) => id,
+        None => repo
+            .status()?
+            .revision
+            .ok_or_else(|| invalid("worktree add needs an authored revision"))?,
+    };
+    let root = repo.revision(revision)?.root;
+    let engine = repo.load_root(root)?;
+    let staging = tempfile::Builder::new()
+        .prefix(".avc-worktree-")
+        .tempdir_in(&parent)?;
+    let stage_fd = File::open(staging.path())?;
+    let project = staging.path().join("project");
+    crate::materialize::restore_with_limits(&engine, root, &project, limits())
+        .map_err(Error::Materialize)?;
+    check_administration_names(&project)?;
+    let directory = identity(&fs::metadata(&project)?);
+    let admin = project.join(".avc");
+    fs::create_dir(&admin)?;
+    let token: Vec<u8> = repo
+        .connection
+        .query_row("SELECT randomblob(16)", [], |row| row.get(0))?;
+    {
+        let mut marker = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(admin.join("link"))?;
+        marker.write_all(LINK_MAGIC)?;
+        marker.write_all(&token)?;
+        marker.write_all(primary_bytes)?;
+        sync_file(&marker)?;
+    }
+    sync_directory(&admin)?;
+    sync_directory(&project)?;
+    stage_fd.sync_all()?;
+
+    // Registration is durable before the user-visible directory can exist.
+    // An interrupted or contended publication can strand a detached row; only
+    // its exact path, directory identity and marker can use it. It owns no branch.
+    let tx = repo
+        .connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "INSERT INTO worktrees (token, project, directory, database_file) VALUES (?1, ?2, ?3, ?4)",
+        params![
+            &token,
+            destination_bytes,
+            directory.as_slice(),
+            database.as_slice()
+        ],
+    )?;
+    let worktree = tx.last_insert_rowid();
+    tx.execute(
+        "INSERT INTO selection VALUES (?1, ?2, 0, ?3)",
+        params![
+            worktree,
+            root.to_bytes()?.as_slice(),
+            revision.to_bytes()?.as_slice()
+        ],
+    )?;
+    tx.commit()?;
+    durability_fence(&repo.connection)?;
+
+    renameat_with(
+        &stage_fd,
+        "project",
+        &parent_fd,
+        name,
+        RenameFlags::NOREPLACE,
+    )
+    .map_err(|error| rename_error(&destination, error))?;
+    stage_fd.sync_all()?;
+    staging.close()?;
+    parent_fd.sync_all()?;
+    Ok(Selection {
+        root,
+        revision: Some(revision),
+        generation: 0,
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn check_administration_names(project: &Path) -> Result<()> {
+    for entry in fs::read_dir(project)? {
+        if crate::capture::administrative(entry?.file_name().as_encoded_bytes()) {
+            return Err(invalid(
+                "source contains top-level .avc or .git administration content",
+            ));
+        }
+    }
+    // Also rule out a filesystem alias not covered by the ASCII name check.
+    require_absent(&project.join(".git"))?;
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn rename_error(destination: &Path, error: rustix::io::Errno) -> Error {
+    if matches!(
+        error,
+        rustix::io::Errno::EXIST | rustix::io::Errno::NOTEMPTY
+    ) {
+        Error::AlreadyExists(destination.to_owned())
+    } else {
+        Error::Io(error.into())
+    }
+}

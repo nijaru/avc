@@ -24,6 +24,14 @@ AVC owns the project’s local history. Git is the path to an existing Git team,
 - Read the current generation at the start of a human command and still check it at publication. Keep explicit pins and retry keys for automation. Use the existing journal to identify and undo local operations; undo never reverts newer editor writes or remote publication.
 - Linked working directories share native history but own separate selections. Use them for parallel tasks; keep a fork for truly independent copies. Safe checkout is a separate filesystem operation and refuses if it cannot protect existing work. Do not make same-directory composed branches, native hosting, or sparse proofs release requirements.
 
+### Open a linked working directory
+
+After the first commit, run `avc --experimental worktree add ../task` on Linux or macOS. The destination must be unused, with an existing parent outside any AVC project. It starts at the current authored revision, or the one specified by `--revision ID`. Saved changes and live edits in the original stay there.
+
+Run `status`, `diff`, `commit` and `history undo` in the new directory as usual. A linked directory has its own selection and operation journal; keys still cannot be reused across the shared store. Commits and named refs are available from either directory, but commits do not move the other directory's head or an existing ref. Linked worktrees are detached for now.
+
+Keep both directories at their original locations. An interrupted add may leave the complete worktree without a reply; inspect the destination instead of deleting or overwriting it. [Database backup](#back-up-the-local-repository) includes the shared database but not working files. A restored copy does not take over links to the original. Use [a fork](#resume-a-capture-in-an-independent-repository) for a project you need to move or keep independently.
+
 ## 2. Starting and cloning
 
 **Available local Git subset:** `git import --git-dir DIR --commit OID --request-key KEY` imports one exact SHA-1 tip into an untouched store; `git export --git-dir DIR [--revision ID]` writes candidate objects, not refs. Both require `--experimental`. Native-born parentless history exports as Git roots without a prior import; known foreign anchors still require exact retained origins. Without an exact `--revision`, export requires selected source equal to the authored head. `git origins` reports retained foreign boundaries without contacting Git. These do not implement the clone/fetch/push workflows below. See [Git](git.md#available-local-round-trip) for examples, metadata projection and portable Git-origin history. Selected-history restore needs neither Git nor network; subsequent export can reconstruct exact original current-source objects in an empty Git target without fetching foreign ancestors.

@@ -45,7 +45,7 @@ struct Request<'a> {
 
 impl Request<'_> {
     fn prior(&self, connection: &Connection) -> Result<Option<GitPushReceipt>> {
-        match receipt(connection, self.key)? {
+        match receipt(connection, self.key, None)? {
             None => Ok(None),
             Some(Receipt::GitPush(prior))
                 if prior.name == *self.name

@@ -69,7 +69,7 @@ fn journal_enforces_disjoint_shapes_and_explicit_presence() {
         "after_generation",
     ] {
         let sql = format!(
-            "INSERT INTO operations (request_key, kind, before_root, before_generation, after_root, after_generation) VALUES ('missing-{column}', 'source', {}, {}, {}, {})",
+            "INSERT INTO operations (request_key, kind, before_root, before_generation, after_root, after_generation, worktree) VALUES ('missing-{column}', 'source', {}, {}, {}, {}, 1)",
             if column == "before_root" {
                 "NULL"
             } else {
@@ -124,7 +124,7 @@ fn journal_enforces_disjoint_shapes_and_explicit_presence() {
         ("after_ref_revision", "?2"),
     ] {
         let sql = format!(
-            "INSERT INTO operations (request_key, kind, before_root, before_generation, after_root, after_generation, {column}) VALUES ('extra-{column}', 'source', ?1, 0, ?1, 1, {value}) RETURNING ?2"
+            "INSERT INTO operations (request_key, kind, before_root, before_generation, after_root, after_generation, worktree, {column}) VALUES ('extra-{column}', 'source', ?1, 0, ?1, 1, 1, {value}) RETURNING ?2"
         );
         assert!(
             repo.connection

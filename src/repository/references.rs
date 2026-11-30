@@ -184,7 +184,7 @@ pub(super) struct RefUpdate<'a> {
 
 impl RefUpdate<'_> {
     pub(super) fn recover(&self, connection: &Connection) -> Result<Option<RefReceipt>> {
-        match receipt(connection, self.key)? {
+        match receipt(connection, self.key, None)? {
             None => Ok(None),
             Some(Receipt::Ref(prior))
                 if prior.name == *self.name

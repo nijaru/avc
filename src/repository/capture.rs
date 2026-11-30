@@ -185,7 +185,7 @@ impl Repository {
         // Trusted roots such as macOS /var commonly contain symlink aliases.
         // The reader rejects physical admin roots and anchors every descendant.
         let directory = scope.directory().canonicalize()?;
-        let observation = crate::capture::observe(
+        let (observation, owning) = crate::capture::observe_verified(
             &mut engine,
             before.root,
             &directory,
@@ -195,10 +195,10 @@ impl Repository {
         if observation.witnesses.is_empty() || observation.witnesses.len() > MAX_WITNESS_BYTES {
             return Err(Error::Limit("capture observation witness bytes"));
         }
-        let mut records =
-            collect_closure([observation.root], |id| encode_bounded(engine.object(id)?))?;
-        engine.verify(observation.root, limits())?;
-        records.retain(|id, _| !verified.contains(id));
+        let records = owning
+            .difference(&verified)
+            .map(|&id| Ok((id, encode_bounded(engine.object(id)?)?)))
+            .collect::<Result<_>>()?;
         let prepared = self.prepare_objects(records)?;
         self.publish(
             expected,

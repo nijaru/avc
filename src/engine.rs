@@ -232,7 +232,25 @@ impl Engine {
 
     /// Recheck from canonical bytes, without trusting incremental caches.
     pub fn verify(&self, root: Id, limits: Limits) -> Result<()> {
-        Verifier::new(&self.objects, limits).verify(root)
+        self.verify_bounded_closure(root, limits, usize::MAX)
+            .map(drop)
+    }
+
+    /// Verify the exact owning closure and return only its reachable IDs.
+    /// Per-object limits are needed by repository admission, independently
+    /// of the aggregate verifier budget.
+    pub(crate) fn verify_bounded_closure(
+        &self,
+        root: Id,
+        limits: Limits,
+        max_object_bytes: usize,
+    ) -> Result<BTreeSet<Id>> {
+        let mut verifier = Verifier {
+            max_object_bytes,
+            ..Verifier::new(&self.objects, limits)
+        };
+        verifier.verify(root)?;
+        Ok(verifier.visited)
     }
 
     pub fn read(&self, root: Id, path: &[Vec<u8>]) -> Result<Entry> {
@@ -928,6 +946,7 @@ fn validate_nonempty(path: &[Vec<u8>]) -> Result<()> {
 struct Verifier<'a> {
     objects: &'a BTreeMap<Id, Object>,
     limits: Limits,
+    max_object_bytes: usize,
     visited: BTreeSet<Id>,
     active: BTreeSet<Id>,
     counts: BTreeMap<Id, u32>,
@@ -940,6 +959,7 @@ impl<'a> Verifier<'a> {
         Self {
             objects,
             limits,
+            max_object_bytes: usize::MAX,
             visited: BTreeSet::new(),
             active: BTreeSet::new(),
             counts: BTreeMap::new(),
@@ -954,14 +974,25 @@ impl<'a> Verifier<'a> {
             if self.visited.len() > self.limits.objects {
                 return Err(Error::Limit("verification objects"));
             }
+            let encoded;
+            let payload = match object {
+                Object::Blob(bytes) => bytes.as_slice(),
+                _ => {
+                    encoded = object.encode()?;
+                    encoded.as_slice()
+                }
+            };
+            if payload.len() > self.max_object_bytes {
+                return Err(Error::Limit("object payload bytes"));
+            }
             self.bytes = self
                 .bytes
-                .checked_add(object.encode()?.len())
+                .checked_add(payload.len())
                 .ok_or(Error::Limit("verification bytes"))?;
             if self.bytes > self.limits.bytes {
                 return Err(Error::Limit("verification bytes"));
             }
-            if object.id()? != id {
+            if Id::hash(object.kind(), payload)? != id {
                 return Err(invalid("object identity mismatch"));
             }
         }

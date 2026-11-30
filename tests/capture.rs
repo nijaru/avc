@@ -444,6 +444,53 @@ fn cli_reports_raw_directory_bytes_without_lossy_scope_substitution() {
     );
 }
 #[test]
+fn nested_cli_capture_does_not_admit_intermediate_source_roots() {
+    use std::collections::BTreeSet;
+
+    let project = tempfile::tempdir().unwrap();
+    let dir = project.path();
+    let repo = Repository::init(dir).unwrap();
+    let empty = repo.status().unwrap().root.to_bytes().unwrap().to_vec();
+    drop(repo);
+    fs::create_dir_all(dir.join("src/nested")).unwrap();
+    let path = "src/nested/leaf";
+    fs::write(dir.join(path), b"exact\0\xff").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_avc"))
+        .arg("--repository")
+        .arg(dir)
+        .args([
+            "--experimental",
+            "capture",
+            "--expected-generation",
+            "0",
+            "--request-key",
+            "nested",
+            path,
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+
+    let repo = Repository::open(dir).unwrap();
+    let root = repo.status().unwrap().root;
+    assert_eq!(bytes(&repo, root, path), b"exact\0\xff");
+    let selected = repo.load_root(root).unwrap();
+    let expected: BTreeSet<_> = selected
+        .objects()
+        .map(|(id, _)| id.to_bytes().unwrap().to_vec())
+        .chain([empty])
+        .collect();
+    let db = database(dir);
+    let mut query = db.prepare("SELECT id FROM objects").unwrap();
+    let actual: BTreeSet<Vec<u8>> = query
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn actual_cli_capture_review_commit_does_not_rescan_and_requires_opt_in() {
     let project = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {

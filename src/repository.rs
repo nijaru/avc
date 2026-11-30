@@ -216,7 +216,7 @@ impl From<crate::Error> for Error {
 fn invalid(s: &str) -> Error {
     Error::Invalid(s.to_owned())
 }
-fn limits() -> Limits {
+pub(crate) fn limits() -> Limits {
     Limits {
         objects: MAX_OBJECTS,
         bindings: 1_000_000,

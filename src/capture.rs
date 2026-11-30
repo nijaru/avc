@@ -56,7 +56,7 @@
 //! Payload bytes belong only to Native Blobs and are never repeated in evidence.
 
 use crate::{Id, engine::Engine, repository::Result};
-use std::path::Path;
+use std::{collections::BTreeSet, path::Path};
 
 pub const MAX_WITNESS_BYTES: usize = 16 * 1024 * 1024 - 4096;
 const MAX_ENTRIES: usize = 100_000;
@@ -144,10 +144,25 @@ pub fn observe(
     paths: &[Vec<Vec<u8>>],
     mode: CaptureMode,
 ) -> Result<Observation> {
+    observe_verified(engine, base, directory, paths, mode).map(|(observation, _)| observation)
+}
+
+/// Return the verified owning IDs with the observation so repository admission
+/// can stage the delta without validating or materializing the candidate again.
+pub(crate) fn observe_verified(
+    engine: &mut Engine,
+    base: Id,
+    directory: &Path,
+    paths: &[Vec<Vec<u8>>],
+    mode: CaptureMode,
+) -> Result<(Observation, BTreeSet<Id>)> {
     validate_paths(paths, mode)?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        unix::observe(engine, base, directory, paths, mode)
+        use crate::repository::{MAX_OBJECT_BYTES, limits};
+        let observation = unix::observe(engine, base, directory, paths, mode)?;
+        let owning = engine.verify_bounded_closure(observation.root, limits(), MAX_OBJECT_BYTES)?;
+        Ok((observation, owning))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -454,9 +469,9 @@ pub fn report(witnesses: &[u8]) -> Result<CaptureReport> {
 mod unix {
     use super::*;
     use crate::{
-        Entry, Object,
-        engine::{Edit, Limits},
-        repository::{MAX_CLOSURE_BYTES, MAX_OBJECT_BYTES, MAX_OBJECTS},
+        Entry,
+        engine::Edit,
+        repository::{MAX_CLOSURE_BYTES, MAX_OBJECT_BYTES},
     };
     use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
     use std::{
@@ -1456,71 +1471,10 @@ mod unix {
         // single owner of cross-record consistency; never return contradictory
         // evidence (or normalize Native paths to make it fit).
         super::report(&scanner.evidence.bytes)?;
-        // Engine verification bounds the complete selected closure. Its API has
-        // no per-object limit, so check encoded payloads in that closure too.
-        scanner.engine.verify(
-            root,
-            Limits {
-                objects: MAX_OBJECTS,
-                bindings: 1_000_000,
-                bytes: MAX_CLOSURE_BYTES,
-            },
-        )?;
-        verify_payloads(scanner.engine, root)?;
         Ok(Observation {
             root,
             witnesses: scanner.evidence.bytes,
         })
-    }
-
-    fn verify_payloads(engine: &Engine, root: Id) -> Result<()> {
-        use std::collections::BTreeSet;
-        let mut seen = BTreeSet::new();
-        let mut pending = vec![root];
-        while let Some(id) = pending.pop() {
-            if !seen.insert(id) {
-                continue;
-            }
-            let object = engine.object(id)?;
-            let size = match object {
-                Object::Blob(bytes) => bytes.len(),
-                _ => object.encode()?.len(),
-            };
-            if size > MAX_OBJECT_BYTES {
-                return Err(refused("source closure", "object payload exceeds 16 MiB"));
-            }
-            let mut entry = |entry: &Entry| match entry {
-                Entry::Absent => {}
-                Entry::File { blob, .. } | Entry::Symlink(blob) => pending.push(*blob),
-                Entry::Directory(id) | Entry::Conflict(id) => pending.push(*id),
-            };
-            match object {
-                Object::Blob(_) => {}
-                Object::Map(crate::Node::Leaf(bindings)) => {
-                    for (_, value) in bindings {
-                        entry(value);
-                    }
-                }
-                Object::Map(crate::Node::Branch {
-                    terminal, children, ..
-                }) => {
-                    if let Some(value) = terminal {
-                        entry(value);
-                    }
-                    pending.extend(children.values());
-                }
-                Object::Conflict(conflict) => {
-                    for (value, _) in conflict.positive.iter().chain(&conflict.negative) {
-                        entry(value);
-                    }
-                }
-                Object::Revision(revision) => {
-                    pending.push(revision.root);
-                    pending.extend(&revision.parents);
-                }
-            }
-        }
-        Ok(())
     }
 
     #[cfg(test)]

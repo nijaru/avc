@@ -150,7 +150,60 @@ impl CaptureScope {
     }
 }
 
+/// Metadata from one committed capture, not a payload-health certificate.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CapturedSource {
+    pub request_key: String,
+    pub after: Selection,
+}
+
 impl Repository {
+    /// List retained captures by exact request key from one SQL snapshot.
+    /// Neither the live filesystem nor source payloads are read.
+    pub fn captured_sources(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<CapturedSource>> {
+        self.ensure_idle()?;
+        if let Some(key) = after {
+            check_request_key(key)?;
+        }
+        if limit > 1000 {
+            return Err(Error::Limit("capture list (maximum 1000 records)"));
+        }
+        let mut statement = self.connection.prepare(
+            "SELECT request_key, after_root, after_generation, after_revision FROM operations
+             WHERE kind = 'capture' AND request_key > ?1 ORDER BY request_key LIMIT ?2",
+        )?;
+        let mut rows = statement.query(params![after.unwrap_or(""), limit as i64])?;
+        let mut result = Vec::new();
+        while let Some(row) = rows.next()? {
+            let request_key: String = row.get(0)?;
+            check_request_key(&request_key)?;
+            let after = decode_selection((row.get(1)?, row.get(2)?, row.get(3)?))?;
+            if after.generation == 0 {
+                return Err(invalid("capture receipt has an initial generation"));
+            }
+            result.push(CapturedSource { request_key, after });
+        }
+        Ok(result)
+    }
+
+    /// Resolve a committed capture's exact after-selection, with the usual
+    /// receipt durability fence. Use `load_root` before trusting its source.
+    pub fn captured_source(&self, key: &str) -> Result<Selection> {
+        check_request_key(key)?;
+        match self.receipt(key)? {
+            Some(Receipt::Selection(SelectionReceipt {
+                operation: Operation::Capture { .. },
+                after,
+                ..
+            })) => Ok(after),
+            _ => Err(invalid("recovery requires a committed capture receipt")),
+        }
+    }
+
     /// Observe explicit existing scopes once, then atomically select their exact
     /// bytes under the current source CAS. Unselected source and authored head
     /// remain unchanged. A retry recovers the original observation without any

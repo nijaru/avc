@@ -42,7 +42,7 @@ const APPLICATION_ID: i64 = 0x41564331;
 const SCHEMA_VERSION: i64 = 18;
 
 mod capture;
-pub use capture::CaptureScope;
+pub use capture::{CaptureScope, CapturedSource};
 mod git_bridge;
 pub use git_bridge::GitOrigin;
 mod git_push;

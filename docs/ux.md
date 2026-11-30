@@ -123,6 +123,20 @@ This is not the filesystem `switch`, workspace or recovery workflow below.
 
 ## 4. Switching, checkpointing and recovering
 
+### Recover captured work into a fresh directory
+
+```sh
+avc recover list
+avc receipt "$capture_key"
+avc --experimental recover capture "$capture_key" --to ../recovered
+```
+
+`recover list` lists committed capture request keys, their selected root and generation, and the authored head at capture (`unborn` if none). It returns a page in exact key byte order: default 20, maximum 1,000, with an exclusive `--after KEY` cursor. Keys are escaped for display; pass the original exact key. The list describes recorded captures, not the health of the bytes. Use `receipt` to inspect the original scope.
+
+Recovery verifies the complete source the capture selected, including any previously selected siblings outside the capture scope. It uses the receipt's root even after undo, later edits or removal of the original directory. It cannot recover uncaptured live edits. Only an absent destination with non-symlink parents is allowed. Unresolved conflicts or damaged source refuse before creating it. If output fails partway, AVC leaves the new directory for inspection; it does not overwrite, resume or clean it up on retry. No commit, ref, current selection or workspace changes. The output is ordinary files, not a repository or history export.
+
+### Future workspace and checkpoint workflow
+
 ```sh
 avc checkpoint
 avc work list

@@ -39,6 +39,7 @@ enum Command {
     Export(Export),
     Import(Import),
     Restore(Restore),
+    Recover(Recover),
     Receipt(ReceiptArgs),
     Ref(References),
     Source(Source),
@@ -104,6 +105,36 @@ struct Import {
 struct Restore {
     #[usage(long)]
     root: Option<Id>,
+    #[usage(long)]
+    to: PathBuf,
+}
+/// Discover and recover retained capture snapshots, without switching workspaces.
+#[derive(Args)]
+struct Recover {
+    #[usage(subcommand)]
+    command: RecoverCommand,
+}
+#[derive(Subcommands)]
+enum RecoverCommand {
+    /// List recorded capture snapshots; does not verify their source payloads.
+    List(RecoveryList),
+    /// Restore a committed capture's exact after-source into a fresh directory.
+    Capture(RecoverCapture),
+}
+#[derive(Args)]
+struct RecoveryList {
+    /// Exclusive request-key cursor in byte order.
+    #[usage(long)]
+    after: Option<String>,
+    /// Maximum records in this page (0..=1000).
+    #[usage(long, default = "20")]
+    limit: usize,
+}
+#[derive(Args)]
+struct RecoverCapture {
+    /// Exact request key from a committed capture.
+    request_key: String,
+    /// Destination must not exist; parent directories must not be symlinks.
     #[usage(long)]
     to: PathBuf,
 }
@@ -596,6 +627,13 @@ fn source_path(path: Option<&str>) -> Result<Vec<Vec<u8>>> {
 }
 fn selected(repo: &Repository, root: Option<Id>) -> Result<Id> {
     Ok(root.unwrap_or(repo.status()?.root))
+}
+fn materialize_source(repo: &Repository, root: Id, to: &Path) -> Result<()> {
+    let engine = repo.load_root(root)?;
+    avc::materialize::restore(&engine, root, to).map_err(|error| {
+        format!("{error}; source remains retained; destination may be incomplete—use a different fresh directory")
+    })?;
+    Ok(())
 }
 fn entry_text(entry: &Entry) -> String {
     match entry {
@@ -1110,6 +1148,9 @@ fn run(cli: CommandLine) -> Result<()> {
             | Command::Import(_)
             | Command::Source(_)
             | Command::Restore(_)
+            | Command::Recover(Recover {
+                command: RecoverCommand::Capture(_)
+            })
             | Command::Commit(_)
             | Command::Capture(_)
             | Command::Amend(_)
@@ -1336,13 +1377,36 @@ fn run(cli: CommandLine) -> Result<()> {
         }
         Command::Restore(args) => {
             let root = selected(&repo, args.root)?;
-            let engine = repo.load_root(root)?;
-            avc::materialize::restore(&engine,root,&args.to).map_err(|error|format!("{error}; source remains retained; destination may be incomplete—use a different fresh directory"))?;
+            materialize_source(&repo, root, &args.to)?;
             println!(
                 "Materialized {root} into {}; no workspace registered.",
                 args.to.display()
             );
         }
+        Command::Recover(args) => match args.command {
+            RecoverCommand::List(list) => {
+                for capture in repo.captured_sources(list.after.as_deref(), list.limit)? {
+                    let revision = capture
+                        .after
+                        .revision
+                        .map_or_else(|| "unborn".to_owned(), |id| id.to_string());
+                    println!(
+                        "capture={:?} root={} generation={} revision={revision}",
+                        capture.request_key, capture.after.root, capture.after.generation
+                    );
+                }
+            }
+            RecoverCommand::Capture(capture) => {
+                let after = repo.captured_source(&capture.request_key)?;
+                materialize_source(&repo, after.root, &capture.to)?;
+                println!(
+                    "Recovered capture {:?} source={} into {}; selection unchanged, no workspace registered.",
+                    capture.request_key,
+                    after.root,
+                    capture.to.display()
+                );
+            }
+        },
         Command::Receipt(args) => {
             let receipt = repo
                 .receipt(&args.request_key)?

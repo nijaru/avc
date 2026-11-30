@@ -11,12 +11,24 @@ use std::{
     process::{Command, Output},
 };
 
+fn cli(project: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_avc"));
+    cmd.arg("--repository").arg(project);
+    cmd
+}
+
 fn diff(project: &Path, before: Id, after: Id, options: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_avc"))
-        .arg("--repository")
-        .arg(project)
+    cli(project)
         .arg("diff")
         .args([before.to_string(), after.to_string()])
+        .args(options)
+        .output()
+        .unwrap()
+}
+
+fn capture_diff(project: &Path, key: &str, options: &[&str]) -> Output {
+    cli(project)
+        .args(["diff", "--capture", key])
         .args(options)
         .output()
         .unwrap()
@@ -39,7 +51,11 @@ fn reviews_exact_captured_lines_without_reading_later_edits_or_rendering_termina
     let scope = CaptureScope::recursive(project, vec![vec![]]).unwrap();
     fs::write(project.join("text"), b"prefix\nold\nlast\n").unwrap();
     fs::write(project.join("binary"), b"private\0bytes").unwrap();
-    let before = repo.capture(&scope, 0, "base").unwrap().after.root;
+    repo.capture(&scope, 0, "base").unwrap();
+    let before = repo
+        .commit("Example <example@example.test>", "Base", 1, "authored-base")
+        .unwrap()
+        .after;
     fs::write(
         project.join("text"),
         b"prefix\ncaptured\t\x1b[31m\r\nlast\n",
@@ -48,7 +64,11 @@ fn reviews_exact_captured_lines_without_reading_later_edits_or_rendering_termina
     fs::write(project.join("binary"), b"changed\0bytes").unwrap();
     fs::create_dir(project.join("sub")).unwrap();
     fs::write(project.join("sub/added"), b"no ending").unwrap();
-    let after = repo.capture(&scope, 1, "captured").unwrap().after;
+    let after = repo
+        .capture(&scope, before.generation, "captured")
+        .unwrap()
+        .after;
+    let before = before.root;
     fs::write(project.join("text"), b"later live edit\n").unwrap();
 
     let typed = ok(diff(project, before, after.root, &[]));
@@ -63,6 +83,7 @@ fn reviews_exact_captured_lines_without_reading_later_edits_or_rendering_termina
     );
     assert!(!review.contains('\x1b'));
     assert!(!review.contains("later live edit") && !review.contains("private"));
+    assert_eq!(ok(capture_diff(project, "captured", &["--text"])), review);
 
     let leaf = ok(diff(
         project,
@@ -73,6 +94,14 @@ fn reviews_exact_captured_lines_without_reading_later_edits_or_rendering_termina
     assert!(leaf.starts_with("sub/added\tabsent -> file "));
     assert!(leaf.contains("@@ -0,0 +1,1 @@\n+no ending\n\\ No line ending\n"));
     assert!(!leaf.contains("binary"));
+    assert_eq!(
+        ok(capture_diff(
+            project,
+            "captured",
+            &["--text", "--path", "sub/added"]
+        )),
+        leaf
+    );
     assert_eq!(repo.status().unwrap(), after);
     assert_eq!(
         fs::read(project.join("text")).unwrap(),
@@ -94,8 +123,121 @@ fn reviews_exact_captured_lines_without_reading_later_edits_or_rendering_termina
         .unwrap(),
         1
     );
-    let status = diff(project, before, after.root, &["--text", "--path", "text"]);
-    assert!(!status.status.success());
-    assert!(status.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&status.stderr).contains("object hash mismatch"));
+    for status in [
+        diff(project, before, after.root, &["--text", "--path", "text"]),
+        capture_diff(project, "captured", &["--text", "--path", "text"]),
+    ] {
+        assert!(!status.status.success());
+        assert!(status.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&status.stderr).contains("object hash mismatch"));
+    }
+}
+
+#[test]
+fn capture_key_reviews_and_authors_the_exact_selection_without_copying_roots_or_generation() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    let mut repo = Repository::init(project).unwrap();
+    let scope = CaptureScope::recursive(project, vec![vec![]]).unwrap();
+    let file = project.join("draft");
+    fs::write(&file, b"original\n").unwrap();
+    fs::write(project.join("other"), b"earlier captured work\n").unwrap();
+    let base = repo.capture(&scope, 0, "base").unwrap().after;
+    fs::write(&file, b"reviewed\n").unwrap();
+    let saved = repo.capture(&scope, 1, "saved").unwrap().after;
+    let review = ok(capture_diff(project, "saved", &["--text"]));
+    assert!(review.contains("+reviewed\n"), "{review}");
+    assert!(review.contains("+earlier captured work\n"), "{review}");
+    assert!(!review.contains("original"));
+    assert_ne!(
+        ok(diff(project, base.root, saved.root, &["--text"])),
+        review
+    );
+    fs::write(&file, b"later live edit\n").unwrap();
+
+    assert!(
+        !diff(project, base.root, saved.root, &["--capture", "saved"])
+            .status
+            .success()
+    );
+    for args in [vec![], vec![base.root.to_string()]] {
+        assert!(
+            !cli(project)
+                .arg("diff")
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    let commit = |key: &str, selector: &[&str]| {
+        cli(project)
+            .arg("--experimental")
+            .args([
+                "commit",
+                "--request-key",
+                key,
+                "--author",
+                "Example <example@example.test>",
+                "-m",
+                "Exact draft",
+            ])
+            .args(selector)
+            .output()
+            .unwrap()
+    };
+    for selector in [
+        &[][..],
+        &["--capture", "saved", "--expected-generation", "2"][..],
+    ] {
+        assert!(!commit("invalid", selector).status.success());
+    }
+    let missing = commit("unknown", &["--capture", "no-such-capture"]);
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("requires a committed capture receipt")
+    );
+    assert_eq!(repo.status().unwrap(), saved);
+    assert!(
+        repo.receipt("invalid").unwrap().is_none() && repo.receipt("unknown").unwrap().is_none()
+    );
+
+    let authored = ok(commit("authored", &["--capture", "saved"]));
+    let head = repo.status().unwrap();
+    assert_eq!(head.root, saved.root);
+    assert_eq!(
+        repo.revision(head.revision.unwrap()).unwrap().root,
+        saved.root
+    );
+    assert_eq!(fs::read(&file).unwrap(), b"later live edit\n");
+
+    // Even if the same bytes are selected again, the reviewed generation is stale.
+    fs::write(&file, b"reviewed\n").unwrap();
+    let current = repo
+        .capture(&scope, head.generation, "again")
+        .unwrap()
+        .after;
+    assert_eq!(current.root, saved.root);
+    let stale = commit("stale", &["--capture", "saved"]);
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("stale"));
+    assert!(repo.receipt("stale").unwrap().is_none());
+    assert_eq!(repo.status().unwrap(), current);
+    assert_eq!(ok(commit("authored", &["--capture", "saved"])), authored);
+    assert_eq!(
+        ok(commit("authored", &["--expected-generation", "2"])),
+        authored
+    );
+    assert_eq!(ok(capture_diff(project, "saved", &["--text"])), review);
+
+    for key in ["no-such-capture", "authored"] {
+        let invalid = capture_diff(project, key, &["--text"]);
+        assert!(!invalid.status.success());
+        assert!(invalid.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&invalid.stderr)
+                .contains("requires a committed capture receipt")
+        );
+    }
 }

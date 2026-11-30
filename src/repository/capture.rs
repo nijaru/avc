@@ -250,7 +250,9 @@ impl Repository {
                 after,
                 ..
             })) => Ok(after),
-            _ => Err(invalid("recovery requires a committed capture receipt")),
+            _ => Err(invalid(
+                "this operation requires a committed capture receipt",
+            )),
         }
     }
 

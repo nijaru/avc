@@ -47,7 +47,7 @@ enum Command {
     Commit(Commit),
     Capture(Capture),
     /// Rewrite the selected tip using selected source, preserving ChangeId and parents.
-    Amend(AuthorArgs),
+    Amend(Amend),
     Rebase(Rebase),
     Restack(Restack),
     Git(Git),
@@ -80,11 +80,16 @@ struct Show {
     root: Option<Id>,
     path: Option<String>,
 }
-/// Compare two exact source roots; no filesystem scan.
+/// Compare two exact source roots or review a saved capture; no filesystem scan.
 #[derive(Args)]
 struct Diff {
-    left: Id,
-    right: Id,
+    #[usage(required_unless("--capture"), conflicts("--capture"))]
+    left: Option<Id>,
+    #[usage(required_unless("--capture"), conflicts("--capture"))]
+    right: Option<Id>,
+    /// Compare this capture to its authored parent (or empty source if unborn).
+    #[usage(long)]
+    capture: Option<String>,
     /// Also show escaped changed lines where bounded UTF-8 review is available.
     #[usage(long)]
     text: bool,
@@ -240,6 +245,12 @@ struct RefSet {
 struct Commit {
     #[usage(flatten)]
     authoring: AuthorArgs,
+    /// Author this exact selection generation.
+    #[usage(long, required_unless("--capture"), conflicts("--capture"))]
+    expected_generation: Option<u64>,
+    /// Author this saved capture only if its selection is still current.
+    #[usage(long)]
+    capture: Option<String>,
     /// Record this exact second parent after the selected head; does not compute a merge.
     #[usage(long)]
     merge_parent: Option<String>,
@@ -252,9 +263,14 @@ struct AuthorArgs {
     #[usage(long, short = 'm')]
     message: String,
     #[usage(long)]
-    expected_generation: u64,
-    #[usage(long)]
     request_key: String,
+}
+#[derive(Args)]
+struct Amend {
+    #[usage(flatten)]
+    authoring: AuthorArgs,
+    #[usage(long)]
+    expected_generation: u64,
 }
 /// Pin tracked changes or explicit source paths for review; never author or write live files.
 #[derive(Args)]
@@ -1583,21 +1599,33 @@ fn run(cli: CommandLine) -> Result<()> {
             }
         }
         Command::Diff(args) => {
-            let mut engine = repo.load_root(args.left)?;
-            let other = repo.load_root(args.right)?;
+            let (left, right) = match (args.left, args.right, args.capture) {
+                (Some(left), Some(right), None) => (left, right),
+                (None, None, Some(key)) => {
+                    let captured = repo.captured_source(&key)?;
+                    let base = match captured.revision {
+                        Some(parent) => repo.revision(parent)?.root,
+                        None => Engine::new().empty()?,
+                    };
+                    (base, captured.root)
+                }
+                _ => return Err("specify two roots or --capture KEY".into()),
+            };
+            let mut engine = repo.load_root(left)?;
+            let other = repo.load_root(right)?;
             engine.import(
                 other
                     .objects()
                     .map(|(id, o)| Ok((id, o.encode()?)))
                     .collect::<avc::Result<Vec<_>>>()?,
-                args.right,
+                right,
                 Limits::default(),
             )?;
             let changes = if let Some(path) = args.path {
                 let paths = scope_paths(vec![path])?;
-                engine.diff_at(args.left, args.right, &paths[0])?
+                engine.diff_at(left, right, &paths[0])?
             } else {
-                engine.diff(args.left, args.right)?
+                engine.diff(left, right)?
             };
             let mut review = avc::text::Review::default();
             for change in changes {
@@ -1750,9 +1778,9 @@ fn run(cli: CommandLine) -> Result<()> {
             println!(
                 "Pinned selected source; no revision authored and no live files written. Unselected source retained. Not an atomic filesystem snapshot."
             );
+            println!("Review: avc diff --text --capture CAPTURE_KEY");
             println!(
-                "Review in the same repository: avc diff --text {} {}; commit uses selected bytes without rereading files.",
-                receipt.before.root, receipt.after.root
+                "Author: avc --experimental commit --capture CAPTURE_KEY --request-key NEW_KEY --author AUTHOR -m MESSAGE"
             );
             println!(
                 "Cancel: avc --experimental history undo CAPTURE_KEY --expected-generation {} --request-key NEW_KEY",
@@ -1764,31 +1792,36 @@ fn run(cli: CommandLine) -> Result<()> {
         }
         Command::Commit(Commit {
             authoring: args,
+            expected_generation,
+            capture,
             merge_parent,
         }) => {
+            let generation = match (expected_generation, capture) {
+                (Some(generation), None) => generation,
+                (None, Some(key)) => repo.captured_source(&key)?.generation,
+                _ => return Err("specify --expected-generation or --capture KEY".into()),
+            };
             let receipt = if let Some(parent) = merge_parent {
                 repo.commit_merge(
                     parent.parse()?,
                     &args.author,
                     &args.message,
-                    args.expected_generation,
+                    generation,
                     &args.request_key,
                 )?
             } else {
-                repo.commit(
-                    &args.author,
-                    &args.message,
-                    args.expected_generation,
-                    &args.request_key,
-                )?
+                repo.commit(&args.author, &args.message, generation, &args.request_key)?
             };
             print_receipt(&receipt);
         }
-        Command::Amend(args) => {
+        Command::Amend(Amend {
+            authoring: args,
+            expected_generation,
+        }) => {
             let receipt = repo.amend(
                 &args.author,
                 &args.message,
-                args.expected_generation,
+                expected_generation,
                 &args.request_key,
             )?;
             print_receipt(&receipt);

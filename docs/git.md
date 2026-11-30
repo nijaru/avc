@@ -119,15 +119,24 @@ cd ../project-updated
 avc status
 ```
 
-Run `git update` from the attached branch you want to advance. Its head must be an imported Git snapshot, with no pending saved changes. The last fetched tip must still match the named upstream branch when checked, and its complete Git ancestry must contain the old head. The update refuses divergence, shallow ancestry, and native commits (including ones you've already pushed). It does not rebase for you. HTTPS uses the same per-command credentials and CA options as `fetch`.
+Run `git update` from the attached branch you want to advance, with no pending saved changes. Without `--rebase`, its head must be an imported Git snapshot. The last fetched tip must still match the named upstream branch when checked. AVC verifies the reachable Git commit hashes and checks that their ancestry contains the old snapshot. The walk is bounded to 100,000 commits and 256 MiB of commit payloads. HTTPS uses the same per-command credentials and CA options as `fetch`.
 
 AVC first publishes a complete detached worktree at the unused destination. Then it moves the branch there in one database transaction if both selections, attachment, and upstream observation are still current. The old worktree stays at its previous revision, detached, with all live files unchanged. Keep the primary directory: the new worktree shares its store. Older Git history stays foreign, and nothing is sent to the remote.
 
-If the command is interrupted, check `status` in both directories. The printed request key can be used with `avc receipt KEY` from the original worktree, or rerun the same `git update --upstream NAME --to PATH` with `--request-key KEY` from there. The retry uses the original absolute destination argument, not a new path lookup, and does not contact Git. If a directory was published but the branch did not move, it remains detached; leave it in place or use a different unused destination for the next attempt. AVC will not replace it.
+If the command is interrupted, check `status` in both directories. The printed request key can be used with `avc receipt KEY` from the original worktree, or rerun the same `git update --upstream NAME --to PATH` with `--request-key KEY` from there. Use the same mode (including `--rebase` if used). The retry uses the original absolute destination argument, not a new path lookup, and does not contact Git. If a directory was published but the branch did not move, it remains detached; leave it in place or use a different unused destination for the next attempt. AVC will not replace it.
 
 ### Replay a local change when the upstream moved
 
-If a teammate advanced the branch from your original base, fetch and inspect the new anchor:
+For local commits you haven't shared, fetch and run:
+
+```sh
+avc --experimental git fetch --upstream origin/main
+avc --experimental git update --rebase --upstream origin/main --to ../project-updated
+```
+
+This replays up to 64 linear native commits from their Git base and moves the branch to the new directory only after staging the result. The original range must be [exportable to Git](#available-local-round-trip) so AVC can check its exact projected commit identities. It preserves each commit's ChangeId and authoring metadata. The receipt lists the original and rewritten revision IDs. The old worktree, including live edits, stays intact. AVC refuses if the fetched Git history already includes any exact Git projection of those native commits, not just the last one. This checks commit identity, not equivalent or cherry-picked patches. It also refuses a conflict in any replayed commit without installing a directory. It does not integrate an upstream advance after already-shared native commits.
+
+To handle conflicts explicitly, fetch and inspect the new anchor:
 
 ```sh
 avc --experimental git fetch --upstream origin/main
@@ -135,9 +144,9 @@ avc git upstream show origin/main
 avc --experimental rebase --onto NEW_ANCHOR_REVISION
 ```
 
-Use the native `revision=` from `upstream show`, not the Git OID. This replays **one native commit**. For multiple commits, [restack](ux.md#atomic-linear-restacking) the exact range that has not already integrated. AVC does not infer that range or prove ancestry across a foreign boundary during replay. Do not replay a commit already present upstream or use this as a shortcut for an unknown or rewritten history.
+Use the native `revision=` from `upstream show`, not the Git OID. This replays **one native commit**. For multiple commits, [restack](ux.md#atomic-linear-restacking) the exact range that has not already integrated. `rebase` and `restack` do not infer that range or prove ancestry across a foreign boundary. Do not replay a commit already present upstream or use this as a shortcut for an unknown or rewritten history.
 
-Replay changes the local commit and saved source, not the working files. If it produces a conflict, [inspect the variants and resolve it](ux.md#resolve-one-exact-conflict), then run `avc --experimental amend` to record the saved resolution. Push still checks that the exact new Git parent is current. Before resuming edits, open the rewritten tip with `avc --experimental worktree add ../updated`; committing live paths from the old directory can put the old bytes back.
+Replay changes the local commit and saved source, not the working files. If it produces a conflict, [inspect the variants and resolve it](ux.md#resolve-one-exact-conflict), then run `avc --experimental amend` to record the saved resolution. Push still checks that the exact new Git parent is current. Before resuming edits, open the rewritten tip with `avc --experimental worktree add ../updated`; committing live paths from the old directory can put the old bytes back. To keep a named branch when moving, detach it first, then open the tip with `worktree add ../updated --branch NAME`.
 
 ## Fetch an exact remote branch tip
 

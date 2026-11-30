@@ -1794,7 +1794,7 @@ fn git_update_moves_the_branch_only_after_a_verified_worktree_is_visible() {
     let repo = Repository::open(&native).unwrap();
     let original = repo.status().unwrap();
     fs::write(native.join("README"), b"local unsaved bytes").unwrap();
-    rejects(update(&destination, "not-new"), "already selects");
+    rejects(update(&destination, "not-new"), "already based on");
     assert!(!destination.exists());
 
     let unrelated = hash(
@@ -1802,22 +1802,49 @@ fn git_update_moves_the_branch_only_after_a_verified_worktree_is_visible() {
         "commit",
         &commit_bytes(&f.tree, None, b"Unrelated root\n"),
     );
-    git(&f.git, &["update-ref", "refs/heads/main", &unrelated], b"");
+    let unrelated_tip = hash(
+        &f.git,
+        "commit",
+        &commit_bytes(&f.tree, Some(&unrelated), b"Unrelated tip\n"),
+    );
+    git(
+        &f.git,
+        &["update-ref", "refs/heads/main", &unrelated_tip],
+        b"",
+    );
     fetch();
     rejects(
         update(&destination, "diverged"),
         "not a proven fast-forward",
     );
     assert!(!destination.exists());
+
+    // A well-formed payload in the wrong slot fools Git's unverified graph
+    // walk into treating the unrelated branch as a descendant of our base.
+    let base = f.commit.to_string().replace("sha1:", "");
+    let forged_parent = hash(
+        &f.git,
+        "commit",
+        &commit_bytes(&f.tree, Some(&base), b"Wrong slot\n"),
+    );
+    let slot = |oid: &str| f.git.join("objects").join(&oid[..2]).join(&oid[2..]);
+    let wrong = slot(&unrelated);
+    fs::remove_file(&wrong).unwrap();
+    fs::copy(slot(&forged_parent), &wrong).unwrap();
     git(
         &f.git,
-        &[
-            "update-ref",
-            "refs/heads/main",
-            &f.commit.to_string().replace("sha1:", ""),
-        ],
+        &["merge-base", "--is-ancestor", &base, &unrelated_tip],
         b"",
     );
+    rejects(
+        update(&destination, "corrupt-ancestry"),
+        "commit hash mismatch",
+    );
+    assert!(!destination.exists());
+    assert_eq!(repo.status().unwrap(), original);
+    assert!(repo.receipt("corrupt-ancestry").unwrap().is_none());
+
+    git(&f.git, &["update-ref", "refs/heads/main", &base], b"");
     let middle = f.advance().to_string().replace("sha1:", "");
     rejects(update(&destination, "stale"), "stale Git branch tip");
     let tree = text(git(
@@ -1982,7 +2009,7 @@ fn git_update_moves_the_branch_only_after_a_verified_worktree_is_visible() {
                 other.to_str().unwrap(),
             ],
         ),
-        "replay local commits explicitly",
+        "use --rebase to replay local commits",
     );
     assert!(!other.exists());
     assert_eq!(new_repo.branch_context().unwrap(), local);
@@ -1997,6 +2024,227 @@ fn git_update_moves_the_branch_only_after_a_verified_worktree_is_visible() {
         fs::read(parked.join("next/README")).unwrap(),
         b"new worktree edit"
     );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn git_update_replays_local_commits_without_overwriting_work_or_duplicating_upstream_commits() {
+    let f = Fixture::with_raw_name(false);
+    let root = f._temp.path().canonicalize().unwrap();
+    let native = root.join("native");
+    let next = root.join("next");
+    let git_path = f.git.canonicalize().unwrap();
+    success(
+        Command::new(env!("CARGO_BIN_EXE_avc"))
+            .current_dir(&root)
+            .args(["--experimental", "git", "clone"])
+            .arg(&git_path)
+            .arg(&native)
+            .args(["--branch", "main"])
+            .output()
+            .unwrap(),
+    );
+    let repo = Repository::open(&native).unwrap();
+    let base = repo.status().unwrap().revision.unwrap();
+    let commit = |project: &Path, file: &str, bytes: &[u8], message: &str| {
+        fs::write(project.join(file), bytes).unwrap();
+        success(cli(
+            project,
+            &[
+                "--experimental",
+                "commit",
+                "--author",
+                "Ada <ada@example.test>",
+                "-m",
+                message,
+                file,
+            ],
+        ));
+        Repository::open(project)
+            .unwrap()
+            .status()
+            .unwrap()
+            .revision
+            .unwrap()
+    };
+    let first = commit(&native, "README", b"local README\n", "Edit README");
+    let second = commit(&native, "guide", b"new guide\n", "Add guide");
+    let original = repo.status().unwrap();
+    fs::write(native.join("README"), b"not committed").unwrap();
+    let conflicted = root.join("conflicted");
+    Repository::add_worktree(&native, Some(base), &conflicted).unwrap();
+    success(cli(
+        &conflicted,
+        &["--experimental", "branch", "new", "conflict"],
+    ));
+    commit(
+        &conflicted,
+        "upstream",
+        b"different local addition",
+        "Competing addition",
+    );
+    let conflict_repo = Repository::open(&conflicted).unwrap();
+    let conflict_before = conflict_repo.branch_context().unwrap();
+    let advance = f.advance();
+    let fetch = |project: &Path| {
+        success(cli(
+            project,
+            &[
+                "--experimental",
+                "git",
+                "fetch",
+                "--upstream",
+                "origin/main",
+            ],
+        ))
+    };
+    fetch(&native);
+    let name = "origin/main".parse().unwrap();
+    let onto = repo.git_upstream(&name).unwrap().unwrap().tip.revision;
+    let update = |project: &Path, to: &Path, key, replay| {
+        let mut args = vec![
+            "--experimental",
+            "git",
+            "update",
+            "--upstream",
+            "origin/main",
+            "--to",
+            to.to_str().unwrap(),
+            "--request-key",
+            key,
+        ];
+        if replay {
+            args.push("--rebase");
+        }
+        cli(project, &args)
+    };
+    let refuses = |out: std::process::Output, why: &str| {
+        assert!(!out.status.success(), "{out:?}");
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(err.contains(why), "{err}");
+    };
+    let rejected = root.join("rejected");
+    let before = counts(&native);
+    refuses(
+        update(&conflicted, &rejected, "conflict", true),
+        "would conflict",
+    );
+    assert!(!rejected.exists());
+    assert_eq!(counts(&native), before);
+    assert_eq!(conflict_repo.branch_context().unwrap(), conflict_before);
+    assert_eq!(repo.status().unwrap(), original);
+
+    // A failed registration must not commit any of the proposed revisions.
+    let db = rusqlite::Connection::open(native.join(".avc/store.sqlite")).unwrap();
+    db.execute_batch("CREATE TRIGGER test_deny_registration BEFORE INSERT ON worktrees BEGIN SELECT RAISE(ABORT, 'deny registration'); END").unwrap();
+    refuses(
+        update(&native, &rejected, "rollback", true),
+        "deny registration",
+    );
+    assert!(!rejected.exists());
+    assert_eq!(counts(&native), before);
+    assert_eq!(repo.status().unwrap(), original);
+    db.execute_batch("DROP TRIGGER test_deny_registration")
+        .unwrap();
+
+    let remote_objects = objects(&f.git);
+    let output = success(update(&native, &next, "replay", true));
+    let next_repo = Repository::open(&next).unwrap();
+    let (selection, branch) = next_repo.branch_context().unwrap();
+    assert_eq!(branch.unwrap().as_str(), "main");
+    let Some(Receipt::Selection(receipt)) = repo.receipt("replay").unwrap() else {
+        panic!("missing update receipt");
+    };
+    let Operation::GitBranchUpdate(update_receipt) = receipt.operation else {
+        panic!("wrong update receipt");
+    };
+    let replay = update_receipt.replay.unwrap();
+    assert_eq!((replay.base, replay.onto), (base, onto));
+    assert_eq!(replay.rewrites.len(), 2);
+    assert_eq!(replay.rewrites[0].before, first);
+    assert_eq!(replay.rewrites[1].before, second);
+    let mut parent = onto;
+    for pair in &replay.rewrites {
+        let old = repo.revision(pair.before).unwrap();
+        let new = repo.revision(pair.after).unwrap();
+        assert_eq!(new.parents, [parent]);
+        assert_eq!(
+            (
+                new.change,
+                new.author,
+                new.message,
+                new.time_ns,
+                new.timezone_minutes
+            ),
+            (
+                old.change,
+                old.author,
+                old.message,
+                old.time_ns,
+                old.timezone_minutes
+            )
+        );
+        parent = pair.after;
+        assert!(output.contains(&format!("Rewrite: {} -> {}", pair.before, pair.after)));
+    }
+    assert_eq!(selection.revision, Some(parent));
+    assert_eq!(fs::read(next.join("README")).unwrap(), b"local README\n");
+    assert_eq!(fs::read(next.join("guide")).unwrap(), b"new guide\n");
+    assert_eq!(fs::read(next.join("upstream")).unwrap(), b"upstream only\n");
+    assert_eq!(fs::read(native.join("README")).unwrap(), b"not committed");
+    assert!(repo.branch_context().unwrap().1.is_none());
+    assert_eq!(repo.status().unwrap().revision, original.revision);
+    assert_eq!(objects(&f.git), remote_objects);
+    assert_eq!(
+        text(git(&f.git, &["rev-parse", "refs/heads/main"], b"")),
+        advance.to_string().strip_prefix("sha1:").unwrap()
+    );
+    let parked = root.join("parked.git");
+    fs::rename(&f.git, &parked).unwrap();
+    assert_eq!(success(update(&native, &next, "replay", true)), output);
+    refuses(
+        update(&native, &next, "replay", false),
+        "request key reused",
+    );
+    fs::rename(&parked, &f.git).unwrap();
+
+    // Publish only the first rewritten commit, then advance Git once more.
+    // Checking only the full local tip would replay that already-shared prefix.
+    let prefix = root.join("prefix");
+    Repository::add_worktree(&next, Some(replay.rewrites[0].after), &prefix).unwrap();
+    success(cli(
+        &prefix,
+        &["--experimental", "git", "push", "--upstream", "origin/main"],
+    ));
+    let published = text(git(&f.git, &["rev-parse", "refs/heads/main"], b""));
+    assert_eq!(
+        git(&f.git, &["show", "refs/heads/main:README"], b""),
+        b"local README\n"
+    );
+    assert_eq!(
+        text(git(&f.git, &["rev-parse", "refs/heads/main^"], b"")),
+        advance.to_string().strip_prefix("sha1:").unwrap()
+    );
+    let tree = text(git(&f.git, &["rev-parse", "refs/heads/main^{tree}"], b""));
+    let advanced = hash(
+        &f.git,
+        "commit",
+        &commit_bytes(&tree, Some(&published), b"Peer follow-up\n"),
+    );
+    git(
+        &f.git,
+        &["update-ref", "refs/heads/main", &advanced, &published],
+        b"",
+    );
+    fetch(&next);
+    let before = counts(&native);
+    refuses(
+        update(&next, &rejected, "shared-prefix", true),
+        "already contains a local commit",
+    );
+    assert_eq!(next_repo.status().unwrap(), selection);
+    assert_eq!(counts(&native), before);
+    assert!(!rejected.exists());
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2235,7 +2483,7 @@ fn git_update_obtains_ancestry_over_authenticated_https_without_pushing() {
     let ca = server.ca_file();
     let native = root.join("native-https");
     let next = root.join("updated-https");
-    let run = |args: &[&str]| {
+    let invoke = |args: &[&str]| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_avc"));
         cmd.current_dir(&root);
         server.command(&mut cmd);
@@ -2251,8 +2499,9 @@ fn git_update_obtains_ancestry_over_authenticated_https_without_pushing() {
             .output()
             .unwrap();
         assert!(!has_secret(&result.stdout) && !has_secret(&result.stderr));
-        success(result)
+        result
     };
+    let run = |args: &[&str]| success(invoke(args));
     run(&[
         "clone",
         &server.url("foreign.git"),
@@ -2284,6 +2533,68 @@ fn git_update_obtains_ancestry_over_authenticated_https_without_pushing() {
     assert_eq!(objects(&f.git), before);
     assert_eq!(server.receives(), 0);
     assert!(!server.saw_webdav());
+
+    for (message, bytes) in [
+        ("Shared", b"first".as_slice()),
+        ("Local", b"second".as_slice()),
+    ] {
+        fs::write(next.join("README"), bytes).unwrap();
+        success(cli(
+            &next,
+            &[
+                "--experimental",
+                "commit",
+                "--author",
+                "Ada <ada@example.test>",
+                "-m",
+                message,
+            ],
+        ));
+        if message == "Shared" {
+            run(&[
+                "push",
+                "--upstream",
+                "origin/main",
+                "--repository",
+                next.to_str().unwrap(),
+            ]);
+        }
+    }
+    let published = text(git(&f.git, &["rev-parse", "refs/heads/main"], b""));
+    let tree = text(git(&f.git, &["rev-parse", "refs/heads/main^{tree}"], b""));
+    let newer = hash(
+        &f.git,
+        "commit",
+        &commit_bytes(&tree, Some(&published), b"Another Git commit\n"),
+    );
+    git(
+        &f.git,
+        &["update-ref", "refs/heads/main", &newer, &published],
+        b"",
+    );
+    run(&[
+        "fetch",
+        "--upstream",
+        "origin/main",
+        "--repository",
+        next.to_str().unwrap(),
+    ]);
+    let denied = root.join("denied-https");
+    let refused = invoke(&[
+        "update",
+        "--rebase",
+        "--upstream",
+        "origin/main",
+        "--repository",
+        next.to_str().unwrap(),
+        "--to",
+        denied.to_str().unwrap(),
+    ]);
+    assert!(!refused.status.success());
+    let error = String::from_utf8(refused.stderr).unwrap();
+    assert!(error.contains("already contains a local commit"), "{error}");
+    assert!(!denied.exists());
+    assert_eq!(server.receives(), 1);
 }
 
 #[test]

@@ -88,6 +88,9 @@ impl RestackScope {
     pub(super) fn onto(&self) -> Id {
         self.onto
     }
+    pub(super) fn rewrites(&self) -> &[RevisionRewrite] {
+        &self.rewrites
+    }
     pub(super) fn operation(&self) -> Operation {
         Operation::Restack {
             base: self.base,

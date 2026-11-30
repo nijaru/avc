@@ -36,6 +36,16 @@ impl BarePush {
         expected: GitOid,
         candidate: GitOid,
     ) -> Result<()> {
+        self.with_alternate(scratch, |store| {
+            store.verify_fast_forward(expected, candidate)
+        })
+    }
+
+    fn with_alternate<T>(
+        &self,
+        scratch: StagedGit,
+        inspect: impl FnOnce(&GitStore) -> Result<T>,
+    ) -> Result<T> {
         let objects = self.store.git_dir.join("objects");
         let path = objects
             .to_str()
@@ -45,7 +55,7 @@ impl BarePush {
             scratch.store.git_dir.join("objects/info/alternates"),
             format!("{path}\n"),
         )?;
-        scratch.store.verify_fast_forward(expected, candidate)
+        inspect(&scratch.store)
     }
 
     pub(crate) fn tip(&self) -> Result<Option<GitOid>> {
@@ -191,11 +201,28 @@ pub(crate) fn verify_upstream_advance(
     upstream: &GitUpstream,
     previous: GitOid,
     next: GitOid,
+    replayed: &[GitOid],
     https: &super::GitHttpsOptions,
 ) -> Result<()> {
+    let inspect = |store: &GitStore| {
+        let ancestry = store.verified_ancestry(next)?;
+        if previous == next || !ancestry.contains(&previous) {
+            return Err(invalid(
+                "observed tip is not a proven fast-forward of the branch's Git base",
+            ));
+        }
+        if replayed.iter().any(|oid| ancestry.contains(oid)) {
+            return Err(invalid(
+                "observed upstream already contains a local commit; git update will not replay it or drop its native history",
+            ));
+        }
+        // The hashed parent walk proves ancestry, not the availability of
+        // historical trees and blobs. Retain the separate connectivity check.
+        store.connected(next)
+    };
     if upstream.is_https() {
         let staged = StagedGit::fetch(upstream, next, https, true)?;
-        staged.store.verify_fast_forward(previous, next)
+        inspect(&staged.store)
     } else {
         if !https.is_empty() {
             return Err(invalid(
@@ -212,7 +239,7 @@ pub(crate) fn verify_upstream_advance(
                 actual,
             });
         }
-        peer.verify_staged_fast_forward(StagedGit::init()?, previous, next)
+        peer.with_alternate(StagedGit::init()?, inspect)
     }
 }
 
@@ -270,6 +297,68 @@ impl GitStore {
             ));
         }
         Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn verified_ancestry(&self, tip: GitOid) -> Result<std::collections::BTreeSet<GitOid>> {
+        use super::{
+            Budget, Kind, MAX_CLOSURE_BYTES, MAX_OBJECTS, hash_object, header_oid,
+            read_object_frame, require_batch_eof,
+        };
+        use std::collections::BTreeSet;
+
+        // Git's merge-base and rev-list don't rehash the commits they walk.
+        // Read only the reachable commit slots and trust a parent edge only
+        // after the exact payload has passed collision-detecting SHA-1.
+        let (ancestry, status) = self.run_io(
+            &["cat-file", "--batch", "--no-use-mailmap"],
+            |mut stdin, mut stdout| {
+                let mut seen = BTreeSet::from([tip]);
+                let mut pending = vec![tip];
+                let mut budget = Budget::default();
+                while let Some(oid) = pending.pop() {
+                    writeln!(stdin, "{}", oid.hex())?;
+                    let raw = read_object_frame(
+                        &mut stdout,
+                        oid,
+                        Kind::Commit,
+                        MAX_CLOSURE_BYTES - budget.bytes,
+                    )?
+                    .ok_or_else(|| invalid("upstream Git ancestry has a missing commit"))?;
+                    budget.add(raw.len())?;
+                    if hash_object(Kind::Commit, &raw)? != oid {
+                        return Err(invalid("upstream Git ancestry has a commit hash mismatch"));
+                    }
+                    // Git follows the contiguous parent headers after tree.
+                    // Historical author identities and messages remain opaque.
+                    let mut lines = raw.split(|&b| b == b'\n');
+                    header_oid(
+                        lines
+                            .next()
+                            .and_then(|line| line.strip_prefix(b"tree "))
+                            .ok_or_else(|| invalid("upstream commit lacks its tree header"))?,
+                    )?;
+                    for bytes in lines.map_while(|line| line.strip_prefix(b"parent ")) {
+                        let parent = header_oid(bytes)?;
+                        if seen.insert(parent) {
+                            if seen.len() > MAX_OBJECTS {
+                                return Err(crate::repository::Error::Limit(
+                                    "upstream Git ancestry commits",
+                                ));
+                            }
+                            pending.push(parent);
+                        }
+                    }
+                }
+                drop(stdin);
+                require_batch_eof(&mut stdout)?;
+                Ok(seen)
+            },
+        )?;
+        if !status.success() {
+            return Err(invalid("Git ancestry read failed"));
+        }
+        Ok(ancestry)
     }
 
     fn connected(&self, candidate: GitOid) -> Result<()> {

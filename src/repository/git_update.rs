@@ -1,5 +1,15 @@
-//! Move a branch into a newly materialized worktree at a pinned Git fast-forward.
+//! Move a branch into a newly materialized worktree at a pinned Git advance.
 use super::*;
+
+// Bounds both the native range walk and the remote ancestry probes.
+const MAX_REPLAY: usize = 64;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GitUpdateReplay {
+    pub base: Id,
+    pub onto: Id,
+    pub rewrites: Vec<RevisionRewrite>,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GitBranchUpdate {
@@ -11,6 +21,7 @@ pub struct GitBranchUpdate {
     pub commit: crate::git::GitOid,
     pub destination: Vec<u8>,
     pub arrival: bool,
+    pub replay: Option<Box<GitUpdateReplay>>,
     destination_argument: Vec<u8>,
 }
 
@@ -20,9 +31,8 @@ pub(super) fn read_update(
     arrival: bool,
     branch: &str,
 ) -> Result<GitBranchUpdate> {
-    type Stored = (String, i64, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
-    let (name, generation, from, to, oid, destination, destination_argument): Stored = connection.query_row(
-        "SELECT u.upstream, u.generation, d.after_revision, a.after_revision, r.git_commit, w.project, u.destination_argument
+    let (name, generation, from, to, observed, oid, destination, destination_argument, replay) = connection.query_row(
+        "SELECT u.upstream, u.generation, d.after_revision, a.after_revision, r.after_ref_revision, r.git_commit, w.project, u.destination_argument, u.replay_scope
          FROM git_branch_updates u
          JOIN operations d ON d.request_key = u.departure
          JOIN operations a ON a.request_key = u.arrival
@@ -36,9 +46,11 @@ pub(super) fn read_update(
            AND d.before_root = d.after_root AND a.before_root = a.after_root
            AND w.worktree > 1 AND a.before_generation = 0 AND a.after_generation = 1
            AND d.after_generation = d.before_generation + 1 AND d.after_revision != a.after_revision
-           AND r.kind IN ('track-git', 'refresh-git') AND r.after_ref_revision = a.after_revision",
+           AND r.kind IN ('track-git', 'refresh-git')",
         params![key, arrival, branch],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)),
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, Vec<u8>>(2)?,
+            row.get::<_, Vec<u8>>(3)?, row.get::<_, Vec<u8>>(4)?, row.get::<_, Vec<u8>>(5)?,
+            row.get::<_, Vec<u8>>(6)?, row.get::<_, Vec<u8>>(7)?, row.get::<_, Option<Vec<u8>>>(8)?)),
     ).optional()?.ok_or_else(|| invalid("invalid paired Git branch update receipt"))?;
     let previous = Id::from_bytes(&from)?;
     let revision = Id::from_bytes(&to)?;
@@ -51,6 +63,33 @@ pub(super) fn read_update(
     {
         return Err(invalid("invalid Git branch update destination"));
     }
+    let observed = Id::from_bytes(&observed)?;
+    let replay = match replay {
+        Some(bytes) => {
+            if bytes.len() > 110 + 66 * MAX_REPLAY {
+                return Err(invalid("Git update replay scope exceeds its limit"));
+            }
+            let scope = RestackScope::decode(bytes)?;
+            let rewrites = scope.rewrites();
+            if scope.onto() != observed
+                || scope.base() == observed
+                || rewrites.last().map(|pair| (pair.before, pair.after))
+                    != Some((previous, revision))
+                || rewrites.iter().any(|pair| pair.before == pair.after)
+            {
+                return Err(invalid(
+                    "Git update replay scope does not match its receipt",
+                ));
+            }
+            Some(Box::new(GitUpdateReplay {
+                base: scope.base(),
+                onto: observed,
+                rewrites: rewrites.to_vec(),
+            }))
+        }
+        None if observed == revision => None,
+        None => return Err(invalid("Git branch update does not match its observation")),
+    };
     Ok(GitBranchUpdate {
         branch: branch.parse()?,
         upstream: name.parse()?,
@@ -61,6 +100,7 @@ pub(super) fn read_update(
         commit: crate::git::GitOid::from_bytes(&oid)?,
         destination,
         arrival,
+        replay,
         destination_argument,
     })
 }
@@ -68,6 +108,9 @@ pub(super) fn read_update(
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) struct PreparedUpdate<'a> {
     pub revision: Id,
+    pub root: Id,
+    pub objects: Vec<(Id, Vec<u8>)>,
+    scope: Option<RestackScope>,
     from: Selection,
     branch: BranchName,
     upstream: &'a RefName,
@@ -83,13 +126,14 @@ impl<'a> PreparedUpdate<'a> {
         name: &RefName,
         key: &str,
         destination_argument: &Path,
+        rebase: bool,
     ) -> Result<Option<SelectionReceipt>> {
         check_request_key(key)?;
         let Some(prior) = repo.selection_receipt(key)? else {
             return Ok(None);
         };
         if matches!(&prior.operation, Operation::GitBranchUpdate(update)
-            if !update.arrival && &update.upstream == name
+            if !update.arrival && &update.upstream == name && update.replay.is_some() == rebase
                 && update.destination_argument == destination_argument.as_os_str().as_encoded_bytes())
         {
             Ok(Some(prior))
@@ -104,6 +148,7 @@ impl<'a> PreparedUpdate<'a> {
         key: &'a str,
         https: &crate::git::GitHttpsOptions,
         destination_argument: &'a Path,
+        rebase: bool,
     ) -> Result<Self> {
         let tx = repo.connection.unchecked_transaction()?;
         let from = selection(&tx, repo.worktree)?;
@@ -116,9 +161,7 @@ impl<'a> PreparedUpdate<'a> {
             .revision
             .ok_or_else(|| invalid("git update requires an authored revision"))?;
         history::require_clean_selection(&repo.connection, from)?;
-        let old = repo.git_origin(previous)?.ok_or_else(|| invalid(
-            "git update only advances an imported Git snapshot; replay local commits explicitly",
-        ))?;
+        let (base, old) = find_base(repo, previous, rebase)?;
         let revision = observed.tip.revision;
         let new = repo
             .git_origin(revision)?
@@ -126,8 +169,10 @@ impl<'a> PreparedUpdate<'a> {
         if observed.commit != new.commit {
             return Err(invalid("upstream observation differs from its Git origin"));
         }
+        let base_root = repo.revision(base)?.root;
         let target = repo.revision(revision)?.root;
-        for (origin, root) in [(&old, from.root), (&new, target)] {
+        let engine = repo.load_roots([base_root, target])?;
+        for (origin, root) in [(&old, base_root), (&new, target)] {
             let commit = crate::git::GitCommit::decode(origin.commit, origin.raw_commit.clone())?;
             if commit.tree != origin.tree
                 || commit.parents != origin.parents
@@ -137,16 +182,51 @@ impl<'a> PreparedUpdate<'a> {
                     "Git origin does not match the retained import anchor",
                 ));
             }
+            crate::git::GitPlan::new().original(&engine, root, &commit)?;
         }
-        repo.load_roots([from.root, target])?;
-        if previous == revision {
+        drop(engine);
+        if base == revision {
             return Err(invalid(
-                "branch already selects the observed Git snapshot; fetch first to see newer commits",
+                "branch is already based on the observed Git snapshot; fetch first to see newer commits",
             ));
         }
-        crate::git::verify_upstream_advance(&observed.upstream, old.commit, new.commit, https)?;
+        let local = if rebase {
+            let scratch = crate::git::StagedGit::init()?;
+            repo.prepare_git_export(&scratch.store, previous)
+                .map_err(|error| {
+                    invalid(&format!(
+                        "cannot verify the local commits' Git projections: {error}"
+                    ))
+                })?
+                .translations
+                .into_values()
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        crate::git::verify_upstream_advance(
+            &observed.upstream,
+            old.commit,
+            new.commit,
+            &local,
+            https,
+        )?;
+        let (revision, root, scope, objects) = if rebase {
+            let prepared = repo.prepare_restack(previous, base, revision, true)?;
+            (
+                prepared.tip,
+                prepared.root,
+                Some(prepared.scope),
+                prepared.objects,
+            )
+        } else {
+            (revision, target, None, Vec::new())
+        };
         Ok(Self {
             revision,
+            root,
+            objects,
+            scope,
             from,
             branch,
             upstream,
@@ -154,6 +234,24 @@ impl<'a> PreparedUpdate<'a> {
             key,
             destination_argument,
         })
+    }
+
+    pub(super) fn load_source(&self, repo: &Repository) -> Result<Engine> {
+        if self.objects.is_empty() {
+            return repo.load_root(self.root);
+        }
+        let prepared: BTreeMap<_, _> = self
+            .objects
+            .iter()
+            .map(|(id, bytes)| (*id, bytes))
+            .collect();
+        let records = collect_closure([self.root], |id| match prepared.get(&id) {
+            Some(bytes) => Ok((*bytes).clone()),
+            None => repo.read_object(id),
+        })?;
+        let mut engine = Engine::new();
+        engine.import(records, self.root, limits())?;
+        Ok(engine)
     }
 
     pub(super) fn finish(
@@ -248,13 +346,14 @@ impl<'a> PreparedUpdate<'a> {
             }
         }
         tx.execute(
-            "INSERT INTO git_branch_updates (departure, arrival, upstream, generation, destination_argument) VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO git_branch_updates (departure, arrival, upstream, generation, destination_argument, replay_scope) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 self.key,
                 arrival_key,
                 self.upstream.as_str(),
                 self.observed.tip.generation as i64,
                 self.destination_argument.as_os_str().as_encoded_bytes(),
+                self.scope.as_ref().map(RestackScope::bytes),
             ],
         )?;
         let operation =
@@ -267,4 +366,30 @@ impl<'a> PreparedUpdate<'a> {
             after,
         })
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn find_base(repo: &Repository, head: Id, rebase: bool) -> Result<(Id, GitOrigin)> {
+    let mut id = head;
+    for _ in 0..=MAX_REPLAY {
+        if let Some(origin) = repo.git_origin(id)? {
+            if id == head && rebase {
+                return Err(invalid("no local commits to replay; omit --rebase"));
+            }
+            return Ok((id, origin));
+        }
+        if !rebase {
+            return Err(invalid(
+                "git update only advances an imported Git snapshot by default; use --rebase to replay local commits",
+            ));
+        }
+        let revision = repo.revision(id)?;
+        let [parent] = revision.parents.as_slice() else {
+            return Err(invalid(
+                "git update --rebase needs a linear range from an imported Git snapshot",
+            ));
+        };
+        id = *parent;
+    }
+    Err(Error::Limit("git update --rebase local commits (64)"))
 }

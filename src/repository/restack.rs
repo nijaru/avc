@@ -1,6 +1,13 @@
 //! Atomic replay of an explicit nonempty linear descendant range.
 use super::*;
 
+pub(super) struct PreparedRestack {
+    pub root: Id,
+    pub tip: Id,
+    pub scope: RestackScope,
+    pub objects: Vec<(Id, Vec<u8>)>,
+}
+
 impl Repository {
     /// Replay BASE's selected linear descendants onto ONTO, oldest first.
     /// BASE is excluded. Preserves every ChangeId and authored field, including
@@ -27,13 +34,38 @@ impl Repository {
                 actual: current.generation,
             });
         }
-        if base.kind != crate::REVISION_KIND || onto.kind != crate::REVISION_KIND {
-            return Err(invalid("restack base and target must be revision IDs"));
-        }
         let head = current
             .revision
             .ok_or_else(|| invalid("restack requires an authored head"))?;
         history::require_clean_selection(&self.connection, current)?;
+        let PreparedRestack {
+            root,
+            tip,
+            scope,
+            objects,
+        } = self.prepare_restack(head, base, onto, false)?;
+        self.publish(
+            expected_generation,
+            request_key,
+            objects,
+            Mutation::Restack {
+                root,
+                revision: tip,
+                scope: &scope,
+            },
+        )
+    }
+
+    pub(super) fn prepare_restack(
+        &self,
+        head: Id,
+        base: Id,
+        onto: Id,
+        require_resolved: bool,
+    ) -> Result<PreparedRestack> {
+        if base.kind != crate::REVISION_KIND || onto.kind != crate::REVISION_KIND {
+            return Err(invalid("restack base and target must be revision IDs"));
+        }
         let input = collect_closure([head, onto], |id| self.read_object(id))?;
         let mut engine = Engine::new();
         engine.import_roots(
@@ -104,7 +136,13 @@ impl Repository {
             })?;
             let mut scratch = Engine::new();
             scratch.import_roots(records, roots, limits())?;
-            let rewritten = rebase::replay(&mut scratch, original, comparison, tip, root)?;
+            let (rewritten, unresolved) =
+                rebase::replay(&mut scratch, original, comparison, tip, root)?;
+            if require_resolved && unresolved {
+                return Err(invalid(&format!(
+                    "git update would conflict when replaying {before}; use restack to review and resolve conflicts"
+                )));
+            }
             let next_root = rewritten.root;
             let object = Object::Revision(rewritten);
             let after = object.id()?;
@@ -134,17 +172,12 @@ impl Repository {
             limits(),
         )?;
         drop(verified);
-        let prepared = self.prepare_objects(output.records)?;
-        self.publish(
-            expected_generation,
-            request_key,
-            prepared,
-            Mutation::Restack {
-                root,
-                revision: tip,
-                scope: &scope,
-            },
-        )
+        Ok(PreparedRestack {
+            root,
+            tip,
+            scope,
+            objects: self.prepare_objects(output.records)?,
+        })
     }
 }
 

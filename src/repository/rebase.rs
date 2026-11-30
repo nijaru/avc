@@ -10,17 +10,16 @@ pub(super) fn replay(
     base: Id,
     onto: Id,
     onto_root: Id,
-) -> Result<crate::Revision> {
-    revision.root = engine
-        .merge(
-            base,
-            onto_root,
-            revision.root,
-            crate::engine::MergeBudget::default(),
-        )?
-        .root;
+) -> Result<(crate::Revision, bool)> {
+    let merged = engine.merge(
+        base,
+        onto_root,
+        revision.root,
+        crate::engine::MergeBudget::default(),
+    )?;
+    revision.root = merged.root;
     revision.parents = vec![onto];
-    Ok(revision)
+    Ok((revision, merged.unresolved))
 }
 
 impl Repository {
@@ -100,7 +99,7 @@ impl Repository {
             return Err(invalid("rebase target must be a revision"));
         };
         let target_root = target.root;
-        let revision = replay(&mut engine, revision, base, onto, target_root)?;
+        let (revision, _) = replay(&mut engine, revision, base, onto, target_root)?;
         let root = revision.root;
         let id = engine.store(Object::Revision(revision))?;
         let records = collect_closure([id], |id| encode_bounded(engine.object(id)?))?;

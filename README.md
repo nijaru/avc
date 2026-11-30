@@ -42,7 +42,7 @@ avc --experimental commit -m 'Fix parser error handling'
 
 To save exact bytes for review, run [`avc --experimental capture PATH`](docs/ux.md#review-an-exact-capture) or `capture --tracked` with `--experimental`. Follow the printed review and commit commands to work from that exact capture, even if you edit the files again. A plain commit refuses to replace a saved selection. Explicit directory scopes include all descendants except administration entries, even those hidden by `.gitignore`. Name files individually if you don't intend to include everything under a directory.
 
-## Work on another task
+## Work on another branch
 
 ```sh
 avc --experimental worktree add ../parser-fix
@@ -50,7 +50,7 @@ cd ../parser-fix
 avc --experimental branch new parser-fix
 ```
 
-A linked worktree starts at the current commit. It shares history and refs, but not saved edits or the undo log. Use `branch detach` before retiring the directory, then `worktree add ../resume --branch parser-fix` to resume its authored tip in a new directory. [Worktrees and branches](docs/ux.md#open-a-linked-working-directory) explain attachment, loss recovery, and how to make an independent fork instead.
+A linked worktree starts at the current commit. It shares history and refs, but not saved edits or the undo log. Use `avc branch path NAME` to find where an attached branch is open. Use `branch detach` before retiring the directory, then `worktree add ../resume --branch parser-fix` to resume its authored tip in a new directory. [Worktrees and branches](docs/ux.md#open-a-linked-working-directory) explain attachment, loss recovery, and how to make an independent fork instead.
 
 ## Share with a Git team
 
@@ -59,7 +59,7 @@ avc --experimental git push --upstream origin/main
 avc --experimental git fetch --upstream origin/main
 ```
 
-Push sends the current commit, not later edits on disk or in the saved selection. It only fast-forwards the bound branch and refuses if the last accepted Git tip is stale. Fetch refreshes that observation without changing your branch or files. To advance an imported snapshot, run `avc --experimental git update --upstream origin/main --to ../project-updated` after fetching. It verifies the fast-forward and moves the local branch to the new directory, leaving the old files untouched. If you have native commits to carry forward, use [replay and resolve](docs/git.md#replay-a-local-change-when-the-upstream-moved) instead. Replay does not update working files. See [Git collaboration and push recovery](docs/git.md#fetch-and-push-a-bound-branch) for exact scripting forms and what to do with a lost reply.
+Push sends the current commit, not later edits on disk or in the saved selection. It only fast-forwards the bound branch and refuses if the last accepted Git tip is stale. Fetch refreshes that observation without changing your branch or files. To advance an imported snapshot, run `avc --experimental git update --upstream origin/main --to ../project-updated` after fetching. It verifies the fast-forward and moves the local branch to the new directory, leaving the old files untouched. If you have local commits you haven't shared, add `--rebase` to replay them in the new directory. Already-shared commits or conflicts cause it to stop; see [replay and resolve](docs/git.md#replay-a-local-change-when-the-upstream-moved). See [Git collaboration and push recovery](docs/git.md#fetch-and-push-a-bound-branch) for exact scripting forms and what to do with a lost reply.
 
 ## Recover work
 
@@ -69,7 +69,7 @@ Push sends the current commit, not later edits on disk or in the saved selection
 
 ## Limits and compatibility
 
-The current database schema is **24**. Older stores are refused unchanged. Keep the build that created your backups. [Selected-history export](docs/ux.md#resume-a-capture-in-an-independent-repository) can carry the selected source, authored ancestry, and Git origins into a fresh store. It is not a full backup and does not carry branches, upstream bindings, receipts, worktree registrations, or live files. Plain `export` transfers source, not history.
+The current database schema is **25**. Older stores are refused unchanged. Keep the build that created your backups. [Selected-history export](docs/ux.md#resume-a-capture-in-an-independent-repository) can carry the selected source, authored ancestry, and Git origins into a fresh store. It is not a full backup and does not carry branches, upstream bindings, receipts, worktree registrations, or live files. Plain `export` transfers source, not history.
 
 AVC is for bounded repositories today: 16 MiB per object; a verified closure is bounded by 256 MiB of encoded payloads and 100,000 objects. History operations can reach those limits before the current snapshot does. SQLite WAL with full synchronization is the durability boundary, not a hardware or power-loss guarantee. See [storage limits and recovery](docs/storage.md) and the [supported Git subset](docs/git.md#available-local-round-trip). No native hosting or in-place branch switching is provided.
 

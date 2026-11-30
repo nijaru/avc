@@ -470,7 +470,7 @@ impl Repository {
 pub(super) struct PreparedExport {
     pub plan: GitPlan,
     pub commit: GitOid,
-    translations: BTreeMap<Id, GitOid>,
+    pub translations: BTreeMap<Id, GitOid>,
 }
 
 struct PreparedAnchor {

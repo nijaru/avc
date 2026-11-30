@@ -544,7 +544,7 @@ struct GitFetch {
     #[usage(long)]
     request_key: Option<String>,
 }
-/// Fast-forward the current branch into a new linked worktree, without rewriting old files.
+/// Advance the current branch into a new linked worktree, without rewriting old files.
 #[derive(Args)]
 struct GitUpdate {
     /// Use the last fetched snapshot of this bound upstream.
@@ -553,7 +553,10 @@ struct GitUpdate {
     /// Unused directory outside any AVC project.
     #[usage(long)]
     to: PathBuf,
-    /// Retry a committed update from the same worktree, upstream and destination.
+    /// Replay linear local commits not already in the upstream history; refuse conflicts.
+    #[usage(long)]
+    rebase: bool,
+    /// Retry a committed update with the same worktree, upstream, destination and mode.
     #[usage(long)]
     request_key: Option<String>,
 }
@@ -1414,6 +1417,14 @@ fn print_receipt(receipt: &SelectionReceipt) {
             println!("Rewrite: {} -> {}", pair.before, pair.after);
         }
     }
+    if let avc::repository::Operation::GitBranchUpdate(update) = &receipt.operation
+        && let Some(replay) = &update.replay
+    {
+        println!("Replayed onto {}:", replay.onto);
+        for pair in &replay.rewrites {
+            println!("Rewrite: {} -> {}", pair.before, pair.after);
+        }
+    }
     if let avc::repository::Operation::Capture { scope } = &receipt.operation {
         println!(
             "Capture directory: {}",
@@ -2099,6 +2110,7 @@ fn run(cli: CommandLine) -> Result<()> {
                         &args.to,
                         &key,
                         &https,
+                        args.rebase,
                     )?;
                     print_receipt(&receipt);
                     println!(

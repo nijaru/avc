@@ -156,14 +156,16 @@ impl Repository {
         }
     }
 
-    /// Advance an attached import anchor to a proven descendant in a freshly
-    /// published worktree. The remote and old worktree files stay unchanged.
+    /// Advance an attached branch to a proven Git descendant in a fresh worktree.
+    /// `rebase` replays a linear local range not present in the observed branch.
+    /// The remote and old worktree files stay unchanged.
     pub fn update_git_worktree(
         source: &Path,
         upstream: &RefName,
         destination: &Path,
         request_key: &str,
         https: &crate::git::GitHttpsOptions,
+        rebase: bool,
     ) -> Result<SelectionReceipt> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
@@ -179,6 +181,7 @@ impl Repository {
                     upstream,
                     request_key,
                     https,
+                    rebase,
                 },
                 &argument,
             )? {
@@ -188,7 +191,7 @@ impl Repository {
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            let _ = (source, upstream, destination, request_key, https);
+            let _ = (source, upstream, destination, request_key, https, rebase);
             Err(invalid("linked worktrees require Linux or macOS"))
         }
     }
@@ -346,6 +349,7 @@ enum Start<'a> {
         upstream: &'a RefName,
         request_key: &'a str,
         https: &'a crate::git::GitHttpsOptions,
+        rebase: bool,
     },
 }
 
@@ -386,11 +390,12 @@ fn add(source: &Path, start: Start<'_>, destination: &Path) -> Result<Added> {
     if let Start::Update {
         upstream,
         request_key,
+        rebase,
         ..
     } = start
     {
         let replay = |repo: &Repository| {
-            git_update::PreparedUpdate::replay(repo, upstream, request_key, destination)
+            git_update::PreparedUpdate::replay(repo, upstream, request_key, destination, rebase)
                 .map(|result| result.map(|receipt| Added::Update(Box::new(receipt))))
         };
         if let Some(prior) = replay(&repo)? {
@@ -452,16 +457,27 @@ fn install(
             upstream,
             request_key,
             https,
+            rebase,
         } => {
-            let prepared =
-                git_update::PreparedUpdate::prepare(repo, upstream, request_key, https, argument)?;
+            let prepared = git_update::PreparedUpdate::prepare(
+                repo,
+                upstream,
+                request_key,
+                https,
+                argument,
+                rebase,
+            )?;
             let revision = prepared.revision;
             update = Some(prepared);
             revision
         }
     };
-    let root = repo.revision(revision)?.root;
-    let engine = repo.load_root(root)?;
+    let (root, engine) = if let Some(update) = &update {
+        (update.root, update.load_source(repo)?)
+    } else {
+        let root = repo.revision(revision)?.root;
+        (root, repo.load_root(root)?)
+    };
     let staging = tempfile::Builder::new()
         .prefix(".avc-worktree-")
         .tempdir_in(parent)?;
@@ -500,6 +516,9 @@ fn install(
         return Err(invalid(
             "primary AVC store changed before worktree registration",
         ));
+    }
+    if let Some(update) = &mut update {
+        insert_objects(&tx, std::mem::take(&mut update.objects))?;
     }
     tx.execute(
         "INSERT INTO worktrees (token, project, directory, database_file) VALUES (?1, ?2, ?3, ?4)",

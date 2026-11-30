@@ -567,7 +567,9 @@ struct History {
 enum HistoryCommand {
     /// Select a stored revision's source/head; clean selected source required, no checkout.
     Select(SelectRevision),
-    /// Restore the exact current operation's before-source/head under a new generation.
+    /// List recent local operations that changed the selected source or head.
+    Operations(Operations),
+    /// Undo the latest local selection change, without changing live files.
     Undo(Undo),
     /// Admit a pinned clean native history bundle into a name, without selecting it.
     Receive(ReceiveHistory),
@@ -624,13 +626,19 @@ struct SelectRevision {
     request_key: String,
 }
 #[derive(Args)]
+struct Operations {
+    /// Number of operations to show (1–100).
+    #[usage(long, default = "20")]
+    limit: usize,
+}
+#[derive(Args)]
 struct Undo {
-    /// Request key of the operation that still owns the current selection/generation.
-    operation: String,
+    /// Exact operation key for automation; omit to undo the latest operation.
+    operation: Option<String>,
     #[usage(long)]
-    expected_generation: u64,
+    expected_generation: Option<u64>,
     #[usage(long)]
-    request_key: String,
+    request_key: Option<String>,
 }
 /// Show newest-first first-parent history; source edits are not commits.
 #[derive(Args)]
@@ -1078,6 +1086,12 @@ fn push_git(repo: &mut Repository, args: GitPush, https: &GitHttpsOptions) -> Re
         }
     }
     Ok(())
+}
+
+fn new_request_key() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(std::io::Error::other)?;
+    Ok(format!("local-{:032x}", u128::from_be_bytes(bytes)))
 }
 
 fn print_receipt(receipt: &SelectionReceipt) {
@@ -1583,6 +1597,28 @@ fn run(cli: CommandLine) -> Result<()> {
         );
         return Ok(());
     }
+    if let Command::History(History {
+        command: HistoryCommand::Operations(args),
+    }) = &cli.command
+    {
+        let operations = Repository::selection_operations(&cli.repository, args.limit)?;
+        if operations.is_empty() {
+            println!("No local selection operations.");
+        }
+        for operation in operations {
+            println!(
+                "generation={} operation={} request={:?} revision={}",
+                operation.after.generation,
+                operation.kind,
+                operation.request_key,
+                operation
+                    .after
+                    .revision
+                    .map_or_else(|| "unborn".to_owned(), |id| id.to_string()),
+            );
+        }
+        return Ok(());
+    }
     let mut repo = Repository::open(&cli.repository)?;
     match cli.command {
         Command::Init(_) | Command::Backup(_) | Command::Status(_) | Command::Diff(_) => {
@@ -1923,9 +1959,22 @@ fn run(cli: CommandLine) -> Result<()> {
                     "Selected stored revision source/head; no checkout, live files or named refs changed."
                 );
             }
+            HistoryCommand::Operations(_) => unreachable!("operations opens a read-only store"),
             HistoryCommand::Undo(args) => {
-                let receipt =
-                    repo.undo(&args.operation, args.expected_generation, &args.request_key)?;
+                let (target, generation, request_key) =
+                    match (args.operation, args.expected_generation, args.request_key) {
+                        (Some(target), Some(generation), Some(key)) => (target, generation, key),
+                        (None, None, None) => {
+                            let latest = Repository::selection_operations(&cli.repository, 1)?
+                                .pop().ok_or("no local selection operation to undo")?;
+                            if latest.kind == "undo" {
+                                return Err("latest operation is already an undo; see `avc history operations` for its request and generation".into());
+                            }
+                            (latest.request_key, latest.after.generation, new_request_key()?)
+                        }
+                        _ => return Err("use no arguments or specify OPERATION_KEY, --expected-generation and --request-key together".into()),
+                    };
+                let receipt = repo.undo(&target, generation, &request_key)?;
                 print_receipt(&receipt);
                 eprintln!(
                     "Local source/head selection restored under a new generation; filesystem and remotes unchanged."

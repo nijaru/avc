@@ -50,6 +50,7 @@ pub use git_bridge::GitOrigin;
 mod git_push;
 pub use git_push::{GitPushObservation, GitPushReceipt, GitPushResult};
 mod history;
+pub use history::SelectionOperation;
 mod merge_base;
 pub use merge_base::MergeBase;
 mod origin_scope;

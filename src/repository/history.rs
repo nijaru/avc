@@ -12,6 +12,14 @@ mod merge_tests;
 #[path = "selection_tests.rs"]
 mod selection_tests;
 
+/// One entry in the local operation list. Use `Repository::receipt` for details.
+#[derive(Debug)]
+pub struct SelectionOperation {
+    pub request_key: String,
+    pub kind: &'static str,
+    pub after: Selection,
+}
+
 impl Repository {
     /// Author the currently selected source, parenting the last authored revision.
     /// An explicit commit may have unchanged or empty source. Random ChangeId and
@@ -154,6 +162,47 @@ impl Repository {
         // or the departing source. Metadata retention is not a health certificate.
         self.load_root(target.root)?;
         self.publish(expected_generation, request_key, Vec::new(), mutation)
+    }
+
+    /// List recent local selection operations, newest first. This is a
+    /// read-only view of committed metadata, not a durability acknowledgement.
+    /// Independent reference updates and Git publication are not included.
+    pub fn selection_operations(project: &Path, limit: usize) -> Result<Vec<SelectionOperation>> {
+        if !(1..=100).contains(&limit) {
+            return Err(Error::Limit("selection operation list (1..=100 records)"));
+        }
+        let connection = open_read_only(project)?;
+        require_live_format(&connection)?;
+        let tx = connection.unchecked_transaction()?;
+        let selected = selection(&tx)?;
+        let mut statement = tx.prepare(
+            "SELECT request_key FROM operations WHERE after_generation IS NOT NULL
+             ORDER BY after_generation DESC LIMIT ?1",
+        )?;
+        let mut rows = statement.query([limit as i64])?;
+        let mut tip = selected;
+        let mut operations = Vec::new();
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            check_request_key(&key)?;
+            let prior = selection_receipt(&tx, &key)?
+                .ok_or_else(|| invalid("missing selection operation"))?;
+            if prior.after != tip {
+                return Err(invalid(
+                    "selection operation chain does not match selection",
+                ));
+            }
+            tip = prior.before;
+            operations.push(SelectionOperation {
+                request_key: prior.request_key,
+                kind: prior.operation.as_str(),
+                after: prior.after,
+            });
+        }
+        if operations.len() < limit && tip.generation != 0 {
+            return Err(invalid("missing selection operation"));
+        }
+        Ok(operations)
     }
 
     /// Restore the exact current operation's before-source/head values, under a

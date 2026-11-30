@@ -219,6 +219,131 @@ fn actual_cli_authors_selected_source_and_reads_persisted_history() {
 }
 
 #[test]
+fn operations_find_latest_selection_and_plain_undo_leaves_files_and_refs_alone() {
+    let project = tempfile::tempdir().unwrap();
+    let p = project.path();
+    success(p, &["--experimental", "init"]);
+    let journal = || String::from_utf8(success(p, &["history", "operations"]).stdout).unwrap();
+    let undo_latest = ["--experimental", "history", "undo"];
+    assert!(journal().contains("No local selection operations"));
+    assert!(!cli(p, &undo_latest).output().unwrap().status.success());
+
+    let live = p.join("file");
+    fs::write(&live, b"captured").unwrap();
+    success(
+        p,
+        &[
+            "--experimental",
+            "capture",
+            "--request-key",
+            "cap\t1",
+            "--expected-generation",
+            "0",
+            "file",
+        ],
+    );
+    success(
+        p,
+        &[
+            "--experimental",
+            "commit",
+            "--author",
+            "Ada",
+            "-m",
+            "first",
+            "--capture",
+            "cap\t1",
+            "--request-key",
+            "commit-1",
+        ],
+    );
+    let repo = Repository::open(p).unwrap();
+    let authored = repo.status().unwrap();
+    let head = authored.revision.unwrap().to_string();
+    success(
+        p,
+        &[
+            "--experimental",
+            "ref",
+            "set",
+            "saved",
+            "--revision",
+            &head,
+            "--expected-generation",
+            "0",
+            "--request-key",
+            "ref-1",
+        ],
+    );
+    fs::write(&live, b"later live bytes").unwrap();
+
+    let lines = journal();
+    assert!(
+        lines.starts_with("generation=2 operation=commit request=\"commit-1\""),
+        "{lines}"
+    );
+    assert!(
+        lines.contains("generation=1 operation=capture request=\"cap\\t1\""),
+        "{lines}"
+    );
+    assert!(!lines.contains("ref-1"));
+    let one = success(p, &["history", "operations", "--limit", "1"]);
+    assert_eq!(String::from_utf8(one.stdout).unwrap().lines().count(), 1);
+    assert!(
+        !cli(p, &["history", "operations", "--limit", "101"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        !cli(p, &["--experimental", "history", "undo", "commit-1"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(repo.status().unwrap(), authored);
+
+    let undone = success(p, &undo_latest);
+    assert!(String::from_utf8_lossy(&undone.stderr).contains("filesystem and remotes unchanged"));
+    let restored = repo.status().unwrap();
+    assert_eq!(restored.generation, 3);
+    assert_eq!(restored.root, authored.root);
+    assert_eq!(restored.revision, None);
+    assert_eq!(fs::read(&live).unwrap(), b"later live bytes");
+    let after = journal();
+    assert!(
+        after.starts_with("generation=3 operation=undo request=\"local-"),
+        "{after}"
+    );
+    let operations = Repository::selection_operations(p, 1).unwrap();
+    let undo = &operations[0];
+    assert_eq!(undo.after, restored);
+    let repeated = cli(p, &undo_latest).output().unwrap();
+    assert!(!repeated.status.success());
+    assert!(String::from_utf8_lossy(&repeated.stderr).contains("already an undo"));
+    assert_eq!(repo.status().unwrap(), restored);
+
+    success(
+        p,
+        &[
+            "--experimental",
+            "history",
+            "undo",
+            &undo.request_key,
+            "--expected-generation",
+            "3",
+            "--request-key",
+            "redo-1",
+        ],
+    );
+    assert_eq!(repo.status().unwrap().revision, authored.revision);
+    assert!(String::from_utf8_lossy(&success(p, &["ref", "show", "saved"]).stdout).contains(&head));
+    assert_eq!(fs::read(&live).unwrap(), b"later live bytes");
+}
+
+#[test]
 fn actual_cli_amends_pinned_source_and_undoes_only_local_selection() {
     let project = tempfile::tempdir().unwrap();
     let p = project.path();

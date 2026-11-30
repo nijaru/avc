@@ -9,6 +9,7 @@ import hmac
 import http.server
 import os
 import socket
+import socketserver
 import ssl
 import subprocess
 import urllib.parse
@@ -148,8 +149,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+class LoopbackServer(http.server.ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer normally resolves the bound address with socket.getfqdn.
+        # The fixture uses only a numeric loopback address and needs no DNS.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address
+
+
 print("HTTPS fixture: binding 127.0.0.1", file=sys.stderr, flush=True)
-with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+with LoopbackServer(("127.0.0.1", 0), Handler) as server:
     print("HTTPS fixture: loading TLS identity", file=sys.stderr, flush=True)
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(cert, key)

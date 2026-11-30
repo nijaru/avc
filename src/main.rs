@@ -14,15 +14,19 @@ use std::{
     path::{Path, PathBuf},
 };
 use usage_rs::{Args, Cli, Subcommands};
+
+mod project;
+use project::Project;
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// Experimental native version control. Unreleased format; keep independent backups.
 #[derive(Cli)]
 #[usage(bin = "avc", version)]
 struct CommandLine {
-    /// Project directory containing .avc (no upward discovery).
-    #[usage(long, global, default = ".")]
-    repository: PathBuf,
+    /// Exact project directory; otherwise use the nearest enclosing .avc.
+    #[usage(long, global)]
+    repository: Option<PathBuf>,
     /// Explicitly opt into experimental repository mutations.
     #[usage(long, global)]
     experimental: bool,
@@ -809,29 +813,6 @@ fn display_path(path: &[Vec<u8>]) -> String {
         .collect::<Vec<_>>()
         .join("/")
 }
-fn scope_paths(paths: Vec<PathBuf>) -> Result<Vec<Vec<Vec<u8>>>> {
-    paths
-        .into_iter()
-        .map(|path| {
-            if path.as_os_str().is_empty() {
-                return Err("scope paths must not be empty (use '.' for a recursive scan)".into());
-            }
-            let mut parts = Vec::new();
-            for component in path.components() {
-                match component {
-                    std::path::Component::Normal(name) => {
-                        parts.push(name.as_encoded_bytes().to_vec())
-                    }
-                    std::path::Component::CurDir => {}
-                    _ => {
-                        return Err("scope paths must be relative and must not contain '..'".into());
-                    }
-                }
-            }
-            Ok(parts)
-        })
-        .collect()
-}
 
 fn print_status(selected: Selection, filesystem: &str) {
     let Selection {
@@ -869,11 +850,16 @@ fn print_status_changes(changes: &[Difference], verbose: bool) {
     }
 }
 
-fn diff(project: &Path, args: Diff) -> Result<()> {
+fn diff(location: &Project, args: Diff) -> Result<()> {
     let path = args
         .path
-        .map(|path| scope_paths(vec![path]).map(|mut paths| paths.remove(0)))
+        .map(|path| {
+            location
+                .scope_paths(None, vec![path])
+                .map(|mut paths| paths.remove(0))
+        })
         .transpose()?;
+    let project = &location.root;
     let (engine, [left, right], text) = match (args.left, args.right, args.capture, args.saved) {
         (None, None, None, false) => {
             let scope = if let Some(path) = &path {
@@ -946,7 +932,8 @@ fn load_diff_sources(repo: &Repository, left: Id, right: Id) -> Result<Engine> {
     Ok(engine)
 }
 
-fn status(project: &Path, args: StatusArgs) -> Result<()> {
+fn status(location: &Project, args: StatusArgs) -> Result<()> {
+    let project = &location.root;
     let directory = args.from.as_deref().unwrap_or(project);
     let tracked = args.tracked || !args.worktree;
     let (scope, description) = if args.no_worktree {
@@ -960,7 +947,7 @@ fn status(project: &Path, args: StatusArgs) -> Result<()> {
         let paths = if args.paths.is_empty() {
             vec![vec![]]
         } else {
-            scope_paths(args.paths)?
+            location.scope_paths(args.from.as_deref(), args.paths)?
         };
         (
             Some(CaptureScope::recursive_removing_missing(directory, paths)?),
@@ -1102,7 +1089,7 @@ fn new_request_key() -> Result<String> {
     Ok(format!("local-{:032x}", u128::from_be_bytes(bytes)))
 }
 
-fn commit(repo: &mut Repository, project: &Path, args: Commit) -> Result<SelectionReceipt> {
+fn commit(repo: &mut Repository, location: &Project, args: Commit) -> Result<SelectionReceipt> {
     let AuthorArgs { author, message } = args.authoring;
     let (generation, key) = match (args.expected_generation, args.capture, args.saved, args.request_key) {
         (None, None, false, None) => {
@@ -1111,9 +1098,9 @@ fn commit(repo: &mut Repository, project: &Path, args: Commit) -> Result<Selecti
             }
             let generation = repo.status()?.generation;
             let scope = if args.paths.is_empty() {
-                CaptureScope::tracked(project)?
+                CaptureScope::tracked(&location.root)?
             } else {
-                CaptureScope::recursive_removing_missing(project, scope_paths(args.paths)?)?
+                CaptureScope::recursive_removing_missing(&location.root, location.scope_paths(None, args.paths)?)?
             };
             return Ok(repo.commit_worktree(&scope, &author, &message, generation, &new_request_key()?)?);
         }
@@ -1596,7 +1583,7 @@ fn run(cli: CommandLine) -> Result<()> {
         );
     }
     if let Command::Init(_) = cli.command {
-        Repository::init(&cli.repository)?;
+        Repository::init(cli.repository.as_deref().unwrap_or_else(|| Path::new(".")))?;
         println!(
             "Initialized experimental native repository; no revision authored; project files untouched."
         );
@@ -1604,7 +1591,9 @@ fn run(cli: CommandLine) -> Result<()> {
     }
     if let Command::Backup(backup) = &cli.command {
         let saved = match &backup.command {
-            BackupCommand::Create(args) => Repository::backup_to(&cli.repository, &args.output)?,
+            BackupCommand::Create(args) => {
+                Repository::backup_to(&Project::locate(cli.repository)?.root, &args.output)?
+            }
             BackupCommand::Restore(args) => Repository::restore_backup(&args.input, &args.to)?,
         };
         println!(
@@ -1618,11 +1607,13 @@ fn run(cli: CommandLine) -> Result<()> {
         println!("Same-schema database snapshot; working files are not included.");
         return Ok(());
     }
+    let location = Project::locate(cli.repository)?;
+    let project = &location.root;
     if let Command::Status(args) = cli.command {
-        return status(&cli.repository, args);
+        return status(&location, args);
     }
     if let Command::Diff(args) = cli.command {
-        return diff(&cli.repository, args);
+        return diff(&location, args);
     }
     if let Command::History(History {
         command: HistoryCommand::Fork(args),
@@ -1636,7 +1627,7 @@ fn run(cli: CommandLine) -> Result<()> {
                 return Err("history fork requires exactly one of --revision and --capture".into());
             }
         };
-        let saved = Repository::fork_to(&cli.repository, point, &args.to)?;
+        let saved = Repository::fork_to(project, point, &args.to)?;
         print_status(saved, "not scanned");
         println!(
             "Opened an independent project at {:?}; source selection and files untouched.",
@@ -1648,7 +1639,7 @@ fn run(cli: CommandLine) -> Result<()> {
         command: HistoryCommand::Operations(args),
     }) = &cli.command
     {
-        let operations = Repository::selection_operations(&cli.repository, args.limit)?;
+        let operations = Repository::selection_operations(project, args.limit)?;
         if operations.is_empty() {
             println!("No local selection operations.");
         }
@@ -1666,7 +1657,7 @@ fn run(cli: CommandLine) -> Result<()> {
         }
         return Ok(());
     }
-    let mut repo = Repository::open(&cli.repository)?;
+    let mut repo = Repository::open(project)?;
     match cli.command {
         Command::Init(_) | Command::Backup(_) | Command::Status(_) | Command::Diff(_) => {
             unreachable!()
@@ -1910,8 +1901,8 @@ fn run(cli: CommandLine) -> Result<()> {
         },
         Command::Source(args) => source(&mut repo, args.command)?,
         Command::Capture(args) => {
-            let paths = scope_paths(args.paths)?;
-            let directory = args.from.as_deref().unwrap_or(&cli.repository);
+            let paths = location.scope_paths(args.from.as_deref(), args.paths)?;
+            let directory = args.from.as_deref().unwrap_or(project);
             let scope = if args.tracked {
                 CaptureScope::tracked(directory)?
             } else if args.remove_missing {
@@ -1941,7 +1932,7 @@ fn run(cli: CommandLine) -> Result<()> {
                 "Use the same --repository; replace CAPTURE_KEY with the request key above and NEW_KEY with a fresh key."
             );
         }
-        Command::Commit(args) => print_receipt(&commit(&mut repo, &cli.repository, args)?),
+        Command::Commit(args) => print_receipt(&commit(&mut repo, &location, args)?),
         Command::Amend(Amend {
             authoring: args,
             expected_generation,
@@ -1990,7 +1981,7 @@ fn run(cli: CommandLine) -> Result<()> {
                     match (args.operation, args.expected_generation, args.request_key) {
                         (Some(target), Some(generation), Some(key)) => (target, generation, key),
                         (None, None, None) => {
-                            let latest = Repository::selection_operations(&cli.repository, 1)?
+                            let latest = Repository::selection_operations(project, 1)?
                                 .pop().ok_or("no local selection operation to undo")?;
                             if latest.kind == "undo" {
                                 return Err("latest operation is already an undo; see `avc history operations` for its request and generation".into());

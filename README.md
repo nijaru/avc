@@ -20,6 +20,8 @@ Use [`git foreign status`, `list` and `show`](docs/git.md#b-foreign-git-partial-
 
 ## Try the local daily loop
 
+Run `avc` from the project root or a subdirectory. `--repository DIR` selects an exact root instead; `init` defaults to the current directory and never initializes a parent.
+
 Start with a disposable project or a copy of a [supported Git repository](docs/git.md#available-local-round-trip). Open a task in a fresh directory with [`history fork`](docs/ux.md#resume-a-capture-in-an-independent-repository), then:
 
 1. Edit normally. `avc status` separates saved changes from unsaved tracked edits. Read those edits with `avc diff`, or inspect a new file with `avc diff --path PATH`.

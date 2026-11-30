@@ -22,6 +22,95 @@ fn success(project: &Path, args: &[&str]) -> Output {
     output
 }
 #[test]
+fn cli_discovers_nearest_project_and_scopes_paths_from_subdirectories() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let nested = root.join("src");
+    fs::create_dir(&nested).unwrap();
+    let invoke = |directory: &Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_avc"))
+            .current_dir(directory)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let ok = |directory: &Path, args: &[&str]| {
+        let output = invoke(directory, args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let no_project = invoke(root, &["status"]);
+    assert!(!no_project.status.success());
+    assert!(String::from_utf8_lossy(&no_project.stderr).contains("no AVC project found"));
+    ok(root, &["--experimental", "init"]);
+    fs::write(root.join("note"), b"root note\n").unwrap();
+    fs::write(nested.join("note"), b"nested note\n").unwrap();
+    let explicit = ok(&nested, &["diff", "--path", "note"]);
+    assert!(explicit.contains("+nested note\n") && !explicit.contains("root note"));
+    assert!(
+        !invoke(&nested, &["diff", "--path", "../note"])
+            .status
+            .success()
+    );
+    let root_path = root.to_str().unwrap();
+    let override_root = ok(
+        &nested,
+        &["--repository", root_path, "diff", "--path", "note"],
+    );
+    assert!(override_root.contains("+root note\n") && !override_root.contains("nested note"));
+    let status = ok(&nested, &["status", "--worktree", "note"]);
+    assert!(status.contains("src/note"), "{status}");
+    let from_root = ok(
+        &nested,
+        &["status", "--worktree", "--from", root_path, "note"],
+    );
+    assert!(!from_root.contains("src/note"), "{from_root}");
+
+    ok(
+        &nested,
+        &[
+            "--experimental",
+            "commit",
+            "--author",
+            "Ada",
+            "-m",
+            "Nested",
+            "note",
+        ],
+    );
+    assert_eq!(ok(&nested, &["show", "src/note"]), "nested note\n");
+    assert!(!invoke(&nested, &["show", "note"]).status.success());
+    let repo = Repository::open(root).unwrap();
+    let authored = repo.status().unwrap();
+    assert_eq!(authored.generation, 1);
+
+    let broken = nested.join("broken");
+    fs::create_dir(&broken).unwrap();
+    fs::write(broken.join(".avc"), b"not a store").unwrap();
+    assert!(!invoke(&broken, &["status"]).status.success());
+    assert!(
+        !invoke(&broken, &["--experimental", "history", "undo"])
+            .status
+            .success()
+    );
+    assert!(
+        !invoke(&nested, &["--repository", ".", "status"])
+            .status
+            .success()
+    );
+    assert_eq!(repo.status().unwrap(), authored);
+
+    // Initialization is local, and its new project now shadows the parent.
+    ok(&nested, &["--experimental", "init"]);
+    assert!(ok(&nested, &["status"]).contains("Revision: unborn"));
+    assert_eq!(repo.status().unwrap(), authored);
+    assert_eq!(
+        fs::read_to_string(nested.join("note")).unwrap(),
+        "nested note\n"
+    );
+}
+
+#[test]
 fn cli_source_edit_reopen_export_and_independent_restore() {
     let project = tempfile::tempdir().unwrap();
     fs::create_dir(project.path().join(".git")).unwrap();

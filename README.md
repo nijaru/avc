@@ -22,7 +22,7 @@ Use [`git foreign status`, `list` and `show`](docs/git.md#b-foreign-git-partial-
 
 Start with a disposable project or a copy of a [supported Git repository](docs/git.md#available-local-round-trip). Open a task in a fresh directory with [`history fork`](docs/ux.md#resume-a-capture-in-an-independent-repository), then:
 
-1. Edit normally. `avc status` shows saved changes and unsaved tracked edits without reading new files. Inspect a new file with `avc status --worktree PATH`.
+1. Edit normally. `avc status` separates saved changes from unsaved tracked edits. Read those edits with `avc diff`, or inspect a new file with `avc diff --path PATH`.
 2. Use `avc --experimental capture --tracked --expected-generation N --request-key KEY` to save all tracked changes, including deletions. Name paths instead of `--tracked` to save only those paths or include new files. Review with `avc diff --text --capture KEY`, then author with `avc --experimental commit --capture KEY --request-key NEW_KEY --author 'Name <email>' -m 'Message'`. Commit uses the reviewed bytes even if you edit the live files again. If another operation changes the selection, it refuses rather than committing something else.
 3. Before leaving unfinished work, capture it and save its request key. Later, `history fork --capture KEY --to NEW_DIR` opens those exact bytes without touching the old directory. [Back up the repository](docs/ux.md#back-up-the-local-repository) separately from live files.
 4. For Git-backed work, [verify or publish the exact child of the pinned Git tip](docs/git.md#guarded-publication-to-a-local-bare-upstream). For native work, [return an independently authored revision](docs/ux.md#return-a-finished-native-revision) without moving the original selection.

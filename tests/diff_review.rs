@@ -84,6 +84,28 @@ fn reviews_exact_captured_lines_without_reading_later_edits_or_rendering_termina
     assert!(!review.contains('\x1b'));
     assert!(!review.contains("later live edit") && !review.contains("private"));
     assert_eq!(ok(capture_diff(project, "captured", &["--text"])), review);
+    assert_eq!(
+        ok(cli(project).args(["diff", "--saved"]).output().unwrap()),
+        review
+    );
+
+    assert!(
+        Command::new("mkfifo")
+            .arg(project.join("private-pipe"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(project.join("new-file"), b"explicit addition\n").unwrap();
+    let live = ok(cli(project).arg("diff").output().unwrap());
+    assert!(live.contains("+later live edit\n"), "{live}");
+    assert!(!live.contains("private-pipe") && !live.contains("new-file"));
+    let addition = ok(cli(project)
+        .args(["diff", "--path", "new-file"])
+        .output()
+        .unwrap());
+    assert!(addition.contains("+explicit addition\n"), "{addition}");
+    assert!(!addition.contains("later live edit"));
 
     let leaf = ok(diff(
         project,
@@ -126,6 +148,10 @@ fn reviews_exact_captured_lines_without_reading_later_edits_or_rendering_termina
     for status in [
         diff(project, before, after.root, &["--text", "--path", "text"]),
         capture_diff(project, "captured", &["--text", "--path", "text"]),
+        cli(project)
+            .args(["diff", "--saved", "--path", "text"])
+            .output()
+            .unwrap(),
     ] {
         assert!(!status.status.success());
         assert!(status.stdout.is_empty());
@@ -160,17 +186,25 @@ fn capture_key_reviews_and_authors_the_exact_selection_without_copying_roots_or_
             .status
             .success()
     );
-    for args in [vec![], vec![base.root.to_string()]] {
-        assert!(
-            !cli(project)
-                .arg("diff")
-                .args(args)
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
-    }
+    assert!(
+        !cli(project)
+            .arg("diff")
+            .arg(base.root.to_string())
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        !diff(project, base.root, saved.root, &["--saved"])
+            .status
+            .success()
+    );
+    assert!(
+        !capture_diff(project, "saved", &["--saved"])
+            .status
+            .success()
+    );
     let commit = |key: &str, selector: &[&str]| {
         cli(project)
             .arg("--experimental")

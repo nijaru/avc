@@ -83,17 +83,20 @@ struct Show {
     root: Option<Id>,
     path: Option<String>,
 }
-/// Compare two exact source roots or review a saved capture; no filesystem scan.
+/// Review unsaved tracked edits, saved changes, or two exact sources.
 #[derive(Args)]
 struct Diff {
-    #[usage(required_unless("--capture"), conflicts("--capture"))]
+    #[usage(conflicts("--capture", "--saved"))]
     left: Option<Id>,
-    #[usage(required_unless("--capture"), conflicts("--capture"))]
+    #[usage(conflicts("--capture", "--saved"))]
     right: Option<Id>,
     /// Compare this capture to its authored parent (or empty source if unborn).
-    #[usage(long)]
+    #[usage(long, conflicts("--saved"))]
     capture: Option<String>,
-    /// Also show escaped changed lines where bounded UTF-8 review is available.
+    /// Compare saved source to the last commit without scanning live files.
+    #[usage(long)]
+    saved: bool,
+    /// Include changed lines when using --capture or explicit roots.
     #[usage(long)]
     text: bool,
     /// Limit the comparison to one source path or subtree.
@@ -850,6 +853,83 @@ fn print_status_changes(changes: &[Difference], verbose: bool) {
     }
 }
 
+fn diff(project: &Path, args: Diff) -> Result<()> {
+    let path = args
+        .path
+        .map(|path| scope_paths(vec![path]).map(|mut paths| paths.remove(0)))
+        .transpose()?;
+    let (engine, [left, right], text) = match (args.left, args.right, args.capture, args.saved) {
+        (None, None, None, false) => {
+            let scope = if let Some(path) = &path {
+                CaptureScope::recursive_removing_missing(project, vec![path.clone()])?
+            } else {
+                CaptureScope::tracked(project)?
+            };
+            let (engine, roots) = Repository::preview_worktree(project, &scope)?;
+            (engine, roots, true)
+        }
+        (None, None, None, true) => {
+            let (engine, roots) = Repository::preview_saved(project)?;
+            (engine, roots, true)
+        }
+        (Some(left), Some(right), None, false) => {
+            let repo = Repository::open(project)?;
+            (
+                load_diff_sources(&repo, left, right)?,
+                [left, right],
+                args.text,
+            )
+        }
+        (None, None, Some(key), false) => {
+            let repo = Repository::open(project)?;
+            let captured = repo.captured_source(&key)?;
+            let left = match captured.revision {
+                Some(parent) => repo.revision(parent)?.root,
+                None => Engine::new().empty()?,
+            };
+            let right = captured.root;
+            (
+                load_diff_sources(&repo, left, right)?,
+                [left, right],
+                args.text,
+            )
+        }
+        _ => return Err("specify both exact roots, --capture KEY, --saved, or no selector".into()),
+    };
+    let changes = if let Some(path) = path {
+        engine.diff_at(left, right, &path)?
+    } else {
+        engine.diff(left, right)?
+    };
+    let mut review = avc::text::Review::default();
+    for change in changes {
+        println!(
+            "{}\t{} -> {}",
+            display_path(&change.path),
+            entry_text(&change.before),
+            entry_text(&change.after)
+        );
+        if text {
+            print_text_review(&engine, &mut review, &change.before, &change.after)?;
+        }
+    }
+    Ok(())
+}
+
+fn load_diff_sources(repo: &Repository, left: Id, right: Id) -> Result<Engine> {
+    let mut engine = repo.load_root(left)?;
+    let other = repo.load_root(right)?;
+    engine.import(
+        other
+            .objects()
+            .map(|(id, o)| Ok((id, o.encode()?)))
+            .collect::<avc::Result<Vec<_>>>()?,
+        right,
+        Limits::default(),
+    )?;
+    Ok(engine)
+}
+
 fn status(project: &Path, args: StatusArgs) -> Result<()> {
     let directory = args.from.as_deref().unwrap_or(project);
     let tracked = args.tracked || !args.worktree;
@@ -1480,6 +1560,9 @@ fn run(cli: CommandLine) -> Result<()> {
     if let Command::Status(args) = cli.command {
         return status(&cli.repository, args);
     }
+    if let Command::Diff(args) = cli.command {
+        return diff(&cli.repository, args);
+    }
     if let Command::History(History {
         command: HistoryCommand::Fork(args),
     }) = &cli.command
@@ -1502,7 +1585,9 @@ fn run(cli: CommandLine) -> Result<()> {
     }
     let mut repo = Repository::open(&cli.repository)?;
     match cli.command {
-        Command::Init(_) | Command::Backup(_) | Command::Status(_) => unreachable!(),
+        Command::Init(_) | Command::Backup(_) | Command::Status(_) | Command::Diff(_) => {
+            unreachable!()
+        }
         Command::Git(args) => {
             let https = args.https_options()?;
             match args.command {
@@ -1621,48 +1706,6 @@ fn run(cli: CommandLine) -> Result<()> {
                     }
                 }
                 Entry::Absent => return Err("path is absent in exact source".into()),
-            }
-        }
-        Command::Diff(args) => {
-            let (left, right) = match (args.left, args.right, args.capture) {
-                (Some(left), Some(right), None) => (left, right),
-                (None, None, Some(key)) => {
-                    let captured = repo.captured_source(&key)?;
-                    let base = match captured.revision {
-                        Some(parent) => repo.revision(parent)?.root,
-                        None => Engine::new().empty()?,
-                    };
-                    (base, captured.root)
-                }
-                _ => return Err("specify two roots or --capture KEY".into()),
-            };
-            let mut engine = repo.load_root(left)?;
-            let other = repo.load_root(right)?;
-            engine.import(
-                other
-                    .objects()
-                    .map(|(id, o)| Ok((id, o.encode()?)))
-                    .collect::<avc::Result<Vec<_>>>()?,
-                right,
-                Limits::default(),
-            )?;
-            let changes = if let Some(path) = args.path {
-                let paths = scope_paths(vec![path])?;
-                engine.diff_at(left, right, &paths[0])?
-            } else {
-                engine.diff(left, right)?
-            };
-            let mut review = avc::text::Review::default();
-            for change in changes {
-                println!(
-                    "{}\t{} -> {}",
-                    display_path(&change.path),
-                    entry_text(&change.before),
-                    entry_text(&change.after)
-                );
-                if args.text {
-                    print_text_review(&engine, &mut review, &change.before, &change.after)?;
-                }
             }
         }
         Command::Verify(args) => {

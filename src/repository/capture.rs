@@ -210,22 +210,31 @@ fn compare_live(engine: &mut Engine, root: Id, scope: &CaptureScope) -> Result<L
 }
 
 impl Repository {
+    fn open_for_inspection(project: &Path) -> Result<Self> {
+        let connection = open_read_only(project)?;
+        require_live_format(&connection)?;
+        Ok(Self { connection })
+    }
+
+    fn load_saved_pair(&self) -> Result<(Selection, [Id; 2], Engine)> {
+        let selected = self.status()?;
+        let head = match selected.revision {
+            Some(head) => self.revision(head)?.root,
+            None => Object::Map(crate::Node::Leaf(Vec::new())).id()?,
+        };
+        let roots = [head, selected.root];
+        Ok((selected, roots, self.load_roots(roots)?))
+    }
+
     /// Compare selected source to the authored head (or empty source at init),
     /// and optionally inspect live paths against that same selection. Fully
     /// verify the union of both retained roots within one closure budget.
     pub fn inspect_status(project: &Path, live: Option<&CaptureScope>) -> Result<StatusReport> {
-        let connection = open_read_only(project)?;
-        require_live_format(&connection)?;
-        let repo = Self { connection };
-        let selected = repo.status()?;
-        let head = match selected.revision {
-            Some(head) => repo.revision(head)?.root,
-            None => Object::Map(crate::Node::Leaf(Vec::new())).id()?,
-        };
-        let mut engine = repo.load_roots([head, selected.root])?;
-        let saved = engine.diff(head, selected.root)?;
+        let repo = Self::open_for_inspection(project)?;
+        let (selected, [head, root], mut engine) = repo.load_saved_pair()?;
+        let saved = engine.diff(head, root)?;
         let live = live
-            .map(|scope| compare_live(&mut engine, selected.root, scope))
+            .map(|scope| compare_live(&mut engine, root, scope))
             .transpose()?;
         Ok(StatusReport {
             selected,
@@ -234,13 +243,25 @@ impl Repository {
         })
     }
 
+    /// Read the exact authored and saved source roots for review, without a live scan.
+    pub fn preview_saved(project: &Path) -> Result<(Engine, [Id; 2])> {
+        let (_, roots, engine) = Self::open_for_inspection(project)?.load_saved_pair()?;
+        Ok((engine, roots))
+    }
+
+    /// Read selected source and an ephemeral live candidate. The candidate is
+    /// not stored or selected. A later capture observes live files anew.
+    pub fn preview_worktree(project: &Path, scope: &CaptureScope) -> Result<(Engine, [Id; 2])> {
+        let (selected, mut engine) = Self::open_for_inspection(project)?.load()?;
+        let (observed, _) = observe_scope(&mut engine, selected.root, scope)?;
+        Ok((engine, [selected.root, observed.root]))
+    }
+
     /// Compare a bounded live scope to the exact selected source using capture's
     /// observation policy. Neither repository state nor live files are updated.
     /// A later capture is a new observation, not confirmation of these bytes.
     pub fn inspect_worktree(project: &Path, scope: &CaptureScope) -> Result<WorktreeStatus> {
-        let connection = open_read_only(project)?;
-        require_live_format(&connection)?;
-        let (selected, mut engine) = Self { connection }.load()?;
+        let (selected, mut engine) = Self::open_for_inspection(project)?.load()?;
         let LiveStatus {
             differences,
             observed,

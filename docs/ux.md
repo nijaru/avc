@@ -135,6 +135,31 @@ avc --experimental recover capture "$capture_key" --to ../recovered
 
 Recovery verifies the complete source the capture selected, including any previously selected siblings outside the capture scope. It uses the receipt's root even after undo, later edits or removal of the original directory. It cannot recover uncaptured live edits. Only an absent destination with non-symlink parents is allowed. Unresolved conflicts or damaged source refuse before creating it. If output fails partway, AVC leaves the new directory for inspection; it does not overwrite, resume or clean it up on retry. No commit, ref, current selection or workspace changes. The output is ordinary files, not a repository or history export.
 
+### Resume a capture in an independent repository
+
+Use a committed capture key from `recover list`. Transfer its selected source **and the authored ancestry it had at capture**, not the current source/head:
+
+```sh
+avc export --history --capture "$capture_key" --output ../resume.avc
+mkdir ../resumed
+avc --repository ../resumed --experimental init
+avc --repository ../resumed --experimental import --history \
+  --input ../resume.avc --request-key resume
+```
+
+Choose unused paths for the bundle and destination. The imported selection has its own generation (initially 1 after import). If the saved bytes are ready, commit them there under that generation. Otherwise restore into a fresh directory, edit those files, and capture the paths to include:
+
+```sh
+avc --repository ../resumed --experimental restore --to ../resumed/files
+# Edit ../resumed/files/path/to/file.
+avc --repository ../resumed --experimental capture --from ../resumed/files \
+  --expected-generation 1 --request-key capture-edit path/to/file
+avc --repository ../resumed --experimental commit --expected-generation 2 \
+  --request-key finish --author 'Example <example@example.test>' -m 'Finish saved work'
+```
+
+Import verifies the full transferred history and preserves the original authored parent, if any, without authoring the captured source. Commits in the new repository do not advance the original selection or refs. This is an independent copy, not a linked workspace: names, receipts and later revisions outside the capture's history do not transfer. No files are overwritten and no unobserved live edits are captured. Normal export, import and fresh restore failure rules apply separately; this sequence is not one transaction.
+
 ### Open an authored snapshot beside current work
 
 ```sh

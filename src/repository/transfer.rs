@@ -305,7 +305,17 @@ impl Repository {
     /// Durably publish a selected-history file by exclusive creation and checked
     /// file/parent syncs. Existing output is never overwritten or automatically removed.
     pub fn export_history_file(&self, path: &Path) -> Result<Selection> {
-        let selected = self.status()?;
+        self.write_history_file(self.status()?, path)
+    }
+
+    /// Export the source and authored ancestry selected by a committed capture.
+    /// Current selection, live files and local receipts are not part of the
+    /// transfer. Uses the same verification and exclusive output as history export.
+    pub fn export_capture_history_file(&self, key: &str, path: &Path) -> Result<Selection> {
+        self.write_history_file(self.captured_source(key)?, path)
+    }
+
+    fn write_history_file(&self, selected: Selection, path: &Path) -> Result<Selection> {
         let bundle = self.prepare_export(selected.root, selected.revision)?;
         complete_file(path, |output| bundle.write(output, Format::History))?;
         Ok(selected)

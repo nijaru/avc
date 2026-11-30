@@ -84,6 +84,9 @@ struct Export {
     /// Include selected source, authored head and its complete native ancestry.
     #[usage(long, conflicts("--root"))]
     history: bool,
+    /// Use the exact after-selection of a committed capture, rather than the current selection.
+    #[usage(long, requires("--history"))]
+    capture: Option<String>,
     #[usage(long)]
     root: Option<Id>,
     #[usage(long)]
@@ -1353,13 +1356,23 @@ fn run(cli: CommandLine) -> Result<()> {
         }
         Command::Export(args) => {
             if args.history {
-                let snapshot = repo.export_history_file(&args.output)?;
+                let (snapshot, scope) = if let Some(key) = args.capture {
+                    (
+                        repo.export_capture_history_file(&key, &args.output)?,
+                        format!("capture {key:?}"),
+                    )
+                } else {
+                    (
+                        repo.export_history_file(&args.output)?,
+                        "selected".to_owned(),
+                    )
+                };
                 let head = snapshot
                     .revision
                     .map(|id| id.to_string())
                     .unwrap_or_else(|| "unborn".to_owned());
                 println!(
-                    "Exported selected history: root={} revision={head}; retained Git origins included when needed; named refs, local operations, instance/workspace and derived Git maps excluded.",
+                    "Exported {scope} history: root={} revision={head}; retained Git origins included when needed; named refs, local operations, instance/workspace and derived Git maps excluded.",
                     snapshot.root
                 );
             } else {

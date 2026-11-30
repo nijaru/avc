@@ -180,14 +180,6 @@ fn create_directory(path: &Path) -> Result<()> {
     fs::create_dir(path).map_err(|error| files_error(path, error))
 }
 
-fn require_absent(path: &Path) -> Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => Err(Error::AlreadyExists(path.to_owned())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-    }
-}
-
 fn files_error(path: &Path, error: std::io::Error) -> Error {
     if error.kind() == std::io::ErrorKind::AlreadyExists {
         Error::AlreadyExists(path.to_owned())

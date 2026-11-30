@@ -61,13 +61,14 @@ pub use restack_scope::RevisionRewrite;
 mod references;
 pub use references::{NamedRef, RefName, RefOperation, RefReceipt, RefValue, TrackedGit};
 mod transfer;
-pub use transfer::FileReplacement;
+pub use transfer::{FileReplacement, ForkPoint};
 
 #[derive(Debug)]
 pub enum Error {
     Io(std::io::Error),
     Sqlite(rusqlite::Error),
     Source(crate::Error),
+    Materialize(crate::materialize::Error),
     AlreadyExists(PathBuf),
     Invalid(String),
     Limit(&'static str),
@@ -114,6 +115,7 @@ impl fmt::Display for Error {
             Self::Io(e) => e.fmt(f),
             Self::Sqlite(e) => e.fmt(f),
             Self::Source(e) => e.fmt(f),
+            Self::Materialize(e) => e.fmt(f),
             Self::AlreadyExists(p) => write!(f, "repository path already exists: {}", p.display()),
             Self::Invalid(s) => write!(f, "invalid repository data: {s}"),
             Self::Limit(s) => write!(f, "repository resource limit: {s}"),
@@ -222,6 +224,7 @@ impl std::error::Error for Error {
             Self::Io(e) => Some(e),
             Self::Sqlite(e) => Some(e),
             Self::Source(e) => Some(e),
+            Self::Materialize(e) => Some(e),
             _ => None,
         }
     }
@@ -1576,6 +1579,13 @@ fn checked_payload<'a>(
         return Err(invalid("object payload length"));
     }
     Ok(payload)
+}
+fn require_absent(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Err(Error::AlreadyExists(path.to_owned())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 fn require_file(path: &Path) -> Result<()> {
     if !fs::symlink_metadata(path)?.file_type().is_file() {

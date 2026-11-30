@@ -170,28 +170,25 @@ Recovery verifies the complete source the capture selected, including any previo
 
 ### Resume a capture in an independent repository
 
-Use a committed capture key from `recover list`. Transfer its selected source **and the authored ancestry it had at capture**, not the current source/head:
+Use a committed capture key from `recover list` to open its exact selected source and the authored ancestry it had at capture:
 
 ```sh
-avc export --history --capture "$capture_key" --output ../resume.avc
-mkdir ../resumed
-avc --repository ../resumed --experimental init
-avc --repository ../resumed --experimental import --history \
-  --input ../resume.avc --request-key resume
-```
-
-Choose unused paths for the bundle and destination. The imported selection has its own generation (initially 1 after import). If the saved bytes are ready, commit them there under that generation. Otherwise restore into a fresh directory, edit those files, and capture the paths to include:
-
-```sh
-avc --repository ../resumed --experimental restore --to ../resumed/files
-# Edit ../resumed/files/path/to/file.
-avc --repository ../resumed --experimental capture --from ../resumed/files \
+avc --experimental history fork --capture "$capture_key" --to ../resumed
+# Edit ../resumed/path/to/file.
+avc --repository ../resumed status --worktree path/to/file
+avc --repository ../resumed --experimental capture --from ../resumed \
   --expected-generation 1 --request-key capture-edit path/to/file
 avc --repository ../resumed --experimental commit --expected-generation 2 \
   --request-key finish --author 'Example <example@example.test>' -m 'Finish saved work'
 ```
 
-Import verifies the full transferred history and preserves the original authored parent, if any, without authoring the captured source. Commits in the new repository do not advance the original selection or refs. This is an independent copy, not a linked workspace: names, receipts and later revisions outside the capture's history do not transfer. No files are overwritten and no unobserved live edits are captured. Normal export, import and fresh restore failure rules apply separately; this sequence is not one transaction.
+If the saved bytes are already ready, commit them at generation 1 without a new capture. To start a separate task from an authored snapshot instead, use `history fork --revision ID --to NEW_DIR`. Neither form reads current live files or changes the original selection, refs or live files.
+
+A fork verifies the complete transferred history and materializes the exact source in a separate writable project. The new store has its own identity, selection at generation 1, and import receipt (`fork`). It does not inherit names, upstream bindings, or private receipts. Retained Git origins in the copied history are preserved; [native history return](#return-a-finished-native-revision) still requires native-only ancestry.
+
+On Linux and macOS, choose an unused path outside the source project under an existing trusted local parent. AVC prepares the files and database together and publishes them by a single no-replace directory rename. Existing paths, including symlinks and empty directories, are refused. Conflicts, damaged history and top-level administration bindings (`.avc` or `.git`) refuse without publishing. If interrupted, the destination is either absent or a complete project with an uncertain acknowledgement. Check its exact selection with `status` and verify the expected root before using it; a retry never replaces it. A leftover private `.avc-fork-*` directory can be removed after confirming the command is no longer running. This is not a linked workspace or power-loss qualification.
+
+To move the capture between machines, use `export --history --capture KEY`, then initialize a fresh store, `import --history` and `restore` separately. That sequence has the usual export, import and restore failure boundaries.
 
 ### Return a finished native revision
 
@@ -220,7 +217,7 @@ avc --experimental restore --revision "$revision" --to ../reference-tree
 
 Use the exact revision ID, not its ref name. A later ref move cannot change the revision you pinned. `--revision` and `--root` are alternative inputs; with neither, `restore` uses the current selected source. Revision restore checks the revision metadata and complete target source, not all historical file bytes. It works even if the current selection contains uncommitted changes and does not read or change live edits.
 
-This creates only a new directory of ordinary files. It does not select the revision, change a ref, or register a workspace. If interrupted, the destination may be incomplete. Keep it for inspection or use a different fresh path; retry never resumes or overwrites an existing directory.
+This creates only a new directory of ordinary files. To open a writable AVC project instead, use [`history fork --revision`](#resume-a-capture-in-an-independent-repository). Restore does not select the revision, change a ref, or register a workspace. If interrupted, the destination may be incomplete. Keep it for inspection or use a different fresh path; retry never resumes or overwrites an existing directory.
 
 ### Future workspace and checkpoint workflow
 

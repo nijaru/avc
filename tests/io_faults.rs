@@ -685,6 +685,85 @@ fn interrupted_database_restore_does_not_expose_a_store_at_an_unsynced_project_e
     assert_eq!(Repository::open(&fresh).unwrap().status().unwrap(), saved);
 }
 
+#[test]
+fn fork_only_exposes_complete_projects_even_when_the_process_exits_without_ack() {
+    use avc::repository::CaptureScope;
+
+    let h = Harness::new();
+    let scratch = h.scratch.path().canonicalize().unwrap();
+    let source = scratch.join("source");
+    fs::create_dir(&source).unwrap();
+    let bytes = b"authored project";
+    fs::write(source.join("file"), bytes).unwrap();
+    let scope = CaptureScope::new(&source, vec![vec![b"file".to_vec()]]).unwrap();
+    let mut repo = Repository::init(&source).unwrap();
+    repo.capture(&scope, 0, "source").unwrap();
+    let authored = repo
+        .commit("Example <example@test.invalid>", "Base", 1, "base")
+        .unwrap()
+        .after;
+    let revision = authored.revision.unwrap().to_string();
+    fs::write(source.join("file"), b"dirty live source").unwrap();
+    drop(repo);
+
+    let outputs = scratch.join("output-scope");
+    let parent = outputs.join(".avc/forks");
+    fs::create_dir_all(&parent).unwrap();
+    let target = parent.join("target");
+    let fork = || {
+        cli(
+            &source,
+            &[
+                "--experimental",
+                "history",
+                "fork",
+                "--revision",
+                &revision,
+                "--to",
+                target.to_str().unwrap(),
+            ],
+        )
+    };
+    let (baseline, events) = h.inject(&mut fork(), &outputs, "exit", 0);
+    assert_success(&baseline, "fork baseline");
+    let before_publish = events
+        .iter()
+        .find(|event| event.path.ends_with("/project/file") && event.partial_eligible())
+        .expect("staged materialization write");
+    let after_publish = events
+        .iter()
+        .rfind(|event| {
+            event.path == "/forks"
+                && matches!(event.op.as_str(), "fsync" | "F_FULLFSYNC" | "fdatasync")
+        })
+        .expect("published parent sync");
+    fs::remove_dir_all(&target).unwrap();
+
+    let (interrupted, trace) = h.inject(&mut fork(), &outputs, "exit", before_publish.n);
+    assert_eq!(interrupted.status.code(), Some(EXIT));
+    assert!(interrupted.stdout.is_empty() && !target.exists());
+    assert!(trace.last().unwrap().path.ends_with("/project/file"));
+
+    let (unacknowledged, trace) = h.inject(&mut fork(), &outputs, "exit", after_publish.n);
+    assert_eq!(unacknowledged.status.code(), Some(EXIT));
+    assert!(unacknowledged.stdout.is_empty());
+    assert_eq!(trace.last().unwrap().path, "/forks");
+    assert_eq!(fs::read(target.join("file")).unwrap(), bytes);
+    let published = Repository::open(&target).unwrap().status().unwrap();
+    assert_eq!(
+        (published.root, published.revision, published.generation),
+        (authored.root, authored.revision, 1)
+    );
+    fs::write(target.join("file"), b"later local edit").unwrap();
+    assert!(!h.run(&mut fork()).status.success());
+    assert_eq!(fs::read(target.join("file")).unwrap(), b"later local edit");
+    assert_eq!(fs::read(source.join("file")).unwrap(), b"dirty live source");
+    assert_eq!(
+        Repository::open(&source).unwrap().status().unwrap(),
+        authored
+    );
+}
+
 fn export_command(project: &Path, output: &Path) -> Command {
     cli(project, &["export", "--output", output.to_str().unwrap()])
 }

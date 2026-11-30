@@ -94,7 +94,7 @@ pub struct CaptureReport {
 fn refused(context: &str, reason: impl std::fmt::Display) -> crate::repository::Error {
     crate::repository::Error::Invalid(format!("observation refused at {context}: {reason}"))
 }
-fn administrative(name: &[u8]) -> bool {
+pub(crate) fn administrative(name: &[u8]) -> bool {
     name.eq_ignore_ascii_case(b".avc") || name.eq_ignore_ascii_case(b".git")
 }
 

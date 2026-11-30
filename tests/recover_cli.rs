@@ -37,7 +37,6 @@ fn captured_work_can_resume_independently_and_return_for_native_merge() {
     let original = root.join("original");
     let resumed = root.join("resumed");
     fs::create_dir(&original).unwrap();
-    fs::create_dir(&resumed).unwrap();
     let run = |dir: &Path, args: &[&str]| success(cli(dir, args));
     let commit = |dir: &Path, generation: &str, key: &str| {
         run(
@@ -161,19 +160,119 @@ fn captured_work_can_resume_independently_and_return_for_native_merge() {
     assert!(report.contains(&format!("root={} revision={parent}", pinned.root)));
     assert!(fs::read(&bundle).unwrap().starts_with(b"AVCHIS01"));
 
-    run(&resumed, &["--experimental", "init"]);
-    run(
-        &resumed,
-        &[
+    let files = if cfg!(any(target_os = "linux", target_os = "macos")) {
+        let target = resumed.to_str().unwrap();
+        refused(
+            cli(
+                &original,
+                &["history", "fork", "--capture", key, "--to", target],
+            ),
+            "writes require --experimental",
+        );
+        refused(
+            cli(
+                &original,
+                &["--experimental", "history", "fork", "--to", target],
+            ),
+            "requires exactly one",
+        );
+        refused(
+            cli(
+                &original,
+                &[
+                    "--experimental",
+                    "history",
+                    "fork",
+                    "--capture",
+                    "base",
+                    "--to",
+                    target,
+                ],
+            ),
+            "requires a committed capture receipt",
+        );
+        assert!(!resumed.exists());
+        let fork = [
             "--experimental",
-            "import",
-            "--history",
-            "--input",
-            bundle.to_str().unwrap(),
-            "--request-key",
-            "resume",
-        ],
-    );
+            "history",
+            "fork",
+            "--capture",
+            key,
+            "--to",
+            target,
+        ];
+        run(&original, &fork);
+        refused(cli(&original, &fork), "path already exists");
+
+        let authored = root.join("authored");
+        run(
+            &original,
+            &[
+                "--experimental",
+                "history",
+                "fork",
+                "--revision",
+                &parent.to_string(),
+                "--to",
+                authored.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(status(&authored).revision, Some(parent));
+        let instance = |project: &Path| -> Vec<u8> {
+            rusqlite::Connection::open(project.join(".avc/store.sqlite"))
+                .unwrap()
+                .query_row("SELECT instance FROM repository", [], |row| row.get(0))
+                .unwrap()
+        };
+        assert_ne!(instance(&original), instance(&authored));
+        assert_ne!(instance(&authored), instance(&resumed));
+        assert!(
+            run(&authored, &["status", "--worktree"])
+                .contains("No differences in observed scopes.")
+        );
+        let dangling = root.join("dangling");
+        symlink("missing", &dangling).unwrap();
+        refused(
+            cli(
+                &original,
+                &[
+                    "--experimental",
+                    "history",
+                    "fork",
+                    "--revision",
+                    &parent.to_string(),
+                    "--to",
+                    dangling.to_str().unwrap(),
+                ],
+            ),
+            "path already exists",
+        );
+        assert_eq!(fs::read_link(dangling).unwrap(), Path::new("missing"));
+        assert_eq!(fs::read(authored.join("note")).unwrap(), base_bytes);
+        assert!(!authored.join("different").exists());
+        resumed.clone()
+    } else {
+        fs::create_dir(&resumed).unwrap();
+        run(&resumed, &["--experimental", "init"]);
+        run(
+            &resumed,
+            &[
+                "--experimental",
+                "import",
+                "--history",
+                "--input",
+                bundle.to_str().unwrap(),
+                "--request-key",
+                "resume",
+            ],
+        );
+        let files = resumed.join("files");
+        run(
+            &resumed,
+            &["--experimental", "restore", "--to", files.to_str().unwrap()],
+        );
+        files
+    };
     let imported = status(&resumed);
     assert_eq!(
         (imported.root, imported.revision, imported.generation),
@@ -181,11 +280,6 @@ fn captured_work_can_resume_independently_and_return_for_native_merge() {
     );
     assert!(run(&resumed, &["recover", "list"]).is_empty());
     assert!(run(&resumed, &["ref", "list"]).is_empty());
-    let files = resumed.join("files");
-    run(
-        &resumed,
-        &["--experimental", "restore", "--to", files.to_str().unwrap()],
-    );
     assert_eq!(fs::read(files.join("note")).unwrap(), pinned_bytes);
     assert_eq!(fs::read(files.join("shared")).unwrap(), b"same sibling\r\n");
     fs::write(files.join("note"), b"finished independently\n").unwrap();
@@ -428,8 +522,100 @@ fn captured_work_can_resume_independently_and_return_for_native_merge() {
     let damaged = root.join("damaged.avc");
     refused(exported(key, &damaged), "object hash mismatch");
     assert!(!damaged.exists());
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
+        let bad_fork = root.join("damaged-fork");
+        refused(
+            cli(
+                &original,
+                &[
+                    "--experimental",
+                    "history",
+                    "fork",
+                    "--capture",
+                    key,
+                    "--to",
+                    bad_fork.to_str().unwrap(),
+                ],
+            ),
+            "object hash mismatch",
+        );
+        assert!(!bad_fork.exists());
+    }
     assert_eq!(status(&original), after_merge);
     assert_eq!(status(&resumed), result);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn fork_refuses_a_nested_destination_or_source_administration_binding() {
+    use avc::{
+        Entry,
+        engine::{Edit, Engine},
+    };
+
+    let scratch = tempfile::tempdir().unwrap();
+    let source = scratch.path().join("source");
+    fs::create_dir(&source).unwrap();
+    let mut repo = Repository::init(&source).unwrap();
+    let mut engine = Engine::new();
+    let empty = engine.empty().unwrap();
+    let fork = |revision: avc::Id, destination: &Path| {
+        cli(
+            &source,
+            &[
+                "--experimental",
+                "history",
+                "fork",
+                "--revision",
+                &revision.to_string(),
+                "--to",
+                destination.to_str().unwrap(),
+            ],
+        )
+    };
+    let base = repo
+        .commit("Example <example@test.invalid>", "Base", 0, "base")
+        .unwrap()
+        .after;
+    let nested = source.join("nested");
+    refused(
+        fork(base.revision.unwrap(), &nested),
+        "must be outside the source project",
+    );
+    assert!(!nested.exists());
+    for (i, name) in [".avc", ".GiT"].iter().enumerate() {
+        let root = engine
+            .edit(
+                empty,
+                &[Edit {
+                    path: vec![name.as_bytes().to_vec()],
+                    expected: Entry::Absent,
+                    value: Entry::Directory(empty),
+                }],
+            )
+            .unwrap();
+        let selected = repo
+            .commit_source(&engine, root, (1 + 2 * i) as u64, name)
+            .unwrap()
+            .after;
+        let authored = repo
+            .commit(
+                "Example <example@test.invalid>",
+                "Admin binding",
+                selected.generation,
+                &format!("commit-{i}"),
+            )
+            .unwrap()
+            .after;
+        let destination = scratch.path().join("refused");
+        refused(
+            fork(authored.revision.unwrap(), &destination),
+            "top-level .avc or .git",
+        );
+        assert!(!destination.exists());
+        assert_eq!(repo.status().unwrap(), authored);
+    }
+    assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 1);
 }
 
 #[test]

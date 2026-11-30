@@ -529,7 +529,7 @@ struct GitForeignPush {
     #[usage(long)]
     expected_commit: avc::git::GitOid,
 }
-/// Local history queries and generation-checked selection; no workspace or remote effects.
+/// Inspect history, update local selections or names, or open an independent project.
 #[derive(Args)]
 struct History {
     #[usage(subcommand)]
@@ -543,8 +543,22 @@ enum HistoryCommand {
     Undo(Undo),
     /// Admit a pinned clean native history bundle into a name, without selecting it.
     Receive(ReceiveHistory),
+    /// Open an exact revision or capture in a fresh independent writable project.
+    Fork(ForkHistory),
     /// Find the unique best common ancestor and pinned source roots; does not merge.
     MergeBase(MergeBaseArgs),
+}
+#[derive(Args)]
+struct ForkHistory {
+    /// Exact stored authored revision, not a ref name.
+    #[usage(long, conflicts("--capture"))]
+    revision: Option<Id>,
+    /// Request key of a committed capture (can include uncommitted source).
+    #[usage(long)]
+    capture: Option<String>,
+    /// New directory under an existing local parent; never replace a path.
+    #[usage(long)]
+    to: PathBuf,
 }
 #[derive(Args)]
 struct ReceiveHistory {
@@ -1357,6 +1371,7 @@ fn run(cli: CommandLine) -> Result<()> {
                 command: HistoryCommand::Select(_)
                     | HistoryCommand::Undo(_)
                     | HistoryCommand::Receive(_)
+                    | HistoryCommand::Fork(_)
             })
             | Command::Ref(References {
                 command: RefCommand::Set(_)
@@ -1408,6 +1423,26 @@ fn run(cli: CommandLine) -> Result<()> {
             print_status(Repository::open(&cli.repository)?.status()?, "not scanned");
             Ok(())
         };
+    }
+    if let Command::History(History {
+        command: HistoryCommand::Fork(args),
+    }) = &cli.command
+    {
+        use avc::repository::ForkPoint;
+        let point = match (args.revision, args.capture.as_deref()) {
+            (Some(id), None) => ForkPoint::Revision(id),
+            (None, Some(key)) => ForkPoint::Capture(key),
+            _ => {
+                return Err("history fork requires exactly one of --revision and --capture".into());
+            }
+        };
+        let saved = Repository::fork_to(&cli.repository, point, &args.to)?;
+        print_status(saved, "not scanned");
+        println!(
+            "Opened an independent project at {:?}; source selection and files untouched.",
+            args.to
+        );
+        return Ok(());
     }
     let mut repo = Repository::open(&cli.repository)?;
     match cli.command {
@@ -1790,6 +1825,7 @@ fn run(cli: CommandLine) -> Result<()> {
                 )?;
                 print_ref_receipt(&receipt);
             }
+            HistoryCommand::Fork(_) => unreachable!("fork opens its own stores"),
             HistoryCommand::MergeBase(args) => {
                 let base = repo.merge_base(args.left.parse()?, args.right.parse()?)?;
                 println!(

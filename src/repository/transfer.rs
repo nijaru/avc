@@ -34,6 +34,9 @@ impl Format {
     }
 }
 
+mod fork;
+pub use fork::ForkPoint;
+
 struct Bundle {
     root: Id,
     revision: Option<Id>,
@@ -521,6 +524,16 @@ impl Repository {
         check_request_key(request_key)?;
         let prior = self.selection_receipt(request_key)?;
         let bundle = Bundle::read(reader, format)?;
+        self.admit_bundle(bundle, format, request_key, prior)
+    }
+
+    fn admit_bundle(
+        &mut self,
+        bundle: Bundle,
+        format: Format,
+        request_key: &str,
+        prior: Option<SelectionReceipt>,
+    ) -> Result<SelectionReceipt> {
         let mutation = match format {
             Format::Source => Mutation::Source {
                 root: bundle.root,

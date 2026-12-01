@@ -176,8 +176,12 @@ impl Repository {
                 endpoint.require_tip(expected)?;
                 let staged = StagedGit::init()?;
                 let prepared = self.prepare_git_export(&staged.store, revision)?;
-                prepared.plan.write(&staged.store)?;
-                endpoint.verify_staged_fast_forward(staged, expected, prepared.commit)?;
+                endpoint.verify_native_fast_forward(
+                    staged,
+                    &prepared.plan,
+                    expected,
+                    prepared.commit,
+                )?;
                 Ok((
                     prepared.commit,
                     Attempt::Local {

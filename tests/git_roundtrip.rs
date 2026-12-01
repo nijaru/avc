@@ -3522,6 +3522,150 @@ fn has_secret(data: &[u8]) -> bool {
         .any(|secret| data.windows(secret.len()).any(|part| part == secret))
 }
 
+#[cfg(unix)]
+#[test]
+fn local_native_push_stages_only_missing_objects_before_borrowing_receiver() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let f = Fixture::new();
+    let (native, mut repo) = f.native();
+    let name = track_main(&f, &mut repo);
+    put(&mut repo, "edit", b"README", b"new README\n");
+    let revision = author(&mut repo, "Native <native@example.test>", "publish").to_string();
+    let expected = f.commit.to_string();
+    let work = tempfile::tempdir().unwrap();
+    let commands = work.path().join("commands");
+    let wrapper = work.path().join("git");
+    let path = std::env::var_os("PATH").unwrap();
+    let git_exe = std::env::split_paths(&path)
+        .map(|dir| dir.join("git"))
+        .find(|path| path.is_file())
+        .unwrap()
+        .canonicalize()
+        .unwrap();
+    let remote = f.git.canonicalize().unwrap();
+    fs::write(
+        &wrapper,
+        format!(
+            r#"#!/bin/sh
+root='' kind='' write='' hash='' next=''
+for arg do
+  case "$next" in
+    root) root="$arg"; next=''; continue;;
+    kind) kind="$arg"; next=''; continue;;
+  esac
+  case "$arg" in
+    --git-dir) next=root;;
+    hash-object) hash=1;;
+    -t) next=kind;;
+    -w) write=1;;
+  esac
+done
+if [ -n "$hash" ]; then
+  if [ -n "$write" ]; then
+    if [ -e "$root/objects/info/alternates" ]; then
+      printf 'unexpected write with alternate\n' >&2
+      exit 97
+    fi
+    if [ "$root" = '{}' ]; then slot=receiver; else slot=scratch; fi
+    printf 'write %s %s\n' "$slot" "$kind" >> '{}'
+  else
+    printf 'check %s\n' "$kind" >> '{}'
+  fi
+fi
+exec '{}' "$@"
+"#,
+            remote.display(),
+            commands.display(),
+            commands.display(),
+            git_exe.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(work.path().to_owned()).chain(std::env::split_paths(&path)),
+    )
+    .unwrap();
+    let run = || {
+        cli_command(
+            native.path(),
+            &[
+                "--experimental",
+                "git",
+                "push",
+                "--upstream",
+                name.as_str(),
+                "--revision",
+                &revision,
+                "--expected-generation",
+                "1",
+                "--expected-commit",
+                &expected,
+                "--request-key",
+                "sparse-stage",
+            ],
+        )
+        .env("PATH", &path)
+        .output()
+        .unwrap()
+    };
+
+    // A well-formed but wrong payload in an old slot is not "present enough".
+    // It must refuse before an intent, before isolated writes or ref effects.
+    let original = hash(&remote, "blob", b"line one\r\nline two\n");
+    let other = hash(&remote, "blob", b"line Xne\r\nline two\n");
+    let loose = |oid: &str| remote.join("objects").join(&oid[..2]).join(&oid[2..]);
+    let slot = loose(&original);
+    let saved = work.path().join("original");
+    fs::rename(&slot, &saved).unwrap();
+    fs::copy(loose(&other), &slot).unwrap();
+    let before = objects(&remote);
+    let refusal = run();
+    assert!(!refusal.status.success());
+    assert!(text(refusal.stderr).contains("stored Git candidate differs from plan"));
+    assert!(repo.receipt("sparse-stage").unwrap().is_none());
+    assert_eq!(objects(&remote), before);
+    assert!(!fs::read_to_string(&commands).unwrap().contains("write "));
+    fs::rename(saved, slot).unwrap();
+
+    fs::write(&commands, "").unwrap();
+    success(run());
+    let calls = fs::read_to_string(&commands).unwrap();
+    assert!(!calls.lines().any(|line| line == "check blob"), "{calls}");
+    assert!(calls.lines().any(|line| line == "check tree"));
+    assert!(calls.lines().any(|line| line == "check commit"));
+    let mut writes = calls
+        .lines()
+        .filter(|line| line.starts_with("write "))
+        .collect::<Vec<_>>();
+    writes.sort_unstable();
+    assert_eq!(
+        writes,
+        [
+            "write receiver blob",
+            "write receiver commit",
+            "write receiver tree",
+            "write scratch blob",
+            "write scratch commit",
+            "write scratch tree"
+        ]
+    );
+    let candidate = text(git(&remote, &["rev-parse", "refs/heads/main"], b""));
+    assert_eq!(
+        text(git(
+            &remote,
+            &["show", "-s", "--format=%P", &candidate],
+            b""
+        )),
+        &expected[5..]
+    );
+    assert_eq!(
+        git(&remote, &["show", "refs/heads/main:README"], b""),
+        b"new README\n"
+    );
+}
+
 #[test]
 fn push_preflight_refuses_stale_nonfastforward_and_incomplete_graphs_without_target_writes() {
     let f = Fixture::new();

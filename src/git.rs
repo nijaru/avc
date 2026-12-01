@@ -345,9 +345,9 @@ impl GitStore {
                     // neither pipe must hold the full input or output.
                     writeln!(stdin, "{}", oid.hex())?;
                     match read_object_frame(&mut stdout, oid, kind, MAX_OBJECT_BYTES)? {
-                        // The plan has already checked these exact bytes with
-                        // both AVC's collision-detecting hash and stock Git.
-                        // Equality validates the stored payload against both.
+                        // The plan checked the collision-detecting hash and,
+                        // for structured objects, stock Git's grammar.
+                        // Equality carries those checks over to the slot.
                         Some(actual) if actual == raw => {}
                         Some(_) => return Err(invalid("stored Git candidate differs from plan")),
                         None => missing.push(oid),
@@ -1015,7 +1015,11 @@ impl PlannedObjects {
         } else {
             self.budget.add(raw.len())?;
             self.objects.insert(oid, (kind, raw.to_vec()));
-            self.unchecked.push(oid);
+            // Blobs are opaque bytes; only structured objects have additional
+            // stock Git admission rules beyond the exact hash above.
+            if kind != Kind::Blob {
+                self.unchecked.push(oid);
+            }
         }
         Ok(oid)
     }
@@ -1132,10 +1136,14 @@ impl GitPlan {
     }
 
     pub fn write(&self, store: &GitStore) -> Result<()> {
+        self.usable_objects()?.write(store)
+    }
+
+    fn usable_objects(&self) -> Result<&PlannedObjects> {
         if self.failed {
             return Err(invalid("Git preflight plan has failed"));
         }
-        self.planned.write(store)
+        Ok(&self.planned)
     }
 }
 
@@ -1203,11 +1211,16 @@ fn native_commit_payload(
 
 impl PlannedObjects {
     fn write(&self, store: &GitStore) -> Result<()> {
-        // Preflight every planned object, not just the candidate commit. Do
-        // not treat a corrupt slot or failed read as missing. References to
-        // opaque OIDs outside a plan are not an availability claim.
+        let missing = self.preflight(store)?;
+        self.install_missing(store, &missing)
+    }
+
+    fn preflight(&self, store: &GitStore) -> Result<Vec<GitOid>> {
+        // Check structured-object admission in this store, and check every
+        // present slot against the exact bytes in the plan, including blobs.
+        // Opaque references outside the plan are not availability claims.
         for (oid, (kind, raw)) in &self.objects {
-            if store.hash(*kind, raw, false)? != *oid {
+            if *kind != Kind::Blob && store.hash(*kind, raw, false)? != *oid {
                 return Err(invalid("Git admission hash mismatch"));
             }
         }
@@ -1225,6 +1238,15 @@ impl PlannedObjects {
                 }
             }
         }
+        Ok(missing)
+    }
+
+    // Use only a checked missing set from this plan. A private scratch store
+    // can take that subset before borrowing the checked receiver read-only.
+    fn install_missing(&self, store: &GitStore, missing: &[GitOid]) -> Result<()> {
+        if missing.is_empty() {
+            return Ok(());
+        }
         let installed = || {
             missing.iter().map(|&oid| {
                 let (kind, raw) = &self.objects[&oid];
@@ -1235,9 +1257,6 @@ impl PlannedObjects {
             if store.hash(kind, raw, true)? != oid {
                 return Err(invalid("Git write hash mismatch"));
             }
-        }
-        if missing.is_empty() {
-            return Ok(());
         }
         // hash-object -w can succeed without replacing a corrupt loose slot.
         // Read back every installed object and check bytes against the plan

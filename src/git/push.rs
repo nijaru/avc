@@ -28,9 +28,25 @@ impl BarePush {
         })
     }
 
+    /// Borrow exact objects the receiver already owns. Write only the absent
+    /// subset to the isolated scratch store before attaching the alternate.
+    /// Publication still checks all recipient slots again after the intent.
+    pub(crate) fn verify_native_fast_forward(
+        &self,
+        scratch: StagedGit,
+        plan: &GitPlan,
+        expected: GitOid,
+        candidate: GitOid,
+    ) -> Result<()> {
+        let objects = plan.usable_objects()?;
+        let missing = objects.preflight(&self.store)?;
+        objects.install_missing(&scratch.store, &missing)?;
+        self.verify_staged_fast_forward(scratch, expected, candidate)
+    }
+
     /// Consume the private store once it borrows target objects. No writer may
     /// use it afterward: Git can freshen object mtimes even in an alternate.
-    pub(crate) fn verify_staged_fast_forward(
+    pub(super) fn verify_staged_fast_forward(
         &self,
         scratch: StagedGit,
         expected: GitOid,

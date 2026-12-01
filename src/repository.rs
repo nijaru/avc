@@ -39,8 +39,8 @@ pub const MAX_CLOSURE_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_OBJECTS: usize = 100_000;
 const MAX_REQUEST_BYTES: usize = 1024;
 const APPLICATION_ID: i64 = 0x41564331;
-// Schema 24 records both ends of a linked-worktree Git branch update.
-const SCHEMA_VERSION: i64 = 26;
+// Schema 27 records exact hunk authoring scopes.
+const SCHEMA_VERSION: i64 = 27;
 const PRIMARY_WORKTREE: i64 = 1;
 
 mod backup;
@@ -60,6 +60,8 @@ mod git_update;
 pub use git_update::{GitBranchUpdate, GitUpdateMode, GitUpdateReplay};
 mod history;
 pub use history::SelectionOperation;
+mod hunk_commit;
+pub use hunk_commit::HunkSelection;
 mod merge_base;
 pub use merge_base::MergeBase;
 mod origin_scope;
@@ -296,6 +298,9 @@ pub enum Operation {
     CommitWorktree {
         scope: CaptureScope,
     },
+    CommitHunks {
+        scope: HunkSelection,
+    },
     MergeCommit {
         parent: Id,
     },
@@ -331,6 +336,7 @@ impl Operation {
             Self::Capture { .. } => "capture",
             Self::Commit => "commit",
             Self::CommitWorktree { .. } => "commit-worktree",
+            Self::CommitHunks { .. } => "commit-hunks",
             Self::MergeCommit { .. } => "merge-commit",
             Self::Amend => "amend",
             Self::Rebase { .. } => "rebase",
@@ -426,6 +432,12 @@ enum Mutation<'a> {
         author: &'a str,
         message: &'a str,
     },
+    CommitHunks {
+        root: Id,
+        scope: &'a HunkSelection,
+        author: &'a str,
+        message: &'a str,
+    },
     ImportHistory {
         root: Id,
         revision: Option<Id>,
@@ -466,6 +478,9 @@ impl Mutation<'_> {
             },
             Self::Author { kind, .. } => kind.operation(),
             Self::CommitWorktree { scope, .. } => Operation::CommitWorktree {
+                scope: scope.clone(),
+            },
+            Self::CommitHunks { scope, .. } => Operation::CommitHunks {
                 scope: scope.clone(),
             },
             Self::ImportHistory { .. } => Operation::ImportHistory,
@@ -893,6 +908,23 @@ impl Repository {
                     revision: Some(id),
                 }
             }
+            Mutation::CommitHunks {
+                root,
+                scope,
+                author,
+                message,
+            } => {
+                let candidate = Selection { root, ..before };
+                let (id, payload) =
+                    history::prepare(&tx, candidate, author, message, Authoring::Commit)?;
+                insert_objects(&tx, [(id, payload)])?;
+                hunk_commit::insert_scope(&tx, request_key, scope)?;
+                Selection {
+                    root,
+                    generation: next as u64,
+                    revision: Some(id),
+                }
+            }
         };
         let before_revision = before.revision.map(Id::to_bytes).transpose()?;
         let after_revision = after.revision.map(Id::to_bytes).transpose()?;
@@ -958,6 +990,18 @@ impl Repository {
         } = mutation
         {
             return self.reconcile_worktree_commit(prior, expected, scope, author, message);
+        }
+        if let Mutation::CommitHunks {
+            scope,
+            author,
+            message,
+            ..
+        } = mutation
+        {
+            if prior.before.generation != expected {
+                return Err(Error::RequestKeyReuse(prior.request_key));
+            }
+            return self.reconcile_hunk_commit(prior, scope, author, message);
         }
         if let Mutation::Rebase { onto, .. } = mutation {
             return self.reconcile_rebase(prior, expected, onto);
@@ -1070,7 +1114,7 @@ CREATE TABLE git_exports (
 ) STRICT;
 CREATE TABLE operations (
     request_key TEXT PRIMARY KEY CHECK(length(CAST(request_key AS BLOB)) BETWEEN 1 AND 1024),
-    kind TEXT NOT NULL CHECK(kind IN ('source', 'capture', 'commit', 'commit-worktree', 'merge-commit', 'amend', 'rebase', 'restack', 'import-history', 'import-git', 'undo', 'select', 'branch-new', 'branch-attach', 'branch-detach', 'git-update-arrive', 'git-update-depart', 'ref-set', 'receive-history', 'fetch-git', 'track-git', 'refresh-git', 'push-git')),
+    kind TEXT NOT NULL CHECK(kind IN ('source', 'capture', 'commit', 'commit-worktree', 'commit-hunks', 'merge-commit', 'amend', 'rebase', 'restack', 'import-history', 'import-git', 'undo', 'select', 'branch-new', 'branch-attach', 'branch-detach', 'git-update-arrive', 'git-update-depart', 'ref-set', 'receive-history', 'fetch-git', 'track-git', 'refresh-git', 'push-git')),
     before_root BLOB REFERENCES objects(id),
     before_generation INTEGER CHECK(before_generation >= 0),
     before_revision BLOB REFERENCES objects(id),
@@ -1121,6 +1165,7 @@ CREATE TABLE operations (
     CHECK((kind IN ('source', 'capture') AND before_revision IS after_revision) OR
           (kind = 'commit' AND before_root = after_root AND after_revision IS NOT NULL AND before_revision IS NOT after_revision) OR
           (kind = 'commit-worktree' AND before_root != after_root AND after_revision IS NOT NULL AND before_revision IS NOT after_revision) OR
+          (kind = 'commit-hunks' AND before_revision IS NOT NULL AND after_revision IS NOT NULL AND before_revision IS NOT after_revision) OR
           (kind = 'merge-commit' AND before_root = after_root AND before_revision IS NOT NULL AND after_revision IS NOT NULL AND before_revision IS NOT after_revision AND merge_parent IS NOT before_revision) OR
           (kind = 'amend' AND before_root = after_root AND before_revision IS NOT NULL AND after_revision IS NOT NULL AND before_revision IS NOT after_revision) OR
           (kind = 'import-history' AND before_generation = 0 AND before_revision IS NULL) OR
@@ -1143,6 +1188,26 @@ WHEN NOT EXISTS (SELECT 1 FROM operations WHERE request_key = NEW.request_key AN
 BEGIN SELECT RAISE(ABORT, 'Git push acknowledgement has no intent'); END;
 CREATE TRIGGER git_push_acks_no_update BEFORE UPDATE ON git_push_acks BEGIN SELECT RAISE(ABORT, 'immutable Git push acknowledgement'); END;
 CREATE TRIGGER git_push_acks_no_delete BEFORE DELETE ON git_push_acks BEGIN SELECT RAISE(ABORT, 'retained Git push acknowledgement'); END;
+CREATE TABLE hunk_commits (
+    request_key TEXT PRIMARY KEY REFERENCES operations(request_key) DEFERRABLE INITIALLY DEFERRED,
+    capture_key TEXT NOT NULL REFERENCES operations(request_key),
+    path BLOB NOT NULL CHECK(length(path) BETWEEN 1 AND 4096),
+    numbers BLOB NOT NULL CHECK(length(numbers) BETWEEN 4 AND 4096 AND length(numbers) % 4 = 0)
+) STRICT;
+CREATE TRIGGER hunk_receipt_metadata BEFORE INSERT ON operations
+WHEN (NEW.kind = 'commit-hunks') != EXISTS(SELECT 1 FROM hunk_commits WHERE request_key = NEW.request_key)
+    OR (NEW.kind = 'commit-hunks' AND NOT EXISTS (
+        SELECT 1 FROM hunk_commits h JOIN operations capture ON capture.request_key = h.capture_key
+        WHERE h.request_key = NEW.request_key AND capture.kind = 'capture'
+            AND capture.worktree = NEW.worktree AND capture.after_generation = NEW.before_generation
+            AND capture.after_root = NEW.before_root AND capture.after_revision = NEW.before_revision
+    ))
+BEGIN SELECT RAISE(ABORT, 'hunk commit receipt does not match its capture'); END;
+CREATE TRIGGER hunk_metadata_scope BEFORE INSERT ON hunk_commits
+WHEN EXISTS(SELECT 1 FROM operations WHERE request_key = NEW.request_key)
+BEGIN SELECT RAISE(ABORT, 'hunk metadata must precede its receipt'); END;
+CREATE TRIGGER hunk_commits_no_update BEFORE UPDATE ON hunk_commits BEGIN SELECT RAISE(ABORT, 'immutable hunk scope'); END;
+CREATE TRIGGER hunk_commits_no_delete BEFORE DELETE ON hunk_commits BEGIN SELECT RAISE(ABORT, 'retained hunk scope'); END;
 CREATE TABLE capture_observations (
     request_key TEXT PRIMARY KEY REFERENCES operations(request_key) DEFERRABLE INITIALLY DEFERRED,
     witnesses BLOB NOT NULL CHECK(length(witnesses) BETWEEN 1 AND 16773120),
@@ -1509,6 +1574,26 @@ fn receipt(connection: &Connection, key: &str, worktree: Option<i64>) -> Result<
                 scope: CaptureScope::decode(
                     &capture_scope.ok_or_else(|| invalid("receipt worktree commit scope"))?,
                 )?,
+            }
+        }
+        ("commit-hunks", None)
+            if before.revision.is_some() && before.revision != after.revision =>
+        {
+            let authored = history::read_revision(
+                connection,
+                after
+                    .revision
+                    .ok_or_else(|| invalid("hunk commit receipt has no revision"))?,
+            )?;
+            if authored.root != after.root
+                || authored.parents.as_slice() != before.revision.as_slice()
+            {
+                return Err(invalid(
+                    "hunk commit receipt does not describe its authored revision",
+                ));
+            }
+            Operation::CommitHunks {
+                scope: hunk_commit::read_scope(connection, key)?,
             }
         }
         ("merge-commit", None)

@@ -121,36 +121,29 @@ impl Review {
     /// Return changed line ranges and escaped lines or an explicit reason the
     /// bytes could not be reviewed. No partial rendering is returned on error.
     pub fn compare(&mut self, before: &[u8], after: &[u8]) -> Limited<String> {
-        self.compare_inner(before, after)
-            .map_err(|error| match error {
-                WORK_LIMIT => "text review work limit",
-                ALLOCATION => "text review allocation failed",
-                _ => error,
-            })
+        self.compare_inner(before, after, false)
+            .map_err(review_error)
     }
 
-    fn compare_inner(&mut self, before: &[u8], after: &[u8]) -> Limited<String> {
+    /// Use per-file, one-based numbers for the exact hunks used by selection.
+    pub fn compare_hunks(&mut self, before: &[u8], after: &[u8]) -> Limited<String> {
+        self.compare_inner(before, after, true)
+            .map_err(review_error)
+    }
+
+    fn compare_inner(&mut self, before: &[u8], after: &[u8], numbered: bool) -> Limited<String> {
         if self.remaining == 0 {
             return Err("text review output limit");
         }
-        if before.len().max(after.len()) > TEXT_LIMIT {
-            return Err("file exceeds the text review size limit");
-        }
-        for bytes in [before, after] {
-            self.work.take(1 + 2 * bytes.len().div_ceil(64))?;
-            if bytes.contains(&0) || std::str::from_utf8(bytes).is_err() {
-                return Err("binary or non-UTF-8 content");
-            }
-        }
-        let left = lines(before, &mut self.work)?;
-        let right = lines(after, &mut self.work)?;
+        let left = review_lines(before, &mut self.work)?;
+        let right = review_lines(after, &mut self.work)?;
         let hunks = diff(&left, &right, after, &mut self.work)?;
         let mut output = ReviewOutput {
             text: String::new(),
             remaining: &mut self.remaining,
         };
         let (mut i, mut j) = (0, 0);
-        for hunk in hunks {
+        for (index, hunk) in hunks.into_iter().enumerate() {
             let new_start = j + (hunk.start - i);
             let new_end_offset = offset(&right, new_start, after.len()) + hunk.replacement.len();
             let new_end = new_start
@@ -158,6 +151,9 @@ impl Review {
                     .iter()
                     .take_while(|line| line.offset < new_end_offset)
                     .count();
+            if numbered {
+                writeln!(output, "Hunk {}:", index + 1).map_err(|_| "text review output limit")?;
+            }
             output
                 .hunk(
                     hunk.start,
@@ -171,6 +167,51 @@ impl Review {
         }
         Ok(output.text)
     }
+}
+
+fn review_lines<'a>(bytes: &'a [u8], work: &mut Work) -> Limited<Vec<Line<'a>>> {
+    if bytes.len() > TEXT_LIMIT {
+        return Err("file exceeds the text review size limit");
+    }
+    work.take(1 + 2 * bytes.len().div_ceil(64))?;
+    if bytes.contains(&0) || std::str::from_utf8(bytes).is_err() {
+        return Err("binary or non-UTF-8 content");
+    }
+    lines(bytes, work)
+}
+
+fn review_error(error: &'static str) -> &'static str {
+    match error {
+        WORK_LIMIT => "text review work limit",
+        ALLOCATION => "text review allocation failed",
+        _ => error,
+    }
+}
+
+/// Apply only the specified, strictly increasing one-based hunk numbers to
+/// the before-image. The hunk stream is the same as numbered text review.
+pub(crate) fn pick_hunks(before: &[u8], after: &[u8], numbers: &[u32]) -> Limited<Vec<u8>> {
+    if numbers.first().is_none_or(|n| *n == 0) || numbers.windows(2).any(|n| n[0] >= n[1]) {
+        return Err("specify a nonempty set of distinct positive hunk numbers");
+    }
+    let mut work = Work(Budget::default().work);
+    let left = review_lines(before, &mut work)?;
+    let right = review_lines(after, &mut work)?;
+    let hunks = diff(&left, &right, after, &mut work)?;
+    let mut selected = Vec::new();
+    let mut cursor = 0;
+    for &number in numbers {
+        let hunk = hunks
+            .get(number as usize - 1)
+            .ok_or("no such hunk in the capture")?;
+        let start = offset(&left, hunk.start, before.len());
+        let end = offset(&left, hunk.end, before.len());
+        append(&mut selected, &before[cursor..start], TEXT_LIMIT, &mut work)?;
+        append(&mut selected, hunk.replacement, TEXT_LIMIT, &mut work)?;
+        cursor = end;
+    }
+    append(&mut selected, &before[cursor..], TEXT_LIMIT, &mut work)?;
+    Ok(selected)
 }
 
 struct ReviewOutput<'a> {
@@ -679,6 +720,27 @@ mod tests {
             review.compare(b"top\rkeep\nend", b"inserted\ntop\r\nkeep\nend\n"),
             Ok("@@ -1,1 +1,2 @@\n-top\\r\n+inserted\n+top\\r\\n\n@@ -3,1 +4,1 @@\n-end\n\\ No line ending\n+end\n".to_owned()),
         );
+    }
+
+    #[test]
+    fn picked_hunks_use_the_numbered_review_and_keep_original_line_bytes() {
+        let before = b"keep\r\nalpha\r\nanchor\nold\rstop";
+        let after = b"keep\r\nchanged\nanchor\nstop\n";
+        let shown = Review::default().compare_hunks(before, after).unwrap();
+        assert!(shown.contains("Hunk 1:\n@@ -2,1 +2,1 @@"));
+        assert!(shown.contains("Hunk 2:\n@@ -4,2 +4,1 @@"));
+        assert_eq!(
+            pick_hunks(before, after, &[1]).unwrap(),
+            b"keep\r\nchanged\nanchor\nold\rstop"
+        );
+        assert_eq!(
+            pick_hunks(before, after, &[2]).unwrap(),
+            b"keep\r\nalpha\r\nanchor\nstop\n"
+        );
+        assert_eq!(pick_hunks(before, after, &[1, 2]).unwrap(), after);
+        assert!(pick_hunks(before, after, &[3]).is_err());
+        assert!(pick_hunks(before, after, &[2, 2]).is_err());
+        assert!(pick_hunks(before, b"binary\0", &[1]).is_err());
     }
 
     #[test]

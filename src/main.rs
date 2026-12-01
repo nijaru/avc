@@ -6,8 +6,8 @@ use avc::git::{
 };
 use avc::repository::{
     BranchAction, BranchLocation, BranchName, CaptureScope, GitPushObservation, GitPushReceipt,
-    GitPushResult, GitUpdateMode, RefName, RefOperation, RefReceipt, RefValue, Repository,
-    Selection, SelectionReceipt,
+    GitPushResult, GitUpdateMode, HunkSelection, RefName, RefOperation, RefReceipt, RefValue,
+    Repository, Selection, SelectionReceipt,
 };
 use avc::{Entry, Id, Object};
 use std::{
@@ -174,6 +174,9 @@ struct Diff {
     /// Include changed lines when using --capture or explicit roots.
     #[usage(long)]
     text: bool,
+    /// Number exact text hunks in a captured file for commit --hunk.
+    #[usage(long, requires("--capture", "--path"))]
+    hunks: bool,
     /// Limit the comparison to one source path or subtree.
     #[usage(long)]
     path: Option<PathBuf>,
@@ -347,7 +350,10 @@ struct Commit {
     /// Record this exact second parent for an explicitly selected source; does not compute a merge.
     #[usage(long)]
     merge_parent: Option<String>,
-    /// Commit only these relative live paths, including new files and directory contents.
+    /// Pick a numbered hunk from diff --hunks. Repeat for the one specified captured file.
+    #[usage(long, requires("--capture"), conflicts("--merge-parent"))]
+    hunk: Vec<u32>,
+    /// Commit these live paths, or specify one captured file with --hunk.
     paths: Vec<PathBuf>,
 }
 #[derive(Args)]
@@ -1022,6 +1028,17 @@ fn diff(location: &Project, args: Diff) -> Result<()> {
         })
         .transpose()?;
     let project = &location.root;
+    if args.hunks {
+        let capture = args
+            .capture
+            .as_deref()
+            .ok_or("--hunks requires --capture")?;
+        let path = path.as_deref().ok_or("--hunks requires --path")?;
+        let review = Repository::open(project)?.review_captured_hunks(capture, path)?;
+        println!("{}", display_path(path));
+        print!("{review}");
+        return Ok(());
+    }
     let (engine, [left, right], text) = match (args.left, args.right, args.capture, args.saved) {
         (None, None, None, false) => {
             let scope = if let Some(path) = &path {
@@ -1337,6 +1354,19 @@ fn amend(repo: &mut Repository, args: Amend) -> Result<SelectionReceipt> {
 
 fn commit(repo: &mut Repository, location: &Project, args: Commit) -> Result<SelectionReceipt> {
     let AuthorArgs { author, message } = args.authoring;
+    if !args.hunk.is_empty() {
+        let capture = args.capture.ok_or("--hunk requires --capture")?;
+        if args.paths.len() != 1 {
+            return Err("--hunk requires exactly one relative file path".into());
+        }
+        let mut paths = location.scope_paths(None, args.paths)?;
+        let scope = HunkSelection::new(capture, paths.remove(0), args.hunk)?;
+        let key = match args.request_key {
+            Some(key) => key,
+            None => new_request_key()?,
+        };
+        return Ok(repo.commit_hunks(&scope, &author, &message, &key)?);
+    }
     let (generation, key) = match (args.expected_generation, args.capture, args.saved, args.request_key) {
         (None, None, false, None) => {
             if args.merge_parent.is_some() {
@@ -1388,6 +1418,12 @@ fn print_receipt(receipt: &SelectionReceipt) {
         avc::repository::Operation::CommitWorktree { .. } => {
             " operation=commit-worktree".to_owned()
         }
+        avc::repository::Operation::CommitHunks { scope } => format!(
+            " operation=commit-hunks capture={} path={} hunks={:?}",
+            scope.capture().escape_debug(),
+            display_path(scope.path()),
+            scope.numbers()
+        ),
         avc::repository::Operation::Undo { target } => format!(" undo={}", target.escape_debug()),
         avc::repository::Operation::Branch { name, .. } => {
             format!(" branch={}", name.as_str().escape_debug())

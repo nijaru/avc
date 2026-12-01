@@ -42,6 +42,15 @@ avc --experimental commit -m 'Fix parser error handling'
 
 To save exact bytes for review, run [`avc --experimental capture PATH`](docs/ux.md#review-an-exact-capture) or `capture --tracked` with `--experimental`. Follow the printed review and commit commands to work from that exact capture, even if you edit the files again. A plain commit refuses to replace a saved selection. Explicit directory scopes include all descendants except administration entries, even those hidden by `.gitignore`. Name files individually if you don't intend to include everything under a directory.
 
+To commit only part of a captured text edit, review its numbered hunks and pick the ones to record:
+
+```sh
+avc diff --capture KEY --path src/parser.rs --hunks
+avc --experimental commit --capture KEY --hunk 1 -m 'Handle quoted names' src/parser.rs
+```
+
+Repeat `--hunk` to pick several. The commit leaves working files untouched and keeps the full original capture for recovery.
+
 ## Work on another branch
 
 ```sh
@@ -69,7 +78,7 @@ Push sends the current commit, not later edits on disk or in the saved selection
 
 ## Limits and compatibility
 
-The current database schema is **25**. Older stores are refused unchanged. Keep the build that created your backups. [Selected-history export](docs/ux.md#resume-a-capture-in-an-independent-repository) can carry the selected source, authored ancestry, and Git origins into a fresh store. It is not a full backup and does not carry branches, upstream bindings, receipts, worktree registrations, or live files. Plain `export` transfers source, not history.
+The current database schema is **27**. Older stores are refused unchanged. Keep the build that created your backups. [Selected-history export](docs/ux.md#resume-a-capture-in-an-independent-repository) can carry the selected source, authored ancestry, and Git origins into a fresh store. It is not a full backup and does not carry branches, upstream bindings, receipts, worktree registrations, or live files. Plain `export` transfers source, not history.
 
 AVC is for bounded repositories today: 16 MiB per object; a verified closure is bounded by 256 MiB of encoded payloads and 100,000 objects. History operations can reach those limits before the current snapshot does. SQLite WAL with full synchronization is the durability boundary, not a hardware or power-loss guarantee. See [storage limits and recovery](docs/storage.md) and the [supported Git subset](docs/git.md#available-local-round-trip). No native hosting or in-place branch switching is provided.
 

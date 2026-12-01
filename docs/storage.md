@@ -32,11 +32,11 @@ The target protocols below describe future capabilities and lifecycles (nonlinea
   store.sqlite-shm            # SQLite-managed coordination; companions may be absent
 ```
 
-Repository format/schema version and instance ID belong to SQLite (`application_id`, `user_version` and the repository row), not a competing mutable manifest. **Physical schema 26** (`user_version = 26`) is current. Opening any other schema version or an unrecognized database is a clear refusal with **no automatic migration**; `init` refuses any existing `.avc`, including schema-18 Git-push stores, schema-17 upstream-binding stores, schema-16 exact-Git-fetch stores, schema-15 linear-restack stores, schema-14 merge-authoring stores, schema-13 revision-selection stores, schema-12 named-ref stores, schema-11 portable-origin stores, schema-10 capture stores, schema-7 Git stores, schema-6 rebase stores, schema-5 amend/undo stores, schema-4 history-transfer stores, schema-3 authored-history stores, schema-2 SQLite-only stores, earlier schema-1 hybrid layouts or any other unsupported store. Paths under `.avc` are excluded from source capture even when users pass broad patterns. Never silently import, overwrite or delete a preexisting `.avc` layout. Avoid storing credentials in source or diagnostic dumps.
+Repository format/schema version and instance ID belong to SQLite (`application_id`, `user_version` and the repository row), not a competing mutable manifest. **Physical schema 27** (`user_version = 27`) is current. Opening any other schema version or an unrecognized database is a clear refusal with **no automatic migration**; `init` refuses any existing `.avc`, including schema-18 Git-push stores, schema-17 upstream-binding stores, schema-16 exact-Git-fetch stores, schema-15 linear-restack stores, schema-14 merge-authoring stores, schema-13 revision-selection stores, schema-12 named-ref stores, schema-11 portable-origin stores, schema-10 capture stores, schema-7 Git stores, schema-6 rebase stores, schema-5 amend/undo stores, schema-4 history-transfer stores, schema-3 authored-history stores, schema-2 SQLite-only stores, earlier schema-1 hybrid layouts or any other unsupported store. Paths under `.avc` are excluded from source capture even when users pass broad patterns. Never silently import, overwrite or delete a preexisting `.avc` layout. Avoid storing credentials in source or diagnostic dumps.
 
 ## 2. SQLite authority and local record model
 
-This is the **minimum logical schema**; indexes and row normalization are implementation choices as long as constraints are preserved transactionally. Schema 26 implements:
+This is the **minimum logical schema**; indexes and row normalization are implementation choices as long as constraints are preserved transactionally. Schema 27 implements:
 
 | Record | Key and important fields | Protected effect |
 | --- | --- | --- |
@@ -49,6 +49,7 @@ This is the **minimum logical schema**; indexes and row normalization are implem
 | `git_branch_updates` | departure and arrival journal keys, exact upstream observation and destination argument, optional bounded replay mapping or merge marker | Immutable receipt for a branch handoff after publishing a fresh worktree |
 | `git_push_acks` | request-key foreign key restricted to a `push-git` intent | Append-only acknowledgement after Git's successful ref transaction |
 | `capture_observations` | request-key foreign key, bounded observation witnesses and root/scope-bound checksum (§6) | Private retained evidence, admitted atomically with capture or worktree commit |
+| `hunk_commits` | request key, original capture key, raw file path, and ascending one-based hunk numbers | Immutable scope admitted with source, authored revision, and receipt; requires the same worktree and exact captured selection |
 | `git_origins` | exact anchor RevisionId, unique algorithm-tagged Git commit, tree and ordered foreign parents, original raw commit and bound BLAKE3 checksum | Retained foreign-boundary authority; immutable, committed with anchor objects, the selection or name update, and its receipt |
 | `git_exports` | exact native RevisionId, Git algorithm and export policy version → Git commit | Immutable derived translation mapping, not a Git ref or source authority |
 

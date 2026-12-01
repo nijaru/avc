@@ -12,26 +12,46 @@ pub(super) const MAX_SCOPE_BYTES: usize = HEADER_BYTES + MAX_OBJECTS * CLAIM_BYT
 pub(super) struct OriginScope(Vec<u8>);
 
 impl OriginScope {
+    #[cfg(test)]
     pub(super) fn new(origins: &[GitOrigin]) -> Result<Self> {
-        if origins.len() > MAX_OBJECTS {
-            return Err(Error::Limit("history origin count"));
-        }
-        let mut sorted = BTreeMap::new();
+        let mut claims = BTreeMap::new();
         for origin in origins {
-            if origin.revision.kind != crate::REVISION_KIND
-                || sorted.insert(origin.revision, origin).is_some()
+            if claims
+                .insert(
+                    origin.revision,
+                    (origin.commit, *blake3::hash(&origin.raw_commit).as_bytes()),
+                )
+                .is_some()
             {
                 return Err(invalid("history origin scope revision"));
             }
         }
-        let mut bytes =
-            Vec::with_capacity(HEADER_BYTES + origins.len() * CLAIM_BYTES + DIGEST_BYTES);
+        Self::from_claims(
+            claims
+                .into_iter()
+                .map(|(id, (commit, digest))| (id, commit, digest)),
+        )
+    }
+
+    pub(super) fn from_claims(
+        claims: impl ExactSizeIterator<Item = (Id, GitOid, [u8; 32])>,
+    ) -> Result<Self> {
+        let count = claims.len();
+        if count > MAX_OBJECTS {
+            return Err(Error::Limit("history origin count"));
+        }
+        let mut bytes = Vec::with_capacity(HEADER_BYTES + count * CLAIM_BYTES + DIGEST_BYTES);
         bytes.extend_from_slice(MAGIC);
-        bytes.extend_from_slice(&(origins.len() as u32).to_le_bytes());
-        for (revision, origin) in sorted {
+        bytes.extend_from_slice(&(count as u32).to_le_bytes());
+        let mut previous = None;
+        for (revision, commit, digest) in claims {
+            if revision.kind != crate::REVISION_KIND || previous.is_some_and(|p| p >= revision) {
+                return Err(invalid("history origin scope revision"));
+            }
+            previous = Some(revision);
             bytes.extend_from_slice(&revision.to_bytes()?);
-            bytes.extend_from_slice(&origin.commit.to_bytes());
-            bytes.extend_from_slice(blake3::hash(&origin.raw_commit).as_bytes());
+            bytes.extend_from_slice(&commit.to_bytes());
+            bytes.extend_from_slice(&digest);
         }
         let digest = digest(&bytes);
         bytes.extend_from_slice(&digest);

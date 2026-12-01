@@ -162,6 +162,10 @@ impl Engine {
         }
         self.bounds(root)
     }
+    pub(crate) fn require_verified_root(&self, root: Id) -> Result<()> {
+        self.root(root).map(drop)
+    }
+
     fn bounds(&self, id: Id) -> Result<Bounds> {
         self.roots
             .get(&id)
@@ -677,36 +681,15 @@ impl Engine {
         Ok(results.pop().expect("one completed map"))
     }
     fn collect_node(&self, id: Id, prefix: &[u8], out: &mut Vec<(Vec<u8>, Entry)>) -> Result<()> {
-        let mut prefix = prefix.to_vec();
-        let mut pending = vec![(id, prefix.len(), None)];
-        while let Some((id, length, slot)) = pending.pop() {
-            prefix.truncate(length);
-            prefix.extend(slot);
-            match self.node(id)? {
-                Node::Leaf(entries) => {
-                    for (suffix, entry) in entries {
-                        let mut key = prefix.clone();
-                        key.extend(suffix);
-                        out.push((key, entry.clone()));
-                    }
-                }
-                Node::Branch {
-                    prefix: suffix,
-                    terminal,
-                    children,
-                    ..
-                } => {
-                    prefix.extend(suffix);
-                    if let Some(entry) = terminal {
-                        out.push((prefix.clone(), entry.clone()));
-                    }
-                    for (slot, child) in children.iter().rev() {
-                        pending.push((*child, prefix.len(), Some(*slot)));
-                    }
-                }
-            }
-        }
-        Ok(())
+        visit_bindings(
+            id,
+            prefix,
+            |id| self.object(id),
+            |key, entry| {
+                out.push((key.to_vec(), entry.clone()));
+                Ok(())
+            },
+        )
     }
     fn map_bounds(&mut self, id: Id) -> Result<Bounds> {
         let metrics = self.node_metrics(id)?;
@@ -988,7 +971,7 @@ fn root_entry(id: Id) -> Result<Entry> {
 fn nibbles(bytes: &[u8]) -> Vec<u8> {
     bytes.iter().flat_map(|b| [b >> 4, b & 15]).collect()
 }
-fn bytes_from_nibbles(nibbles: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn bytes_from_nibbles(nibbles: &[u8]) -> Result<Vec<u8>> {
     if !nibbles.len().is_multiple_of(2) || nibbles.iter().any(|n| *n > 15) {
         return Err(invalid("invalid complete nibble key"));
     }
@@ -1035,6 +1018,47 @@ fn validate_nonempty(path: &[Vec<u8>]) -> Result<()> {
     validate_path(path)?;
     if path.is_empty() {
         return Err(invalid("root edit requires explicit resolution"));
+    }
+    Ok(())
+}
+
+// Enumerate a verified radix directory without owning its payloads. Limits
+// and full rooted validity belong to the verifier/authority before this walk.
+pub(crate) fn visit_bindings<O: Borrow<Object>, E: From<Error>>(
+    id: Id,
+    prefix: &[u8],
+    mut load: impl FnMut(Id) -> std::result::Result<O, E>,
+    mut visit: impl FnMut(&[u8], &Entry) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
+    let mut prefix = prefix.to_vec();
+    let mut pending = vec![(id, prefix.len(), None)];
+    while let Some((id, length, slot)) = pending.pop() {
+        prefix.truncate(length);
+        prefix.extend(slot);
+        match load(id)?.borrow() {
+            Object::Map(Node::Leaf(entries)) => {
+                for (suffix, entry) in entries {
+                    prefix.extend(suffix);
+                    visit(&prefix, entry)?;
+                    prefix.truncate(prefix.len() - suffix.len());
+                }
+            }
+            Object::Map(Node::Branch {
+                prefix: suffix,
+                terminal,
+                children,
+                ..
+            }) => {
+                prefix.extend(suffix);
+                if let Some(entry) = terminal {
+                    visit(&prefix, entry)?;
+                }
+                for (slot, child) in children.iter().rev() {
+                    pending.push((*child, prefix.len(), Some(*slot)));
+                }
+            }
+            _ => return Err(invalid("not a radix map").into()),
+        }
     }
     Ok(())
 }

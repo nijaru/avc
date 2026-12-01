@@ -2,11 +2,7 @@
 //! optional exact Git origins use checked owning closures and completion.
 use super::references::{RefLease, RefUpdate};
 use super::*;
-use crate::{
-    Revision,
-    engine::Edit,
-    git::{GitCommit, GitOid, GitTreeHasher},
-};
+use crate::{Revision, engine::Edit};
 
 /// One existing regular file's exact old binding and its replacement bytes.
 /// This is an in-process input, not a serialized request or an access grant.
@@ -16,8 +12,6 @@ pub struct FileReplacement<'a> {
     pub bytes: &'a [u8],
     pub executable: bool,
 }
-
-type RawOrigin = (Id, GitOid, Vec<u8>);
 
 #[derive(Clone, Copy)]
 enum Format {
@@ -36,7 +30,8 @@ impl Format {
 
 mod fork;
 pub use fork::ForkPoint;
-mod native;
+mod history_stream;
+mod origins;
 
 struct Header {
     root: Id,
@@ -93,127 +88,47 @@ impl Header {
     }
 }
 
-struct Bundle {
-    root: Id,
-    revision: Option<Id>,
-    records: BTreeMap<Id, Vec<u8>>,
-    origins: Vec<GitOrigin>,
-    scope: OriginScope,
+fn check_source(root: Id, records: BTreeMap<Id, Vec<u8>>) -> Result<BTreeMap<Id, Vec<u8>>> {
+    let count = records.len();
+    let mut engine = Engine::new();
+    engine.import(records, root, limits())?;
+    let exact = collect_closure([root], |id| encode_bounded(engine.object(id)?))?;
+    if exact.len() != count {
+        return Err(invalid("export contains non-owning objects"));
+    }
+    Ok(exact)
 }
-impl Bundle {
-    fn checked(
-        root: Id,
-        revision: Option<Id>,
-        records: BTreeMap<Id, Vec<u8>>,
-        read_origins: impl FnOnce(&Engine, &BTreeMap<Id, Vec<u8>>) -> Result<Vec<RawOrigin>>,
-    ) -> Result<Self> {
-        check_roots(root, revision)?;
-        let count = records.len();
-        let mut engine = Engine::new();
-        engine.import_roots(records, std::iter::once(root).chain(revision), limits())?;
-        let exact = collect_closure(std::iter::once(root).chain(revision), |id| {
-            encode_bounded(engine.object(id)?)
-        })?;
-        if exact.len() != count {
-            return Err(invalid("export contains non-owning objects"));
-        }
-        let origins = check_origins(&engine, revision, &exact, read_origins(&engine, &exact)?)?;
-        let scope = OriginScope::new(&origins)?;
-        Ok(Self {
-            root,
-            revision,
-            records: exact,
-            origins,
-            scope,
-        })
-    }
 
-    fn read_body(
-        mut reader: impl Read,
-        mut hash: blake3::Hasher,
-        header: Header,
-        format: Format,
-    ) -> Result<Self> {
-        let Header {
-            root,
-            revision,
-            count,
-            has_origins,
-        } = header;
-        let mut records = BTreeMap::new();
-        let mut previous = None;
-        let mut total = 0;
-        for _ in 0..count {
-            let (id, payload) =
-                read_record(&mut reader, &mut hash, &mut previous, Some(&mut total))?;
-            Object::decode(id, &payload)?;
-            records.insert(id, payload);
-        }
-        let mut origins = Vec::new();
-        if has_origins {
-            if revision.is_none() {
-                return Err(invalid("origin history requires authored head"));
-            }
-            let count = u64::from_le_bytes(read_hashed::<8>(&mut reader, &mut hash)?);
-            if count == 0 || count > MAX_OBJECTS as u64 {
-                return Err(Error::Limit("history origin count"));
-            }
-            let mut previous = None;
-            for _ in 0..count {
-                let revision = Id::from_bytes(&read_hashed::<33>(&mut reader, &mut hash)?)?;
-                if revision.kind != crate::REVISION_KIND
-                    || previous.is_some_and(|id| id >= revision)
-                {
-                    return Err(invalid("history origins must be sorted unique revisions"));
-                }
-                previous = Some(revision);
-                let commit = GitOid::from_bytes(&read_hashed::<21>(&mut reader, &mut hash)?)?;
-                let length = bounded_length(u64::from_le_bytes(read_hashed::<8>(
-                    &mut reader,
-                    &mut hash,
-                )?))?;
-                budget(&mut total, length)?;
-                let mut raw = vec![0; length];
-                reader.read_exact(&mut raw)?;
-                hash.update(&raw);
-                origins.push((revision, commit, raw));
-            }
-        }
-        read_completion(reader, hash, format.markers(has_origins).1)?;
-        Self::checked(root, revision, records, |_, _| Ok(origins))
+fn read_source(
+    mut reader: impl Read,
+    mut hash: blake3::Hasher,
+    header: Header,
+) -> Result<BTreeMap<Id, Vec<u8>>> {
+    let mut records = BTreeMap::new();
+    let mut previous = None;
+    let mut total = 0;
+    for _ in 0..header.count {
+        let (id, payload) = read_record(&mut reader, &mut hash, &mut previous, Some(&mut total))?;
+        Object::decode(id, &payload)?;
+        records.insert(id, payload);
     }
+    read_completion(reader, hash, Format::Source.markers(false).1)?;
+    check_source(header.root, records)
+}
 
-    fn write(self, mut writer: impl Write, format: Format) -> Result<()> {
-        let header = Header {
-            root: self.root,
-            revision: self.revision,
-            count: self.records.len(),
-            has_origins: !self.origins.is_empty(),
-        };
-        let mut hash = blake3::Hasher::new();
-        header.write(&mut writer, &mut hash, format)?;
-        for (id, payload) in self.records {
-            write_record(&mut writer, &mut hash, id, &payload)?;
-        }
-        if !self.origins.is_empty() {
-            write_hashed(
-                &mut writer,
-                &mut hash,
-                &(self.origins.len() as u64).to_le_bytes(),
-            )?;
-            for origin in self.origins {
-                write_hashed(&mut writer, &mut hash, &origin.revision.to_bytes()?)?;
-                write_hashed(&mut writer, &mut hash, &origin.commit.to_bytes())?;
-                write_hashed(
-                    &mut writer,
-                    &mut hash,
-                    &(origin.raw_commit.len() as u64).to_le_bytes(),
-                )?;
-                write_hashed(&mut writer, &mut hash, &origin.raw_commit)?;
-            }
-        }
-        write_completion(writer, hash, format.markers(header.has_origins).1)
+fn write_source(mut writer: impl Write, root: Id, records: BTreeMap<Id, Vec<u8>>) -> Result<()> {
+    let mut hash = blake3::Hasher::new();
+    Header {
+        root,
+        revision: None,
+        count: records.len(),
+        has_origins: false,
     }
+    .write(&mut writer, &mut hash, Format::Source)?;
+    for (id, payload) in records {
+        write_record(&mut writer, &mut hash, id, &payload)?;
+    }
+    write_completion(writer, hash, Format::Source.markers(false).1)
 }
 
 fn read_record(
@@ -266,158 +181,25 @@ fn write_completion(mut writer: impl Write, mut hash: blake3::Hasher, end: &[u8;
     Ok(())
 }
 
-fn check_origins(
-    engine: &Engine,
-    head: Option<Id>,
-    records: &BTreeMap<Id, Vec<u8>>,
-    raw: Vec<RawOrigin>,
-) -> Result<Vec<GitOrigin>> {
-    if raw.len() > MAX_OBJECTS {
-        return Err(Error::Limit("history origin count"));
-    }
-    let mut total = 0;
-    for payload in records.values() {
-        budget(&mut total, payload.len())?;
-    }
-    if !raw.is_empty() && head.is_none() {
-        return Err(invalid("origin history requires authored head"));
-    }
-    // The verified exact owning closure contains revisions only through the
-    // selected head, never through the source selection.
-    let mut required = BTreeSet::new();
-    for &id in records.keys().filter(|id| id.kind == crate::REVISION_KIND) {
-        let Object::Revision(native) = engine.object(id)? else {
-            return Err(invalid("history ancestry requires revisions"));
-        };
-        if native.git_origin.is_some() {
-            required.insert(id);
-        }
-    }
-    let mut hasher = GitTreeHasher::new();
-    let mut origins = Vec::new();
-    let mut previous = None;
-    for (revision, commit, raw) in raw {
-        bounded_length(raw.len() as u64)?;
-        budget(&mut total, raw.len())?;
-        if previous.is_some_and(|id| id >= revision) || !required.remove(&revision) {
-            return Err(invalid("unexpected origin or noncanonical origin order"));
-        }
-        previous = Some(revision);
-        let Object::Revision(native) = engine.object(revision)? else {
-            return Err(invalid("origin revision kind"));
-        };
-        let original = GitCommit::decode(commit, raw)?;
-        git_bridge::verify_imported_revision(revision, native, &original)?;
-        if hasher.tree(engine, native.root)? != original.tree {
-            return Err(invalid("Git origin does not match original source tree"));
-        }
-        origins.push(GitOrigin {
-            revision,
-            commit,
-            tree: original.tree,
-            parents: original.parents,
-            raw_commit: original.raw,
-        });
-    }
-    if !required.is_empty() {
-        return Err(invalid("missing required Git origin"));
-    }
-    // All imported projections are known exactly. Independently check every
-    // owning continuation edge; the verified native graph is already acyclic.
-    let mut projected = origins.iter().map(|o| (o.revision, o.commit)).collect();
-    for origin in &origins {
-        let Object::Revision(native) = engine.object(origin.revision)? else {
-            return Err(invalid("Git import requires a revision"));
-        };
-        if let [parent] = native.parents.as_slice() {
-            let oid = project_parent(engine, *parent, &mut projected, &mut hasher)?;
-            git_bridge::verify_projected_parents(native, &origin.parents, &[oid])?;
-        }
-    }
-    Ok(origins)
-}
-
-fn project_parent(
-    engine: &Engine,
-    tip: Id,
-    projected: &mut BTreeMap<Id, GitOid>,
-    hasher: &mut GitTreeHasher,
-) -> Result<GitOid> {
-    let mut pending = vec![(tip, false)];
-    while let Some((id, finish)) = pending.pop() {
-        if projected.contains_key(&id) {
-            continue;
-        }
-        let Object::Revision(native) = engine.object(id)? else {
-            return Err(invalid("Git projection requires revisions"));
-        };
-        if !finish {
-            pending.push((id, true));
-            pending.extend(native.parents.iter().map(|id| (*id, false)));
-            continue;
-        }
-        let parents = native
-            .parents
-            .iter()
-            .map(|id| projected[id])
-            .collect::<Vec<_>>();
-        let tree = hasher.candidate_tree(engine, native.root)?;
-        projected.insert(
-            id,
-            crate::git::project_native_commit(id, native, tree, &parents)?,
-        );
-    }
-    Ok(projected[&tip])
-}
-
 impl Repository {
-    fn prepare_export(&self, root: Id, revision: Option<Id>) -> Result<Bundle> {
+    fn prepare_source_export(&self, root: Id) -> Result<BTreeMap<Id, Vec<u8>>> {
         self.ensure_idle()?;
-        check_roots(root, revision)?;
-        let records = collect_closure(std::iter::once(root).chain(revision), |id| {
-            self.read_object(id)
-        })?;
-        Bundle::checked(root, revision, records, |engine, exact| {
-            // All queried revisions exist before custody lookup. Immutable rows
-            // remain valid if selection advances. Reuse the decoded objects.
-            let scope = if revision.is_some() {
-                OriginScope::load(&self.connection)?
-            } else {
-                None
-            };
-            let mut total = 0;
-            for payload in exact.values() {
-                budget(&mut total, payload.len())?;
-            }
-            let mut origins = Vec::new();
-            for &id in exact.keys().filter(|id| id.kind == crate::REVISION_KIND) {
-                let Object::Revision(native) = engine.object(id)? else {
-                    return Err(invalid("history ancestry requires revisions"));
-                };
-                if let Some(origin) =
-                    git_bridge::read_origin(&self.connection, id, native, scope.as_ref())?
-                {
-                    budget(&mut total, origin.raw_commit.len())?;
-                    origins.push((id, origin.commit, origin.raw_commit));
-                }
-            }
-            Ok(origins)
-        })
+        check_roots(root, None)?;
+        check_source(root, collect_closure([root], |id| self.read_object(id))?)
     }
 
     /// Export exact source only, preserving the AVCEXP01 framing. No authored
     /// history, local selections, private receipts or orphan objects are included.
     /// Caller owns output flush/sync/publication; failure may leave partial bytes.
     pub fn export(&self, root: Id, writer: impl Write) -> Result<()> {
-        self.prepare_export(root, None)?
-            .write(writer, Format::Source)
+        write_source(writer, root, self.prepare_source_export(root)?)
     }
 
     /// Exclusively create and durably finish a source-only export. Preflight
     /// precedes creation; later I/O failure leaves incomplete output for inspection.
     pub fn export_file(&self, root: Id, path: &Path) -> Result<()> {
-        let bundle = self.prepare_export(root, None)?;
-        complete_file(path, |output| bundle.write(output, Format::Source))
+        let records = self.prepare_source_export(root)?;
+        complete_file(path, |output| write_source(output, root, records))
     }
 
     /// Export the selected source and optional authored head with their exact
@@ -430,7 +212,7 @@ impl Repository {
     /// This is selected history, not all repository state or foreign Git ancestry.
     pub fn export_history(&self, writer: impl Write) -> Result<Selection> {
         let selected = self.status()?;
-        self.prepare_history_export(selected)?.write(self, writer)?;
+        history_stream::Export::prepare(self, selected)?.write(self, writer)?;
         Ok(selected)
     }
 
@@ -448,23 +230,9 @@ impl Repository {
     }
 
     fn write_history_file(&self, selected: Selection, path: &Path) -> Result<Selection> {
-        let bundle = self.prepare_history_export(selected)?;
-        complete_file(path, |output| bundle.write(self, output))?;
+        let export = history_stream::Export::prepare(self, selected)?;
+        complete_file(path, |output| export.write(self, output))?;
         Ok(selected)
-    }
-
-    fn prepare_history_export(&self, selected: Selection) -> Result<HistoryExport> {
-        if let Some(native) = native::Export::prepare(self, selected)? {
-            if selected.revision.is_some() {
-                // As on the origin path, don't treat damaged import scope
-                // metadata as absence of claims.
-                OriginScope::load(&self.connection)?;
-            }
-            return Ok(HistoryExport::Native(native));
-        }
-        Ok(HistoryExport::WithOrigins(
-            self.prepare_export(selected.root, selected.revision)?,
-        ))
     }
 
     /// Verify a complete source-only stream before admission into an untouched
@@ -506,7 +274,7 @@ impl Repository {
         if header.has_origins {
             return Err(invalid("history receive does not admit Git origins"));
         }
-        let staged = native::Import::read(reader, &header, hash)?;
+        let staged = history_stream::Import::read(reader, &header, hash)?;
         // A verified clean native bundle has exactly the owning graph of the
         // pinned revision and no extra metadata to bind into the request key.
         let update = RefUpdate {
@@ -649,32 +417,15 @@ impl Repository {
         let prior = self.selection_receipt(request_key)?;
         let mut hash = blake3::Hasher::new();
         let header = Header::read(&mut reader, &mut hash, format)?;
-        if matches!(format, Format::History) && !header.has_origins {
-            let staged = native::Import::read(reader, &header, hash)?;
+        if matches!(format, Format::History) {
+            let staged = history_stream::Import::read(reader, &header, hash)?;
             return staged.publish(self, header, request_key, prior);
         }
-        let bundle = Bundle::read_body(reader, hash, header, format)?;
-        self.admit_bundle(bundle, format, request_key, prior)
-    }
-
-    fn admit_bundle(
-        &mut self,
-        bundle: Bundle,
-        format: Format,
-        request_key: &str,
-        prior: Option<SelectionReceipt>,
-    ) -> Result<SelectionReceipt> {
-        let mutation = match format {
-            Format::Source => Mutation::Source {
-                root: bundle.root,
-                empty_only: true,
-            },
-            Format::History => Mutation::ImportHistory {
-                root: bundle.root,
-                revision: bundle.revision,
-                origins: &bundle.origins,
-                scope: &bundle.scope,
-            },
+        let root = header.root;
+        let records = read_source(reader, hash, header)?;
+        let mutation = Mutation::Source {
+            root,
+            empty_only: true,
         };
         if let Some(prior) = prior {
             return self.reconcile(prior, 0, mutation);
@@ -685,24 +436,8 @@ impl Repository {
             }
             return Err(Error::NotEmpty);
         }
-        // Check retained rows before inserting anything: absent dependencies in
-        // an old row are corruption, never silently repaired by imported payloads.
-        let prepared = self.prepare_objects(bundle.records)?;
+        let prepared = self.prepare_objects(records)?;
         self.publish(0, request_key, prepared, mutation)
-    }
-}
-
-enum HistoryExport {
-    Native(native::Export),
-    WithOrigins(Bundle),
-}
-
-impl HistoryExport {
-    fn write(self, repo: &Repository, writer: impl Write) -> Result<()> {
-        match self {
-            Self::Native(native) => native.write(repo, writer),
-            Self::WithOrigins(bundle) => bundle.write(writer, Format::History),
-        }
     }
 }
 

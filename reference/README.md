@@ -215,8 +215,8 @@ oracle or proof of provenance.
 
 The Python reference buffers history. Its caps are 16 MiB per canonical
 payload or raw origin commit, 256 MiB in total, and 100,000 each for objects
-and origins. AVC's on-demand `AVCHIS01` transfer can exceed the reference's
-aggregate byte cap without changing the framing. The same limit flags can
+and origins. AVC's on-demand `AVCHIS01` and `AVCHIS03` transfers can exceed
+the reference's aggregate byte cap without changing the framing. The same limit flags can
 tighten reference payload/object caps, but cannot relax them.
 The history whole-file default accommodates v3 framing:
 `256 MiB + 41 × 100,000 + 62 × 100,000 + 131` bytes.

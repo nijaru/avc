@@ -461,7 +461,6 @@ enum Mutation<'a> {
     ImportHistory {
         root: Id,
         revision: Option<Id>,
-        origins: &'a [GitOrigin],
         scope: &'a OriginScope,
     },
     ImportGit {
@@ -813,7 +812,6 @@ impl Repository {
         mutation: Mutation<'_>,
     ) -> Result<SelectionReceipt> {
         let origins = match mutation {
-            Mutation::ImportHistory { origins, .. } => origins,
             Mutation::ImportGit { origin, .. } => std::slice::from_ref(origin),
             _ => &[],
         };

@@ -1121,6 +1121,164 @@ fn native_receive_keeps_git_ancestry_out_even_if_the_claim_is_omitted() {
 }
 
 #[test]
+fn origin_history_round_trips_exactly_without_git_including_large_release_bundle() {
+    use avc::{
+        BLOB_KIND, Node,
+        repository::{MAX_CLOSURE_BYTES, MAX_OBJECT_BYTES},
+    };
+    use std::io::BufWriter;
+
+    let scope = tempfile::tempdir().unwrap();
+    let git_dir = bare(scope.path(), "fixture.git");
+    let large = MAX_OBJECT_BYTES - 1024;
+    let count = MAX_CLOSURE_BYTES / large + 1;
+    // SHA1CD over hundreds of MiB in an unoptimized process is expensive.
+    // Both builds check the same continuation graph; release crosses 256 MiB.
+    let len = if cfg!(debug_assertions) { 1024 } else { large };
+    let git_id = |kind: &str, payload: &[u8]| -> GitOid {
+        text(git(
+            &git_dir,
+            &["hash-object", "-t", kind, "--stdin"],
+            payload,
+        ))
+        .parse()
+        .unwrap()
+    };
+    let mut claims = Vec::new();
+    let mut records = BTreeMap::new();
+    let mut blobs = BTreeMap::new();
+    let mut head = None;
+    let mut root = None;
+    let identity = "Author <a@example.test>";
+    let mut prior_git = None;
+    for i in 0..count {
+        let byte = u8::try_from(i).unwrap();
+        let payload = vec![byte; len];
+        let blob = Id::hash(BLOB_KIND, &payload).unwrap();
+        blobs.insert(blob, byte);
+        let mut tree = b"100644 f\0".to_vec();
+        tree.extend_from_slice(&git_id("blob", &payload).to_bytes()[1..]);
+        let tree = git_id("tree", &tree).to_string();
+        let parent = prior_git.take().map_or(String::new(), |oid: String| {
+            format!("parent {}\n", &oid[5..])
+        });
+        let message = format!("version {i}");
+        let raw = format!(
+            "tree {}\n{parent}author {identity} 0 +0000\ncommitter {identity} 0 +0000\n\n{message}",
+            &tree[5..]
+        )
+        .into_bytes();
+        let oid = git_id("commit", &raw);
+        prior_git = Some(oid.to_string());
+        let map = Object::Map(Node::Leaf(vec![(
+            vec![6, 6],
+            Entry::File {
+                blob,
+                executable: false,
+            },
+        )]));
+        let source = map.id().unwrap();
+        records.insert(source, map.encode().unwrap());
+        let revision = bind_anchor(
+            &Revision {
+                root: source,
+                parents: head.into_iter().collect(),
+                change: [0; 16],
+                author: identity.into(),
+                message,
+                time_ns: 0,
+                timezone_minutes: 0,
+                git_origin: None,
+            },
+            oid,
+            &raw,
+        );
+        let id = add_revision(&mut records, revision);
+        claims.push(Claim {
+            revision: id,
+            oid,
+            raw,
+        });
+        head = Some(id);
+        root = Some(source);
+    }
+    let (root, head) = (root.unwrap(), head.unwrap());
+    claims.sort_by_key(|c| c.revision);
+    let wire = scope.path().join("large.avc");
+    let mut writer = BufWriter::new(fs::File::create(&wire).unwrap());
+    let mut digest = blake3::Hasher::new();
+    let mut write = |bytes: &[u8]| {
+        writer.write_all(bytes).unwrap();
+        digest.update(bytes);
+    };
+    write(b"AVCHIS03");
+    write(&root.to_bytes().unwrap());
+    write(&[1]);
+    write(&head.to_bytes().unwrap());
+    write(&((blobs.len() + records.len()) as u64).to_le_bytes());
+    for (&id, &byte) in &blobs {
+        write(&id.to_bytes().unwrap());
+        write(&(len as u64).to_le_bytes());
+        write(&vec![byte; len]);
+    }
+    for (id, payload) in records {
+        assert!(id.kind > BLOB_KIND);
+        write(&id.to_bytes().unwrap());
+        write(&(payload.len() as u64).to_le_bytes());
+        write(&payload);
+    }
+    write(&(claims.len() as u64).to_le_bytes());
+    for claim in &claims {
+        write(&claim.revision.to_bytes().unwrap());
+        write(&claim.oid.to_bytes());
+        write(&(claim.raw.len() as u64).to_le_bytes());
+        write(&claim.raw);
+    }
+    write(b"AVCHEND3");
+    writer.write_all(digest.finalize().as_bytes()).unwrap();
+    writer.into_inner().unwrap().sync_all().unwrap();
+
+    let restored = scope.path().join("restored");
+    fs::create_dir(&restored).unwrap();
+    drop(Repository::init(&restored).unwrap());
+    let no_git = scope.path().join("no-git");
+    fs::create_dir(&no_git).unwrap();
+    success(cli(
+        &restored,
+        &[
+            "--experimental",
+            "import",
+            "--history",
+            "--input",
+            wire.to_str().unwrap(),
+            "--request-key",
+            "restore",
+        ],
+        Some(&no_git),
+    ));
+    let repo = Repository::open(&restored).unwrap();
+    let selected = repo.status().unwrap();
+    assert_eq!((selected.root, selected.revision), (root, Some(head)));
+    for claim in claims {
+        let origin = repo.git_origin(claim.revision).unwrap().unwrap();
+        assert_eq!((origin.commit, origin.raw_commit), (claim.oid, claim.raw));
+    }
+    let output = scope.path().join("roundtrip.avc");
+    success(cli(
+        &restored,
+        &["export", "--history", "--output", output.to_str().unwrap()],
+        Some(&no_git),
+    ));
+    let hash_file = |path| {
+        blake3::Hasher::new()
+            .update_reader(fs::File::open(path).unwrap())
+            .unwrap()
+            .finalize()
+    };
+    assert_eq!(hash_file(&wire), hash_file(&output));
+}
+
+#[test]
 fn portable_git_origin_history_survives_both_original_stores_and_actual_offline_cli() {
     let mut f = Fixture::new();
     let selected = f.repo.status().unwrap();

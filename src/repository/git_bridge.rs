@@ -580,30 +580,44 @@ pub(super) fn insert_with_origins(
 ) -> Result<()> {
     let mut missing = Vec::new();
     for origin in origins {
-        if read_object_optional(connection, origin.revision)?.is_none() {
+        if origin_missing(connection, origin)? {
             missing.push(origin);
-        } else if read_origin_record(connection, origin.revision)?.as_ref() != Some(origin) {
-            return Err(invalid(
-                "missing retained Git origin or mismatched origin evidence",
-            ));
         }
     }
     insert_objects(connection, objects)?;
     for origin in missing {
-        let native = history::read_revision(connection, origin.revision)?;
-        check_origin_binding(&native, origin)?;
-        connection.execute(
-            "INSERT INTO git_origins VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                origin.revision.to_bytes()?.as_slice(),
-                origin.commit.to_bytes().as_slice(),
-                origin.tree.to_bytes().as_slice(),
-                parent_bytes(origin),
-                &origin.raw_commit,
-                checksum(origin)?.as_slice()
-            ],
-        )?;
+        insert_origin(connection, origin)?;
     }
+    Ok(())
+}
+
+// Call before installing any new native objects, under the writer lock.
+pub(super) fn origin_missing(connection: &Connection, origin: &GitOrigin) -> Result<bool> {
+    if read_object_optional(connection, origin.revision)?.is_none() {
+        return Ok(true);
+    }
+    if read_origin_record(connection, origin.revision)?.as_ref() != Some(origin) {
+        return Err(invalid(
+            "missing retained Git origin or mismatched origin evidence",
+        ));
+    }
+    Ok(false)
+}
+
+pub(super) fn insert_origin(connection: &Connection, origin: &GitOrigin) -> Result<()> {
+    let native = history::read_revision(connection, origin.revision)?;
+    check_origin_binding(&native, origin)?;
+    connection.execute(
+        "INSERT INTO git_origins VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            origin.revision.to_bytes()?.as_slice(),
+            origin.commit.to_bytes().as_slice(),
+            origin.tree.to_bytes().as_slice(),
+            parent_bytes(origin),
+            &origin.raw_commit,
+            checksum(origin)?.as_slice()
+        ],
+    )?;
     Ok(())
 }
 pub(super) fn read_origin(

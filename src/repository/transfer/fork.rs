@@ -39,22 +39,29 @@ fn publish(source: &Path, point: ForkPoint<'_>, destination: &Path) -> Result<Se
             "fork destination must be outside the source project",
         ));
     }
-    let bundle = match point {
+    let (source, selected) = match point {
         ForkPoint::Revision(id) => {
             let repo = Repository::open_for_inspection(source)?;
-            repo.prepare_export(repo.revision(id)?.root, Some(id))?
+            let selected = Selection {
+                root: repo.revision(id)?.root,
+                revision: Some(id),
+                generation: 0,
+            };
+            (repo, selected)
         }
         ForkPoint::Capture(key) => {
             // A captured point uses the existing acknowledged-receipt fence.
             let repo = Repository::open(source)?;
             let selected = repo.captured_source(key)?;
-            repo.prepare_export(selected.root, selected.revision)?
+            (repo, selected)
         }
     };
-
+    let export = history_stream::Export::prepare(&source, selected)?;
+    let mut archive = tempfile::tempfile()?;
+    export.write(&source, &mut archive)?;
+    std::io::Seek::rewind(&mut archive)?;
+    drop(source);
     project.publish(".avc-fork-", |repo| {
-        Ok(repo
-            .admit_bundle(bundle, Format::History, "fork", None)?
-            .after)
+        Ok(repo.import_history(archive, "fork")?.after)
     })
 }

@@ -23,6 +23,7 @@ use crate::engine::{Engine, Limits};
 use crate::repository::{Error, MAX_CLOSURE_BYTES, MAX_OBJECT_BYTES, MAX_OBJECTS, Result};
 use crate::{Entry, Id, Node, Object, Revision};
 use sha1collisiondetection::Sha1CD;
+use std::borrow::Borrow;
 
 const MAX_ENTRIES: usize = 100_000;
 const MAX_AUTHOR: usize = 4096;
@@ -625,10 +626,14 @@ struct Budget {
 }
 impl Budget {
     fn add(&mut self, length: usize) -> Result<()> {
+        self.add_with_limit(length, MAX_CLOSURE_BYTES)
+    }
+
+    fn add_with_limit(&mut self, length: usize, max_bytes: usize) -> Result<()> {
         if length > MAX_OBJECT_BYTES {
             return Err(Error::Limit("object payload"));
         }
-        if self.objects >= MAX_OBJECTS || length > MAX_CLOSURE_BYTES - self.bytes {
+        if self.objects >= MAX_OBJECTS || length > max_bytes - self.bytes {
             return Err(Error::Limit("Git/native closure"));
         }
         self.objects += 1;
@@ -883,20 +888,35 @@ struct SourceTrees {
     native_seen: BTreeSet<Id>,
     native_budget: Budget,
     bindings: usize,
+    history: bool,
 }
 impl SourceTrees {
-    fn account(&mut self, engine: &Engine, root: Id) -> Result<()> {
+    fn byte_limit(&self) -> usize {
+        if self.history {
+            usize::MAX
+        } else {
+            MAX_CLOSURE_BYTES
+        }
+    }
+
+    fn account<O: Borrow<Object>>(
+        &mut self,
+        load: &mut impl FnMut(Id) -> Result<O>,
+        root: Id,
+    ) -> Result<()> {
         let mut pending = vec![root];
         while let Some(id) = pending.pop() {
             if self.native_seen.contains(&id) {
                 continue;
             }
-            let object = engine.object(id)?;
+            let loaded = load(id)?;
+            let object = loaded.borrow();
             let length = match object {
                 Object::Blob(raw) => raw.len(),
                 _ => object.encode()?.len(),
             };
-            self.native_budget.add(length)?;
+            self.native_budget
+                .add_with_limit(length, self.byte_limit())?;
             self.native_seen.insert(id);
             if let Object::Map(Node::Branch { children, .. }) = object {
                 pending.extend(children.values().copied());
@@ -905,9 +925,9 @@ impl SourceTrees {
         Ok(())
     }
 
-    fn directory(
+    fn directory<O: Borrow<Object>>(
         &mut self,
-        engine: &Engine,
+        load: &mut impl FnMut(Id) -> Result<O>,
         root: Id,
         depth: usize,
         add: &mut impl FnMut(Id, Kind, &[u8]) -> Result<GitOid>,
@@ -918,15 +938,16 @@ impl SourceTrees {
         if let Some(result) = self.roots.get(&root) {
             return Ok(*result);
         }
-        self.account(engine, root)?;
-        let entries = engine.list(root, &[])?;
-        self.bindings = self
-            .bindings
-            .checked_add(entries.len())
-            .ok_or(Error::Limit("native source bindings"))?;
-        if self.bindings > MAX_ENTRIES {
-            return Err(Error::Limit("native source bindings"));
-        }
+        self.account(load, root)?;
+        let mut entries = Vec::new();
+        crate::engine::visit_bindings(root, &[], &mut *load, |key, entry| -> Result<()> {
+            if self.bindings >= MAX_ENTRIES {
+                return Err(Error::Limit("native source bindings"));
+            }
+            self.bindings += 1;
+            entries.push((crate::engine::bytes_from_nibbles(key)?, entry.clone()));
+            Ok(())
+        })?;
         let mut output = Vec::with_capacity(entries.len());
         let mut bounds = Bounds::default();
         let mut native_candidate = true;
@@ -934,7 +955,7 @@ impl SourceTrees {
             crate::validate_name(&name)?;
             let (mode, oid, child) = match entry {
                 Entry::Directory(id) => {
-                    let child = self.directory(engine, id, depth + 1, add)?;
+                    let child = self.directory(load, id, depth + 1, add)?;
                     native_candidate &= child.native_candidate && child.bounds.entries != 0;
                     (Mode::Directory, child.oid, child.bounds)
                 }
@@ -944,12 +965,12 @@ impl SourceTrees {
                     } else {
                         Mode::File
                     },
-                    self.blob(engine, blob, add)?,
+                    self.blob(load, blob, add)?,
                     Bounds::default(),
                 ),
                 Entry::Symlink(blob) => (
                     Mode::Symlink,
-                    self.blob(engine, blob, add)?,
+                    self.blob(load, blob, add)?,
                     Bounds::default(),
                 ),
                 _ => {
@@ -971,19 +992,21 @@ impl SourceTrees {
         Ok(result)
     }
 
-    fn blob(
+    fn blob<O: Borrow<Object>>(
         &mut self,
-        engine: &Engine,
+        load: &mut impl FnMut(Id) -> Result<O>,
         id: Id,
         add: &mut impl FnMut(Id, Kind, &[u8]) -> Result<GitOid>,
     ) -> Result<GitOid> {
         if let Some(oid) = self.blobs.get(&id) {
             return Ok(*oid);
         }
-        self.account(engine, id)?;
-        let Object::Blob(raw) = engine.object(id)? else {
+        let loaded = load(id)?;
+        let Object::Blob(raw) = loaded.borrow() else {
             return Err(invalid("native file does not reference a blob"));
         };
+        self.native_budget
+            .add_with_limit(raw.len(), self.byte_limit())?;
         let oid = add(id, Kind::Blob, raw)?;
         self.blobs.insert(id, oid);
         Ok(oid)
@@ -1006,21 +1029,47 @@ impl GitTreeHasher {
     }
 
     pub fn tree(&mut self, engine: &Engine, root: Id) -> Result<GitOid> {
-        self.hash_tree(engine, root, false)
+        if let Err(error) = engine.require_verified_root(root) {
+            self.failed = true;
+            return Err(error.into());
+        }
+        self.hash_tree(|id| Ok(engine.object(id)?), root, false)
     }
 
-    pub(crate) fn candidate_tree(&mut self, engine: &Engine, root: Id) -> Result<GitOid> {
-        self.hash_tree(engine, root, true)
+    pub(crate) fn history() -> Self {
+        Self {
+            sources: SourceTrees {
+                history: true,
+                ..SourceTrees::default()
+            },
+            ..Self::default()
+        }
     }
 
-    fn hash_tree(&mut self, engine: &Engine, root: Id, candidate: bool) -> Result<GitOid> {
+    /// Only use with an already verified, immutable transfer closure.
+    pub(crate) fn history_tree(
+        &mut self,
+        load: impl FnMut(Id) -> Result<Object>,
+        root: Id,
+        candidate: bool,
+    ) -> Result<GitOid> {
+        self.hash_tree(load, root, candidate)
+    }
+
+    fn hash_tree<O: Borrow<Object>>(
+        &mut self,
+        mut load: impl FnMut(Id) -> Result<O>,
+        root: Id,
+        candidate: bool,
+    ) -> Result<GitOid> {
         let result = (|| {
             if self.failed {
                 return Err(invalid("Git source hashing context has failed"));
             }
+            let byte_limit = self.sources.byte_limit();
             let info = self
                 .sources
-                .directory(engine, root, 0, &mut |id, kind, raw| {
+                .directory(&mut load, root, 0, &mut |id, kind, raw| {
                     let oid = hash_object(kind, raw)?;
                     if let Some(previous) = self.seen.get(&oid) {
                         // Canonical source-to-Git serialization is injective
@@ -1030,7 +1079,7 @@ impl GitTreeHasher {
                             return Err(invalid("Git hash collision"));
                         }
                     } else {
-                        self.budget.add(raw.len())?;
+                        self.budget.add_with_limit(raw.len(), byte_limit)?;
                         self.seen.insert(oid, (kind, id));
                     }
                     Ok(oid)
@@ -1108,10 +1157,13 @@ impl GitPlan {
     }
 
     fn source_tree(&mut self, engine: &Engine, root: Id) -> Result<TreeInfo> {
-        self.sources
-            .directory(engine, root, 0, &mut |_, kind, raw| {
-                self.planned.add(kind, raw)
-            })
+        engine.require_verified_root(root)?;
+        self.sources.directory(
+            &mut |id| Ok(engine.object(id)?),
+            root,
+            0,
+            &mut |_, kind, raw| self.planned.add(kind, raw),
+        )
     }
 
     pub fn tree(&mut self, store: &GitStore, engine: &Engine, root: Id) -> Result<GitOid> {

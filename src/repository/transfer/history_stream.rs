@@ -1,14 +1,13 @@
-//! AVCHIS01 stores an exact graph, with no adapter evidence. Keep only its
-//! index and traversal metadata in memory. Imported payloads live in an
-//! anonymous scratch file until the complete stream is verified.
+//! Selected-history streams with on-demand owning graph verification.
 use super::*;
+use crate::git::GitOid;
 use std::io::{BufWriter, Seek, SeekFrom};
 
-fn verify_graph<E: From<crate::Error>>(
+fn verify_graph(
     root: Id,
     revision: Option<Id>,
-    load: impl FnMut(Id) -> std::result::Result<Object, E>,
-) -> std::result::Result<BTreeSet<Id>, E> {
+    load: impl FnMut(Id) -> Result<Object>,
+) -> Result<BTreeSet<Id>> {
     crate::engine::verify_loaded(
         revision.into_iter().chain([root]),
         Limits {
@@ -20,67 +19,59 @@ fn verify_graph<E: From<crate::Error>>(
     )
 }
 
-// A typed origin chooses the existing AVCHIS03 path. Stop the native walk
-// as soon as one is found; nothing has been written or admitted.
-enum ExportScan {
-    WithOrigins,
-    Failed(Error),
-}
-
-impl From<Error> for ExportScan {
-    fn from(error: Error) -> Self {
-        Self::Failed(error)
-    }
-}
-
-impl From<crate::Error> for ExportScan {
-    fn from(error: crate::Error) -> Self {
-        Self::Failed(error.into())
-    }
-}
-
 pub(super) struct Export {
     root: Id,
     revision: Option<Id>,
     ids: BTreeSet<Id>,
+    claims: BTreeMap<Id, (GitOid, [u8; 32])>,
 }
 
 impl Export {
     // Rows are immutable and never deleted by AVC. Re-read the exact IDs in
     // sorted order for output, without holding a SQLite snapshot across I/O.
-    pub(super) fn prepare(repo: &Repository, selection: Selection) -> Result<Option<Self>> {
+    pub(super) fn prepare(repo: &Repository, selection: Selection) -> Result<Self> {
         repo.ensure_idle()?;
         let Selection { root, revision, .. } = selection;
         check_roots(root, revision)?;
         let mut row = repo
             .connection
             .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
-        let scanned = verify_graph(root, revision, |id| {
-            let object = query_payload(&mut row, id, |raw| Ok(Object::decode(id, raw)?))?
-                .ok_or(Error::MissingObject(id))?;
+        let mut load = |id| {
+            query_payload(&mut row, id, |raw| Ok(Object::decode(id, raw)?))?
+                .ok_or(Error::MissingObject(id))
+        };
+        let mut origin_ids = BTreeSet::new();
+        let ids = verify_graph(root, revision, |id| {
+            let object = load(id)?;
             if matches!(&object, Object::Revision(r) if r.git_origin.is_some()) {
-                return Err(ExportScan::WithOrigins);
+                origin_ids.insert(id);
             }
             Ok(object)
-        });
-        match scanned {
-            Ok(ids) => Ok(Some(Self {
-                root,
-                revision,
-                ids,
-            })),
-            Err(ExportScan::WithOrigins) => Ok(None),
-            Err(ExportScan::Failed(error)) => Err(error),
-        }
+        })?;
+        let scope = if revision.is_some() {
+            OriginScope::load(&repo.connection)?
+        } else {
+            None
+        };
+        let claims = origins::qualify(&origin_ids, load, |id, value| {
+            origins::decoded(&repo.connection, id, value, scope.as_ref())
+        })?;
+        Ok(Self {
+            root,
+            revision,
+            ids,
+            claims,
+        })
     }
 
     pub(super) fn write(self, repo: &Repository, mut writer: impl Write) -> Result<()> {
         let mut hash = blake3::Hasher::new();
+        let has_origins = !self.claims.is_empty();
         Header {
             root: self.root,
             revision: self.revision,
             count: self.ids.len(),
-            has_origins: false,
+            has_origins,
         }
         .write(&mut writer, &mut hash, Format::History)?;
         let mut statement = repo
@@ -96,7 +87,8 @@ impl Export {
             .ok_or(Error::MissingObject(id))?;
             write_record(&mut writer, &mut hash, id, &payload)?;
         }
-        write_completion(writer, hash, Format::History.markers(false).1)
+        origins::write(&mut writer, &mut hash, self.claims, &repo.connection)?;
+        write_completion(writer, hash, Format::History.markers(has_origins).1)
     }
 }
 
@@ -105,9 +97,10 @@ pub(super) struct Import {
     index: BTreeMap<Id, (u64, usize)>,
     native_roots: BTreeSet<Id>,
     authored_root: Option<Id>,
+    origins: Option<origins::Staged>,
 }
 
-pub(super) struct Prepared {
+struct Prepared {
     file: File,
     missing: Vec<(Id, u64, usize)>,
 }
@@ -118,7 +111,6 @@ impl Import {
         header: &Header,
         mut hash: blake3::Hasher,
     ) -> Result<Self> {
-        debug_assert!(!header.has_origins);
         let mut file = BufWriter::new(tempfile::tempfile()?);
         let mut index = BTreeMap::new();
         let mut previous = None;
@@ -140,18 +132,28 @@ impl Import {
             index.insert(id, (offset, payload.len()));
             offset += payload.len() as u64;
         }
-        read_completion(reader, hash, Format::History.markers(false).1)?;
+        let mut evidence = if header.has_origins {
+            if header.revision.is_none() {
+                return Err(invalid("origin history requires authored head"));
+            }
+            Some(origins::Staged::read(&mut reader, &mut hash)?)
+        } else {
+            None
+        };
+        read_completion(reader, hash, Format::History.markers(header.has_origins).1)?;
         let mut scratch = Self {
             file: file.into_inner().map_err(|e| e.into_error())?,
             index,
             native_roots: BTreeSet::new(),
             authored_root: None,
+            origins: None,
         };
+        let mut origin_ids = BTreeSet::new();
         let visited = verify_graph(header.root, header.revision, |id| -> Result<_> {
             let object = Object::decode(id, &scratch.payload(id)?)?;
             if let Object::Revision(value) = &object {
                 if value.git_origin.is_some() {
-                    return Err(invalid("missing required Git origin"));
+                    origin_ids.insert(id);
                 }
                 if Some(id) == header.revision {
                     scratch.authored_root = Some(value.root);
@@ -165,33 +167,41 @@ impl Import {
         if visited.len() != scratch.index.len() {
             return Err(invalid("export contains non-owning objects"));
         }
+        if let Some(evidence) = &mut evidence {
+            evidence.require_exact(&origin_ids)?;
+            origins::qualify(
+                &origin_ids,
+                |id| Ok(Object::decode(id, &scratch.payload(id)?)?),
+                |id, _| evidence.commit(id),
+            )?;
+        } else if !origin_ids.is_empty() {
+            return Err(invalid("missing required Git origin"));
+        }
+        scratch.origins = evidence;
         Ok(scratch)
     }
 
     fn payload(&mut self, id: Id) -> Result<Vec<u8>> {
         let &(offset, length) = self.index.get(&id).ok_or(Error::MissingObject(id))?;
-        Self::read_at(&mut self.file, offset, length)
-    }
-
-    fn read_at(file: &mut File, offset: u64, length: usize) -> Result<Vec<u8>> {
-        file.seek(SeekFrom::Start(offset))?;
-        let mut bytes = vec![0; length];
-        file.read_exact(&mut bytes)?;
-        Ok(bytes)
+        read_at(&mut self.file, offset, length)
     }
 
     pub(super) fn publish(
-        self,
+        mut self,
         repo: &mut Repository,
         header: Header,
         key: &str,
         prior: Option<SelectionReceipt>,
     ) -> Result<SelectionReceipt> {
-        let scope = OriginScope::new(&[])?;
+        let mut evidence = self.origins.take();
+        let scope = if let Some(evidence) = &evidence {
+            evidence.scope()?
+        } else {
+            OriginScope::from_claims(std::iter::empty())?
+        };
         let mutation = Mutation::ImportHistory {
             root: header.root,
             revision: header.revision,
-            origins: &[],
             scope: &scope,
         };
         if let Some(prior) = prior {
@@ -204,7 +214,17 @@ impl Import {
             return Err(Error::NotEmpty);
         }
         let (_, prepared) = self.prepare(&repo.connection)?;
-        repo.publish_with(0, key, mutation, |tx| prepared.install(tx))
+        repo.publish_with(0, key, mutation, |tx| {
+            let missing = evidence
+                .as_mut()
+                .map(|origins| origins.missing(tx))
+                .transpose()?;
+            prepared.install(tx)?;
+            if let (Some(evidence), Some(missing)) = (&mut evidence, missing) {
+                evidence.install(tx, missing)?;
+            }
+            Ok(())
+        })
     }
 
     pub(super) fn receive(
@@ -251,7 +271,7 @@ impl Import {
         let mut missing = Vec::new();
         for (id, (offset, length)) in index {
             if let Some(stored) = read_object_optional(connection, id)? {
-                if stored != Self::read_at(&mut file, offset, length)? {
+                if stored != read_at(&mut file, offset, length)? {
                     return Err(invalid("object collision"));
                 }
             } else {
@@ -265,6 +285,13 @@ impl Import {
     }
 }
 
+pub(super) fn read_at(file: &mut File, offset: u64, length: usize) -> Result<Vec<u8>> {
+    file.seek(SeekFrom::Start(offset))?;
+    let mut bytes = vec![0; length];
+    file.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
 impl Prepared {
     fn install(self, tx: &Connection) -> Result<()> {
         let Self { mut file, missing } = self;
@@ -273,7 +300,7 @@ impl Prepared {
         let mut insert = Vec::new();
         for (id, offset, length) in missing {
             if let Some(stored) = read_object_optional(tx, id)? {
-                if stored != Import::read_at(&mut file, offset, length)? {
+                if stored != read_at(&mut file, offset, length)? {
                     return Err(invalid("object collision"));
                 }
             } else {
@@ -282,7 +309,7 @@ impl Prepared {
         }
         let mut statement = tx.prepare("INSERT INTO objects VALUES (?1, ?2, ?3)")?;
         for (id, offset, length) in insert {
-            let payload = Import::read_at(&mut file, offset, length)?;
+            let payload = read_at(&mut file, offset, length)?;
             if Id::hash(id.kind, &payload)? != id {
                 return Err(invalid("object hash mismatch"));
             }

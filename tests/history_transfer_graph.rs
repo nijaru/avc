@@ -65,6 +65,7 @@ fn native_merge_graph_preserves_parents_and_conflicts_through_transfer_amend_and
             message: "preserve exact graph".into(),
             time_ns: 0,
             timezone_minutes: 0,
+            git_origin: None,
         });
         let id = object.id().unwrap();
         records.insert(id, object.encode().unwrap());

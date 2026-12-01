@@ -297,6 +297,7 @@ fn conflicted_base(resolve_right: bool, merge_head: bool) -> (Vec<u8>, Id, Id) {
             message: "Original authored metadata".into(),
             time_ns: -12345,
             timezone_minutes: -210,
+            git_origin: None,
         });
         let id = object.id().unwrap();
         records.insert(id, object.encode().unwrap());

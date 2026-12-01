@@ -199,7 +199,7 @@ fn origin_records(repo: &Repository, root: Id, head: Option<Id>) -> Records {
 // Literal wire grammar: deliberately independent of the production writer.
 fn literal(root: Id, head: Option<Id>, records: &Records, claims: Option<&[Claim]>) -> Vec<u8> {
     let mut out = if claims.is_some() {
-        b"AVCHIS02".to_vec()
+        b"AVCHIS03".to_vec()
     } else {
         b"AVCHIS01".to_vec()
     };
@@ -222,7 +222,7 @@ fn literal(root: Id, head: Option<Id>, records: &Records, claims: Option<&[Claim
             out.extend((claim.raw.len() as u64).to_le_bytes());
             out.extend(&claim.raw);
         }
-        out.extend(b"AVCHEND2");
+        out.extend(b"AVCHEND3");
     } else {
         out.extend(b"AVCHEND1");
     }
@@ -391,7 +391,7 @@ fn native_only_and_source_only_keep_literal_v1_bytes_and_empty_origin_scope() {
 }
 
 #[test]
-fn complete_origin_scope_is_retry_identity_not_current_origin_health() {
+fn complete_origin_scope_recovers_ack_but_cannot_turn_an_anchor_into_an_authored_root() {
     let f = Fixture::new();
     let wire = fixture_wire(&f);
     let selected = f.repo.status().unwrap();
@@ -443,25 +443,25 @@ fn complete_origin_scope_is_retry_identity_not_current_origin_health() {
         assert_eq!(durable_rows(&connection), before); // ACK recovery does not repair custody.
         assert!(matches!(
             repo.import_history(v1.as_slice(), "restore"),
-            Err(Error::RequestKeyReuse(_))
+            Err(Error::Invalid(message)) if message.contains("missing required Git origin")
         ));
         assert_eq!(durable_rows(&connection), before);
         assert!(repo.git_origin(f.anchor).is_err());
         assert!(repo.git_origins(f.head).is_err());
     }
-    // Both streams are independently valid, with exactly the same source/head key.
+    // Valid framing/checksum is not enough, even in a fresh independent store.
     let fresh = tempfile::tempdir().unwrap();
     let mut repo = Repository::init(fresh.path()).unwrap();
-    let receipt = repo.import_history(v1.as_slice(), "restore").unwrap();
+    let connection = db(fresh.path());
+    let before = durable_rows(&connection);
     assert!(matches!(
-        repo.import_history(wire.as_slice(), "restore"),
-        Err(Error::RequestKeyReuse(_))
+        repo.import_history(v1.as_slice(), "restore"),
+        Err(Error::Invalid(message)) if message.contains("missing required Git origin")
     ));
-    assert_eq!(
-        repo.import_history(v1.as_slice(), "restore").unwrap(),
-        receipt
-    );
-    assert!(repo.git_origins(f.head).unwrap().is_empty());
+    assert_eq!(durable_rows(&connection), before);
+    assert!(repo.receipt("restore").unwrap().is_none());
+    repo.import_history(wire.as_slice(), "restore").unwrap();
+    assert_eq!(repo.git_origins(f.head).unwrap()[0].raw_commit, f.raw);
 }
 
 #[test]
@@ -613,7 +613,7 @@ fn concurrent_origin_history_import_has_one_receipt_or_one_not_empty() {
     }
 }
 
-fn bind_anchor(template: &Revision, oid: GitOid) -> Revision {
+fn bind_anchor(template: &Revision, oid: GitOid, raw: &[u8]) -> Revision {
     let mut revision = template.clone();
     let mut domain = b"AVC-GIT-ANCHOR\0v1\0".to_vec();
     domain.extend([1, 20]);
@@ -621,6 +621,7 @@ fn bind_anchor(template: &Revision, oid: GitOid) -> Revision {
     revision
         .change
         .copy_from_slice(&blake3::hash(&domain).as_bytes()[..16]);
+    revision.git_origin = Some(*blake3::hash(raw).as_bytes());
     revision
 }
 fn add_revision(records: &mut Records, revision: Revision) -> Id {
@@ -636,7 +637,7 @@ fn resign(bytes: &mut [u8]) {
 }
 
 #[test]
-fn literal_v2_rejects_malformed_origins_and_source_binding_before_any_admission() {
+fn literal_v3_rejects_malformed_origins_and_source_binding_before_any_admission() {
     let f = Fixture::new();
     let selected = f.repo.status().unwrap();
     let records = origin_records(&f.repo, selected.root, selected.revision);
@@ -650,7 +651,10 @@ fn literal_v2_rejects_malformed_origins_and_source_binding_before_any_admission(
     let v1 = literal(selected.root, selected.revision, &records, None);
     let origin_offset = v1.len() - 40;
     assert_eq!(&valid[8..origin_offset], &v1[8..origin_offset]);
-    let mut cases: Vec<(&str, Vec<u8>)> = Vec::new();
+    let mut old_format = valid.clone();
+    old_format[..8].copy_from_slice(b"AVCHIS02");
+    resign(&mut old_format);
+    let mut cases = vec![("old untyped history format", old_format)];
     cases.push((
         "zero origins",
         literal(selected.root, selected.revision, &records, Some(&[])),
@@ -724,6 +728,23 @@ fn literal_v2_rejects_malformed_origins_and_source_binding_before_any_admission(
         ),
     ));
     let template = f.repo.revision(f.anchor).unwrap();
+    let mut wrong_digest = template.clone();
+    wrong_digest.git_origin.as_mut().unwrap()[0] ^= 1;
+    let mut wrong_digest_records = anchor_records.clone();
+    wrong_digest_records.remove(&f.anchor);
+    let wrong_digest_id = add_revision(&mut wrong_digest_records, wrong_digest);
+    cases.push((
+        "true Git OID and matching metadata but wrong committed raw digest",
+        literal(
+            anchor_root,
+            Some(wrong_digest_id),
+            &wrong_digest_records,
+            Some(&[Claim {
+                revision: wrong_digest_id,
+                ..claim.clone()
+            }]),
+        ),
+    ));
     let mut unbound = template.clone();
     unbound.author = "Different <different@example.test>".into();
     let mut unbound_records = anchor_records.clone();
@@ -776,7 +797,7 @@ fn literal_v2_rejects_malformed_origins_and_source_binding_before_any_admission(
         ))
         .parse()
         .unwrap();
-        let revision = bind_anchor(&template, oid);
+        let revision = bind_anchor(&template, oid, &raw);
         let mut altered = anchor_records.clone();
         altered.remove(&f.anchor);
         let id = add_revision(&mut altered, revision);
@@ -812,12 +833,13 @@ fn literal_v2_rejects_malformed_origins_and_source_binding_before_any_admission(
     raw2.extend(b" second anchor");
     let oid2 = hash(&f.git, "commit", &raw2).parse().unwrap();
     let mut multi = anchor_records.clone();
-    let mut anchor2 = bind_anchor(&template, oid2);
+    let mut anchor2 = bind_anchor(&template, oid2, &raw2);
     anchor2.message.push_str(" second anchor");
     let id2 = add_revision(&mut multi, anchor2);
     let mut merge = template.clone();
     merge.parents = vec![f.anchor, id2];
     merge.change = [93; 16];
+    merge.git_origin = None;
     let merge_id = add_revision(&mut multi, merge);
     let mut claims = vec![
         claim,
@@ -829,7 +851,7 @@ fn literal_v2_rejects_malformed_origins_and_source_binding_before_any_admission(
     ];
     claims.sort_by_key(|c| c.revision);
     let ordered = literal(anchor_root, Some(merge_id), &multi, Some(&claims));
-    // Positive controls prevent an unsupported v2 reader from passing negatives.
+    // Positive controls prevent an unsupported v3 reader from passing negatives.
     // Construct every stock-Git fixture first so baseline runs also check them.
     let control = tempfile::tempdir().unwrap();
     Repository::init(control.path())
@@ -844,6 +866,10 @@ fn literal_v2_rejects_malformed_origins_and_source_binding_before_any_admission(
     let mut ordered_export = Vec::new();
     ordered_repo.export_history(&mut ordered_export).unwrap();
     assert_eq!(ordered_export, ordered);
+    cases.push((
+        "omitted one reachable origin",
+        literal(anchor_root, Some(merge_id), &multi, Some(&claims[..1])),
+    ));
     claims.reverse();
     cases.push((
         "unsorted origins",
@@ -1008,7 +1034,7 @@ fn native_receive_keeps_git_ancestry_out_even_if_the_claim_is_omitted() {
     let name = "incoming".parse().unwrap();
     for (claims, reason) in [
         (Some([fixture_claim(&f)]), "does not admit Git origins"),
-        (None, "requires shared native ancestry roots"),
+        (None, "missing required Git origin"),
     ] {
         let wire = literal(
             root,
@@ -1046,6 +1072,7 @@ fn native_receive_keeps_git_ancestry_out_even_if_the_claim_is_omitted() {
         message: "replace a file".to_owned(),
         time_ns: 0,
         timezone_minutes: 0,
+        git_origin: None,
     };
     let before = durable_rows(&db(&f.native));
     let error = f
@@ -1081,8 +1108,8 @@ fn portable_git_origin_history_survives_both_original_stores_and_actual_offline_
     let mut wire = Vec::new();
     f.repo
         .export_history(&mut wire)
-        .expect("known Git-origin history must export as portable AVCHIS02");
-    assert_eq!(&wire[..8], b"AVCHIS02");
+        .expect("known Git-origin history must export as portable AVCHIS03");
+    assert_eq!(&wire[..8], b"AVCHIS03");
     assert_eq!(wire, fixture_wire(&f));
     let oracle_candidate = f.repo.export_git(&f.git, f.head).unwrap();
     let oracle_objects = objects(&f.git);

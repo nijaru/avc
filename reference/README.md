@@ -136,10 +136,10 @@ exporter; parent end-to-end tests can also feed real CLI exports to this parser.
 
 ## Selected authored-history streams
 
-Use `--history` to accept `AVCHIS01` native history or `AVCHIS02` history with
+Use `--history` to accept `AVCHIS01` native history or `AVCHIS03` history with
 portable Git origins. The default parser and `verify_stream` / `verify_file`
-APIs still accept only `AVCEXP01`. Canonical v1 object payloads and native-only
-`AVCHIS01` bytes are unchanged.
+APIs still accept only `AVCEXP01`. Native-authored revision payloads and
+native-only `AVCHIS01` bytes are unchanged. The retired `AVCHIS02` is refused.
 
 ```sh
 uv run reference/bundle.py history.avchis --history
@@ -159,16 +159,18 @@ The `AVCHIS01` wire fields, in order, are:
 - Eight-byte completion marker `AVCHEND1`, then the 32-byte BLAKE3 digest of
   every preceding byte, including the completion marker. EOF is mandatory.
 
-`AVCHIS02` has the same source/head/object section, with magic `AVCHIS02` and a
+`AVCHIS03` has the same source/head/object section, with magic `AVCHIS03` and a
 mandatory present head. After the objects comes a nonzero `u64le` origin count
 (at most 100,000), then strictly sorted unique records keyed by 33-byte native
 Revision ID. Each record contains that ID, a 21-byte Git OID (`01` plus 20 raw
 SHA-1 bytes), a `u64le` raw-commit length, and the exact raw commit. Its footer is
-`AVCHEND2` followed by BLAKE3 over all preceding bytes, including that marker;
-EOF is mandatory.
+`AVCHEND3` followed by BLAKE3 over all preceding bytes, including that marker;
+EOF is mandatory. Only typed anchors may have origins, and every reachable
+anchor requires its exact raw commit. Stripping the origin section and changing
+the wrapper to `AVCHIS01` does not make the same native IDs exportable as Git roots.
 
 `verify_history_stream` / `verify_history_file` retain `{objects, roots}` for v1.
-V2 additionally returns `origins`, with JSON records shaped as
+V3 additionally returns `origins`, with JSON records shaped as
 `{"revision": "avc1-k05-…", "commit": "sha1:<40 lowercase hex digits>",
 "raw_commit": "<lowercase hex>"}`. Verification roots are the selected source,
 then the authored head when present. The selected source may differ from the
@@ -178,7 +180,7 @@ map.
 
 `encode_history(corpus, origins=None, limits=HISTORY_LIMITS)` returns verified
 wire bytes, sorting input records. By default it uses `corpus.get("origins", [])`;
-no origins emits v1, while any origins selects v2. Explicit `origins` overrides
+no origins emits v1, while any origins selects v3. Explicit `origins` overrides
 the corpus field. The encoder refuses invalid closures or origins before
 returning bytes. Existing source-only verification APIs are unchanged.
 
@@ -213,7 +215,7 @@ oracle or proof of provenance.
 History caps are 16 MiB per canonical payload or raw origin commit and 256 MiB
 for their combined total; canonical objects and origins each cap at 100,000.
 The same limit flags can tighten payload/object caps, but cannot relax them.
-The history whole-file default accommodates v2 framing:
+The history whole-file default accommodates v3 framing:
 `256 MiB + 41 × 100,000 + 62 × 100,000 + 131` bytes.
 `--max-file-bytes` overrides that framing budget. Both parsers emit JSON only
 after full verification.

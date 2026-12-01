@@ -327,14 +327,15 @@ impl Repository {
     }
 
     /// Read retained boundary metadata, not physical Git availability. Checks
-    /// its checksum and binding to the immutable native anchor's ChangeId.
+    /// its checksum and binding to the immutable native anchor.
     pub fn git_origin(&self, revision: Id) -> Result<Option<GitOrigin>> {
         self.ensure_idle()?;
-        // Establish existence before custody lookup so a concurrent fresh import
-        // cannot appear after an earlier "no manifest" read.
-        history::read_revision(&self.connection, revision)?;
+        let native = history::read_revision(&self.connection, revision)?;
+        if native.git_origin.is_none() {
+            return Ok(None);
+        }
         let scope = OriginScope::load(&self.connection)?;
-        read_origin(&self.connection, revision, scope.as_ref())
+        read_origin(&self.connection, revision, &native, scope.as_ref())
     }
 
     /// Inspect every known Git boundary in an exact native history graph.
@@ -359,11 +360,11 @@ impl Repository {
             let Object::Revision(value) = Object::decode(id, &payload)? else {
                 return Err(invalid("Git origin traversal requires revisions"));
             };
-            pending.extend(value.parents);
-            if let Some(origin) = read_origin(&self.connection, id, scope.as_ref())? {
+            if let Some(origin) = read_origin(&self.connection, id, &value, scope.as_ref())? {
                 budget(&mut bytes, origin.raw_commit.len())?;
                 origins.push(origin);
             }
+            pending.extend(value.parents);
         }
         Ok(origins)
     }
@@ -446,7 +447,7 @@ impl Repository {
                 mapped.insert(id, oid);
                 translations.insert(id, oid);
             } else if seen.insert(id) {
-                if let Some(origin) = read_origin(&self.connection, id, scope.as_ref())? {
+                if let Some(origin) = read_origin(&self.connection, id, value, scope.as_ref())? {
                     budget(&mut origin_bytes, origin.raw_commit.len())?;
                     let original = GitCommit::decode(origin.commit, origin.raw_commit)?;
                     if original.tree != origin.tree
@@ -511,6 +512,7 @@ pub(super) fn anchor(commit: &GitCommit, root: Id) -> Revision {
         message: commit.message.clone(),
         time_ns: commit.time_ns,
         timezone_minutes: commit.timezone_minutes,
+        git_origin: Some(*blake3::hash(&commit.raw).as_bytes()),
     }
 }
 fn parent_bytes(origin: &GitOrigin) -> Vec<u8> {
@@ -532,11 +534,18 @@ fn checksum(origin: &GitOrigin) -> Result<[u8; 32]> {
     Ok(*hash.finalize().as_bytes())
 }
 pub(super) fn insert_origin(connection: &Connection, origin: &GitOrigin) -> Result<()> {
+    let native = history::read_revision(connection, origin.revision)?;
+    check_origin_binding(&native, origin)?;
     if let Some(previous) = read_origin_record(connection, origin.revision)? {
         if previous != *origin {
             return Err(invalid("Git origin collision"));
         }
     } else {
+        // A committed fetch/import already had custody; do not repair a
+        // missing origin during an unrelated admission.
+        if previously_admitted_origin(connection, origin.revision)? {
+            return Err(invalid("missing retained Git origin"));
+        }
         connection.execute(
             "INSERT INTO git_origins VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
@@ -554,35 +563,55 @@ pub(super) fn insert_origin(connection: &Connection, origin: &GitOrigin) -> Resu
 pub(super) fn read_origin(
     connection: &Connection,
     revision: Id,
+    native: &Revision,
     scope: Option<&OriginScope>,
 ) -> Result<Option<GitOrigin>> {
-    let origin = read_origin_record(connection, revision)?;
-    if let Some((commit, digest)) = scope.map(|s| s.claim(revision)).transpose()?.flatten() {
-        let retained = origin
-            .as_ref()
-            .ok_or_else(|| invalid("missing retained Git origin"))?;
-        if retained.commit != commit
-            || blake3::hash(&retained.raw_commit).as_bytes().as_slice() != digest
-        {
-            return Err(invalid(
-                "retained Git origin differs from history import scope",
-            ));
-        }
+    let Some(digest) = native.git_origin else {
+        return Ok(None);
+    };
+    let origin = read_origin_record(connection, revision)?
+        .ok_or_else(|| invalid("missing retained Git origin"))?;
+    check_origin_binding(native, &origin)?;
+    if let Some((commit, declared_digest)) = scope.map(|s| s.claim(revision)).transpose()?.flatten()
+        && (origin.commit != commit || digest != declared_digest)
+    {
+        return Err(invalid(
+            "retained Git origin differs from history import scope",
+        ));
     }
-    Ok(origin)
+    Ok(Some(origin))
 }
+
+fn check_origin_binding(native: &Revision, origin: &GitOrigin) -> Result<()> {
+    if native.git_origin != Some(*blake3::hash(&origin.raw_commit).as_bytes())
+        || !native.parents.is_empty()
+        || native.change != change(origin.commit)
+    {
+        return Err(invalid("Git origin is not bound to a native import anchor"));
+    }
+    Ok(())
+}
+
+fn previously_admitted_origin(connection: &Connection, revision: Id) -> Result<bool> {
+    if connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM operations WHERE kind = 'import-git' AND after_revision = ?1
+                       UNION ALL SELECT 1 FROM operations WHERE ref_name IS NOT NULL AND git_commit IS NOT NULL AND after_ref_revision = ?1)",
+        [revision.to_bytes()?.as_slice()], |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(true);
+    }
+    match OriginScope::load(connection)? {
+        Some(scope) => Ok(scope.claim(revision)?.is_some()),
+        None => Ok(false),
+    }
+}
+
 fn read_origin_record(connection: &Connection, revision: Id) -> Result<Option<GitOrigin>> {
     type StoredOrigin = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
     let row: Option<StoredOrigin> = connection.query_row(
         "SELECT commit_oid, tree_oid, parents, raw_commit, checksum FROM git_origins WHERE revision = ?1",
         [revision.to_bytes()?.as_slice()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
     ).optional()?;
-    if row.is_none() && connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM operations WHERE kind = 'import-git' AND after_revision = ?1
-                       UNION ALL SELECT 1 FROM operations WHERE ref_name IS NOT NULL AND git_commit IS NOT NULL AND after_ref_revision = ?1)",
-        [revision.to_bytes()?.as_slice()], |r| r.get::<_, bool>(0))? {
-        return Err(invalid("missing retained Git origin"));
-    }
     row.map(|(commit, tree, parents, raw_commit, digest)| {
         if parents.len() % 21 != 0 || parents.len() > 16 * 21 || raw_commit.len() > MAX_OBJECT_BYTES
         {
@@ -602,10 +631,6 @@ fn read_origin_record(connection: &Connection, revision: Id) -> Result<Option<Gi
         };
         if checksum(&origin)?.as_slice() != digest {
             return Err(invalid("Git origin checksum"));
-        }
-        let native = history::read_revision(connection, revision)?;
-        if !native.parents.is_empty() || native.change != change(origin.commit) {
-            return Err(invalid("Git origin is not bound to a native import anchor"));
         }
         Ok(origin)
     })

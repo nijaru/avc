@@ -44,6 +44,7 @@ impl Graph {
             message: format!("change {change}\n\nExact original message.\n"),
             time_ns: -9_876_543_210 + i64::from(change),
             timezone_minutes: -210 + i16::from(change),
+            git_origin: None,
         });
         let id = object.id().unwrap();
         self.revisions.insert(id, object);

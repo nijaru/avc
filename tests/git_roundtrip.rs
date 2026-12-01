@@ -350,6 +350,7 @@ fn native_history_with_multiple_roots_exports_exact_ordered_merge_parents() {
             message: "root or merge".into(),
             time_ns: 1700000000123456789,
             timezone_minutes: -150,
+            git_origin: None,
         });
         let id = object.id().unwrap();
         records.insert(id, object.encode().unwrap());
@@ -589,7 +590,7 @@ fn deterministic_anchor_and_native_children_roundtrip_with_exact_foreign_parent(
     assert_eq!(fs::read(dir.path().join("live")).unwrap(), b"untouched");
     let output = dir.path().join("history.avc");
     repo.export_history_file(&output).unwrap();
-    assert!(fs::read(&output).unwrap().starts_with(b"AVCHIS02"));
+    assert!(fs::read(&output).unwrap().starts_with(b"AVCHIS03"));
     let mut source = Vec::new();
     repo.export(repo.status().unwrap().root, &mut source)
         .unwrap();
@@ -1381,6 +1382,7 @@ fn actual_cli_tracks_one_branch_and_refreshes_only_the_pinned_snapshot() {
         message: "not a fetch".to_owned(),
         time_ns: 0,
         timezone_minutes: 0,
+        git_origin: None,
     };
     let file = FileReplacement {
         path: &path,

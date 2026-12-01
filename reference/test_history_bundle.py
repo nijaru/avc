@@ -1,4 +1,4 @@
-"""Independent AVCHIS01/02 framing, native closure, and offline Git origins."""
+"""Independent AVCHIS01/03 framing, native closure, and offline Git origins."""
 
 import hashlib
 import io
@@ -48,22 +48,22 @@ def build(
     origin_count=None,
 ):
     # No production framing helpers: fields and byte order are explicit here.
-    v2 = origins is not None
-    body = (b"AVCHIS02" if v2 else b"AVCHIS01") + root
+    v3 = origins is not None
+    body = (b"AVCHIS03" if v3 else b"AVCHIS01") + root
     body += bytes([int(head is not None) if tag is None else tag])
     if head is not None:
         body += head
     body += struct.pack("<Q", len(records) if count is None else count)
     for ref, payload in records:
         body += ref + struct.pack("<Q", len(payload)) + payload
-    if v2:
+    if v3:
         body += struct.pack(
             "<Q", len(origins) if origin_count is None else origin_count
         )
         for ref, oid, raw in origins:
             body += ref + oid + struct.pack("<Q", len(raw)) + raw
     return finish(
-        body + (end if end is not None else b"AVCHEND2" if v2 else b"AVCHEND1")
+        body + (end if end is not None else b"AVCHEND3" if v3 else b"AVCHEND1")
     )
 
 
@@ -333,9 +333,9 @@ class HistoryBundleTests(unittest.TestCase):
 
     def test_magic_completion_checksum_and_eof(self):
         for wire, message in (
-            (finish(b"AVCHIS03" + self.wire[8:-32]), "magic/version"),
+            (finish(b"AVCHIS02" + self.wire[8:-32]), "magic/version"),
             (
-                build(self.selected, self.records, self.head, end=b"AVCHEND2"),
+                build(self.selected, self.records, self.head, end=b"AVCHEND3"),
                 "completion marker",
             ),
             (self.wire[:-32] + blake3(self.wire[:-40]).digest(), "checksum"),
@@ -537,7 +537,7 @@ def anchor(
     )
     payload = (
         source
-        + bytes([len(parents)])
+        + bytes([len(parents) if parents else 0x80])
         + b"".join(parents)
         + change
         + struct.pack("<I", len(author))
@@ -545,6 +545,7 @@ def anchor(
         + struct.pack("<I", len(message))
         + message
         + struct.pack("<qh", timestamp, timezone)
+        + (b"" if parents else blake3(raw).digest())
     )
     ref = store.add(5, payload)
     return ref, b"\1" + oid, raw
@@ -589,7 +590,7 @@ class GitHistoryBundleTests(unittest.TestCase):
         )
         self.assertEqual(
             spelling(self.head),
-            "avc1-k05-7476cbde3192fb74c7d7fa1b2745544b5c501655e99d0a3f6ee58cced843f52d",
+            "avc1-k05-87bbe12e0c26125ec9a615b0321800da81445af0559ea5cfe8bd31734a8669b3",
         )
         head = revision(self.store, self.selected, (self.head,))
         wire = self.wire(head=head)
@@ -687,10 +688,15 @@ class GitHistoryBundleTests(unittest.TestCase):
             ):
                 verify_history_stream(io.BytesIO(self.wire(bad, head=head)))
 
-    def test_encoder_v1_identity_and_source_parser_is_unchanged(self):
+    def test_origin_cannot_be_stripped_into_plain_history(self):
         corpus = self.store.corpus([self.selected, self.head])
-        expected = build(self.selected, records(corpus), self.head)
-        self.assertEqual(encode_history(corpus), expected)
+        stripped = build(self.selected, records(corpus), self.head)
+        with self.assertRaisesRegex(Invalid, "missing required Git origin"):
+            verify_history_stream(io.BytesIO(stripped))
+        with self.assertRaisesRegex(Invalid, "missing required Git origin"):
+            encode_history(corpus)
+
+    def test_encoder_native_only_and_source_parser_is_unchanged(self):
         unborn = self.store.corpus([self.empty])
         self.assertEqual(encode_history(unborn), build(self.empty, records(unborn)))
         with self.assertRaisesRegex(Invalid, "magic/version"):
@@ -852,8 +858,8 @@ class GitHistoryBundleTests(unittest.TestCase):
     def test_origin_count_lengths_and_shared_payload_budget_before_read(self):
         corpus = self.store.corpus([self.empty, self.head])
         rows = records(corpus)
-        # Strip v1 footer/checksum to get the identical v2 object section.
-        prefix = b"AVCHIS02" + build(self.empty, rows, self.head)[8:-40]
+        # Strip v1 footer/checksum to get the identical v3 object section.
+        prefix = b"AVCHIS03" + build(self.empty, rows, self.head)[8:-40]
         for count in (100_001, (1 << 64) - 1):
             probe = ReadProbe(prefix + struct.pack("<Q", count))
             with (
@@ -889,13 +895,13 @@ class GitHistoryBundleTests(unittest.TestCase):
                 io.BytesIO(wire), replace(limits, file_bytes=len(wire) - 1)
             )
 
-    def test_all_v2_truncations_footer_checksum_and_eof(self):
+    def test_all_v3_truncations_footer_checksum_and_eof(self):
         wire = self.wire()
         for length in range(len(wire)):
             with self.subTest(length=length), self.assertRaises(Invalid):
                 verify_history_stream(io.BytesIO(wire[:length]))
         for bad, message in (
-            (self.wire().replace(b"AVCHEND2", b"AVCHEND1"), "completion marker"),
+            (self.wire().replace(b"AVCHEND3", b"AVCHEND1"), "completion marker"),
             (wire[:-32] + blake3(wire[:-40]).digest(), "checksum"),
             (wire + b"x", "trailing bundle"),
             (wire * 2, "trailing bundle"),
@@ -1001,7 +1007,7 @@ class GitHistoryBundleTests(unittest.TestCase):
         self.assertEqual(verify_history_stream(probe)["origins"], [origin_json(origin)])
         self.assertEqual(max(probe.requests), 64 * 1024)
 
-    def test_v2_selected_root_conflict_and_source_context_validation(self):
+    def test_v3_selected_root_conflict_and_source_context_validation(self):
         conflict = self.store.signed(
             [directory(self.empty), directory(self.selected)],
             [directory(self.store.map([(b"other", directory(self.empty))]))],
@@ -1038,7 +1044,7 @@ class GitHistoryBundleTests(unittest.TestCase):
         with self.assertRaisesRegex(Limit, "whole-file"):
             encode_history(corpus, [row], replace(HISTORY_LIMITS, file_bytes=80))
 
-    def test_v2_cli_json_preserves_verified_origins(self):
+    def test_v3_cli_json_preserves_verified_origins(self):
         with TemporaryDirectory() as scratch:
             path = Path(scratch) / "git-history.avchis"
             path.write_bytes(self.wire())

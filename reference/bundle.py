@@ -37,8 +37,8 @@ MAGIC = b"AVCEXP01"
 END = b"AVCEND01"
 HISTORY_MAGIC = b"AVCHIS01"
 HISTORY_END = b"AVCHEND1"
-ORIGIN_MAGIC = b"AVCHIS02"
-ORIGIN_END = b"AVCHEND2"
+ORIGIN_MAGIC = b"AVCHIS03"
+ORIGIN_END = b"AVCHEND3"
 MAX_ORIGINS = 100_000
 GIT_ENTRIES = 100_000
 GIT_DEPTH = 256
@@ -70,7 +70,7 @@ class BundleLimits:
 
 
 DEFAULT_LIMITS = BundleLimits()
-# V2 adds the head, origin count, and 62 bytes per origin (payload is shared).
+# Origin history adds the head, origin count, and 62 bytes per origin.
 HISTORY_LIMITS = BundleLimits(
     file_bytes=BundleLimits.file_bytes + 34 + 8 + 62 * MAX_ORIGINS
 )
@@ -186,8 +186,9 @@ def _verify_stream(reader, limits, *, history):
             objects=limits.objects,
         ),
     )
-    if version2:
+    if history:
         _verify_origins(store, origins)
+    if version2:
         corpus["origins"] = [
             {
                 "revision": spelling(ref),
@@ -375,6 +376,7 @@ class _GitTrees:
 
 def _verify_origins(store, origins):
     trees = _GitTrees(store)
+    expected_refs = {ref for ref in store.revisions if len(store.node(ref)) == 8}
     for ref, oid, raw in origins:
         require(
             ref in store.revisions,
@@ -382,14 +384,17 @@ def _verify_origins(store, origins):
         )
         source, parents, *_ = store.node(ref)
         require(not parents, "origin Revision must have zero native parents")
+        require(ref in expected_refs, "origin requires a typed Git import anchor")
+        expected_refs.remove(ref)
         require(git_hash(b"commit", raw) == oid, "Git origin commit hash")
         tree, author, message, timestamp, timezone = _commit(raw)
         change = blake3(b"AVC-GIT-ANCHOR\0v1\0" + bytes([1, 20]) + oid).digest()[:16]
         expected = encode_node(
-            5, (source, (), change, author, message, timestamp, timezone)
+            5, (source, (), change, author, message, timestamp, timezone, blake3(raw).digest())
         )
         require(identify(5, expected) == ref, "Git origin native anchor mismatch")
         require(trees.tree(source)[0] == tree, "Git origin source tree mismatch")
+    require(not expected_refs, "missing required Git origin")
 
 
 def encode_history(corpus, origins=None, limits=HISTORY_LIMITS):
@@ -475,7 +480,7 @@ def _history_limits(limits):
 
 
 def verify_history_stream(reader, limits=HISTORY_LIMITS):
-    """Verify AVCHIS01/02; v2 adds verified origins to the canonical corpus.
+    """Verify AVCHIS01/03 with required Git-origin evidence for typed anchors.
 
     Roots retain selected source, then optional authored head. Resource limits
     may tighten, but cannot relax, the history payload/object wire caps.

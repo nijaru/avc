@@ -8,6 +8,7 @@ pub const MAP_LEAF_KIND: u8 = 0x02;
 pub const MAP_BRANCH_KIND: u8 = 0x03;
 pub const CONFLICT_KIND: u8 = 0x04;
 pub const REVISION_KIND: u8 = 0x05;
+const GIT_ANCHOR_TAG: u8 = 0x80;
 const HASH_DOMAIN: &[u8] = b"AVC-OBJECT\0v1\0";
 const MAX_NIBBLES: usize = 510;
 pub(crate) const MAX_AUTHOR: usize = 4 * 1024;
@@ -425,6 +426,9 @@ pub struct Revision {
     pub message: String,
     pub time_ns: i64,
     pub timezone_minutes: i16,
+    /// BLAKE3 of the exact Git commit payload, required for an import anchor.
+    /// The authority and payload verification belong to the history adapter.
+    pub git_origin: Option<[u8; 32]>,
 }
 
 impl Revision {
@@ -432,6 +436,13 @@ impl Revision {
         require_kind(self.root, &[MAP_LEAF_KIND, MAP_BRANCH_KIND, CONFLICT_KIND])?;
         if self.parents.len() > 16 {
             return Err(invalid("revision has more than 16 parents"));
+        }
+        if self.git_origin.is_some()
+            && (!self.parents.is_empty() || self.root.kind == CONFLICT_KIND)
+        {
+            return Err(invalid(
+                "Git import anchor requires resolved source and zero native parents",
+            ));
         }
         for (index, parent) in self.parents.iter().enumerate() {
             require_kind(*parent, &[REVISION_KIND])?;
@@ -532,7 +543,11 @@ impl Object {
             }
             Self::Revision(revision) => {
                 out.extend_from_slice(&revision.root.to_bytes()?);
-                out.push(revision.parents.len() as u8);
+                out.push(if revision.git_origin.is_some() {
+                    GIT_ANCHOR_TAG
+                } else {
+                    revision.parents.len() as u8
+                });
                 for parent in &revision.parents {
                     out.extend_from_slice(&parent.to_bytes()?);
                 }
@@ -541,6 +556,9 @@ impl Object {
                 write_text(&mut out, &revision.message);
                 out.extend_from_slice(&revision.time_ns.to_le_bytes());
                 out.extend_from_slice(&revision.timezone_minutes.to_le_bytes());
+                if let Some(digest) = revision.git_origin {
+                    out.extend_from_slice(&digest);
+                }
             }
         }
         Ok(out)
@@ -627,7 +645,8 @@ impl Object {
             }
             REVISION_KIND => {
                 let root = reader.reference()?;
-                let count = reader.u8()?;
+                let tag = reader.u8()?;
+                let count = if tag == GIT_ANCHOR_TAG { 0 } else { tag };
                 if count > 16 {
                     return Err(invalid("revision has more than 16 parents"));
                 }
@@ -643,6 +662,11 @@ impl Object {
                     message: reader.text(MAX_MESSAGE)?,
                     time_ns: i64::from_le_bytes(reader.array()?),
                     timezone_minutes: i16::from_le_bytes(reader.array()?),
+                    git_origin: if tag == GIT_ANCHOR_TAG {
+                        Some(reader.array()?)
+                    } else {
+                        None
+                    },
                 })
             }
             _ => return Err(invalid("unknown object kind")),

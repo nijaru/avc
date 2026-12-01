@@ -247,8 +247,11 @@ def decode_node(kind, payload):
         node = region, positive, negative
     else:
         root = r.ref(MAPS | {4})
-        count = r.number(1)
+        tag = r.number(1)
+        imported = tag == 0x80
+        count = 0 if imported else tag
         require(count <= 16, "revision parent count")
+        require(not imported or root[0] in MAPS, "Git import anchor requires a resolved map")
         parents = tuple(r.ref({5}) for _ in range(count))
         require(len(set(parents)) == len(parents), "duplicate revision parent")
         change = r.take(16)
@@ -256,6 +259,8 @@ def decode_node(kind, payload):
         timestamp, timezone = r.number(8, True), r.number(2, True)
         require(-1439 <= timezone <= 1439, "timezone range")
         node = root, parents, change, author, message, timestamp, timezone
+        if imported:
+            node += (r.take(32),)
     r.end()
     require(encode_node(kind, node) == payload, "noncanonical round trip")
     return node
@@ -283,10 +288,10 @@ def encode_node(kind, node):
             for terms in (positive, negative)
         )
     if kind == 5:
-        root, parents, change, author, message, timestamp, timezone = node
+        root, parents, change, author, message, timestamp, timezone, *origin = node
         return (
             root
-            + uint(len(parents), 1)
+            + uint(0x80 if origin else len(parents), 1)
             + b"".join(parents)
             + change
             + uint(len(author), 4)
@@ -294,6 +299,7 @@ def encode_node(kind, node):
             + uint(len(message), 4)
             + message
             + struct.pack("<qh", timestamp, timezone)
+            + b"".join(origin)
         )
     raise Invalid("unknown kind")
 

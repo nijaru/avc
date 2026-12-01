@@ -734,6 +734,7 @@ fn retained_git_anchor_selection_needs_no_git_or_origin_lookup_and_keeps_amend_p
         message: "anchor\n".into(),
         time_ns: 1_700_000_000_000_000_000,
         timezone_minutes: 0,
+        git_origin: Some(*blake3::hash(raw).as_bytes()),
     });
     let anchor = revision.id().unwrap();
     let mut records = engine
@@ -741,7 +742,7 @@ fn retained_git_anchor_selection_needs_no_git_or_origin_lookup_and_keeps_amend_p
         .map(|(id, object)| (id, object.encode().unwrap()))
         .collect::<std::collections::BTreeMap<_, _>>();
     records.insert(anchor, revision.encode().unwrap());
-    let mut wire = b"AVCHIS02".to_vec();
+    let mut wire = b"AVCHIS03".to_vec();
     wire.extend(root.to_bytes().unwrap());
     wire.push(1);
     wire.extend(anchor.to_bytes().unwrap());
@@ -756,7 +757,7 @@ fn retained_git_anchor_selection_needs_no_git_or_origin_lookup_and_keeps_amend_p
     wire.extend(oid.to_bytes());
     wire.extend(u64::try_from(raw.len()).unwrap().to_le_bytes());
     wire.extend(raw);
-    wire.extend(b"AVCHEND2");
+    wire.extend(b"AVCHEND3");
     wire.extend(*blake3::hash(&wire).as_bytes());
     repo.import_history(wire.as_slice(), "portable-anchor")
         .unwrap();

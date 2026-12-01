@@ -40,7 +40,7 @@ impl Repository {
                 return Err(invalid("merge ancestry requires revisions"));
             };
             if revision.parents.is_empty()
-                && git_bridge::read_origin(&self.connection, id, origins.as_ref())?
+                && git_bridge::read_origin(&self.connection, id, &revision, origins.as_ref())?
                     .is_some_and(|origin| !origin.parents.is_empty())
             {
                 return Err(Error::IncompleteMergeAncestry(id));

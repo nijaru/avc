@@ -130,9 +130,9 @@ fn unsupported_physical_schema_refuses_without_migration_or_data_changes() {
     assert_eq!(
         db.pragma_query_value::<i64, _>(None, "user_version", |r| r.get(0))
             .unwrap(),
-        31
+        32
     );
-    db.pragma_update(None, "user_version", 30).unwrap();
+    db.pragma_update(None, "user_version", 31).unwrap();
     drop(db);
     // Retain a witness in the obsolete raw-file layout as well as the database.
     let objects = project.path().join(".avc/objects/sealed");
@@ -146,7 +146,7 @@ fn unsupported_physical_schema_refuses_without_migration_or_data_changes() {
         Err(error) => error,
     };
     assert!(
-        matches!(&error, Error::Invalid(message) if message.contains("unsupported physical schema 30"))
+        matches!(&error, Error::Invalid(message) if message.contains("unsupported physical schema 31"))
     );
     assert_eq!(fs::read(&database_path).unwrap(), before);
     assert_eq!(fs::read(witness).unwrap(), b"preserve old payload");
@@ -158,9 +158,9 @@ fn unsupported_physical_schema_refuses_without_migration_or_data_changes() {
     assert_eq!(
         db.pragma_query_value::<i64, _>(None, "user_version", |r| r.get(0))
             .unwrap(),
-        30
+        31
     );
-    db.pragma_update(None, "user_version", 31).unwrap();
+    db.pragma_update(None, "user_version", 32).unwrap();
     drop(db);
     let repo = Repository::open(project.path()).unwrap();
     assert_eq!(repo.status().unwrap(), merged.after);
@@ -570,6 +570,7 @@ fn independent_export_restore_includes_exact_source_closure_not_orphan_revisions
         message: "parent".into(),
         time_ns: 0,
         timezone_minutes: 0,
+        git_origin: None,
     });
     let parent_id = parent.id().unwrap();
     let mut records = engine
@@ -592,6 +593,7 @@ fn independent_export_restore_includes_exact_source_closure_not_orphan_revisions
         message: "child".into(),
         time_ns: 1,
         timezone_minutes: 0,
+        git_origin: None,
     });
     let revision_id = revision.id().unwrap();
     let mut records = engine

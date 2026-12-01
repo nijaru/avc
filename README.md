@@ -91,7 +91,7 @@ To back out a published commit without rewriting the branch, save its inverse wi
 
 ## Limits and compatibility
 
-The current database schema is **31**. Older stores are refused unchanged. Keep the build that created your backups. [Selected-history export](docs/ux.md#resume-a-capture-in-an-independent-repository) can carry the selected source, authored ancestry, and Git origins into a fresh store. It is not a full backup and does not carry branches, upstream bindings, receipts, worktree registrations, or live files. Plain `export` transfers source, not history.
+The current database schema is **32**. Older stores are refused unchanged. Keep the build that created your backups. [Selected-history export](docs/ux.md#resume-a-capture-in-an-independent-repository) can carry the selected source, authored ancestry, and Git origins into a fresh store. Git histories exported with the earlier experimental `AVCHIS02` framing are refused. It is not a full backup and does not carry branches, upstream bindings, receipts, worktree registrations, or live files. Plain `export` transfers source, not history.
 
 AVC is for bounded repositories today: 16 MiB per object; a verified closure is bounded by 256 MiB of encoded payloads and 100,000 objects. History operations can reach those limits before the current snapshot does. SQLite WAL with full synchronization is the durability boundary, not a hardware or power-loss guarantee. See [storage limits and recovery](docs/storage.md) and the [supported Git subset](docs/git.md#available-local-round-trip). Native hosting is not provided.
 

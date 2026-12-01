@@ -128,22 +128,25 @@ Payload (field order is normative):
 
 ```text
 ref source_root                              # MapLeaf/MapBranch or root Conflict
-u8 parent_count                             # 0..16
-repeat parent_count: ref(Revision 0x05)       # order significant; distinct
+u8 parent_count_or_import_tag               # 0..16 (authored), 0x80 (Git anchor)
+if byte is 0..16:
+    repeat byte: ref(Revision 0x05)           # order significant; distinct
 16 bytes ChangeId                            # cryptographically random for new authored changes
 bytes32 author_utf8                          # max 4 KiB, valid UTF-8
 bytes32 message_utf8                         # max 1 MiB, valid UTF-8
 i64le unix_time_nanoseconds                  # UTC; timestamps not trusted for ancestry
 i16le original_timezone_offset_minutes       # -1439 .. 1439
+if byte is 0x80:
+    32 bytes BLAKE3(exact raw Git commit payload)
 ```
 
 For a **foreign Git import anchor**, do **not** assign an arbitrary random ChangeId on each clone: two users importing the same exact Git commit and current-source bytes should converge to the same native anchor RevisionId. The anchor's 16-byte ChangeId is the first 16 bytes of `BLAKE3("AVC-GIT-ANCHOR\0v1\0" || u8 git_hash_algorithm || u8 raw_oid_length || raw_git_commit_oid)`, with algorithm 1=Git SHA-1 (20 bytes), 2=Git SHA-256 (32 bytes). Its Revision author is the exact Git author identity rendered as valid UTF-8 `Name <email>` (otherwise refuse native import), message is exact valid UTF-8 Git message (otherwise refuse), timestamp is Git **committer seconds × 1,000,000,000**, timezone is Git committer timezone offset minutes (refuse out-of-range). Original Git object header/author and committer metadata remain in foreign mapping for later round trips. These fixed choices are **not** a statement that Git ancestry is complete; remote URL does not enter canonical RevisionId. An initial native root not imported from Git uses a new cryptographically random ChangeId.
 
-A zero-parent revision is an explicit native history root. Native imports of a *partially known* Git history must mark the foreign ancestry boundary in separate retained import metadata and never imply that the Git commit had no parents; this native root is an **import anchor**, not the authentic Git root. A native revision cannot refer to a foreign Git OID as if it were an AVC RevisionId. Order of multiple parents is intentional first-parent order followed by other parents; parent references are owning edges, unique and acyclic. Changing message/author/parents changes RevisionId; stable ChangeId supports history editing without mutating the old revision.
+A zero-parent revision is an explicit native history root. Tag `0x80` has zero native parents, requires a source map, and commits to the SHA-1 adapter's exact raw commit payload. Other tags are reserved and refused. This **import anchor** records a native ancestry boundary, not a claim that the original Git commit had no parents. History admission and Git export require matching [retained origin evidence](storage.md#experimental-selected-history-stream); the marker and digest specify the required evidence without making it optional. Authored revision bytes are unchanged. A native revision cannot refer to a foreign Git OID as if it were an AVC RevisionId. Order of multiple parents is intentional first-parent order followed by other parents; parent references are owning edges, unique and acyclic. Changing message/author/parents changes RevisionId; stable ChangeId supports history editing without mutating the old revision.
 
 Immutable detached signatures, external attestations, review/test approvals, and generated changed-path summaries are outside RevisionId. The revision cannot gain new canonical parents after its hash is published; foreign history expansion must make distinct native history views, not silently change a revision.
 
-**Before format freeze:** the experimental anchor above does not commit to its foreign-origin declaration. The [Git continuation gate](git.md#design-gate-continue-shared-history) requires the portable identity of Git imports (including anchors) to bind required projection evidence and refuse if it is absent. No replacement bytes are specified here.
+Parented Git imports are not implemented. The [Git continuation gate](git.md#design-gate-continue-shared-history) describes their remaining acceptance tests.
 
 ## G. API invariants and availability
 

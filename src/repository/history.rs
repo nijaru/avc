@@ -456,6 +456,7 @@ pub(super) fn prepare(
         message: message.to_owned(),
         time_ns,
         timezone_minutes: 0,
+        git_origin: None,
     });
     let payload = encode_bounded(&object)?;
     Ok((object.id()?, payload))

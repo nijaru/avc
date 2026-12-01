@@ -95,6 +95,7 @@ fn revision() -> Revision {
         message: "message\0\r\n🦀".into(),
         time_ns: -1_234_567_890,
         timezone_minutes: -1439,
+        git_origin: None,
     }
 }
 

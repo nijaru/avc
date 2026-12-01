@@ -1035,6 +1035,11 @@ impl GitPlan {
             if self.failed {
                 return Err(invalid("Git preflight plan has failed"));
             }
+            if revision.git_origin.is_some() {
+                return Err(invalid(
+                    "Git import anchors require exact origin projection",
+                ));
+            }
             if Object::Revision(revision.clone()).id()? != revision_id {
                 return Err(invalid("native revision ID mismatch"));
             }

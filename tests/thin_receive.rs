@@ -104,6 +104,7 @@ impl Proposal {
             message: format!("Edit file {file}"),
             time_ns: 42,
             timezone_minutes: 0,
+            git_origin: None,
         };
         Self {
             path,

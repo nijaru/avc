@@ -74,6 +74,7 @@ fn revision(root: avc::Id) -> Revision {
         message: "message without newline".into(),
         time_ns: 1_234_567_890,
         timezone_minutes: -1439,
+        git_origin: None,
     }
 }
 fn object_files(dir: &Path) -> usize {

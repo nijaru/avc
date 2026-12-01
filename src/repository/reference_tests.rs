@@ -185,6 +185,7 @@ fn journal_requires_rooted_unforked_finite_chains_and_revision_foreign_keys() {
         message: String::new(),
         time_ns: 0,
         timezone_minutes: 0,
+        git_origin: None,
     })
     .id()
     .unwrap();

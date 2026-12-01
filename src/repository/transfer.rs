@@ -28,7 +28,7 @@ impl Format {
     fn markers(self, origins: bool) -> (&'static [u8; 8], &'static [u8; 8]) {
         match self {
             Self::Source => (b"AVCEXP01", b"AVCEND01"),
-            Self::History if origins => (b"AVCHIS02", b"AVCHEND2"),
+            Self::History if origins => (b"AVCHIS03", b"AVCHEND3"),
             Self::History => (b"AVCHIS01", b"AVCHEND1"),
         }
     }
@@ -49,7 +49,7 @@ impl Bundle {
         root: Id,
         revision: Option<Id>,
         records: BTreeMap<Id, Vec<u8>>,
-        raw_origins: Vec<RawOrigin>,
+        read_origins: impl FnOnce(&Engine, &BTreeMap<Id, Vec<u8>>) -> Result<Vec<RawOrigin>>,
     ) -> Result<Self> {
         check_roots(root, revision)?;
         let count = records.len();
@@ -61,7 +61,7 @@ impl Bundle {
         if exact.len() != count {
             return Err(invalid("export contains non-owning objects"));
         }
-        let origins = check_origins(&engine, revision, &exact, raw_origins)?;
+        let origins = check_origins(&engine, revision, &exact, read_origins(&engine, &exact)?)?;
         let scope = OriginScope::new(&origins)?;
         Ok(Self {
             root,
@@ -75,7 +75,7 @@ impl Bundle {
     fn read(mut reader: impl Read, format: Format) -> Result<Self> {
         let mut hash = blake3::Hasher::new();
         let magic = read_hashed::<8>(&mut reader, &mut hash)?;
-        let has_origins = matches!(format, Format::History) && magic == *b"AVCHIS02";
+        let has_origins = matches!(format, Format::History) && magic == *b"AVCHIS03";
         let (expected, end) = format.markers(has_origins);
         if magic != *expected {
             return Err(invalid("export version/magic"));
@@ -154,7 +154,7 @@ impl Bundle {
             return Err(invalid("export checksum"));
         }
         require_eof(&mut reader)?;
-        Self::checked(root, revision, records, origins)
+        Self::checked(root, revision, records, |_, _| Ok(origins))
     }
 
     fn write(self, mut writer: impl Write, format: Format) -> Result<()> {
@@ -218,17 +218,18 @@ fn check_origins(
     for payload in records.values() {
         budget(&mut total, payload.len())?;
     }
-    if raw.is_empty() {
-        return Ok(Vec::new());
+    if !raw.is_empty() && head.is_none() {
+        return Err(invalid("origin history requires authored head"));
     }
-    let mut reachable = BTreeSet::new();
-    let mut pending = vec![head.ok_or_else(|| invalid("origin history requires authored head"))?];
-    while let Some(id) = pending.pop() {
-        if reachable.insert(id) {
-            let Object::Revision(value) = engine.object(id)? else {
-                return Err(invalid("history ancestry requires revisions"));
-            };
-            pending.extend(&value.parents);
+    // The verified exact owning closure contains revisions only through the
+    // selected head, never through the source selection.
+    let mut required = BTreeSet::new();
+    for &id in records.keys().filter(|id| id.kind == crate::REVISION_KIND) {
+        let Object::Revision(native) = engine.object(id)? else {
+            return Err(invalid("history ancestry requires revisions"));
+        };
+        if native.git_origin.is_some() {
+            required.insert(id);
         }
     }
     let mut hasher = GitTreeHasher::new();
@@ -237,8 +238,8 @@ fn check_origins(
     for (revision, commit, raw) in raw {
         bounded_length(raw.len() as u64)?;
         budget(&mut total, raw.len())?;
-        if previous.is_some_and(|id| id >= revision) || !reachable.contains(&revision) {
-            return Err(invalid("origin is not a sorted unique selected ancestor"));
+        if previous.is_some_and(|id| id >= revision) || !required.remove(&revision) {
+            return Err(invalid("unexpected origin or noncanonical origin order"));
         }
         previous = Some(revision);
         let Object::Revision(native) = engine.object(revision)? else {
@@ -258,6 +259,9 @@ fn check_origins(
             raw_commit: original.raw,
         });
     }
+    if !required.is_empty() {
+        return Err(invalid("missing required Git origin"));
+    }
     Ok(origins)
 }
 
@@ -268,25 +272,32 @@ impl Repository {
         let records = collect_closure(std::iter::once(root).chain(revision), |id| {
             self.read_object(id)
         })?;
-        // All queried revisions exist before custody lookup. Decode once, not
-        // once per ancestor; immutable rows remain valid if selection advances.
-        let scope = if revision.is_some() {
-            OriginScope::load(&self.connection)?
-        } else {
-            None
-        };
-        let mut total = 0;
-        for payload in records.values() {
-            budget(&mut total, payload.len())?;
-        }
-        let mut origins = Vec::new();
-        for id in records.keys().filter(|id| id.kind == crate::REVISION_KIND) {
-            if let Some(origin) = git_bridge::read_origin(&self.connection, *id, scope.as_ref())? {
-                budget(&mut total, origin.raw_commit.len())?;
-                origins.push((*id, origin.commit, origin.raw_commit));
+        Bundle::checked(root, revision, records, |engine, exact| {
+            // All queried revisions exist before custody lookup. Immutable rows
+            // remain valid if selection advances. Reuse the decoded objects.
+            let scope = if revision.is_some() {
+                OriginScope::load(&self.connection)?
+            } else {
+                None
+            };
+            let mut total = 0;
+            for payload in exact.values() {
+                budget(&mut total, payload.len())?;
             }
-        }
-        Bundle::checked(root, revision, records, origins)
+            let mut origins = Vec::new();
+            for &id in exact.keys().filter(|id| id.kind == crate::REVISION_KIND) {
+                let Object::Revision(native) = engine.object(id)? else {
+                    return Err(invalid("history ancestry requires revisions"));
+                };
+                if let Some(origin) =
+                    git_bridge::read_origin(&self.connection, id, native, scope.as_ref())?
+                {
+                    budget(&mut total, origin.raw_commit.len())?;
+                    origins.push((id, origin.commit, origin.raw_commit));
+                }
+            }
+            Ok(origins)
+        })
     }
 
     /// Export exact source only, preserving the AVCEXP01 framing. No authored
@@ -412,7 +423,10 @@ impl Repository {
     ) -> Result<RefReceipt> {
         self.ensure_idle()?;
         check_request_key(request_key)?;
-        if base.generation == 0 || child.parents.as_slice() != [base.revision] {
+        if base.generation == 0
+            || child.git_origin.is_some()
+            || child.parents.as_slice() != [base.revision]
+        {
             return Err(invalid(
                 "file receive requires one parent at the leased revision",
             ));
@@ -580,7 +594,15 @@ fn require_shared_native_roots(connection: &Connection, roots: &[Id]) -> Result<
             [id.to_bytes()?.as_slice()],
             |row| row.get(0),
         )?;
-        if !present || git_bridge::read_origin(connection, id, scope.as_ref())?.is_some() {
+        if !present
+            || git_bridge::read_origin(
+                connection,
+                id,
+                &history::read_revision(connection, id)?,
+                scope.as_ref(),
+            )?
+            .is_some()
+        {
             return Err(invalid(
                 "history receive requires shared native ancestry roots",
             ));

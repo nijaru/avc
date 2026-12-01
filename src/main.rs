@@ -21,6 +21,15 @@ use project::Project;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+// Command output is fallible: a closed pipe must not panic after an operation
+// committed, or interrupt the reporting of an already recovered receipt.
+macro_rules! outln {
+    ($($arg:tt)*) => { writeln!(std::io::stdout(), $($arg)*) };
+}
+macro_rules! errln {
+    ($($arg:tt)*) => { writeln!(std::io::stderr(), $($arg)*) };
+}
+
 /// Experimental native version control. Unreleased format; keep independent backups.
 #[derive(Cli)]
 #[usage(bin = "avc", version)]
@@ -964,7 +973,7 @@ fn print_text_review(
         (Entry::File { blob: a, .. }, Entry::File { blob: b, .. }) if a == b => return Ok(()),
         (Entry::File { .. } | Entry::Absent, Entry::File { .. } | Entry::Absent) => {}
         _ => {
-            println!("  No text review for this entry type.");
+            outln!("  No text review for this entry type.")?;
             return Ok(());
         }
     }
@@ -979,8 +988,8 @@ fn print_text_review(
         }
     }
     match review.compare(file_bytes(engine, before)?, file_bytes(engine, after)?) {
-        Ok(rendered) => print!("{rendered}"),
-        Err(reason) => println!("  Text review omitted: {reason}."),
+        Ok(rendered) => std::io::stdout().write_all(rendered.as_bytes())?,
+        Err(reason) => outln!("  Text review omitted: {reason}.")?,
     }
     Ok(())
 }
@@ -992,19 +1001,20 @@ fn display_path(path: &[Vec<u8>]) -> String {
         .join("/")
 }
 
-fn print_status(selected: Selection, filesystem: &str) {
+fn print_status(selected: Selection, filesystem: &str) -> Result<()> {
     let Selection {
         root,
         generation,
         revision,
     } = selected;
     let revision = revision.map_or_else(|| "unborn".to_owned(), |id| id.to_string());
-    println!(
+    outln!(
         "Experimental native repository\nRoot: {root}\nRevision: {revision}\nGeneration: {generation}\nFilesystem: {filesystem}\nGit ancestry: not inspected (use git origins)"
-    );
+    )?;
+    Ok(())
 }
 
-fn print_status_changes(changes: &[Difference], verbose: bool) {
+fn print_status_changes(changes: &[Difference], verbose: bool) -> Result<()> {
     for change in changes {
         let label = match (&change.before, &change.after) {
             (Entry::Absent, _) => "Added",
@@ -1017,15 +1027,16 @@ fn print_status_changes(changes: &[Difference], verbose: bool) {
             display_path(&change.path)
         };
         if verbose {
-            println!(
+            outln!(
                 "{label}: {path}\t{} -> {}",
                 entry_text(&change.before),
                 entry_text(&change.after)
-            );
+            )?;
         } else {
-            println!("{label}: {path}");
+            outln!("{label}: {path}")?;
         }
     }
+    Ok(())
 }
 
 fn diff(location: &Project, args: Diff) -> Result<()> {
@@ -1045,8 +1056,8 @@ fn diff(location: &Project, args: Diff) -> Result<()> {
             .ok_or("--hunks requires --capture")?;
         let path = path.as_deref().ok_or("--hunks requires --path")?;
         let review = Repository::open(project)?.review_captured_hunks(capture, path)?;
-        println!("{}", display_path(path));
-        print!("{review}");
+        outln!("{}", display_path(path))?;
+        std::io::stdout().write_all(review.as_bytes())?;
         return Ok(());
     }
     let (engine, [left, right], text) = match (args.left, args.right, args.capture, args.saved) {
@@ -1094,12 +1105,12 @@ fn diff(location: &Project, args: Diff) -> Result<()> {
     };
     let mut review = avc::text::Review::default();
     for change in changes {
-        println!(
+        outln!(
             "{}\t{} -> {}",
             display_path(&change.path),
             entry_text(&change.before),
             entry_text(&change.after)
-        );
+        )?;
         if text {
             print_text_review(&engine, &mut review, &change.before, &change.after)?;
         }
@@ -1153,74 +1164,77 @@ fn status(location: &Project, args: StatusArgs) -> Result<()> {
     } else {
         Repository::inspect_status(project, scope.as_ref())?
     };
-    print_status(report.selected, description);
+    print_status(report.selected, description)?;
     if let Some(name) = report.branch {
-        println!("Branch: {}", name.as_str().escape_debug());
+        outln!("Branch: {}", name.as_str().escape_debug())?;
     }
-    println!("\nSaved but uncommitted:");
+    outln!("\nSaved but uncommitted:")?;
     if report.saved.is_empty() {
-        println!("None.");
+        outln!("None.")?;
     } else {
-        print_status_changes(&report.saved, false);
+        print_status_changes(&report.saved, false)?;
     }
     if let Some(live) = report.live {
-        println!("\nOn disk, not saved:");
+        outln!("\nOn disk, not saved:")?;
         if args.worktree || args.from.is_some() {
             let scope = scope.as_ref().expect("live report requires a scope");
-            println!(
+            outln!(
                 "From: {}",
                 scope
                     .directory()
                     .as_os_str()
                     .as_encoded_bytes()
                     .escape_ascii()
-            );
+            )?;
             for path in scope.paths() {
-                println!(
+                outln!(
                     "Scope: {}",
                     if path.is_empty() {
                         ".".to_owned()
                     } else {
                         display_path(path)
                     }
-                );
+                )?;
             }
-            println!(
+            outln!(
                 "Observed: files={} symlinks={} directories={}",
-                live.observed.files, live.observed.symlinks, live.observed.directories
-            );
+                live.observed.files,
+                live.observed.symlinks,
+                live.observed.directories
+            )?;
         }
         for path in live.observed.excluded {
-            println!("Unobserved: {} (not read)", display_path(&path));
+            outln!("Unobserved: {} (not read)", display_path(&path))?;
         }
         if live.differences.is_empty() {
-            println!("No differences in observed scopes.");
+            outln!("No differences in observed scopes.")?;
         } else {
-            print_status_changes(&live.differences, args.worktree);
+            print_status_changes(&live.differences, args.worktree)?;
         }
         if let Some(paths) = live.untracked.filter(|paths| !paths.is_empty()) {
-            println!("\nUntracked (name only; include explicitly to commit):");
+            outln!("\nUntracked (name only; include explicitly to commit):")?;
             for path in paths {
-                println!(
+                outln!(
                     "{}{}",
                     display_path(&path.path),
                     if path.directory { "/" } else { "" }
-                );
+                )?;
             }
         }
     }
     Ok(())
 }
 
-fn print_reference(name: &RefName, value: RefValue) {
-    println!(
+fn print_reference(name: &RefName, value: RefValue) -> Result<()> {
+    outln!(
         "ref={} revision={} generation={}",
         name.as_str().escape_debug(),
         value.revision,
         value.generation
-    );
+    )?;
+    Ok(())
 }
-fn print_ref_receipt(receipt: &RefReceipt) {
+fn print_ref_receipt(receipt: &RefReceipt) -> Result<()> {
     let details = match &receipt.operation {
         RefOperation::Set { .. } => String::new(),
         RefOperation::ReceiveHistory { .. } => " operation=receive-history".to_owned(),
@@ -1234,16 +1248,17 @@ fn print_ref_receipt(receipt: &RefReceipt) {
             format!(" foreign={commit} ancestry=foreign upstream=bound")
         }
     };
-    println!(
+    outln!(
         "ref={} revision={} generation={} request={}{details}",
         receipt.name.as_str().escape_debug(),
         receipt.after.revision,
         receipt.after.generation,
         receipt.request_key.escape_debug()
-    );
+    )?;
+    Ok(())
 }
-fn print_git_push(receipt: &GitPushReceipt) {
-    println!(
+fn print_git_push(receipt: &GitPushReceipt) -> Result<()> {
+    outln!(
         "upstream={} remote={:?} branch={:?} generation={} expected={} candidate={} revision={} request={} publication={}",
         receipt.name.as_str().escape_debug(),
         receipt.upstream.remote(),
@@ -1258,7 +1273,8 @@ fn print_git_push(receipt: &GitPushReceipt) {
         } else {
             "pending"
         }
-    );
+    )?;
+    Ok(())
 }
 
 fn push_git(repo: &mut Repository, args: GitPush, https: &GitHttpsOptions) -> Result<()> {
@@ -1281,7 +1297,7 @@ fn push_git(repo: &mut Repository, args: GitPush, https: &GitHttpsOptions) -> Re
                 })?;
                 let key = new_request_key()?;
                 // Print before the attempt: the process may not survive to print its receipt.
-                eprintln!("Push request {key}; check with: avc --experimental git push --resume {key}");
+                errln!("Push request {key}; check with: avc --experimental git push --resume {key}")?;
                 (revision, tracked.tip.generation, tracked.commit, key)
             }
             (Some(revision), Some(generation), Some(commit), Some(key)) => {
@@ -1292,15 +1308,15 @@ fn push_git(repo: &mut Repository, args: GitPush, https: &GitHttpsOptions) -> Re
         repo.push_git_with_https(&name, generation, commit, revision, &key, https)?
     };
     match result {
-        GitPushResult::Acknowledged(receipt) => print_git_push(&receipt),
+        GitPushResult::Acknowledged(receipt) => print_git_push(&receipt)?,
         GitPushResult::Pending {
             receipt,
             observation,
             issue,
         } => {
-            print_git_push(&receipt);
+            print_git_push(&receipt)?;
             if let Some(issue) = issue {
-                eprintln!("Git publication or acknowledgement failed: {issue}");
+                errln!("Git publication or acknowledgement failed: {issue}")?;
             }
             let observed = match observation {
                 GitPushObservation::Candidate => {
@@ -1411,7 +1427,7 @@ fn commit(repo: &mut Repository, location: &Project, args: Commit) -> Result<Sel
     }
 }
 
-fn print_receipt(receipt: &SelectionReceipt) {
+fn print_receipt(receipt: &SelectionReceipt) -> Result<()> {
     let revision = receipt
         .after
         .revision
@@ -1462,24 +1478,24 @@ fn print_receipt(receipt: &SelectionReceipt) {
         }
         _ => String::new(),
     };
-    println!(
+    outln!(
         "root={} generation={} request={}{}{}",
         receipt.after.root,
         receipt.after.generation,
         receipt.request_key.escape_debug(),
         revision,
         target
-    );
+    )?;
     if let avc::repository::Operation::Restack { rewrites, .. } = &receipt.operation {
         for pair in rewrites {
-            println!("Rewrite: {} -> {}", pair.before, pair.after);
+            outln!("Rewrite: {} -> {}", pair.before, pair.after)?;
         }
     }
     if let avc::repository::Operation::GitBranchUpdate(update) = &receipt.operation {
         if let Some(replay) = &update.replay {
-            println!("Replayed onto {}:", replay.onto);
+            outln!("Replayed onto {}:", replay.onto)?;
             for pair in &replay.rewrites {
-                println!("Rewrite: {} -> {}", pair.before, pair.after);
+                outln!("Rewrite: {} -> {}", pair.before, pair.after)?;
             }
         }
         if let Some(parent) = update.merge_parent {
@@ -1489,19 +1505,19 @@ fn print_receipt(receipt: &SelectionReceipt) {
                 .map_or((update.revision, update.previous), |replay| {
                     (replay.onto, replay.base)
                 });
-            println!("Merge: {merge} parents={first_parent} {parent}");
+            outln!("Merge: {merge} parents={first_parent} {parent}")?;
         }
     }
     if let avc::repository::Operation::Capture { scope } = &receipt.operation {
-        println!(
+        outln!(
             "Capture directory: {}",
             scope
                 .directory()
                 .as_os_str()
                 .as_encoded_bytes()
                 .escape_ascii()
-        );
-        println!(
+        )?;
+        outln!(
             "Capture mode: {}",
             match scope.mode() {
                 avc::capture::CaptureMode::Leaves => "leaves",
@@ -1512,39 +1528,42 @@ fn print_receipt(receipt: &SelectionReceipt) {
                 avc::capture::CaptureMode::Tracked =>
                     "tracked (untracked paths omitted; includes proven deletions)",
             }
-        );
+        )?;
         for path in scope.paths() {
-            println!(
+            outln!(
                 "Captured: {}",
                 if path.is_empty() {
                     ".".to_owned()
                 } else {
                     display_path(path)
                 }
-            );
+            )?;
         }
     }
+    Ok(())
 }
 fn capture_diagnostics(repo: &Repository, receipt: &SelectionReceipt) -> Result<()> {
     let witnesses = repo
         .capture_observation(&receipt.request_key)?
         .ok_or("capture receipt has no observation")?;
     let report = avc::capture::report(&witnesses)?;
-    println!(
+    outln!(
         "Observed: files={} symlinks={} directories={}",
-        report.files, report.symlinks, report.directories
-    );
+        report.files,
+        report.symlinks,
+        report.directories
+    )?;
     for path in report.removed {
-        println!(
+        outln!(
             "Removed from selected source: {} (including any selected descendants; live files not deleted)",
             display_path(&path)
-        );
+        )?;
     }
     for path in report.excluded {
-        println!(
+        outln!(
             "Unobserved administration scope: {} (not read; any selected binding retained)",
             display_path(&path)
-        );
+        )?;
     }
     Ok(())
 }
@@ -1564,9 +1583,9 @@ fn rewrite_diagnostics(repo: &Repository, receipt: &SelectionReceipt) -> Result<
             .ok_or("rewrite receipt has no revision")?,
     )?;
     if receipt.before.revision == receipt.after.revision {
-        eprintln!("Revision unchanged: already on this exact parent; generation advanced.");
+        errln!("Revision unchanged: already on this exact parent; generation advanced.")?;
     } else if before.root == after.root {
-        eprintln!("Source unchanged from predecessor; a new immutable revision was published.");
+        errln!("Source unchanged from predecessor; a new immutable revision was published.")?;
     }
     let empty = match after.parents.as_slice() {
         [] => after.root == Object::Map(avc::Node::Leaf(Vec::new())).id()?,
@@ -1574,7 +1593,7 @@ fn rewrite_diagnostics(repo: &Repository, receipt: &SelectionReceipt) -> Result<
         _ => false,
     };
     if empty {
-        eprintln!("Empty change: source equals its comparison base; predecessor retained.");
+        errln!("Empty change: source equals its comparison base; predecessor retained.")?;
     }
     if matches!(receipt.operation, avc::repository::Operation::Rebase { .. }) {
         let engine = repo.load_root(after.root)?;
@@ -1582,7 +1601,7 @@ fn rewrite_diagnostics(repo: &Repository, receipt: &SelectionReceipt) -> Result<
             .objects()
             .any(|(_, o)| matches!(o, Object::Conflict(_)))
         {
-            eprintln!("Unresolved source conflicts preserved in the published revision.");
+            errln!("Unresolved source conflicts preserved in the published revision.")?;
         }
     }
     Ok(())
@@ -1712,9 +1731,9 @@ fn source(repo: &mut Repository, command: SourceCommand) -> Result<()> {
             let (generation, key) =
                 selection_operation(repo, args.expected_generation, args.request_key)?;
             let receipt = repo.revert_source(args.revision, generation, &key)?;
-            eprintln!(
+            errln!(
                 "Saved inverse change; review with `avc diff --saved` before committing. Working files unchanged."
-            );
+            )?;
             receipt
         }
         SourceCommand::Merge(args) => {
@@ -1738,12 +1757,12 @@ fn source(repo: &mut Repository, command: SourceCommand) -> Result<()> {
                 &args.request_key,
             )?;
             if merged.unresolved {
-                eprintln!("Unresolved typed source; no marker text was substituted.");
+                errln!("Unresolved typed source; no marker text was substituted.")?;
             }
             receipt
         }
     };
-    print_receipt(&receipt);
+    print_receipt(&receipt)?;
     Ok(())
 }
 fn relocate(repo: &mut Repository, args: Move, copy: bool) -> Result<SelectionReceipt> {
@@ -1959,9 +1978,9 @@ fn run(cli: CommandLine) -> Result<()> {
     }
     if let Command::Init(_) = cli.command {
         Repository::init(cli.repository.as_deref().unwrap_or_else(|| Path::new(".")))?;
-        println!(
+        outln!(
             "Initialized experimental native repository; no revision authored; project files untouched."
-        );
+        )?;
         return Ok(());
     }
     if let Command::Backup(backup) = &cli.command {
@@ -1971,15 +1990,15 @@ fn run(cli: CommandLine) -> Result<()> {
             }
             BackupCommand::Restore(args) => Repository::restore_backup(&args.input, &args.to)?,
         };
-        println!(
+        outln!(
             "root={} generation={} revision={}",
             saved.root,
             saved.generation,
             saved
                 .revision
                 .map_or_else(|| "unborn".to_owned(), |id| id.to_string())
-        );
-        println!("Same-schema database snapshot; working files are not included.");
+        )?;
+        outln!("Same-schema database snapshot; working files are not included.")?;
         return Ok(());
     }
     if let Command::Git(git) = &cli.command
@@ -1997,13 +2016,13 @@ fn run(cli: CommandLine) -> Result<()> {
         let (selected, tip) =
             Repository::clone_git(&upstream, args.commit, &git.https_options()?, &args.path)?;
         let name = branch.strip_prefix("refs/heads/").unwrap();
-        println!(
+        outln!(
             "Cloned Git branch {} at {tip} into {:?}; upstream origin/{}.",
             name.escape_debug(),
             args.path,
             name.escape_debug()
-        );
-        print_status(selected, "not scanned");
+        )?;
+        print_status(selected, "not scanned")?;
         return Ok(());
     }
     let location = Project::locate(cli.repository)?;
@@ -2015,18 +2034,18 @@ fn run(cli: CommandLine) -> Result<()> {
         let selected = if let Some(name) = &args.branch {
             let selected =
                 Repository::add_branch_worktree(project, name, &args.path, &new_request_key()?)?;
-            println!(
+            outln!(
                 "Opened branch {} at {:?}.",
                 name.as_str().escape_debug(),
                 args.path
-            );
+            )?;
             selected
         } else {
             let selected = Repository::add_worktree(project, args.revision, &args.path)?;
-            println!("Added detached worktree at {:?}.", args.path);
+            outln!("Added detached worktree at {:?}.", args.path)?;
             selected
         };
-        print_status(selected, "not scanned");
+        print_status(selected, "not scanned")?;
         return Ok(());
     }
     if let Command::Branch(Branches {
@@ -2035,7 +2054,7 @@ fn run(cli: CommandLine) -> Result<()> {
     {
         let branches = Repository::branches(project, args.after.as_ref(), args.limit)?;
         if branches.is_empty() {
-            println!("No branches in this range.");
+            outln!("No branches in this range.")?;
         }
         for branch in branches {
             let location = match branch.location {
@@ -2043,12 +2062,12 @@ fn run(cli: CommandLine) -> Result<()> {
                 BranchLocation::OtherWorktree => "another worktree",
                 BranchLocation::Detached => "not attached",
             };
-            println!(
+            outln!(
                 "{} {} ({})",
                 branch.name.as_str().escape_debug(),
                 branch.revision,
                 location
-            );
+            )?;
         }
         return Ok(());
     }
@@ -2066,7 +2085,7 @@ fn run(cli: CommandLine) -> Result<()> {
                 .to_str()
                 .filter(|s| !s.chars().any(char::is_control))
                 .ok_or("branch path is not plain text; use --print0 to read the exact path")?;
-            println!("{plain}");
+            outln!("{plain}")?;
         }
         return Ok(());
     }
@@ -2075,11 +2094,11 @@ fn run(cli: CommandLine) -> Result<()> {
     }) = &cli.command
     {
         let receipt = Repository::release_lost_branch(project, &args.name, &new_request_key()?)?;
-        println!(
+        outln!(
             "Released branch {}. Files unchanged.",
             args.name.as_str().escape_debug()
-        );
-        print_receipt(&receipt);
+        )?;
+        print_receipt(&receipt)?;
         return Ok(());
     }
     if let Command::Status(args) = cli.command {
@@ -2101,11 +2120,11 @@ fn run(cli: CommandLine) -> Result<()> {
             }
         };
         let saved = Repository::fork_to(project, point, &args.to)?;
-        print_status(saved, "not scanned");
-        println!(
+        print_status(saved, "not scanned")?;
+        outln!(
             "Opened an independent project at {:?}; source selection and files untouched.",
             args.to
-        );
+        )?;
         return Ok(());
     }
     if let Command::History(History {
@@ -2114,10 +2133,10 @@ fn run(cli: CommandLine) -> Result<()> {
     {
         let operations = Repository::selection_operations(project, args.limit)?;
         if operations.is_empty() {
-            println!("No local selection operations.");
+            outln!("No local selection operations.")?;
         }
         for operation in operations {
-            println!(
+            outln!(
                 "generation={} operation={} request={:?} revision={}",
                 operation.after.generation,
                 operation.kind,
@@ -2126,7 +2145,7 @@ fn run(cli: CommandLine) -> Result<()> {
                     .after
                     .revision
                     .map_or_else(|| "unborn".to_owned(), |id| id.to_string()),
-            );
+            )?;
         }
         return Ok(());
     }
@@ -2155,11 +2174,11 @@ fn run(cli: CommandLine) -> Result<()> {
             };
             let receipt =
                 repo.change_branch(action, &name, selection.generation, &new_request_key()?)?;
-            println!(
+            outln!(
                 "{verb} branch {}. Files unchanged.",
                 name.as_str().escape_debug()
-            );
-            print_receipt(&receipt);
+            )?;
+            print_receipt(&receipt)?;
         }
         Command::Git(args) => {
             let https = args.https_options()?;
@@ -2167,12 +2186,12 @@ fn run(cli: CommandLine) -> Result<()> {
                 GitCommand::Clone(_) => unreachable!(),
                 GitCommand::Import(args) => {
                     let receipt = repo.import_git(&args.git_dir, args.commit, &args.request_key)?;
-                    print_receipt(&receipt);
-                    eprintln!(
+                    print_receipt(&receipt)?;
+                    errln!(
                         "Native import anchor with retained foreign Git ancestry boundary; no Git refs or files changed."
-                    );
+                    )?;
                 }
-                GitCommand::Fetch(args) => print_ref_receipt(&fetch_git(&mut repo, args, &https)?),
+                GitCommand::Fetch(args) => print_ref_receipt(&fetch_git(&mut repo, args, &https)?)?,
                 GitCommand::Update(args) => {
                     let author;
                     let message;
@@ -2204,7 +2223,7 @@ fn run(cli: CommandLine) -> Result<()> {
                         Some(key) => key,
                         None => new_request_key()?,
                     };
-                    eprintln!("Git update request: {}", key.escape_debug());
+                    errln!("Git update request: {}", key.escape_debug())?;
                     drop(repo);
                     let receipt = Repository::update_git_worktree(
                         project,
@@ -2214,10 +2233,10 @@ fn run(cli: CommandLine) -> Result<()> {
                         &https,
                         mode,
                     )?;
-                    print_receipt(&receipt);
-                    println!(
+                    print_receipt(&receipt)?;
+                    outln!(
                         "Update recorded in the new linked worktree. Old working files and remote unchanged."
-                    );
+                    )?;
                 }
                 GitCommand::Upstream(args) => match args.command {
                     UpstreamCommand::Add(args) => {
@@ -2228,13 +2247,13 @@ fn run(cli: CommandLine) -> Result<()> {
                             args.commit,
                             &args.request_key,
                             &https,
-                        )?);
+                        )?)?;
                     }
                     UpstreamCommand::Show(args) => {
                         let tracked = repo
                             .git_upstream(&args.name)?
                             .ok_or(avc::repository::Error::NotGitUpstream(args.name.clone()))?;
-                        println!(
+                        outln!(
                             "upstream={} remote={:?} branch={:?} git-tip={} revision={} generation={} state=last-observed",
                             args.name.as_str().escape_debug(),
                             tracked.upstream.remote(),
@@ -2242,7 +2261,7 @@ fn run(cli: CommandLine) -> Result<()> {
                             tracked.commit,
                             tracked.tip.revision,
                             tracked.tip.generation
-                        );
+                        )?;
                     }
                 },
                 GitCommand::Export(args) => {
@@ -2260,12 +2279,12 @@ fn run(cli: CommandLine) -> Result<()> {
                         }
                     };
                     let oid = repo.export_git(&args.git_dir, revision)?;
-                    println!(
+                    outln!(
                         "commit={oid} revision={revision} policy=avc.git.export/v1 publication=objects-only"
-                    );
-                    eprintln!(
+                    )?;
+                    errln!(
                         "Candidate objects only: no Git ref, index, worktree or network publication. Git timestamps use floor seconds; exact native nanoseconds remain in audit headers."
-                    );
+                    )?;
                 }
                 GitCommand::Push(args) => push_git(&mut repo, args, &https)?,
                 GitCommand::Foreign(_) => {
@@ -2278,19 +2297,19 @@ fn run(cli: CommandLine) -> Result<()> {
                         None => Vec::new(),
                     };
                     if origins.is_empty() {
-                        println!(
+                        outln!(
                             "No retained foreign Git boundary; this does not certify an authentic Git root."
-                        );
+                        )?;
                     }
                     for origin in origins {
-                        println!(
+                        outln!(
                             "anchor={} foreign={} foreign-parents={} ancestry=foreign",
                             origin.revision,
                             origin.commit,
                             origin.parents.len()
-                        );
+                        )?;
                         for parent in origin.parents {
-                            println!("foreign-parent={parent}");
+                            outln!("foreign-parent={parent}")?;
                         }
                     }
                 }
@@ -2308,7 +2327,7 @@ fn run(cli: CommandLine) -> Result<()> {
                 Entry::File { blob, .. } | Entry::Symlink(blob) => print_blob(&engine, blob)?,
                 Entry::Directory(_) => {
                     for (name, entry) in engine.list(root, &path)? {
-                        println!("{}\t{}", name.escape_ascii(), entry_text(&entry));
+                        outln!("{}\t{}", name.escape_ascii(), entry_text(&entry))?;
                     }
                 }
                 Entry::Conflict(id) => {
@@ -2327,12 +2346,12 @@ fn run(cli: CommandLine) -> Result<()> {
                         }
                         return print_blob(&engine, variant);
                     }
-                    println!("Conflict {id}");
+                    outln!("Conflict {id}")?;
                     for (index, (entry, count)) in c.positive.iter().enumerate() {
-                        println!("take={} +{count} {}", index + 1, entry_text(entry));
+                        outln!("take={} +{count} {}", index + 1, entry_text(entry))?;
                     }
                     for (entry, count) in &c.negative {
-                        println!("-{count} {}", entry_text(entry));
+                        outln!("-{count} {}", entry_text(entry))?;
                     }
                 }
                 Entry::Absent => return Err("path is absent in exact source".into()),
@@ -2341,7 +2360,7 @@ fn run(cli: CommandLine) -> Result<()> {
         Command::Verify(args) => {
             let root = selected(&repo, args.root)?;
             repo.load_root(root)?;
-            println!("Complete present closure verified: {root}");
+            outln!("Complete present closure verified: {root}")?;
         }
         Command::Export(args) => {
             if args.history {
@@ -2360,16 +2379,16 @@ fn run(cli: CommandLine) -> Result<()> {
                     .revision
                     .map(|id| id.to_string())
                     .unwrap_or_else(|| "unborn".to_owned());
-                println!(
+                outln!(
                     "Exported {scope} history: root={} revision={head}; retained Git origins included when needed; named refs, local operations, instance/workspace and derived Git maps excluded.",
                     snapshot.root
-                );
+                )?;
             } else {
                 let root = selected(&repo, args.root)?;
                 repo.export_file(root, &args.output)?;
-                println!(
+                outln!(
                     "Exported exact source closure {root}; authored history, named refs and private operations excluded."
-                );
+                )?;
             }
         }
         Command::Import(args) => {
@@ -2379,23 +2398,23 @@ fn run(cli: CommandLine) -> Result<()> {
             } else {
                 repo.import(input, &args.request_key)?
             };
-            print_receipt(&receipt);
+            print_receipt(&receipt)?;
         }
         Command::Restore(args) => {
             if let Some(revision) = args.revision {
                 let root = repo.revision(revision)?.root;
                 materialize_source(&repo, root, &args.to)?;
-                println!(
+                outln!(
                     "Materialized revision {revision} (source {root}) into {}; selection unchanged, no workspace registered.",
                     args.to.display()
-                );
+                )?;
             } else {
                 let root = selected(&repo, args.root)?;
                 materialize_source(&repo, root, &args.to)?;
-                println!(
+                outln!(
                     "Materialized {root} into {}; no workspace registered.",
                     args.to.display()
-                );
+                )?;
             }
         }
         Command::Recover(args) => match args.command {
@@ -2410,10 +2429,12 @@ fn run(cli: CommandLine) -> Result<()> {
                         .after
                         .revision
                         .map_or_else(|| "unborn".to_owned(), |id| id.to_string());
-                    println!(
+                    outln!(
                         "capture={:?} root={} generation={} revision={revision}",
-                        capture.request_key, capture.after.root, capture.after.generation
-                    );
+                        capture.request_key,
+                        capture.after.root,
+                        capture.after.generation
+                    )?;
                 }
             }
             RecoverCommand::Capture(capture) => {
@@ -2423,12 +2444,12 @@ fn run(cli: CommandLine) -> Result<()> {
                     repo.captured_source(&capture.request_key)?
                 };
                 materialize_source(&repo, after.root, &capture.to)?;
-                println!(
+                outln!(
                     "Recovered capture {:?} source={} into {}; selection unchanged, no workspace registered.",
                     capture.request_key,
                     after.root,
                     capture.to.display()
-                );
+                )?;
             }
         },
         Command::Receipt(args) => {
@@ -2436,21 +2457,21 @@ fn run(cli: CommandLine) -> Result<()> {
                 .receipt(&args.request_key)?
                 .ok_or("request has no committed receipt; no success may be assumed")?;
             match receipt {
-                avc::repository::Receipt::Selection(receipt) => print_receipt(&receipt),
-                avc::repository::Receipt::Ref(receipt) => print_ref_receipt(&receipt),
-                avc::repository::Receipt::GitPush(receipt) => print_git_push(&receipt),
+                avc::repository::Receipt::Selection(receipt) => print_receipt(&receipt)?,
+                avc::repository::Receipt::Ref(receipt) => print_ref_receipt(&receipt)?,
+                avc::repository::Receipt::GitPush(receipt) => print_git_push(&receipt)?,
             }
         }
         Command::Ref(args) => match args.command {
             RefCommand::Show(args) => {
                 let name = args.name.parse()?;
                 let value = repo.reference(&name)?.ok_or("reference does not exist")?;
-                print_reference(&name, value);
+                print_reference(&name, value)?;
             }
             RefCommand::List(args) => {
                 let after = args.after.as_deref().map(str::parse).transpose()?;
                 for named in repo.references(after.as_ref(), args.limit)? {
-                    print_reference(&named.name, named.value);
+                    print_reference(&named.name, named.value)?;
                 }
             }
             RefCommand::Set(args) => {
@@ -2461,7 +2482,7 @@ fn run(cli: CommandLine) -> Result<()> {
                     args.expected_generation,
                     &args.request_key,
                 )?;
-                print_ref_receipt(&receipt);
+                print_ref_receipt(&receipt)?;
             }
         },
         Command::Source(args) => source(&mut repo, args.command)?,
@@ -2481,66 +2502,66 @@ fn run(cli: CommandLine) -> Result<()> {
                 CaptureScope::new(directory, paths)?
             };
             let receipt = repo.capture(&scope, generation, &key)?;
-            print_receipt(&receipt);
+            print_receipt(&receipt)?;
             if let Err(error) = capture_diagnostics(&repo, &receipt) {
-                eprintln!("Capture committed; observation diagnostics unavailable: {error}");
+                errln!("Capture committed; observation diagnostics unavailable: {error}")?;
             }
-            println!(
+            outln!(
                 "Pinned selected source; no revision authored and no live files written. Unselected source retained. Not an atomic filesystem snapshot."
-            );
+            )?;
             if human {
                 // Generated keys contain only shell-safe ASCII. Do not print
                 // arbitrary user-supplied keys as part of runnable commands.
-                println!("Review: avc diff --text --capture {key}");
-                println!("Commit: avc --experimental commit --capture {key} -m MESSAGE");
+                outln!("Review: avc diff --text --capture {key}")?;
+                outln!("Commit: avc --experimental commit --capture {key} -m MESSAGE")?;
             } else {
-                println!("Review: avc diff --text --capture CAPTURE_KEY");
-                println!(
+                outln!("Review: avc diff --text --capture CAPTURE_KEY")?;
+                outln!(
                     "Author: avc --experimental commit --capture CAPTURE_KEY --request-key NEW_KEY --author AUTHOR -m MESSAGE"
-                );
-                println!(
+                )?;
+                outln!(
                     "Cancel: avc --experimental history undo CAPTURE_KEY --expected-generation {} --request-key NEW_KEY",
                     receipt.after.generation
-                );
-                println!(
+                )?;
+                outln!(
                     "Use the same --repository; replace CAPTURE_KEY with the request key above and NEW_KEY with a fresh key."
-                );
+                )?;
             }
         }
-        Command::Commit(args) => print_receipt(&commit(&mut repo, &location, args)?),
+        Command::Commit(args) => print_receipt(&commit(&mut repo, &location, args)?)?,
         Command::Amend(args) => {
             let receipt = amend(&mut repo, args)?;
-            print_receipt(&receipt);
+            print_receipt(&receipt)?;
             if let Err(error) = rewrite_diagnostics(&repo, &receipt) {
-                eprintln!("Amend committed; comparison diagnostics unavailable: {error}");
+                errln!("Amend committed; comparison diagnostics unavailable: {error}")?;
             }
         }
         Command::Rebase(args) => {
             let (generation, key) =
                 selection_operation(&repo, args.expected_generation, args.request_key)?;
             let receipt = repo.rebase(args.onto, generation, &key)?;
-            print_receipt(&receipt);
-            eprintln!("Replayed saved history only; working files unchanged.");
+            print_receipt(&receipt)?;
+            errln!("Replayed saved history only; working files unchanged.")?;
             if let Err(error) = rewrite_diagnostics(&repo, &receipt) {
-                eprintln!("Rebase committed; comparison diagnostics unavailable: {error}");
+                errln!("Rebase committed; comparison diagnostics unavailable: {error}")?;
             }
         }
         Command::Restack(args) => {
             let (generation, key) =
                 selection_operation(&repo, args.expected_generation, args.request_key)?;
             let receipt = repo.restack(args.base.parse()?, args.onto.parse()?, generation, &key)?;
-            print_receipt(&receipt);
-            eprintln!("Replayed saved history only; working files unchanged.");
+            print_receipt(&receipt)?;
+            errln!("Replayed saved history only; working files unchanged.")?;
         }
         Command::History(args) => match args.command {
             HistoryCommand::Select(args) => {
                 let revision = args.revision.parse()?;
                 let receipt =
                     repo.select_revision(revision, args.expected_generation, &args.request_key)?;
-                print_receipt(&receipt);
-                println!(
+                print_receipt(&receipt)?;
+                outln!(
                     "Selected stored revision source/head; no checkout, live files or named refs changed."
-                );
+                )?;
             }
             HistoryCommand::Operations(_) => unreachable!("operations opens a read-only store"),
             HistoryCommand::Undo(args) => {
@@ -2558,10 +2579,10 @@ fn run(cli: CommandLine) -> Result<()> {
                         _ => return Err("use no arguments or specify OPERATION_KEY, --expected-generation and --request-key together".into()),
                     };
                 let receipt = repo.undo(&target, generation, &request_key)?;
-                print_receipt(&receipt);
-                eprintln!(
+                print_receipt(&receipt)?;
+                errln!(
                     "Local source/head selection restored under a new generation; filesystem and remotes unchanged."
-                );
+                )?;
             }
             HistoryCommand::Receive(args) => {
                 let name = args.into.parse()?;
@@ -2573,15 +2594,18 @@ fn run(cli: CommandLine) -> Result<()> {
                     args.expected_generation,
                     &args.request_key,
                 )?;
-                print_ref_receipt(&receipt);
+                print_ref_receipt(&receipt)?;
             }
             HistoryCommand::Fork(_) => unreachable!("fork opens its own stores"),
             HistoryCommand::MergeBase(args) => {
                 let base = repo.merge_base(args.left.parse()?, args.right.parse()?)?;
-                println!(
+                outln!(
                     "base-revision={} base-root={} left-root={} right-root={}",
-                    base.revision, base.root, base.left_root, base.right_root
-                );
+                    base.revision,
+                    base.root,
+                    base.left_root,
+                    base.right_root
+                )?;
             }
         },
         Command::Log(args) => {
@@ -2610,9 +2634,12 @@ fn run(cli: CommandLine) -> Result<()> {
     }
     Ok(())
 }
-fn main() {
-    if let Err(error) = run(CommandLine::parse()) {
-        eprintln!("avc: {error}");
-        std::process::exit(1);
+fn main() -> std::process::ExitCode {
+    match run(CommandLine::parse()).and_then(|()| Ok(std::io::stdout().flush()?)) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            let _ = errln!("avc: {error}");
+            std::process::ExitCode::FAILURE
+        }
     }
 }

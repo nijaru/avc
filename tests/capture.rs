@@ -622,3 +622,54 @@ fn actual_cli_capture_review_commit_does_not_rescan_and_requires_opt_in() {
     assert!(run(&["receipt", key]).status.success());
     assert!(run(&["capture", "--help"]).status.success());
 }
+
+#[test]
+fn a_closed_output_pipe_does_not_panic_or_discard_a_committed_capture() {
+    use std::process::Stdio;
+
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path();
+    let repo = Repository::init(project).unwrap();
+    fs::write(project.join("file"), b"captured without line ending").unwrap();
+    let command = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_avc"));
+        command.arg("--repository").arg(project).args(args);
+        command
+    };
+    let closed = |args| {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = command(args).stdout(Stdio::from(writer)).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Broken pipe") && !stderr.contains("panicked"),
+            "{stderr}"
+        );
+    };
+    let args = [
+        "--experimental",
+        "capture",
+        "file",
+        "--expected-generation",
+        "0",
+        "--request-key",
+        "closed-output",
+    ];
+    closed(&args);
+    let committed = repo.captured_source("closed-output").unwrap();
+    assert_eq!(repo.status().unwrap(), committed);
+    assert_eq!(committed.generation, 1);
+    fs::remove_file(project.join("file")).unwrap();
+    let replay = command(&args).output().unwrap();
+    assert!(replay.status.success(), "{replay:?}");
+    assert!(String::from_utf8_lossy(&replay.stdout).contains("request=closed-output"));
+    assert_eq!(repo.status().unwrap(), committed);
+
+    // Raw `show` can leave bytes buffered if there is no newline to flush.
+    closed(&["show", "file"]);
+    assert_eq!(
+        command(&["show", "file"]).output().unwrap().stdout,
+        b"captured without line ending"
+    );
+}

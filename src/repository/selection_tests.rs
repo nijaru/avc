@@ -166,7 +166,7 @@ fn select_sql_shape_requires_target_and_excludes_other_effects() {
     for (i, extra) in [
         "",
         ", ref_name",
-        ", onto_revision",
+        ", target_revision",
         ", undo_target",
         ", capture_scope",
         ", import_origins",
@@ -178,7 +178,7 @@ fn select_sql_shape_requires_target_and_excludes_other_effects() {
         let value = match extra {
             "" => "NULL",
             ", ref_name" => "'name'",
-            ", onto_revision" => "?2",
+            ", target_revision" => "?2",
             ", undo_target" => "'author-0'",
             _ => "X'01'",
         };

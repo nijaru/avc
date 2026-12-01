@@ -828,7 +828,17 @@ enum SourceCommand {
     Move(Move),
     Copy(Move),
     Merge(Merge),
+    Revert(RevertSource),
     Resolve(Resolve),
+}
+/// Save the inverse of an earlier native revision without changing working files.
+#[derive(Args)]
+struct RevertSource {
+    revision: Id,
+    #[usage(long)]
+    expected_generation: Option<u64>,
+    #[usage(long)]
+    request_key: Option<String>,
 }
 /// Replace one entry using explicit file bytes and an exact selected generation.
 #[derive(Args)]
@@ -1409,6 +1419,9 @@ fn print_receipt(receipt: &SelectionReceipt) {
         .unwrap_or_default();
     let target = match &receipt.operation {
         avc::repository::Operation::Rebase { onto } => format!(" onto={onto}"),
+        avc::repository::Operation::RevertSource { target } => {
+            format!(" operation=revert-source target={target}")
+        }
         avc::repository::Operation::Restack {
             base,
             onto,
@@ -1691,6 +1704,15 @@ fn source(repo: &mut Repository, command: SourceCommand) -> Result<()> {
                 _ => return Err("choose --take N or --file PATH".into()),
             };
             repo.commit_source(&engine, root, generation, &key)?
+        }
+        SourceCommand::Revert(args) => {
+            let (generation, key) =
+                selection_operation(repo, args.expected_generation, args.request_key)?;
+            let receipt = repo.revert_source(args.revision, generation, &key)?;
+            eprintln!(
+                "Saved inverse change; review with `avc diff --saved` before committing. Working files unchanged."
+            );
+            receipt
         }
         SourceCommand::Merge(args) => {
             let mut engine = repo.load_root(args.base)?;

@@ -3372,3 +3372,175 @@ fn concurrent_fetch_uses_the_name_cas_and_reconciles_identical_requests() {
     assert_eq!(repo.references(None, 20).unwrap().len(), 2);
     assert_eq!(counts(native.path()).1, 2); // Original and one fetched origin.
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_published_change_can_be_reversed_without_rewriting_the_git_branch() {
+    let f = Fixture::with_raw_name(false);
+    let dir = f._temp.path().canonicalize().unwrap();
+    let native = dir.join("avc");
+    let remote = f.git.canonicalize().unwrap();
+    git(
+        &remote,
+        &["update-ref", "refs/heads/main", &f.commit.to_string()[5..]],
+        b"",
+    );
+    success(
+        Command::new(env!("CARGO_BIN_EXE_avc"))
+            .current_dir(&dir)
+            .args([
+                "--experimental",
+                "git",
+                "clone",
+                remote.to_str().unwrap(),
+                native.to_str().unwrap(),
+                "--branch",
+                "main",
+            ])
+            .output()
+            .unwrap(),
+    );
+    let author = "Native <native@example.test>";
+    let repo = Repository::open(&native).unwrap();
+    let initial = repo.status().unwrap();
+    fs::write(native.join("README"), b"regression\n").unwrap();
+    success(cli(
+        &native,
+        &[
+            "--experimental",
+            "commit",
+            "--author",
+            author,
+            "-m",
+            "Regressed",
+            "README",
+        ],
+    ));
+    let target = repo.status().unwrap().revision.unwrap();
+    fs::write(native.join("later"), b"keep the later change\n").unwrap();
+    success(cli(
+        &native,
+        &[
+            "--experimental",
+            "commit",
+            "--author",
+            author,
+            "-m",
+            "Unrelated fix",
+            "later",
+        ],
+    ));
+    success(cli(
+        &native,
+        &["--experimental", "git", "push", "--upstream", "origin/main"],
+    ));
+    let remote_tip = || text(git(&remote, &["rev-parse", "refs/heads/main"], b""));
+    let shared_tip = remote_tip();
+    let stock = dir.join("stock");
+    git(
+        &dir,
+        &[
+            "clone",
+            "--branch",
+            "main",
+            remote.to_str().unwrap(),
+            stock.to_str().unwrap(),
+        ],
+        b"",
+    );
+    git(
+        &stock,
+        &[
+            "-c",
+            "user.name=Reviewer",
+            "-c",
+            "user.email=reviewer@example.test",
+            "revert",
+            "--no-commit",
+            "HEAD^",
+        ],
+        b"",
+    );
+    let current = repo.status().unwrap();
+    let generation = current.generation.to_string();
+    let revision = target.to_string();
+    let args = [
+        "--experimental",
+        "source",
+        "revert",
+        &revision,
+        "--expected-generation",
+        &generation,
+        "--request-key",
+        "undo-regression",
+    ];
+    let receipt = success(cli(&native, &args));
+    let saved = repo.status().unwrap();
+    assert_ne!(saved.root, current.root);
+    assert_eq!(saved.revision, current.revision);
+    for path in ["README", "later"] {
+        let actual = cli(&native, &["show", path]);
+        assert!(actual.status.success());
+        assert_eq!(actual.stdout, fs::read(stock.join(path)).unwrap());
+    }
+    assert_eq!(remote_tip(), shared_tip);
+    assert_eq!(fs::read(native.join("README")).unwrap(), b"regression\n");
+    assert_eq!(
+        fs::read(native.join("later")).unwrap(),
+        b"keep the later change\n"
+    );
+    assert!(
+        !cli(&native, &["--experimental", "source", "revert", &revision])
+            .status
+            .success()
+    );
+    success(cli(
+        &native,
+        &[
+            "--experimental",
+            "commit",
+            "--saved",
+            "--author",
+            author,
+            "-m",
+            "Revert regression",
+        ],
+    ));
+    assert_eq!(success(cli(&native, &args)), receipt);
+    let committed = repo.status().unwrap();
+    assert_eq!(committed.generation, saved.generation + 1);
+    let unchanged = cli(&native, &["--experimental", "source", "revert", &revision]);
+    assert!(!unchanged.status.success());
+    assert!(text(unchanged.stderr).contains("leave the selected source unchanged"));
+    assert_eq!(repo.status().unwrap(), committed);
+    assert_eq!(remote_tip(), shared_tip);
+    success(cli(
+        &native,
+        &[
+            "--experimental",
+            "git",
+            "fetch",
+            "--upstream",
+            "origin/main",
+        ],
+    ));
+    success(cli(
+        &native,
+        &["--experimental", "git", "push", "--upstream", "origin/main"],
+    ));
+    let tip = remote_tip();
+    assert_eq!(
+        text(git(&remote, &["rev-parse", &format!("{tip}^1")], b"")),
+        shared_tip
+    );
+    for path in ["README", "later"] {
+        assert_eq!(
+            git(&remote, &["show", &format!("{tip}:{path}")], b""),
+            fs::read(stock.join(path)).unwrap()
+        );
+    }
+    assert_eq!(
+        repo.revision(target).unwrap().parents,
+        [initial.revision.unwrap()]
+    );
+}

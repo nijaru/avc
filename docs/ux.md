@@ -149,6 +149,20 @@ History rewrites create immutable new revisions; a no-op rebase can retain the e
 
 `avc diff` shows unsaved changes to tracked paths. `avc diff --path PATH` reads only that live scope and can show a new file; a scoped scan still verifies the full retained source. `avc diff --saved` shows everything saved for the next commit without reading live files. Both show changed lines by default, and neither changes the selection.
 
+### Revert an authored change
+
+Use this when you want a new commit that backs out an earlier one, rather than moving the branch back or rewriting history:
+
+```sh
+avc --experimental source revert REVISION
+avc diff --saved
+avc --experimental commit --saved -m 'Revert the parser regression'
+```
+
+`source revert` reverses the change from the named revision's parent to that revision, keeping unrelated later changes. The target must be a native ancestor of the current head with exactly one parent. Merge commits, roots and foreign import snapshots are not accepted. It refuses an outstanding saved selection and a revert that changes nothing.
+
+The command only saves source. Working files, the current commit and the remote are unchanged. If later changes overlap the inverse, inspect the exact conflict terms with `show PATH` and `show PATH --variant BLOB`; [resolve](#resolve-one-exact-conflict) before committing. Cancel a just-saved revert with `avc --experimental history undo`. Supply both `--expected-generation` and `--request-key` for an exact retry, or omit both.
+
 ### Review an exact capture
 
 ```sh

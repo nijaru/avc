@@ -70,6 +70,8 @@ avc --experimental git fetch --upstream origin/main
 
 Push sends the current commit, not later edits on disk or in the saved selection. It only fast-forwards the bound branch and refuses if the last accepted Git tip is stale. Fetch refreshes that observation without changing your branch or files. To advance an imported snapshot, run `avc --experimental git update --upstream origin/main --to ../project-updated` after fetching. It verifies the fast-forward and moves the local branch to the new directory, leaving the old files untouched. If you have local commits you haven't shared, add `--rebase` to replay them in the new directory. Already-shared commits or conflicts cause replay to stop; see [replay and resolve](docs/git.md#replay-a-local-change-when-the-upstream-moved). When upstream already contains your current native commit, use [`--merge`](docs/git.md#keep-native-history-after-a-teammate-advances-git) to take the fetched files and keep your native history in a new merge commit. See [Git collaboration and push recovery](docs/git.md#fetch-and-push-a-bound-branch) for exact scripting forms and what to do with a lost reply.
 
+To back out a published commit without rewriting the branch, save its inverse with `avc --experimental source revert REVISION`, review it with `avc diff --saved`, then `commit --saved` and push the new commit. [Reverting a change](docs/ux.md#revert-an-authored-change) covers conflicts and limits.
+
 ## Recover work
 
 - `avc history operations` lists recent local changes. `avc --experimental history undo` restores the most recent saved source and commit without rewriting files or remotes.
@@ -78,7 +80,7 @@ Push sends the current commit, not later edits on disk or in the saved selection
 
 ## Limits and compatibility
 
-The current database schema is **27**. Older stores are refused unchanged. Keep the build that created your backups. [Selected-history export](docs/ux.md#resume-a-capture-in-an-independent-repository) can carry the selected source, authored ancestry, and Git origins into a fresh store. It is not a full backup and does not carry branches, upstream bindings, receipts, worktree registrations, or live files. Plain `export` transfers source, not history.
+The current database schema is **28**. Older stores are refused unchanged. Keep the build that created your backups. [Selected-history export](docs/ux.md#resume-a-capture-in-an-independent-repository) can carry the selected source, authored ancestry, and Git origins into a fresh store. It is not a full backup and does not carry branches, upstream bindings, receipts, worktree registrations, or live files. Plain `export` transfers source, not history.
 
 AVC is for bounded repositories today: 16 MiB per object; a verified closure is bounded by 256 MiB of encoded payloads and 100,000 objects. History operations can reach those limits before the current snapshot does. SQLite WAL with full synchronization is the durability boundary, not a hardware or power-loss guarantee. See [storage limits and recovery](docs/storage.md) and the [supported Git subset](docs/git.md#available-local-round-trip). No native hosting or in-place branch switching is provided.
 

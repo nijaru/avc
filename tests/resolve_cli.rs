@@ -95,6 +95,70 @@ fn resolve(
 }
 
 #[test]
+fn reverting_an_overlapping_change_preserves_exact_conflict_terms_and_the_live_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path();
+    let mut repo = Repository::init(path).unwrap();
+    let mut engine = Engine::new();
+    let empty = engine.empty().unwrap();
+    let base = file(&mut engine, empty, "file", b"before\0", false);
+    let base_id = author(&mut repo, &engine, base, "base");
+    let regression = file(&mut engine, base, "file", b"introduced\0", false);
+    let target = author(&mut repo, &engine, regression, "target");
+    let later = file(&mut engine, regression, "file", b"later\0", false);
+    author(&mut repo, &engine, later, "later");
+    let current = repo.status().unwrap();
+    fs::write(path.join("file"), b"unsaved changes").unwrap();
+
+    let revert = |id: Id| {
+        cli(
+            path,
+            &["--experimental", "source", "revert", &id.to_string()],
+        )
+    };
+    refused(revert(base_id), "requires one native parent");
+    assert_eq!(repo.status().unwrap(), current);
+    success(revert(target));
+    let saved = repo.status().unwrap();
+    assert_eq!(saved.revision, current.revision);
+    assert_eq!(saved.generation, current.generation + 1);
+    let engine = repo.load_root(saved.root).unwrap();
+    let Entry::Conflict(conflict) = engine.read(saved.root, &[b"file".to_vec()]).unwrap() else {
+        panic!("overlapping inverse should retain a typed conflict")
+    };
+    let id = |bytes: &[u8]| Object::Blob(bytes.to_vec()).id().unwrap().to_string();
+    for bytes in [b"before\0".as_slice(), b"introduced\0", b"later\0"] {
+        assert_eq!(
+            success(cli(path, &["show", "file", "--variant", &id(bytes)])),
+            bytes
+        );
+    }
+    refused(revert(target), "selected-but-uncommitted source");
+    assert_eq!(repo.status().unwrap(), saved);
+    let choice = path.join("chosen");
+    fs::write(&choice, b"reconciled\0").unwrap();
+    success(cli(
+        path,
+        &[
+            "--experimental",
+            "source",
+            "resolve",
+            "file",
+            "--expect",
+            &conflict.to_string(),
+            "--file",
+            choice.to_str().unwrap(),
+            "--expected-generation",
+            &saved.generation.to_string(),
+            "--request-key",
+            "resolution",
+        ],
+    ));
+    assert_eq!(success(cli(path, &["show", "file"])), b"reconciled\0");
+    assert_eq!(fs::read(path.join("file")).unwrap(), b"unsaved changes");
+}
+
+#[test]
 fn merge_conflict_can_take_absence_or_exact_directory_then_author_and_restore() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path();

@@ -39,8 +39,8 @@ pub const MAX_CLOSURE_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_OBJECTS: usize = 100_000;
 const MAX_REQUEST_BYTES: usize = 1024;
 const APPLICATION_ID: i64 = 0x41564331;
-// Schema 27 records exact hunk authoring scopes.
-const SCHEMA_VERSION: i64 = 27;
+// Schema 28 records inverse source selections.
+const SCHEMA_VERSION: i64 = 28;
 const PRIMARY_WORKTREE: i64 = 1;
 
 mod backup;
@@ -69,6 +69,7 @@ use origin_scope::OriginScope;
 mod rebase;
 mod restack;
 mod restack_scope;
+mod revert;
 use restack_scope::RestackScope;
 pub use restack_scope::RevisionRewrite;
 mod references;
@@ -308,6 +309,9 @@ pub enum Operation {
     Rebase {
         onto: Id,
     },
+    RevertSource {
+        target: Id,
+    },
     Restack {
         base: Id,
         onto: Id,
@@ -340,6 +344,7 @@ impl Operation {
             Self::MergeCommit { .. } => "merge-commit",
             Self::Amend => "amend",
             Self::Rebase { .. } => "rebase",
+            Self::RevertSource { .. } => "revert-source",
             Self::Restack { .. } => "restack",
             Self::Select { .. } => "select",
             Self::Branch { action, .. } => action.journal_kind(),
@@ -367,9 +372,10 @@ impl Operation {
             _ => None,
         }
     }
-    fn rebase_onto(&self) -> Option<Id> {
+    fn target_revision(&self) -> Option<Id> {
         match self {
             Self::Rebase { onto } => Some(*onto),
+            Self::RevertSource { target } => Some(*target),
             _ => None,
         }
     }
@@ -463,6 +469,10 @@ enum Mutation<'a> {
         root: Id,
         revision: Id,
     },
+    RevertSource {
+        root: Id,
+        target: Id,
+    },
     Restack {
         root: Id,
         revision: Id,
@@ -488,6 +498,7 @@ impl Mutation<'_> {
                 commit: origin.commit,
             },
             Self::Rebase { onto, .. } => Operation::Rebase { onto },
+            Self::RevertSource { target, .. } => Operation::RevertSource { target },
             Self::Restack { scope, .. } => scope.operation(),
             Self::Select { revision } => Operation::Select { revision },
             Self::Branch { action, name } => Operation::Branch {
@@ -864,7 +875,7 @@ impl Repository {
                     revision: before.revision,
                 }
             }
-            Mutation::Source { root, .. } => Selection {
+            Mutation::Source { root, .. } | Mutation::RevertSource { root, .. } => Selection {
                 root,
                 generation: next as u64,
                 revision: before.revision,
@@ -936,11 +947,11 @@ impl Repository {
             return Err(invalid("worktree selection CAS invariant"));
         }
         let operation = mutation.operation();
-        let onto = operation.rebase_onto().map(Id::to_bytes).transpose()?;
+        let target = operation.target_revision().map(Id::to_bytes).transpose()?;
         let git_commit = operation.git_commit().map(|oid| oid.to_bytes());
         let merge_parent = operation.merge_parent().map(Id::to_bytes).transpose()?;
         tx.execute(
-            "INSERT INTO operations (request_key, kind, before_root, before_generation, before_revision, after_root, after_generation, after_revision, undo_target, onto_revision, git_commit, capture_scope, import_origins, merge_parent, restack_scope, worktree, branch_name) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            "INSERT INTO operations (request_key, kind, before_root, before_generation, before_revision, after_root, after_generation, after_revision, undo_target, target_revision, git_commit, capture_scope, import_origins, merge_parent, restack_scope, worktree, branch_name) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 request_key,
                 operation.as_str(),
@@ -951,7 +962,7 @@ impl Repository {
                 next,
                 after_revision.as_ref().map(|id| id.as_slice()),
                 operation.undo_target(),
-                onto.as_ref().map(|id| id.as_slice()),
+                target.as_ref().map(|id| id.as_slice()),
                 git_commit.as_ref().map(|oid| oid.as_slice()),
                 operation.capture_scope(),
                 match mutation { Mutation::ImportHistory { scope, .. } => Some(scope.bytes()), _ => None },
@@ -1002,6 +1013,9 @@ impl Repository {
                 return Err(Error::RequestKeyReuse(prior.request_key));
             }
             return self.reconcile_hunk_commit(prior, scope, author, message);
+        }
+        if let Mutation::RevertSource { target, .. } = mutation {
+            return revert::reconcile(prior, expected, target);
         }
         if let Mutation::Rebase { onto, .. } = mutation {
             return self.reconcile_rebase(prior, expected, onto);
@@ -1114,7 +1128,7 @@ CREATE TABLE git_exports (
 ) STRICT;
 CREATE TABLE operations (
     request_key TEXT PRIMARY KEY CHECK(length(CAST(request_key AS BLOB)) BETWEEN 1 AND 1024),
-    kind TEXT NOT NULL CHECK(kind IN ('source', 'capture', 'commit', 'commit-worktree', 'commit-hunks', 'merge-commit', 'amend', 'rebase', 'restack', 'import-history', 'import-git', 'undo', 'select', 'branch-new', 'branch-attach', 'branch-detach', 'git-update-arrive', 'git-update-depart', 'ref-set', 'receive-history', 'fetch-git', 'track-git', 'refresh-git', 'push-git')),
+    kind TEXT NOT NULL CHECK(kind IN ('source', 'capture', 'commit', 'commit-worktree', 'commit-hunks', 'merge-commit', 'amend', 'rebase', 'revert-source', 'restack', 'import-history', 'import-git', 'undo', 'select', 'branch-new', 'branch-attach', 'branch-detach', 'git-update-arrive', 'git-update-depart', 'ref-set', 'receive-history', 'fetch-git', 'track-git', 'refresh-git', 'push-git')),
     before_root BLOB REFERENCES objects(id),
     before_generation INTEGER CHECK(before_generation >= 0),
     before_revision BLOB REFERENCES objects(id),
@@ -1122,7 +1136,7 @@ CREATE TABLE operations (
     after_generation INTEGER CHECK(after_generation = before_generation + 1),
     after_revision BLOB REFERENCES objects(id),
     undo_target TEXT REFERENCES operations(request_key),
-    onto_revision BLOB REFERENCES objects(id),
+    target_revision BLOB REFERENCES objects(id),
     git_commit BLOB REFERENCES git_origins(commit_oid),
     git_remote TEXT CHECK(length(CAST(git_remote AS BLOB)) BETWEEN 1 AND 4096),
     git_branch TEXT CHECK(length(CAST(git_branch AS BLOB)) BETWEEN 12 AND 1024 AND substr(git_branch, 1, 11) = 'refs/heads/'),
@@ -1160,7 +1174,7 @@ CREATE TABLE operations (
     CHECK((kind = 'import-history' AND import_origins IS NOT NULL) OR (kind != 'import-history' AND import_origins IS NULL)),
     CHECK((kind IN ('capture', 'commit-worktree')) = (capture_scope IS NOT NULL)),
     CHECK((kind IN ('import-git', 'fetch-git', 'track-git', 'refresh-git') AND git_commit IS NOT NULL) OR (kind NOT IN ('import-git', 'fetch-git', 'track-git', 'refresh-git') AND git_commit IS NULL)),
-    CHECK((kind = 'rebase' AND onto_revision IS NOT NULL) OR (kind != 'rebase' AND onto_revision IS NULL)),
+    CHECK((kind IN ('rebase', 'revert-source')) = (target_revision IS NOT NULL)),
     CHECK((kind = 'undo' AND undo_target IS NOT NULL) OR (kind != 'undo' AND undo_target IS NULL)),
     CHECK((kind IN ('source', 'capture') AND before_revision IS after_revision) OR
           (kind = 'commit' AND before_root = after_root AND after_revision IS NOT NULL AND before_revision IS NOT after_revision) OR
@@ -1171,6 +1185,7 @@ CREATE TABLE operations (
           (kind = 'import-history' AND before_generation = 0 AND before_revision IS NULL) OR
           (kind = 'import-git' AND before_generation = 0 AND before_revision IS NULL AND after_revision IS NOT NULL) OR
           (kind IN ('rebase', 'restack') AND before_revision IS NOT NULL AND after_revision IS NOT NULL) OR
+          (kind = 'revert-source' AND before_root != after_root AND before_revision IS NOT NULL AND before_revision IS after_revision) OR
           (kind = 'select' AND after_revision IS NOT NULL) OR
           (branch_name IS NOT NULL AND before_root = after_root AND before_revision IS NOT NULL AND before_revision IS after_revision) OR
           kind IN ('undo', 'ref-set', 'receive-history', 'fetch-git', 'track-git', 'refresh-git', 'push-git'))
@@ -1425,7 +1440,7 @@ fn selection(connection: &Connection, worktree: i64) -> Result<Selection> {
 // collides with this request, but never supplies a selection or its evidence.
 fn receipt(connection: &Connection, key: &str, worktree: Option<i64>) -> Result<Option<Receipt>> {
     let mut statement = connection.prepare(
-        "SELECT kind, before_root, before_generation, before_revision, after_root, after_generation, after_revision, undo_target, onto_revision, git_commit, capture_scope, import_origins, ref_name, before_ref_generation, after_ref_generation, after_ref_revision, merge_parent, restack_scope, git_remote, git_branch, worktree, branch_name FROM operations WHERE request_key = ?1",
+        "SELECT kind, before_root, before_generation, before_revision, after_root, after_generation, after_revision, undo_target, target_revision, git_commit, capture_scope, import_origins, ref_name, before_ref_generation, after_ref_generation, after_ref_revision, merge_parent, restack_scope, git_remote, git_branch, worktree, branch_name FROM operations WHERE request_key = ?1",
     )?;
     let mut rows = statement.query([key])?;
     let Some(row) = rows.next()? else {
@@ -1492,7 +1507,7 @@ fn receipt(connection: &Connection, key: &str, worktree: Option<i64>) -> Result<
     let before = decode_selection((row.get(1)?, row.get(2)?, row.get(3)?))?;
     let after = decode_selection((row.get(4)?, row.get(5)?, row.get(6)?))?;
     let target: Option<String> = row.get(7)?;
-    let onto: Option<Vec<u8>> = row.get(8)?;
+    let revision_target: Option<Vec<u8>> = row.get(8)?;
     let capture_scope: Option<Vec<u8>> = row.get(10)?;
     let import_origins: Option<Vec<u8>> = row.get(11)?;
     let merge_parent: Option<Vec<u8>> = row.get(16)?;
@@ -1509,8 +1524,8 @@ fn receipt(connection: &Connection, key: &str, worktree: Option<i64>) -> Result<
     if (kind == "restack") != restack_scope.is_some() {
         return Err(invalid("receipt restack scope"));
     }
-    if (kind == "rebase") != onto.is_some() {
-        return Err(invalid("receipt rebase target"));
+    if matches!(kind.as_str(), "rebase" | "revert-source") != revision_target.is_some() {
+        return Err(invalid("receipt target revision"));
     }
     if (kind == "import-git") != git_commit.is_some() {
         return Err(invalid("receipt Git commit"));
@@ -1617,8 +1632,24 @@ fn receipt(connection: &Connection, key: &str, worktree: Option<i64>) -> Result<
         {
             Operation::Amend
         }
+        ("revert-source", None)
+            if before.revision.is_some()
+                && before.revision == after.revision
+                && before.root != after.root =>
+        {
+            let target = Id::from_bytes(
+                &revision_target.ok_or_else(|| invalid("receipt reverted revision"))?,
+            )?;
+            if history::read_revision(connection, target)?.parents.len() != 1 {
+                return Err(invalid(
+                    "receipt reverted revision must have one native parent",
+                ));
+            }
+            Operation::RevertSource { target }
+        }
         ("rebase", None) if before.revision.is_some() && after.revision.is_some() => {
-            let onto = Id::from_bytes(&onto.ok_or_else(|| invalid("receipt rebase target"))?)?;
+            let onto =
+                Id::from_bytes(&revision_target.ok_or_else(|| invalid("receipt rebase target"))?)?;
             if onto.kind != crate::REVISION_KIND {
                 return Err(invalid("receipt rebase target kind"));
             }

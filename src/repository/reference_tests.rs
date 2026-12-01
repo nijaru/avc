@@ -100,7 +100,7 @@ fn journal_enforces_disjoint_shapes_and_explicit_presence() {
         ("after_generation", "1"),
         ("after_revision", "?1"),
         ("undo_target", "'author'"),
-        ("onto_revision", "?1"),
+        ("target_revision", "?1"),
         ("git_commit", "zeroblob(21)"),
         ("capture_scope", "X'01'"),
         ("import_origins", "zeroblob(44)"),

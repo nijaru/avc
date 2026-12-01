@@ -565,20 +565,20 @@ struct GitFetch {
     #[usage(long)]
     request_key: Option<String>,
 }
-/// Advance the current branch into a new linked worktree, without rewriting old files.
+/// Update the attached branch here, or into a new linked worktree with --to.
 #[derive(Args)]
 struct GitUpdate {
     /// Use the last fetched snapshot of this bound upstream.
     #[usage(long)]
     upstream: RefName,
-    /// Unused directory outside any AVC project.
+    /// Put the updated branch in this unused directory, leaving current files alone.
     #[usage(long)]
-    to: PathBuf,
-    /// Replay unpublished linear commits. Add --merge to keep an already-shared native prefix.
-    #[usage(long)]
+    to: Option<PathBuf>,
+    /// Replay unpublished linear commits into --to.
+    #[usage(long, requires("--to"))]
     rebase: bool,
-    /// Keep already-shared native history in a merge commit. Add --rebase for unpublished commits above it.
-    #[usage(long)]
+    /// Keep shared native history in a merge commit in --to.
+    #[usage(long, requires("--to"))]
     merge: bool,
     /// Merge author (Name <email>); defaults to AVC_AUTHOR.
     #[usage(long, requires("--merge"))]
@@ -1142,7 +1142,7 @@ fn status(location: &Project, args: StatusArgs) -> Result<()> {
     let project = &location.root;
     if let Some((target, key)) = Repository::pending_switch(project)? {
         outln!(
-            "Switch to {} is incomplete. Some files may already have changed.",
+            "Workspace changes for branch {} are incomplete. Some files may already have changed.",
             target.as_str().escape_debug()
         )?;
         outln!("Use `avc --experimental branch resume` or `avc --experimental branch abort`.")?;
@@ -1441,6 +1441,30 @@ fn commit(repo: &mut Repository, location: &Project, args: Commit) -> Result<Sel
     }
 }
 
+fn print_workspace_move(receipt: &SelectionReceipt) -> Result<()> {
+    use avc::repository::Operation;
+    match &receipt.operation {
+        Operation::BranchSwitch { name } => outln!(
+            "Switched to {} in this directory.",
+            name.as_str().escape_debug()
+        )?,
+        Operation::GitAdvanceHere {
+            branch, upstream, ..
+        } => outln!(
+            "Updated {} from {} in this directory. Remote unchanged.",
+            branch.as_str().escape_debug(),
+            upstream.as_str().escape_debug()
+        )?,
+        _ => return Err("workspace move returned an unrelated receipt".into()),
+    }
+    print_receipt(receipt)?;
+    outln!(
+        "Previous file slots: .avc/switch-{}/paths.txt",
+        receipt.request_key
+    )?;
+    Ok(())
+}
+
 fn print_receipt(receipt: &SelectionReceipt) -> Result<()> {
     let revision = receipt
         .after
@@ -1477,6 +1501,15 @@ fn print_receipt(receipt: &SelectionReceipt) -> Result<()> {
         avc::repository::Operation::Branch { name, .. } => {
             format!(" branch={}", name.as_str().escape_debug())
         }
+        avc::repository::Operation::GitAdvanceHere {
+            branch,
+            upstream,
+            generation,
+        } => format!(
+            " operation=git-advance-here branch={} upstream={} upstream-generation={generation}",
+            branch.as_str().escape_debug(),
+            upstream.as_str().escape_debug(),
+        ),
         avc::repository::Operation::GitBranchUpdate(update) => format!(
             " operation={} branch={} upstream={} upstream-generation={} previous={} target={} git-tip={} to={}",
             if update.arrival {
@@ -2137,7 +2170,7 @@ fn run(cli: CommandLine) -> Result<()> {
                     Err(error) => {
                         if matches!(Repository::pending_switch(project), Ok(Some(_))) {
                             errln!(
-                                "A switch is pending. Run `avc status` for recovery steps and the file slot map."
+                                "A workspace operation is pending. Run `avc status` for recovery steps and the file slot map."
                             )?;
                         }
                         return Err(error.into());
@@ -2148,7 +2181,7 @@ fn run(cli: CommandLine) -> Result<()> {
             BranchCommand::Abort(_) => {
                 let key = Repository::abort_switch(project)?;
                 outln!(
-                    "Switch stopped. Branch selection and files left as they were at interruption."
+                    "Workspace operation stopped. The current branch and files were left untouched. Some changes may already be on disk."
                 )?;
                 outln!(
                     "Inspect current changes with `avc status`. File slot map: .avc/switch-{key}/paths.txt"
@@ -2158,18 +2191,7 @@ fn run(cli: CommandLine) -> Result<()> {
             _ => None,
         };
         if let Some(receipt) = switched {
-            let avc::repository::Operation::BranchSwitch { name } = &receipt.operation else {
-                return Err("branch switch returned an unrelated receipt".into());
-            };
-            outln!(
-                "Switched to {} in this directory.",
-                name.as_str().escape_debug()
-            )?;
-            print_receipt(&receipt)?;
-            outln!(
-                "Previous file slots: .avc/switch-{}/paths.txt",
-                receipt.request_key
-            )?;
+            print_workspace_move(&receipt)?;
             return Ok(());
         }
     }
@@ -2302,18 +2324,35 @@ fn run(cli: CommandLine) -> Result<()> {
                     };
                     errln!("Git update request: {}", key.escape_debug())?;
                     drop(repo);
-                    let receipt = Repository::update_git_worktree(
-                        project,
-                        &args.upstream,
-                        &args.to,
-                        &key,
-                        &https,
-                        mode,
-                    )?;
-                    print_receipt(&receipt)?;
-                    outln!(
-                        "Update recorded in the new linked worktree. Old working files and remote unchanged."
-                    )?;
+                    if let Some(to) = &args.to {
+                        let receipt = Repository::update_git_worktree(
+                            project,
+                            &args.upstream,
+                            to,
+                            &key,
+                            &https,
+                            mode,
+                        )?;
+                        print_receipt(&receipt)?;
+                        outln!(
+                            "Update recorded in the new linked worktree. Old working files and remote unchanged."
+                        )?;
+                    } else {
+                        let receipt = Repository::advance_git_here(
+                            project,
+                            &args.upstream,
+                            &key,
+                            &https,
+                        )
+                        .inspect_err(|_| {
+                            if matches!(Repository::pending_switch(project), Ok(Some(_))) {
+                                let _ = errln!(
+                                    "An update is pending. Run `avc status` for recovery steps."
+                                );
+                            }
+                        })?;
+                        print_workspace_move(&receipt)?;
+                    }
                 }
                 GitCommand::Upstream(args) => match args.command {
                     UpstreamCommand::Add(args) => {

@@ -2028,6 +2028,222 @@ fn git_update_moves_the_branch_only_after_a_verified_worktree_is_visible() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
+fn peer_fast_forward_updates_the_editors_existing_folder_and_replays_offline() {
+    use std::os::unix::fs::MetadataExt as _;
+    let rejects = |out: std::process::Output, reason: &str| {
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(!out.status.success() && stderr.contains(reason), "{stderr}");
+    };
+    let f = Fixture::with_raw_name(false);
+    let root = f._temp.path().canonicalize().unwrap();
+    let native = root.join("native");
+    let peer = root.join("peer");
+    let remote = f.git.canonicalize().unwrap();
+    success(
+        Command::new(env!("CARGO_BIN_EXE_avc"))
+            .current_dir(&root)
+            .args(["--experimental", "git", "clone"])
+            .arg(&remote)
+            .arg(&native)
+            .args(["--branch", "main"])
+            .output()
+            .unwrap(),
+    );
+    git(
+        &root,
+        &[
+            "clone",
+            "--branch",
+            "main",
+            remote.to_str().unwrap(),
+            peer.to_str().unwrap(),
+        ],
+        b"",
+    );
+    fs::write(peer.join("README"), b"peer saves a new README\n").unwrap();
+    fs::create_dir(peer.join("module")).unwrap();
+    fs::write(peer.join("module/code"), b"peer adds a module\n").unwrap();
+    git(&peer, &["add", "README", "module"], b"");
+    git(
+        &peer,
+        &[
+            "-c",
+            "user.name=Peer",
+            "-c",
+            "user.email=peer@example.test",
+            "commit",
+            "-m",
+            "Edit README and add module",
+        ],
+        b"",
+    );
+    git(&peer, &["push", "origin", "main"], b"");
+    let fetch = || {
+        success(cli(
+            &native,
+            &[
+                "--experimental",
+                "git",
+                "fetch",
+                "--upstream",
+                "origin/main",
+            ],
+        ))
+    };
+    fetch();
+    let repo = Repository::open(&native).unwrap();
+    let upstream: RefName = "origin/main".parse().unwrap();
+    let before = repo.branch_context().unwrap();
+    let cwd = native.join("a");
+    let dir_id = fs::metadata(&cwd).unwrap().ino();
+    fs::write(cwd.join("nested"), b"unrelated unsaved-to-AVC edits").unwrap();
+    let key = "local-00000000000000000000000000000003";
+    let update = || {
+        Command::new(env!("CARGO_BIN_EXE_avc"))
+            .current_dir(&cwd)
+            .args([
+                "--experimental",
+                "git",
+                "update",
+                "--upstream",
+                "origin/main",
+                "--request-key",
+                key,
+            ])
+            .output()
+            .unwrap()
+    };
+    git(
+        &peer,
+        &[
+            "-c",
+            "user.name=Peer",
+            "-c",
+            "user.email=peer@example.test",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "Advance again",
+        ],
+        b"",
+    );
+    git(&peer, &["push", "origin", "main"], b"");
+    let head = text(git(&peer, &["rev-parse", "HEAD"], b""));
+    rejects(update(), "stale Git branch tip");
+    assert_eq!(repo.branch_context().unwrap(), before);
+    assert_eq!(Repository::pending_switch(&native).unwrap(), None);
+    assert!(!native.join("module").exists());
+    fetch();
+    let pin = repo.git_upstream(&upstream).unwrap().unwrap();
+    rejects(
+        cli(
+            &native,
+            &[
+                "--experimental",
+                "git",
+                "update",
+                "--upstream",
+                "origin/main",
+                "--rebase",
+            ],
+        ),
+        "--to",
+    );
+    fs::write(native.join("README"), b"overlapping edit").unwrap();
+    rejects(update(), "local edits");
+    assert_eq!(repo.branch_context().unwrap(), before);
+    assert_eq!(Repository::pending_switch(&native).unwrap(), None);
+    assert!(!native.join("module").exists());
+    assert_eq!(
+        fs::read(native.join("README")).unwrap(),
+        b"overlapping edit"
+    );
+    let base = &f
+        .entries
+        .iter()
+        .find(|(name, ..)| name == b"README")
+        .unwrap()
+        .3;
+    fs::write(native.join("README"), base).unwrap();
+    let output = success(update());
+    assert!(output.contains("operation=git-advance-here branch=main upstream=origin/main"));
+    assert!(output.contains("Updated main from origin/main in this directory."));
+    assert_eq!(fs::metadata(&cwd).unwrap().ino(), dir_id);
+    assert_eq!(
+        fs::read(cwd.join("nested")).unwrap(),
+        b"unrelated unsaved-to-AVC edits"
+    );
+    assert_eq!(
+        fs::read(native.join("README")).unwrap(),
+        b"peer saves a new README\n"
+    );
+    assert_eq!(
+        fs::read(native.join("module/code")).unwrap(),
+        b"peer adds a module\n"
+    );
+    assert_eq!(
+        fs::read(native.join(".avc").join(format!("switch-{key}/0"))).unwrap(),
+        *base
+    );
+    let (after, branch) = repo.branch_context().unwrap();
+    assert_eq!(branch, before.1);
+    assert_eq!(after.revision, Some(pin.tip.revision));
+    assert_eq!(after.generation, before.0.generation + 1);
+    assert_eq!(
+        text(git(&remote, &["rev-parse", "refs/heads/main"], b"")),
+        head
+    );
+    rejects(
+        cli(&native, &["--experimental", "history", "undo"]),
+        "undo does not change branch attachment",
+    );
+
+    fs::rename(&remote, root.join("offline.git")).unwrap();
+    fs::write(native.join("README"), b"later editor save").unwrap();
+    assert_eq!(success(update()), output);
+    assert_eq!(repo.status().unwrap(), after);
+    assert_eq!(
+        fs::read(native.join("README")).unwrap(),
+        b"later editor save"
+    );
+    success(cli(
+        &native,
+        &[
+            "--experimental",
+            "commit",
+            "-m",
+            "My edit",
+            "--author",
+            "Ada",
+            "README",
+        ],
+    ));
+    let child = repo.status().unwrap().revision.unwrap();
+    assert_eq!(
+        repo.revision(child).unwrap().parents,
+        vec![pin.tip.revision]
+    );
+    rejects(
+        cli(
+            &native,
+            &[
+                "--experimental",
+                "git",
+                "update",
+                "--upstream",
+                "origin/main",
+            ],
+        ),
+        "use --rebase",
+    );
+    assert_eq!(
+        fs::read(native.join("README")).unwrap(),
+        b"later editor save"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
 fn git_update_replays_local_commits_without_overwriting_work_or_duplicating_upstream_commits() {
     let f = Fixture::with_raw_name(false);
     let root = f._temp.path().canonicalize().unwrap();

@@ -83,17 +83,21 @@ impl Seed {
     }
 
     fn simulate_exit(&self, at: &str) {
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "repository::branch_switch::unix::tests::switch_child",
-            ])
-            .env("AVC_SWITCH_TEST_PROJECT", &self.project)
-            .env("AVC_SWITCH_TEST_EXIT", at)
-            .output()
-            .unwrap();
-        assert_eq!(status.status.code(), Some(86), "{status:?}");
+        simulate_exit(&self.project, at);
     }
+}
+
+fn simulate_exit(project: &Path, at: &str) {
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "repository::branch_switch::unix::tests::switch_child",
+        ])
+        .env("AVC_SWITCH_TEST_PROJECT", project)
+        .env("AVC_SWITCH_TEST_EXIT", at)
+        .output()
+        .unwrap();
+    assert_eq!(status.status.code(), Some(86), "{status:?}");
 }
 
 fn prepare_test(ctx: &mut Context) -> Prepared {
@@ -108,10 +112,21 @@ fn switch_child() {
     };
     let project = Path::new(&project);
     let mut ctx = Context::open(project).unwrap();
-    let prepared = prepare_test(&mut ctx);
-    match std::env::var("AVC_SWITCH_TEST_EXIT").unwrap().as_str() {
+    let point = std::env::var("AVC_SWITCH_TEST_EXIT").unwrap();
+    let prepared = if point == "git-exchanged" {
+        prepare_git(
+            &mut ctx,
+            &"origin/main".parse().unwrap(),
+            KEY,
+            &crate::git::GitHttpsOptions::default(),
+        )
+        .unwrap()
+    } else {
+        prepare_test(&mut ctx)
+    };
+    match point.as_str() {
         "prepared" => {}
-        "exchanged" => {
+        "exchanged" | "git-exchanged" => {
             let dest = ctx
                 .workspace
                 .destination(&prepared.changes[0].path)
@@ -365,6 +380,103 @@ fn raced_creation_inside_a_removed_directory_survives_in_escrow() {
     );
     assert_eq!(fs::read(escrow.join("code")).unwrap(), b"code");
     assert!(!seed.project.join("modules").exists());
+}
+
+#[test]
+fn interrupted_git_advance_resumes_the_reserved_observation_without_contacting_git() {
+    use crate::git::{GitHttpsOptions, GitOid, GitUpstream};
+    fn git(path: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .current_dir(path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {:?}", out.stderr);
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let remote = root.join("peer.git");
+    let editor = root.join("editor");
+    let peer = root.join("peer");
+    let remote_path = remote.to_str().unwrap();
+    let options = GitHttpsOptions::default();
+    git(
+        &root,
+        &["init", "--bare", "--object-format=sha1", remote_path],
+    );
+    git(
+        &root,
+        &[
+            "init",
+            "-b",
+            "main",
+            "--object-format=sha1",
+            peer.to_str().unwrap(),
+        ],
+    );
+    let commit = |bytes: &[u8]| -> GitOid {
+        fs::write(peer.join("a"), bytes).unwrap();
+        git(&peer, &["add", "a"]);
+        git(
+            &peer,
+            &[
+                "-c",
+                "user.name=Peer",
+                "-c",
+                "user.email=peer@example.test",
+                "commit",
+                "-m",
+                "Edit a",
+            ],
+        );
+        git(&peer, &["push", remote_path, "main"]);
+        git(&peer, &["rev-parse", "HEAD"]).parse().unwrap()
+    };
+    let first = commit(b"first");
+    let upstream = GitUpstream::new(remote_path, "refs/heads/main").unwrap();
+    Repository::clone_git(&upstream, Some(first), &options, &editor).unwrap();
+    let second = commit(b"second");
+    let name = "origin/main".parse().unwrap();
+    let mut repo = Repository::open(&editor).unwrap();
+    let pinned = repo.refresh_git(&name, 1, second, "fetch-second").unwrap();
+    let departure = repo.branch_context().unwrap();
+    simulate_exit(&editor, "git-exchanged");
+    let stage = editor.join(".avc").join(stage_name(KEY));
+    assert_eq!(fs::read(editor.join("a")).unwrap(), b"second");
+    assert_eq!(fs::read(stage.join("0")).unwrap(), b"first");
+    assert_eq!(repo.branch_context().unwrap(), departure);
+    assert!(repo.receipt(KEY).unwrap().is_none());
+    let third = commit(b"third");
+    let error = repo
+        .refresh_git(&name, 2, third, "fetch-third")
+        .unwrap_err();
+    assert!(error.to_string().contains("upstream reserved"), "{error}");
+    assert_eq!(repo.git_upstream(&name).unwrap().unwrap().commit, second);
+    let offline = root.join("offline");
+    fs::rename(&remote, &offline).unwrap();
+    let completed = Repository::resume_switch(&editor).unwrap();
+    assert_eq!(completed.after.revision, Some(pinned.after.revision));
+    assert!(matches!(
+        completed.operation,
+        Operation::GitAdvanceHere { generation: 2, .. }
+    ));
+    assert_eq!(
+        repo.branch_context().unwrap(),
+        (completed.after, departure.1)
+    );
+    fs::rename(offline, &remote).unwrap();
+    repo.refresh_git(&name, 2, third, "fetch-third").unwrap();
+    assert_eq!(
+        Repository::advance_git_here(&editor, &name, KEY, &options).unwrap(),
+        completed
+    );
+    assert_eq!(repo.git_upstream(&name).unwrap().unwrap().commit, third);
+    assert_eq!(fs::read(editor.join("a")).unwrap(), b"second");
 }
 
 #[test]

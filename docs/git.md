@@ -110,16 +110,21 @@ Push publishes the current commit, not saved changes or edits on disk. It uses t
 
 Push prints a request key before attempting publication. If the reply is lost, run `avc --experimental git push --resume KEY` with the same HTTPS options if needed. Resume checks an existing intent and never sends another write. Use `avc receipt KEY` to inspect local journal state without contacting Git.
 
-### Fast-forward into a fresh working directory
+### Fast-forward in your current working directory
 
 ```sh
 avc --experimental git fetch --upstream origin/main
-avc --experimental git update --upstream origin/main --to ../project-updated
-cd ../project-updated
+avc --experimental git update --upstream origin/main
 avc status
 ```
 
-Run `git update` from the attached branch you want to advance, with no pending saved changes. Without `--rebase` or `--merge`, its head must be an imported Git snapshot. The last fetched tip must still match the named upstream branch when checked. AVC verifies the reachable Git commit hashes and checks that their ancestry contains the old snapshot. The hash walk is bounded to 100,000 commits and 256 MiB of commit payloads. Those bounds do not cap the separate stock Git connectivity check or the full history staged over HTTPS. HTTPS uses the same per-command credentials and CA options as `fetch`.
+Run `git update` from the attached branch you want to advance, with no pending saved changes. For a fast-forward, its head must be an imported Git snapshot. The last fetched tip must still match the named upstream branch when checked. AVC verifies the reachable Git commit hashes and checks that their ancestry contains the old snapshot. The hash walk is bounded to 100,000 commits and 256 MiB of commit payloads. Those bounds do not cap the separate stock Git connectivity check or the full history staged over HTTPS. HTTPS uses the same per-command credentials and CA options as `fetch`.
+
+The default leaves your editor in the same folder and uses the same file checks and recovery as [branch switching](ux.md#switch-branches-in-this-directory). Save your buffers first. The update refuses overlapping edits or paths in the way and leaves unrelated edits alone. If it's interrupted, run `avc status` and then `avc --experimental branch resume` to finish the exact pinned update, or `avc --experimental branch abort` to stop without changing files. Resume does not contact Git. To check a lost reply after completion, use `avc receipt KEY` or repeat the update with the exact printed `--request-key KEY`.
+
+### Fast-forward into a fresh working directory
+
+Add `--to ../project-updated` to leave the old files untouched and move the updated branch to an unused directory. Use this form if you need `--rebase` or `--merge`.
 
 AVC first publishes a complete detached worktree at the unused destination. Then it moves the branch there in one database transaction if both selections, attachment, and upstream observation are still current. The old worktree stays at its previous revision, detached, with all live files unchanged. Keep the primary directory: the new worktree shares its store. Older Git history stays foreign, and nothing is sent to the remote.
 

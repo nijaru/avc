@@ -130,6 +130,52 @@ pub(super) fn start(
         .map(Some)
 }
 
+pub(super) fn advance(
+    project: &Path,
+    upstream: &RefName,
+    key: &str,
+    https: &crate::git::GitHttpsOptions,
+) -> Result<SelectionReceipt> {
+    check_key(key)?;
+    let mut ctx = Context::open(project)?;
+    if let Some(prior) = ctx.repo.selection_receipt(key)? {
+        if matches!(&prior.operation, Operation::GitAdvanceHere { upstream: observed, .. } if observed == upstream)
+        {
+            return Ok(prior);
+        }
+        return Err(Error::RequestKeyReuse(key.to_owned()));
+    }
+    prepare_git(&mut ctx, upstream, key, https)?.apply(&mut ctx)
+}
+
+fn prepare_git(
+    ctx: &mut Context,
+    upstream: &RefName,
+    key: &str,
+    https: &crate::git::GitHttpsOptions,
+) -> Result<Prepared> {
+    require_no_pending(&ctx.repo.connection, Some(ctx.repo.worktree))?;
+    let (from, target, observed) = git_update::read_basis(&ctx.repo, upstream)?;
+    let (revision, root) =
+        git_update::verify_advance(&ctx.repo, switch_revision(from)?, &observed, https)?;
+    let spec = MoveSpec {
+        from,
+        to: next(from, revision, root)?,
+        previous: Some(target.clone()),
+        target,
+        upstream: Some((upstream.clone(), observed.tip.generation)),
+    };
+    prepare_move(ctx, key, spec)
+}
+
+struct MoveSpec {
+    from: Selection,
+    to: Selection,
+    previous: Option<BranchName>,
+    target: BranchName,
+    upstream: Option<(RefName, u64)>,
+}
+
 struct Prepared {
     plan: Plan,
     stage: Stage,
@@ -161,14 +207,39 @@ fn prepare(
     switch_revision(from)?;
     history::require_clean_selection(&ctx.repo.connection, from)?;
     let tip = ctx.repo.frozen_branch_tip(target)?;
-    let to = Selection {
+    let to = next(from, tip, ctx.repo.revision(tip)?.root)?;
+    prepare_move(
+        ctx,
+        key,
+        MoveSpec {
+            from,
+            to,
+            previous,
+            target: target.clone(),
+            upstream: None,
+        },
+    )
+}
+
+fn next(from: Selection, tip: Id, root: Id) -> Result<Selection> {
+    Ok(Selection {
         revision: Some(tip),
-        root: ctx.repo.revision(tip)?.root,
+        root,
         generation: i64::try_from(from.generation)
             .ok()
             .and_then(|n| n.checked_add(1))
             .ok_or(Error::Limit("generation"))? as u64,
-    };
+    })
+}
+
+fn prepare_move(ctx: &mut Context, key: &str, spec: MoveSpec) -> Result<Prepared> {
+    let MoveSpec {
+        from,
+        to,
+        previous,
+        target,
+        upstream,
+    } = spec;
     let engine = ctx.repo.load_roots([from.root, to.root])?;
     let changes = changes(&engine, from, to)?;
     // Verify every affected path before creating the lease or doing any live
@@ -210,9 +281,9 @@ fn prepare(
     }
     let stage = ctx.workspace.create_stage(&stage_name(key))?;
     let mut manifest = format!(
-        "Branch switch {key}\n{} -> {}\n\nSlots (staged or displaced entries, not a backup of the whole tree):\n",
+        "Workspace move {key}\n{} -> {}\n\nSlots (staged or displaced entries, not a backup of the whole tree):\n",
         switch_revision(from)?,
-        tip
+        switch_revision(to)?
     );
     for ((index, change), witness) in changes.iter().enumerate().zip(&mut files) {
         let slot = index.to_string();
@@ -246,10 +317,11 @@ fn prepare(
     let plan = Plan {
         key: key.to_owned(),
         worktree: ctx.repo.worktree,
-        target: target.clone(),
+        target,
         previous,
         from,
         to,
+        upstream,
         physical: ctx.physical(&stage),
         files: files.iter().flat_map(Witness::encode).collect(),
     };
@@ -320,7 +392,8 @@ impl Plan {
             return Err(Error::RequestKeyReuse(self.key.clone()));
         }
         tx.execute(
-            "INSERT INTO branch_switches VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0)",
+            "INSERT INTO branch_switches (request_key, worktree, target, previous, generation, before_revision, after_revision, physical, files, checksum, state, upstream, upstream_generation)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12)",
             params![
                 self.key,
                 self.worktree,
@@ -331,7 +404,9 @@ impl Plan {
                 switch_revision(self.to)?.to_bytes()?.as_slice(),
                 self.physical.as_slice(),
                 self.files,
-                self.checksum()?.as_bytes().as_slice()
+                self.checksum()?.as_bytes().as_slice(),
+                self.upstream.as_ref().map(|(name, _)| name.as_str()),
+                self.upstream.as_ref().map(|(_, generation)| *generation as i64),
             ],
         )?;
         tx.commit()?;
@@ -348,6 +423,15 @@ impl Plan {
         }
         if branch::attached(connection, self.worktree)? != self.previous {
             return Err(invalid("branch switch departure attachment changed"));
+        }
+        if let Some((name, generation)) = &self.upstream {
+            let observed = references::read_upstream(connection, name)?;
+            if !observed.is_some_and(|row| {
+                row.tip.generation == *generation && Some(row.tip.revision) == self.to.revision
+            }) {
+                return Err(invalid("upstream observation changed; fetch and try again"));
+            }
+            return Ok(());
         }
         let pinned: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM branches WHERE name = ?1 AND worktree IS NULL AND detached_revision = ?2)",
@@ -567,22 +651,24 @@ fn finish(ctx: &mut Context, plan: &Plan, stage: &Stage) -> Result<SelectionRece
     // Release the guards, freeze the departure, and advance selection and
     // journal together. No other SQLite writer can see the lease released early.
     plan.set_state(&tx, 1)?;
-    if let Some(previous) = &plan.previous {
+    if plan.upstream.is_none() {
+        if let Some(previous) = &plan.previous {
+            branch::apply(
+                &tx,
+                plan.worktree,
+                plan.from,
+                BranchAction::Detach,
+                previous,
+            )?;
+        }
         branch::apply(
             &tx,
             plan.worktree,
-            plan.from,
-            BranchAction::Detach,
-            previous,
+            plan.to,
+            BranchAction::Attach,
+            &plan.target,
         )?;
     }
-    branch::apply(
-        &tx,
-        plan.worktree,
-        plan.to,
-        BranchAction::Attach,
-        &plan.target,
-    )?;
     let before = switch_revision(plan.from)?.to_bytes()?;
     let after = switch_revision(plan.to)?.to_bytes()?;
     if tx.execute(
@@ -591,17 +677,16 @@ fn finish(ctx: &mut Context, plan: &Plan, stage: &Stage) -> Result<SelectionRece
     )? != 1 {
         return Err(invalid("branch switch selection CAS invariant"));
     }
+    let operation = plan.operation();
     tx.execute(
-        "INSERT INTO operations (request_key, kind, before_root, before_generation, before_revision, after_root, after_generation, after_revision, worktree, branch_name) VALUES (?1, 'branch-switch', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![plan.key, plan.from.root.to_bytes()?.as_slice(), plan.from.generation as i64, before.as_slice(), plan.to.root.to_bytes()?.as_slice(),
+        "INSERT INTO operations (request_key, kind, before_root, before_generation, before_revision, after_root, after_generation, after_revision, worktree, branch_name) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![plan.key, operation.as_str(), plan.from.root.to_bytes()?.as_slice(), plan.from.generation as i64, before.as_slice(), plan.to.root.to_bytes()?.as_slice(),
             plan.to.generation as i64, after.as_slice(), plan.worktree, plan.target.as_str()],
     )?;
     tx.commit()?;
     Ok(SelectionReceipt {
         request_key: plan.key.clone(),
-        operation: Operation::BranchSwitch {
-            name: plan.target.clone(),
-        },
+        operation,
         before: plan.from,
         after: plan.to,
     })

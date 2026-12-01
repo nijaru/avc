@@ -238,17 +238,10 @@ impl<'a> PreparedUpdate<'a> {
         destination_argument: &'a Path,
         mode: GitUpdateMode<'_>,
     ) -> Result<Self> {
-        let tx = repo.connection.unchecked_transaction()?;
-        let from = selection(&tx, repo.worktree)?;
-        let branch = branch::attached(&tx, repo.worktree)?
-            .ok_or_else(|| invalid("git update requires an attached local branch"))?;
-        let observed = references::read_upstream(&tx, upstream)?
-            .ok_or_else(|| Error::NotGitUpstream(upstream.clone()))?;
-        tx.commit()?;
+        let (from, branch, observed) = read_basis(repo, upstream)?;
         let previous = from
             .revision
             .ok_or_else(|| invalid("git update requires an authored revision"))?;
-        history::require_clean_selection(&repo.connection, from)?;
         let (revision, root, scope, objects) = match mode {
             GitUpdateMode::Merge { author, message } => {
                 let (object, root) =
@@ -424,6 +417,33 @@ impl<'a> PreparedUpdate<'a> {
             after,
         })
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn read_basis(
+    repo: &Repository,
+    upstream: &RefName,
+) -> Result<(Selection, BranchName, TrackedGit)> {
+    let tx = repo.connection.unchecked_transaction()?;
+    let from = selection(&tx, repo.worktree)?;
+    let branch = branch::attached(&tx, repo.worktree)?
+        .ok_or_else(|| invalid("git update requires an attached local branch"))?;
+    let observed = references::read_upstream(&tx, upstream)?
+        .ok_or_else(|| Error::NotGitUpstream(upstream.clone()))?;
+    tx.commit()?;
+    history::require_clean_selection(&repo.connection, from)?;
+    Ok((from, branch, observed))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn verify_advance(
+    repo: &Repository,
+    previous: Id,
+    observed: &TrackedGit,
+    https: &crate::git::GitHttpsOptions,
+) -> Result<(Id, Id)> {
+    let (revision, root, _, _) = prepare_advance(repo, previous, observed, https, false)?;
+    Ok((revision, root))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

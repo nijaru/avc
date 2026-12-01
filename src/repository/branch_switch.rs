@@ -64,6 +64,23 @@ impl Repository {
         }
     }
 
+    /// Advance the attached branch to the exact verified upstream snapshot in
+    /// this physical directory, retaining every displaced entry in escrow.
+    pub fn advance_git_here(
+        project: &Path,
+        upstream: &RefName,
+        key: &str,
+        https: &crate::git::GitHttpsOptions,
+    ) -> Result<SelectionReceipt> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::advance(project, upstream, key, https);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (project, upstream, key, https);
+            Err(invalid("same-directory Git update requires Linux or macOS"))
+        }
+    }
+
     /// Continue applying exactly the plan whose lease is still pending.
     pub fn resume_switch(project: &Path) -> Result<SelectionReceipt> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -108,6 +125,7 @@ struct Plan {
     previous: Option<BranchName>,
     from: Selection,
     to: Selection,
+    upstream: Option<(RefName, u64)>,
     // Worktree root, .avc, physical database, private stage. None of these
     // authorize effects in a restored database or a copied working directory.
     physical: [u8; 64],
@@ -117,7 +135,7 @@ struct Plan {
 impl Plan {
     fn checksum(&self) -> Result<blake3::Hash> {
         let mut h = blake3::Hasher::new();
-        h.update(b"AVCSWITCH01");
+        h.update(b"AVCSWITCH02");
         h.update(self.key.as_bytes());
         h.update(&self.worktree.to_le_bytes());
         for name in [Some(&self.target), self.previous.as_ref()] {
@@ -130,6 +148,14 @@ impl Plan {
             h.update(&selected.root.to_bytes()?);
             h.update(&switch_revision(selected)?.to_bytes()?);
         }
+        if let Some((name, generation)) = &self.upstream {
+            h.update(&[1]);
+            h.update(&(name.as_str().len() as u64).to_le_bytes());
+            h.update(name.as_str().as_bytes());
+            h.update(&generation.to_le_bytes());
+        } else {
+            h.update(&[0]);
+        }
         h.update(&self.physical);
         h.update(&self.files);
         Ok(h.finalize())
@@ -137,10 +163,27 @@ impl Plan {
 
     fn read(connection: &Connection, key: &str) -> Result<(Self, i64)> {
         check_key(key)?;
-        let (worktree, target, previous, generation, before, after, physical, files, checksum, state) = connection.query_row(
-            "SELECT worktree, target, previous, generation, before_revision, after_revision, physical, files, checksum, state FROM branch_switches WHERE request_key = ?1",
-            [key], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, i64>(3)?, row.get::<_, [u8; 33]>(4)?, row.get::<_, [u8; 33]>(5)?, row.get::<_, [u8; 64]>(6)?, row.get::<_, Vec<u8>>(7)?, row.get::<_, [u8; 32]>(8)?, row.get::<_, i64>(9)?)),
+        let (worktree, target, previous, generation, before, after, physical, files, checksum, state, upstream, upstream_generation) = connection.query_row(
+            "SELECT worktree, target, previous, generation, before_revision, after_revision, physical, files, checksum, state, upstream, upstream_generation FROM branch_switches WHERE request_key = ?1",
+            [key], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, i64>(3)?, row.get::<_, [u8; 33]>(4)?, row.get::<_, [u8; 33]>(5)?, row.get::<_, [u8; 64]>(6)?, row.get::<_, Vec<u8>>(7)?, row.get::<_, [u8; 32]>(8)?, row.get::<_, i64>(9)?, row.get::<_, Option<String>>(10)?, row.get::<_, Option<i64>>(11)?)),
         )?;
+        let upstream = match (upstream, upstream_generation) {
+            (None, None) if previous.as_ref() != Some(&target) => None,
+            (Some(name), Some(n))
+                if n > 0 && previous.as_ref() == Some(&target) && before != after =>
+            {
+                let matches_origin: bool = connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM operations WHERE ref_name = ?1 AND after_ref_generation = ?2 AND after_ref_revision = ?3 AND kind IN ('track-git', 'refresh-git'))",
+                    params![name, n, after.as_slice()],
+                    |row| row.get(0),
+                )?;
+                if !matches_origin {
+                    return Err(invalid("workspace update lost its pinned Git observation"));
+                }
+                Some((name.parse()?, n as u64))
+            }
+            _ => return Err(invalid("invalid workspace move kind")),
+        };
         if files.len() > MAX_FILES * FILE_WITNESS || files.len() % FILE_WITNESS != 0 {
             return Err(invalid("invalid switch witness length"));
         }
@@ -165,6 +208,7 @@ impl Plan {
                 revision: Some(after),
                 root: history::read_revision(connection, after)?.root,
             },
+            upstream,
             physical,
             files,
         };
@@ -172,6 +216,19 @@ impl Plan {
             return Err(invalid("branch switch plan checksum mismatch"));
         }
         Ok((plan, state))
+    }
+
+    fn operation(&self) -> Operation {
+        match &self.upstream {
+            Some((name, generation)) => Operation::GitAdvanceHere {
+                branch: self.target.clone(),
+                upstream: name.clone(),
+                generation: *generation,
+            },
+            None => Operation::BranchSwitch {
+                name: self.target.clone(),
+            },
+        }
     }
 }
 
@@ -181,14 +238,14 @@ fn switch_revision(selected: Selection) -> Result<Id> {
         .ok_or_else(|| invalid("commit before switching branches"))
 }
 
-pub(super) fn verify_receipt(
+pub(super) fn read_receipt(
     connection: &Connection,
     key: &str,
     owner: Option<i64>,
     name: &BranchName,
     before: Selection,
     after: Selection,
-) -> Result<()> {
+) -> Result<Operation> {
     let (plan, state) = Plan::read(connection, key)?;
     if state != 1
         || Some(plan.worktree) != owner
@@ -198,7 +255,7 @@ pub(super) fn verify_receipt(
     {
         return Err(invalid("branch switch receipt does not match its plan"));
     }
-    Ok(())
+    Ok(plan.operation())
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

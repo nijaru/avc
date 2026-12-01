@@ -2418,6 +2418,14 @@ fn run(cli: CommandLine) -> Result<()> {
                         )?;
                     }
                     for origin in origins {
+                        if !repo.revision(origin.revision)?.parents.is_empty() {
+                            outln!(
+                                "continuation={} foreign={} ancestry=native",
+                                origin.revision,
+                                origin.commit
+                            )?;
+                            continue;
+                        }
                         outln!(
                             "anchor={} foreign={} foreign-parents={} ancestry=foreign",
                             origin.revision,

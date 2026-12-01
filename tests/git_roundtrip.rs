@@ -2030,6 +2030,272 @@ fn git_update_moves_the_branch_only_after_a_verified_worktree_is_visible() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
+fn native_publication_continues_linear_peer_history_in_the_same_folder() {
+    use std::os::unix::fs::MetadataExt as _;
+    let f = Fixture::with_raw_name(false);
+    let dir = f._temp.path().canonicalize().unwrap();
+    let native = dir.join("editor");
+    let peer = dir.join("peer");
+    let remote = f.git.canonicalize().unwrap();
+    success(
+        Command::new(env!("CARGO_BIN_EXE_avc"))
+            .current_dir(&dir)
+            .args([
+                "--experimental",
+                "git",
+                "clone",
+                remote.to_str().unwrap(),
+                native.to_str().unwrap(),
+                "--branch",
+                "main",
+            ])
+            .output()
+            .unwrap(),
+    );
+    let repo = Repository::open(&native).unwrap();
+    let name: RefName = "origin/main".parse().unwrap();
+    let avc = |cwd: &Path, command| {
+        Command::new(env!("CARGO_BIN_EXE_avc"))
+            .current_dir(cwd)
+            .args([
+                "--experimental",
+                "git",
+                command,
+                "--upstream",
+                "origin/main",
+            ])
+            .output()
+            .unwrap()
+    };
+    let authored = |path, value| {
+        fs::write(native.join(path), value).unwrap();
+        success(cli(
+            &native,
+            &[
+                "--experimental",
+                "commit",
+                "--author",
+                "AVC <avc@example.test>",
+                "-m",
+                path,
+                path,
+            ],
+        ));
+        repo_head(&native)
+    };
+    let a = authored("native-a", b"published by AVC\n".as_slice());
+    success(avc(&native, "push"));
+    let tip = || text(git(&remote, &["rev-parse", "refs/heads/main"], b""));
+    let a_git = tip();
+    git(
+        &dir,
+        &[
+            "clone",
+            "--branch",
+            "main",
+            remote.to_str().unwrap(),
+            peer.to_str().unwrap(),
+        ],
+        b"",
+    );
+    let peer_commit = |message| {
+        git(
+            &peer,
+            &[
+                "-c",
+                "user.name=Peer",
+                "-c",
+                "user.email=peer@example.test",
+                "commit",
+                "-am",
+                message,
+            ],
+            b"",
+        );
+        text(git(&peer, &["rev-parse", "HEAD"], b""))
+    };
+    fs::write(peer.join("README"), b"intermediate README\n").unwrap();
+    let x_git = peer_commit("Intermediate peer commit");
+    fs::write(peer.join("README"), b"peer tip README\n").unwrap();
+    let b_git = peer_commit("Peer tip");
+    git(&peer, &["push", "origin", "main"], b"");
+    let rewritten = hash(
+        &remote,
+        "commit",
+        &commit_bytes(
+            &text(git(&peer, &["rev-parse", "HEAD^{tree}"], b"")),
+            Some(&f.commit.to_string()[5..]),
+            b"Unrelated rewrite, equal tree\n",
+        ),
+    );
+    git(
+        &remote,
+        &["update-ref", "refs/heads/main", &rewritten, &b_git],
+        b"",
+    );
+    success(avc(&native, "fetch"));
+    let cwd = native.join("a");
+    let inode = fs::metadata(&cwd).unwrap().ino();
+    fs::write(cwd.join("nested"), b"unrelated editor bytes").unwrap();
+    let before = repo.status().unwrap();
+    let db_before = counts(&native);
+    let refused = avc(&cwd, "update");
+    assert!(!refused.status.success() && text(refused.stderr).contains("exact linear advance"));
+    assert_eq!(repo.status().unwrap(), before);
+    assert_eq!(counts(&native), db_before);
+    assert_eq!(Repository::pending_switch(&native).unwrap(), None);
+    let gitlink_tree = text(git(
+        &remote,
+        &["mktree"],
+        format!("160000 commit {a_git}\tsubmodule\n").as_bytes(),
+    ));
+    let unsupported = hash(
+        &remote,
+        "commit",
+        &commit_bytes(&gitlink_tree, Some(&a_git), b"Unsupported intermediate\n"),
+    );
+    let endpoint_tree = text(git(
+        &remote,
+        &["rev-parse", &format!("{b_git}^{{tree}}")],
+        b"",
+    ));
+    let following = hash(
+        &remote,
+        "commit",
+        &commit_bytes(&endpoint_tree, Some(&unsupported), b"Remove the gitlink\n"),
+    );
+    git(
+        &remote,
+        &["update-ref", "refs/heads/main", &following, &rewritten],
+        b"",
+    );
+    success(avc(&native, "fetch"));
+    let db_before = counts(&native);
+    let refused = avc(&cwd, "update");
+    assert!(!refused.status.success() && text(refused.stderr).contains("gitlinks"));
+    assert_eq!(repo.status().unwrap(), before);
+    assert_eq!(counts(&native), db_before);
+    assert_eq!(Repository::pending_switch(&native).unwrap(), None);
+    git(
+        &remote,
+        &["update-ref", "refs/heads/main", &b_git, &following],
+        b"",
+    );
+    assert_eq!(tip(), b_git);
+    success(avc(&native, "fetch"));
+    let observed = repo.git_upstream(&name).unwrap().unwrap();
+    let args = [
+        "--experimental",
+        "git",
+        "update",
+        "--upstream",
+        "origin/main",
+        "--request-key",
+        "local-00000000000000000000000000000017",
+    ];
+    let update = || {
+        Command::new(env!("CARGO_BIN_EXE_avc"))
+            .current_dir(&cwd)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let receipt = success(update());
+    let b = repo_head(&native);
+    let x = repo.revision(b).unwrap().parents[0];
+    assert_ne!(b, observed.tip.revision);
+    assert_eq!(
+        repo.revision(b).unwrap().root,
+        repo.revision(observed.tip.revision).unwrap().root
+    );
+    assert_eq!(
+        repo.git_origin(observed.tip.revision)
+            .unwrap()
+            .unwrap()
+            .commit,
+        b_git.parse().unwrap()
+    );
+    assert_eq!(
+        repo.git_origin(b).unwrap().unwrap().commit,
+        b_git.parse().unwrap()
+    );
+    assert_eq!(
+        repo.git_origin(x).unwrap().unwrap().commit,
+        x_git.parse().unwrap()
+    );
+    assert_eq!(repo.revision(x).unwrap().parents, [a]);
+    assert_eq!(
+        fs::read(native.join("README")).unwrap(),
+        b"peer tip README\n"
+    );
+    assert_eq!(
+        fs::read(cwd.join("nested")).unwrap(),
+        b"unrelated editor bytes"
+    );
+    assert_eq!(fs::metadata(&cwd).unwrap().ino(), inode);
+    let c = authored("native-c", b"next AVC edit\n".as_slice());
+    assert_eq!(repo.revision(c).unwrap().parents, [b]);
+    assert_eq!(success(update()), receipt);
+    assert_eq!(tip(), b_git);
+    success(avc(&native, "push"));
+    let c_git = tip();
+    assert_eq!(
+        text(git(&remote, &["show", "-s", "--format=%P", &c_git], b"")),
+        b_git
+    );
+    assert_eq!(
+        git(&remote, &["show", &format!("{c_git}:a/nested")], b""),
+        b"nested"
+    );
+    let transfer = dir.join("portable.avc");
+    repo.export_history_file(&transfer).unwrap();
+    if std::env::var_os("AVC_REFERENCE_CHECK").is_some() {
+        success(
+            Command::new("uv")
+                .args(["run", "--offline", "reference/bundle.py", "--history"])
+                .arg(&transfer)
+                .output()
+                .unwrap(),
+        );
+    }
+    let offline = dir.join("offline.git");
+    fs::rename(&remote, &offline).unwrap();
+    let fresh = dir.join("fresh");
+    fs::create_dir(&fresh).unwrap();
+    let mut restored = Repository::init(&fresh).unwrap();
+    restored
+        .import_history(fs::File::open(&transfer).unwrap(), "restore")
+        .unwrap();
+    let target = dir.join("exit.git");
+    git(&dir, &["init", "--bare", target.to_str().unwrap()], b"");
+    assert_eq!(
+        restored.export_git(&target, c).unwrap(),
+        c_git.parse().unwrap()
+    );
+    for oid in [a_git, x_git, b_git.clone(), c_git.clone()] {
+        assert_eq!(
+            git(&target, &["cat-file", "commit", &oid], b""),
+            git(&offline, &["cat-file", "commit", &oid], b"")
+        );
+    }
+    assert_eq!(
+        git(&target, &["show", &format!("{c_git}:native-c")], b""),
+        b"next AVC edit\n"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn repo_head(path: &Path) -> Id {
+    Repository::open(path)
+        .unwrap()
+        .status()
+        .unwrap()
+        .revision
+        .unwrap()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
 fn peer_fast_forward_updates_the_editors_existing_folder_and_replays_offline() {
     use std::os::unix::fs::MetadataExt as _;
     let rejects = |out: std::process::Output, reason: &str| {
@@ -2200,7 +2466,8 @@ fn peer_fast_forward_updates_the_editors_existing_folder_and_replays_offline() {
         "undo does not change branch attachment",
     );
 
-    fs::rename(&remote, root.join("offline.git")).unwrap();
+    let offline = root.join("offline.git");
+    fs::rename(&remote, &offline).unwrap();
     fs::write(native.join("README"), b"later editor save").unwrap();
     assert_eq!(success(update()), output);
     assert_eq!(repo.status().unwrap(), after);
@@ -2216,7 +2483,7 @@ fn peer_fast_forward_updates_the_editors_existing_folder_and_replays_offline() {
             "-m",
             "My edit",
             "--author",
-            "Ada",
+            "Ada <ada@example.test>",
             "README",
         ],
     ));
@@ -2225,6 +2492,7 @@ fn peer_fast_forward_updates_the_editors_existing_folder_and_replays_offline() {
         repo.revision(child).unwrap().parents,
         vec![pin.tip.revision]
     );
+    fs::rename(offline, &remote).unwrap();
     rejects(
         cli(
             &native,
@@ -2236,8 +2504,9 @@ fn peer_fast_forward_updates_the_editors_existing_folder_and_replays_offline() {
                 "origin/main",
             ],
         ),
-        "use --rebase",
+        "exact linear advance",
     );
+    assert_eq!(repo.status().unwrap().revision, Some(child));
     assert_eq!(
         fs::read(native.join("README")).unwrap(),
         b"later editor save"

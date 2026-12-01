@@ -40,7 +40,7 @@ pub const MAX_OBJECTS: usize = 100_000;
 const MAX_REQUEST_BYTES: usize = 1024;
 const APPLICATION_ID: i64 = 0x41564331;
 // Schema 31 also pins upstream advances across leased workspace effects.
-const SCHEMA_VERSION: i64 = 32;
+const SCHEMA_VERSION: i64 = 33;
 const PRIMARY_WORKTREE: i64 = 1;
 
 mod backup;
@@ -824,31 +824,23 @@ impl Repository {
             .ok_or(Error::Limit("generation exhausted"))?;
         // Previously verified rows cannot change or disappear. Keep full reads
         // outside the write transaction except for new concurrent dedup winners.
-        insert_objects(&tx, prepared)?;
+        let origins = match mutation {
+            Mutation::ImportHistory { origins, .. } => origins,
+            Mutation::ImportGit { origin, .. } => std::slice::from_ref(origin),
+            _ => &[],
+        };
+        git_bridge::insert_with_origins(&tx, prepared, origins)?;
         let after = match mutation {
-            Mutation::ImportHistory {
+            Mutation::ImportHistory { root, revision, .. } => Selection {
                 root,
                 revision,
-                origins,
-                ..
-            } => {
-                for origin in origins {
-                    git_bridge::insert_origin(&tx, origin)?;
-                }
-                Selection {
-                    root,
-                    revision,
-                    generation: next as u64,
-                }
-            }
-            Mutation::ImportGit { root, origin } => {
-                git_bridge::insert_origin(&tx, origin)?;
-                Selection {
-                    root,
-                    revision: Some(origin.revision),
-                    generation: next as u64,
-                }
-            }
+                generation: next as u64,
+            },
+            Mutation::ImportGit { root, origin } => Selection {
+                root,
+                revision: Some(origin.revision),
+                generation: next as u64,
+            },
             Mutation::Rebase { root, revision, .. } | Mutation::Restack { root, revision, .. } => {
                 Selection {
                     root,
@@ -1139,18 +1131,19 @@ CREATE TABLE branch_switches (
     state INTEGER NOT NULL CHECK(state IN (0, 1, 2)),
     upstream TEXT COLLATE BINARY,
     upstream_generation INTEGER CHECK(upstream_generation > 0),
+    upstream_revision BLOB REFERENCES objects(id),
     FOREIGN KEY(upstream, upstream_generation) REFERENCES operations(ref_name, after_ref_generation),
-    CHECK((upstream IS NULL AND upstream_generation IS NULL AND previous IS NOT target) OR
-          (upstream IS NOT NULL AND upstream_generation IS NOT NULL AND previous IS target AND before_revision != after_revision))
+    CHECK((upstream IS NULL AND upstream_generation IS NULL AND upstream_revision IS NULL AND previous IS NOT target) OR
+          (upstream IS NOT NULL AND upstream_generation IS NOT NULL AND upstream_revision IS NOT NULL AND previous IS target AND before_revision != after_revision))
 ) STRICT;
 CREATE INDEX switch_pending_upstream ON branch_switches(upstream) WHERE state = 0 AND upstream IS NOT NULL;
 CREATE UNIQUE INDEX switch_pending_worktree ON branch_switches(worktree) WHERE state = 0;
 CREATE UNIQUE INDEX switch_pending_target ON branch_switches(target) WHERE state = 0;
 CREATE TRIGGER switch_plan_observation BEFORE INSERT ON branch_switches
 WHEN NEW.upstream IS NOT NULL AND NOT EXISTS (
-    SELECT 1 FROM operations WHERE ref_name = NEW.upstream
-        AND after_ref_generation = NEW.upstream_generation
-        AND after_ref_revision = NEW.after_revision AND kind IN ('track-git', 'refresh-git')
+    SELECT 1 FROM operations r JOIN git_origins o ON o.revision = NEW.after_revision AND o.commit_oid = r.git_commit
+    WHERE r.ref_name = NEW.upstream AND r.after_ref_generation = NEW.upstream_generation
+        AND r.after_ref_revision = NEW.upstream_revision AND r.kind IN ('track-git', 'refresh-git')
 )
 BEGIN SELECT RAISE(ABORT, 'workspace update requires its exact Git observation'); END;
 CREATE TRIGGER switch_plan_state BEFORE UPDATE ON branch_switches
@@ -1160,6 +1153,7 @@ WHEN OLD.state != 0 OR NEW.state NOT IN (1, 2) OR NEW.request_key != OLD.request
     OR NEW.after_revision != OLD.after_revision OR NEW.physical != OLD.physical
     OR NEW.files != OLD.files OR NEW.checksum != OLD.checksum
     OR NEW.upstream IS NOT OLD.upstream OR NEW.upstream_generation IS NOT OLD.upstream_generation
+    OR NEW.upstream_revision IS NOT OLD.upstream_revision
 BEGIN SELECT RAISE(ABORT, 'immutable switch plan'); END;
 CREATE TRIGGER switch_plan_no_delete BEFORE DELETE ON branch_switches
 BEGIN SELECT RAISE(ABORT, 'retained switch plan'); END;
@@ -1171,7 +1165,7 @@ WHEN EXISTS(SELECT 1 FROM branch_switches WHERE target = OLD.name AND state = 0)
 BEGIN SELECT RAISE(ABORT, 'branch reserved by a pending switch'); END;
 CREATE TABLE git_origins (
     revision BLOB PRIMARY KEY REFERENCES objects(id),
-    commit_oid BLOB NOT NULL UNIQUE CHECK(length(commit_oid) = 21 AND substr(commit_oid,1,1) = X'01'),
+    commit_oid BLOB NOT NULL CHECK(length(commit_oid) = 21 AND substr(commit_oid,1,1) = X'01'),
     tree_oid BLOB NOT NULL CHECK(length(tree_oid) = 21 AND substr(tree_oid,1,1) = X'01'),
     parents BLOB NOT NULL CHECK(length(parents) % 21 = 0 AND length(parents) <= 336),
     raw_commit BLOB NOT NULL CHECK(length(raw_commit) <= 16777216),
@@ -1195,7 +1189,7 @@ CREATE TABLE operations (
     after_revision BLOB REFERENCES objects(id),
     undo_target TEXT REFERENCES operations(request_key),
     target_revision BLOB REFERENCES objects(id),
-    git_commit BLOB REFERENCES git_origins(commit_oid),
+    git_commit BLOB CHECK(length(git_commit) = 21 AND substr(git_commit,1,1) = X'01'),
     git_remote TEXT CHECK(length(CAST(git_remote AS BLOB)) BETWEEN 1 AND 4096),
     git_branch TEXT CHECK(length(CAST(git_branch AS BLOB)) BETWEEN 12 AND 1024 AND substr(git_branch, 1, 11) = 'refs/heads/'),
     capture_scope BLOB CHECK(capture_scope IS NULL OR length(capture_scope) BETWEEN 1 AND 131072),

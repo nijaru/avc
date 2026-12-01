@@ -165,8 +165,9 @@ mandatory present head. After the objects comes a nonzero `u64le` origin count
 Revision ID. Each record contains that ID, a 21-byte Git OID (`01` plus 20 raw
 SHA-1 bytes), a `u64le` raw-commit length, and the exact raw commit. Its footer is
 `AVCHEND3` followed by BLAKE3 over all preceding bytes, including that marker;
-EOF is mandatory. Only typed anchors may have origins, and every reachable
-anchor requires its exact raw commit. Stripping the origin section and changing
+EOF is mandatory. Only typed imports may have origins, and every reachable
+import requires its exact raw commit. A continuation's sole parent must project
+to the original commit's exact sole Git parent. Stripping the origin section and changing
 the wrapper to `AVCHIS01` does not make the same native IDs exportable as Git roots.
 
 `verify_history_stream` / `verify_history_file` retain `{objects, roots}` for v1.

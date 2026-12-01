@@ -156,16 +156,16 @@ fn prepare_git(
 ) -> Result<Prepared> {
     require_no_pending(&ctx.repo.connection, Some(ctx.repo.worktree))?;
     let (from, target, observed) = git_update::read_basis(&ctx.repo, upstream)?;
-    let (revision, root) =
-        git_update::verify_advance(&ctx.repo, switch_revision(from)?, &observed, https)?;
+    let continuation =
+        git_update::prepare_advance_here(&ctx.repo, switch_revision(from)?, &observed, https)?;
     let spec = MoveSpec {
         from,
-        to: next(from, revision, root)?,
+        to: next(from, continuation.revision, continuation.root)?,
         previous: Some(target.clone()),
         target,
-        upstream: Some((upstream.clone(), observed.tip.generation)),
+        upstream: Some((upstream.clone(), observed.tip)),
     };
-    prepare_move(ctx, key, spec)
+    prepare_move(ctx, key, spec, Some(continuation))
 }
 
 struct MoveSpec {
@@ -173,7 +173,7 @@ struct MoveSpec {
     to: Selection,
     previous: Option<BranchName>,
     target: BranchName,
-    upstream: Option<(RefName, u64)>,
+    upstream: Option<(RefName, RefValue)>,
 }
 
 struct Prepared {
@@ -218,6 +218,7 @@ fn prepare(
             target: target.clone(),
             upstream: None,
         },
+        None,
     )
 }
 
@@ -232,7 +233,12 @@ fn next(from: Selection, tip: Id, root: Id) -> Result<Selection> {
     })
 }
 
-fn prepare_move(ctx: &mut Context, key: &str, spec: MoveSpec) -> Result<Prepared> {
+fn prepare_move(
+    ctx: &mut Context,
+    key: &str,
+    spec: MoveSpec,
+    continuation: Option<git_update::AdvanceHere>,
+) -> Result<Prepared> {
     let MoveSpec {
         from,
         to,
@@ -326,7 +332,7 @@ fn prepare_move(ctx: &mut Context, key: &str, spec: MoveSpec) -> Result<Prepared
         files: files.iter().flat_map(Witness::encode).collect(),
     };
     ctx.guard(&ctx.repo.connection)?;
-    plan.acquire(&mut ctx.repo)?;
+    plan.acquire(&mut ctx.repo, continuation)?;
     Ok(Prepared {
         plan,
         stage,
@@ -376,7 +382,11 @@ pub(super) fn abort(project: &Path) -> Result<String> {
 }
 
 impl Plan {
-    fn acquire(&self, repo: &mut Repository) -> Result<()> {
+    fn acquire(
+        &self,
+        repo: &mut Repository,
+        continuation: Option<git_update::AdvanceHere>,
+    ) -> Result<()> {
         let tx = repo
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -391,9 +401,17 @@ impl Plan {
         if used {
             return Err(Error::RequestKeyReuse(self.key.clone()));
         }
+        if let Some(continuation) = continuation {
+            git_bridge::insert_with_origins(&tx, continuation.objects, &continuation.origins)?;
+        }
+        let pin = self
+            .upstream
+            .as_ref()
+            .map(|(_, pin)| pin.revision.to_bytes())
+            .transpose()?;
         tx.execute(
-            "INSERT INTO branch_switches (request_key, worktree, target, previous, generation, before_revision, after_revision, physical, files, checksum, state, upstream, upstream_generation)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12)",
+            "INSERT INTO branch_switches (request_key, worktree, target, previous, generation, before_revision, after_revision, physical, files, checksum, state, upstream, upstream_generation, upstream_revision)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12, ?13)",
             params![
                 self.key,
                 self.worktree,
@@ -406,7 +424,8 @@ impl Plan {
                 self.files,
                 self.checksum()?.as_bytes().as_slice(),
                 self.upstream.as_ref().map(|(name, _)| name.as_str()),
-                self.upstream.as_ref().map(|(_, generation)| *generation as i64),
+                self.upstream.as_ref().map(|(_, pin)| pin.generation as i64),
+                pin.as_ref().map(|id| id.as_slice()),
             ],
         )?;
         tx.commit()?;
@@ -424,11 +443,9 @@ impl Plan {
         if branch::attached(connection, self.worktree)? != self.previous {
             return Err(invalid("branch switch departure attachment changed"));
         }
-        if let Some((name, generation)) = &self.upstream {
+        if let Some((name, pin)) = &self.upstream {
             let observed = references::read_upstream(connection, name)?;
-            if !observed.is_some_and(|row| {
-                row.tip.generation == *generation && Some(row.tip.revision) == self.to.revision
-            }) {
+            if !observed.is_some_and(|row| row.tip == *pin) {
                 return Err(invalid("upstream observation changed; fetch and try again"));
             }
             return Ok(());

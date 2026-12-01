@@ -9,6 +9,7 @@ pub const MAP_BRANCH_KIND: u8 = 0x03;
 pub const CONFLICT_KIND: u8 = 0x04;
 pub const REVISION_KIND: u8 = 0x05;
 const GIT_ANCHOR_TAG: u8 = 0x80;
+const GIT_CONTINUATION_TAG: u8 = 0x81;
 const HASH_DOMAIN: &[u8] = b"AVC-OBJECT\0v1\0";
 const MAX_NIBBLES: usize = 510;
 pub(crate) const MAX_AUTHOR: usize = 4 * 1024;
@@ -426,7 +427,7 @@ pub struct Revision {
     pub message: String,
     pub time_ns: i64,
     pub timezone_minutes: i16,
-    /// BLAKE3 of the exact Git commit payload, required for an import anchor.
+    /// BLAKE3 of the exact Git commit payload, required for a Git import.
     /// The authority and payload verification belong to the history adapter.
     pub git_origin: Option<[u8; 32]>,
 }
@@ -437,11 +438,10 @@ impl Revision {
         if self.parents.len() > 16 {
             return Err(invalid("revision has more than 16 parents"));
         }
-        if self.git_origin.is_some()
-            && (!self.parents.is_empty() || self.root.kind == CONFLICT_KIND)
+        if self.git_origin.is_some() && (self.parents.len() > 1 || self.root.kind == CONFLICT_KIND)
         {
             return Err(invalid(
-                "Git import anchor requires resolved source and zero native parents",
+                "Git import requires a source map and at most one native parent",
             ));
         }
         for (index, parent) in self.parents.iter().enumerate() {
@@ -544,7 +544,11 @@ impl Object {
             Self::Revision(revision) => {
                 out.extend_from_slice(&revision.root.to_bytes()?);
                 out.push(if revision.git_origin.is_some() {
-                    GIT_ANCHOR_TAG
+                    if revision.parents.is_empty() {
+                        GIT_ANCHOR_TAG
+                    } else {
+                        GIT_CONTINUATION_TAG
+                    }
                 } else {
                     revision.parents.len() as u8
                 });
@@ -646,7 +650,11 @@ impl Object {
             REVISION_KIND => {
                 let root = reader.reference()?;
                 let tag = reader.u8()?;
-                let count = if tag == GIT_ANCHOR_TAG { 0 } else { tag };
+                let count = match tag {
+                    GIT_ANCHOR_TAG => 0,
+                    GIT_CONTINUATION_TAG => 1,
+                    other => other,
+                };
                 if count > 16 {
                     return Err(invalid("revision has more than 16 parents"));
                 }
@@ -662,7 +670,7 @@ impl Object {
                     message: reader.text(MAX_MESSAGE)?,
                     time_ns: i64::from_le_bytes(reader.array()?),
                     timezone_minutes: i16::from_le_bytes(reader.array()?),
-                    git_origin: if tag == GIT_ANCHOR_TAG {
+                    git_origin: if matches!(tag, GIT_ANCHOR_TAG | GIT_CONTINUATION_TAG) {
                         Some(reader.array()?)
                     } else {
                         None

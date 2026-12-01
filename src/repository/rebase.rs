@@ -11,6 +11,11 @@ pub(super) fn replay(
     onto: Id,
     onto_root: Id,
 ) -> Result<(crate::Revision, bool)> {
+    if revision.git_origin.is_some() {
+        return Err(invalid(
+            "cannot replay an exact Git import as an authored change",
+        ));
+    }
     let merged = engine.merge(
         base,
         onto_root,

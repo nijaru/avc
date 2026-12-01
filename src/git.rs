@@ -35,7 +35,7 @@ pub use foreign::{ForeignView, GitTreeListing, GitUnavailable};
 mod push;
 pub(crate) use push::BarePush;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use push::{inspect_upstream_ancestry, verify_upstream_advance};
+pub(crate) use push::{inspect_upstream_ancestry, verify_upstream_advance, with_upstream_store};
 mod remote;
 pub use remote::{GitHttpsOptions, GitUpstream};
 pub(crate) use remote::{StagedGit, StagedHttpsPush};
@@ -422,7 +422,68 @@ impl GitStore {
     }
 
     pub fn import_source(&self, tree: GitOid, engine: &mut Engine) -> Result<Id> {
-        let ((root, native), status) = self.run_io(
+        let (root, native) = self.import_batch(|import| Ok(import.tree(tree, 0)?.0))?;
+        engine.import(import_records(native)?, root, limits())?;
+        Ok(root)
+    }
+
+    // Return oldest first. The pinned tip source is already retained and
+    // verified by the caller. All other source trees share one checked reader.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn import_linear(
+        &self,
+        base: GitOid,
+        tip: &GitCommit,
+        tip_root: Id,
+        max_commits: usize,
+    ) -> Result<(Vec<(GitCommit, Id)>, Engine)> {
+        if base == tip.oid {
+            return Err(invalid("branch already matches the observed Git tip"));
+        }
+        let (mut corridor, native) = self.import_batch(|import| {
+            let mut cursor = tip.oid;
+            let mut commits = Vec::new();
+            while cursor != base {
+                if commits.len() == max_commits {
+                    return Err(Error::Limit("linear Git update commits"));
+                }
+                let raw = import.read(cursor, Kind::Commit)?;
+                if self.hash(Kind::Commit, &raw, false)? != cursor {
+                    return Err(invalid("Git continuation commit hash mismatch"));
+                }
+                let commit = parse_commit(cursor, raw)?;
+                let [parent] = commit.parents.as_slice() else {
+                    return Err(invalid(
+                        "Git update requires an exact linear advance from the branch head",
+                    ));
+                };
+                let root = if cursor == tip.oid {
+                    if commit != *tip {
+                        return Err(invalid("Git observation does not match original commit"));
+                    }
+                    tip_root
+                } else {
+                    import.tree(commit.tree, 0)?.0
+                };
+                cursor = *parent;
+                commits.push((commit, root));
+            }
+            Ok(commits)
+        })?;
+        let mut verified = Engine::new();
+        if corridor.len() > 1 {
+            let roots = corridor.iter().skip(1).map(|(_, root)| *root);
+            verified.import_roots(import_records(native)?, roots, limits())?;
+        }
+        corridor.reverse();
+        Ok((corridor, verified))
+    }
+
+    fn import_batch<T>(
+        &self,
+        read: impl FnOnce(&mut Import<'_>) -> Result<T>,
+    ) -> Result<(T, Engine)> {
+        let (result, status) = self.run_io(
             &["cat-file", "--batch", "--no-use-mailmap"],
             |stdin, stdout| {
                 let mut import = Import {
@@ -436,29 +497,30 @@ impl GitStore {
                     blobs: BTreeMap::new(),
                     active: BTreeSet::new(),
                 };
-                let (root, _) = import.tree(tree, 0)?;
+                let output = read(&mut import)?;
                 drop(import.stdin);
                 require_batch_eof(&mut import.stdout)?;
-                Ok((root, import.native))
+                Ok((output, import.native))
             },
         )?;
         if !status.success() {
             return Err(invalid("Git plumbing subprocess failed"));
         }
-        // One final pass budgets the serialized native closure. The scratch
-        // engine is bounded by the verified Git byte/object/entry budgets, but
-        // radix expansion may exceed the native budget and must not leak into
-        // the caller's authority. Bulk construction retains no edit orphans.
-        let mut budget = Budget::default();
-        let mut records = Vec::new();
-        for (id, object) in native.objects() {
-            let raw = object.encode()?;
-            budget.add(raw.len())?;
-            records.push((id, raw));
-        }
-        engine.import(records, root, limits())?;
-        Ok(root)
+        Ok(result)
     }
+}
+
+// Git budgets bound the reader; canonical radix expansion has its own budget.
+// Charge the exact union before admitting these objects to another engine.
+fn import_records(native: Engine) -> Result<Vec<(Id, Vec<u8>)>> {
+    let mut budget = Budget::default();
+    let mut records = Vec::new();
+    for (id, object) in native.objects() {
+        let raw = object.encode()?;
+        budget.add(raw.len())?;
+        records.push((id, raw));
+    }
+    Ok(records)
 }
 
 /// Drop handles every short read, parse failure, broken pipe and wait error.
@@ -898,11 +960,20 @@ impl GitTreeHasher {
     }
 
     pub fn tree(&mut self, engine: &Engine, root: Id) -> Result<GitOid> {
+        self.hash_tree(engine, root, false)
+    }
+
+    pub(crate) fn candidate_tree(&mut self, engine: &Engine, root: Id) -> Result<GitOid> {
+        self.hash_tree(engine, root, true)
+    }
+
+    fn hash_tree(&mut self, engine: &Engine, root: Id, candidate: bool) -> Result<GitOid> {
         let result = (|| {
             if self.failed {
                 return Err(invalid("Git source hashing context has failed"));
             }
-            self.sources
+            let info = self
+                .sources
                 .directory(engine, root, 0, &mut |id, kind, raw| {
                     let oid = hash_object(kind, raw)?;
                     if let Some(previous) = self.seen.get(&oid) {
@@ -917,8 +988,11 @@ impl GitTreeHasher {
                         self.seen.insert(oid, (kind, id));
                     }
                     Ok(oid)
-                })
-                .map(|info| info.oid)
+                })?;
+            if candidate && !info.native_candidate {
+                return Err(invalid("native empty directory entries cannot be exported"));
+            }
+            Ok(info.oid)
         })();
         self.failed |= result.is_err();
         result
@@ -1035,31 +1109,11 @@ impl GitPlan {
             if self.failed {
                 return Err(invalid("Git preflight plan has failed"));
             }
-            if revision.git_origin.is_some() {
-                return Err(invalid(
-                    "Git import anchors require exact origin projection",
-                ));
-            }
-            if Object::Revision(revision.clone()).id()? != revision_id {
-                return Err(invalid("native revision ID mismatch"));
-            }
-            validate_identity(&revision.author)?;
-            validate_message(&revision.message)?;
-            if revision.time_ns < 0 {
-                return Err(invalid("negative Git export timestamps are unsupported"));
-            }
-            if parents.len() != revision.parents.len()
-                || parents.len() > 16
-                || parents.iter().collect::<BTreeSet<_>>().len() != parents.len()
-            {
-                return Err(invalid(
-                    "Git parents must correspond to ordered native parents",
-                ));
-            }
             if !self.native_roots.contains(&revision.root) {
                 return Err(invalid("revision source tree was not preflighted"));
             }
             let tree = self.sources.roots[&revision.root].oid;
+            let raw = native_commit_payload(revision_id, revision, tree, parents)?;
             for parent in parents {
                 if let Some((kind, _)) = self.planned.objects.get(parent) {
                     if *kind != Kind::Commit {
@@ -1069,25 +1123,6 @@ impl GitPlan {
                     store.object(*parent, Kind::Commit, MAX_OBJECT_BYTES)?;
                 }
             }
-            let mut raw = format!("tree {}\n", tree.hex());
-            for parent in parents {
-                raw.push_str(&format!("parent {}\n", parent.hex()));
-            }
-            let minutes = revision.timezone_minutes;
-            let zone = format!(
-                "{}{:02}{:02}",
-                if minutes < 0 { '-' } else { '+' },
-                minutes.unsigned_abs() / 60,
-                minutes.unsigned_abs() % 60
-            );
-            let identity = format!(
-                "{} {} {}",
-                revision.author,
-                revision.time_ns.div_euclid(1_000_000_000),
-                zone
-            );
-            raw.push_str(&format!("author {identity}\ncommitter {identity}\navc-revision {revision_id}\navc-time-ns {}\n\n", revision.time_ns));
-            raw.push_str(&revision.message);
             let oid = self.planned.add(Kind::Commit, raw.as_bytes())?;
             self.planned.validate_pending(store)?;
             Ok(oid)
@@ -1102,6 +1137,68 @@ impl GitPlan {
         }
         self.planned.write(store)
     }
+}
+
+/// Pure policy-1 identity calculation. Does not certify Git admission or
+/// availability; writing objects still requires stock Git checks.
+pub(crate) fn project_native_commit(
+    id: Id,
+    revision: &Revision,
+    tree: GitOid,
+    parents: &[GitOid],
+) -> Result<GitOid> {
+    let raw = native_commit_payload(id, revision, tree, parents)?;
+    hash_object(Kind::Commit, raw.as_bytes())
+}
+
+fn native_commit_payload(
+    id: Id,
+    revision: &Revision,
+    tree: GitOid,
+    parents: &[GitOid],
+) -> Result<String> {
+    if revision.git_origin.is_some() {
+        return Err(invalid("Git imports require exact origin projection"));
+    }
+    if Object::Revision(revision.clone()).id()? != id {
+        return Err(invalid("native revision ID mismatch"));
+    }
+    validate_identity(&revision.author)?;
+    validate_message(&revision.message)?;
+    if revision.time_ns < 0 {
+        return Err(invalid("negative Git export timestamps are unsupported"));
+    }
+    if parents.len() != revision.parents.len()
+        || parents.len() > 16
+        || parents.iter().collect::<BTreeSet<_>>().len() != parents.len()
+    {
+        return Err(invalid(
+            "Git parents must correspond to ordered native parents",
+        ));
+    }
+    let mut raw = format!("tree {}\n", tree.hex());
+    for parent in parents {
+        raw.push_str(&format!("parent {}\n", parent.hex()));
+    }
+    let minutes = revision.timezone_minutes;
+    let zone = format!(
+        "{}{:02}{:02}",
+        if minutes < 0 { '-' } else { '+' },
+        minutes.unsigned_abs() / 60,
+        minutes.unsigned_abs() % 60
+    );
+    let identity = format!(
+        "{} {} {}",
+        revision.author,
+        revision.time_ns.div_euclid(1_000_000_000),
+        zone
+    );
+    raw.push_str(&format!(
+        "author {identity}\ncommitter {identity}\navc-revision {id}\navc-time-ns {}\n\n",
+        revision.time_ns
+    ));
+    raw.push_str(&revision.message);
+    Ok(raw)
 }
 
 impl PlannedObjects {

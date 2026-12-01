@@ -440,9 +440,26 @@ fn interrupted_git_advance_resumes_the_reserved_observation_without_contacting_g
     let first = commit(b"first");
     let upstream = GitUpstream::new(remote_path, "refs/heads/main").unwrap();
     Repository::clone_git(&upstream, Some(first), &options, &editor).unwrap();
-    let second = commit(b"second");
     let name = "origin/main".parse().unwrap();
     let mut repo = Repository::open(&editor).unwrap();
+    let authored = repo
+        .commit(
+            "Native <native@example.test>",
+            "Publish A",
+            repo.status().unwrap().generation,
+            "author-a",
+        )
+        .unwrap()
+        .after
+        .revision
+        .unwrap();
+    assert!(matches!(
+        repo.push_git(&name, 1, first, authored, "push-a").unwrap(),
+        GitPushResult::Acknowledged(_)
+    ));
+    git(&peer, &["fetch", remote_path, "main"]);
+    git(&peer, &["reset", "--hard", "FETCH_HEAD"]);
+    let second = commit(b"second");
     let pinned = repo.refresh_git(&name, 1, second, "fetch-second").unwrap();
     let departure = repo.branch_context().unwrap();
     simulate_exit(&editor, "git-exchanged");
@@ -460,7 +477,10 @@ fn interrupted_git_advance_resumes_the_reserved_observation_without_contacting_g
     let offline = root.join("offline");
     fs::rename(&remote, &offline).unwrap();
     let completed = Repository::resume_switch(&editor).unwrap();
-    assert_eq!(completed.after.revision, Some(pinned.after.revision));
+    let continued = completed.after.revision.unwrap();
+    assert_ne!(continued, pinned.after.revision);
+    assert_eq!(repo.revision(continued).unwrap().parents, [authored]);
+    assert_eq!(repo.git_origin(continued).unwrap().unwrap().commit, second);
     assert!(matches!(
         completed.operation,
         Operation::GitAdvanceHere { generation: 2, .. }
@@ -477,6 +497,20 @@ fn interrupted_git_advance_resumes_the_reserved_observation_without_contacting_g
     );
     assert_eq!(repo.git_upstream(&name).unwrap().unwrap().commit, third);
     assert_eq!(fs::read(editor.join("a")).unwrap(), b"second");
+    let third_move = Repository::advance_git_here(
+        &editor,
+        &name,
+        "local-00000000000000000000000000000004",
+        &options,
+    )
+    .unwrap();
+    let third_native = third_move.after.revision.unwrap();
+    assert_eq!(repo.revision(third_native).unwrap().parents, [continued]);
+    assert_eq!(
+        repo.git_origin(third_native).unwrap().unwrap().commit,
+        third
+    );
+    assert_eq!(fs::read(editor.join("a")).unwrap(), b"third");
 }
 
 #[test]

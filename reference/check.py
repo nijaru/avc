@@ -248,8 +248,8 @@ def decode_node(kind, payload):
     else:
         root = r.ref(MAPS | {4})
         tag = r.number(1)
-        imported = tag == 0x80
-        count = 0 if imported else tag
+        imported = tag in (0x80, 0x81)
+        count = tag - 0x80 if imported else tag
         require(count <= 16, "revision parent count")
         require(not imported or root[0] in MAPS, "Git import anchor requires a resolved map")
         parents = tuple(r.ref({5}) for _ in range(count))
@@ -291,7 +291,7 @@ def encode_node(kind, node):
         root, parents, change, author, message, timestamp, timezone, *origin = node
         return (
             root
-            + uint(0x80 if origin else len(parents), 1)
+            + uint((0x80 if origin else 0) + len(parents), 1)
             + b"".join(parents)
             + change
             + uint(len(author), 4)

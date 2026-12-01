@@ -246,10 +246,9 @@ fn check_origins(
             return Err(invalid("origin revision kind"));
         };
         let original = GitCommit::decode(commit, raw)?;
-        if Object::Revision(git_bridge::anchor(&original, native.root)).id()? != revision
-            || hasher.tree(engine, native.root)? != original.tree
-        {
-            return Err(invalid("Git origin does not match original source/anchor"));
+        git_bridge::verify_imported_revision(revision, native, &original)?;
+        if hasher.tree(engine, native.root)? != original.tree {
+            return Err(invalid("Git origin does not match original source tree"));
         }
         origins.push(GitOrigin {
             revision,
@@ -262,7 +261,52 @@ fn check_origins(
     if !required.is_empty() {
         return Err(invalid("missing required Git origin"));
     }
+    // All imported projections are known exactly. Independently check every
+    // owning continuation edge; the verified native graph is already acyclic.
+    let mut projected = origins.iter().map(|o| (o.revision, o.commit)).collect();
+    for origin in &origins {
+        let Object::Revision(native) = engine.object(origin.revision)? else {
+            return Err(invalid("Git import requires a revision"));
+        };
+        if let [parent] = native.parents.as_slice() {
+            let oid = project_parent(engine, *parent, &mut projected, &mut hasher)?;
+            git_bridge::verify_projected_parents(native, &origin.parents, &[oid])?;
+        }
+    }
     Ok(origins)
+}
+
+fn project_parent(
+    engine: &Engine,
+    tip: Id,
+    projected: &mut BTreeMap<Id, GitOid>,
+    hasher: &mut GitTreeHasher,
+) -> Result<GitOid> {
+    let mut pending = vec![(tip, false)];
+    while let Some((id, finish)) = pending.pop() {
+        if projected.contains_key(&id) {
+            continue;
+        }
+        let Object::Revision(native) = engine.object(id)? else {
+            return Err(invalid("Git projection requires revisions"));
+        };
+        if !finish {
+            pending.push((id, true));
+            pending.extend(native.parents.iter().map(|id| (*id, false)));
+            continue;
+        }
+        let parents = native
+            .parents
+            .iter()
+            .map(|id| projected[id])
+            .collect::<Vec<_>>();
+        let tree = hasher.candidate_tree(engine, native.root)?;
+        projected.insert(
+            id,
+            crate::git::project_native_commit(id, native, tree, &parents)?,
+        );
+    }
+    Ok(projected[&tip])
 }
 
 impl Repository {

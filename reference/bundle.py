@@ -311,6 +311,7 @@ class _GitTrees:
     def __init__(self, store):
         self.store = store
         self.trees = {}
+        self.native_candidate = {}
         self.blobs = {}
         self.bytes = self.objects = self.bindings = 0
 
@@ -343,6 +344,7 @@ class _GitTrees:
         if self.bindings > GIT_ENTRIES:
             raise Limit("expanded Git conversion entries")
         entries = []
+        native_candidate = True
         count = max_depth = path = size = 0
         for ns, entry in pairs:
             name = bytes((ns[i] << 4) | ns[i + 1] for i in range(0, len(ns), 2))
@@ -350,6 +352,7 @@ class _GitTrees:
             child_count = child_depth = child_path = 0
             if tag == 3:
                 oid, child_count, child_depth, child_path = self.tree(child, depth + 1)
+                native_candidate &= child_count != 0 and self.native_candidate[child]
                 mode = b"40000"
             elif tag in (1, 2):
                 oid = self.blob(child)
@@ -371,30 +374,65 @@ class _GitTrees:
         )
         result = git_hash(b"tree", raw), count, max_depth, path
         self.trees[ref] = result
+        self.native_candidate[ref] = native_candidate
         return result
 
 
 def _verify_origins(store, origins):
     trees = _GitTrees(store)
     expected_refs = {ref for ref in store.revisions if len(store.node(ref)) == 8}
+    projected, edges = {}, []
     for ref, oid, raw in origins:
         require(
             ref in store.revisions,
             "origin Revision is not reachable from authored head",
         )
         source, parents, *_ = store.node(ref)
-        require(not parents, "origin Revision must have zero native parents")
-        require(ref in expected_refs, "origin requires a typed Git import anchor")
+        require(ref in expected_refs, "origin requires a typed Git import")
         expected_refs.remove(ref)
         require(git_hash(b"commit", raw) == oid, "Git origin commit hash")
         tree, author, message, timestamp, timezone = _commit(raw)
         change = blake3(b"AVC-GIT-ANCHOR\0v1\0" + bytes([1, 20]) + oid).digest()[:16]
         expected = encode_node(
-            5, (source, (), change, author, message, timestamp, timezone, blake3(raw).digest())
+            5, (source, parents, change, author, message, timestamp, timezone, blake3(raw).digest())
         )
         require(identify(5, expected) == ref, "Git origin native anchor mismatch")
         require(trees.tree(source)[0] == tree, "Git origin source tree mismatch")
+        projected[ref] = oid
+        if parents:
+            raw_parents = tuple(_header_oid(line[7:]) for line in raw.split(b"\n\n", 1)[0].split(b"\n") if line.startswith(b"parent "))
+            edges.append((parents[0], raw_parents))
     require(not expected_refs, "missing required Git origin")
+    for parent, raw_parents in edges:
+        oid = _project_native_parent(store, trees, projected, parent)
+        require(raw_parents == (oid,), "Git continuation requires the exact projected sole parent")
+
+
+def _project_native_parent(store, trees, projected, tip):
+    pending = [(tip, False)]
+    while pending:
+        ref, finish = pending.pop()
+        if ref in projected:
+            continue
+        source, parents, _change, author, message, ns, zone = store.node(ref)
+        if not finish:
+            pending.append((ref, True))
+            pending.extend((parent, False) for parent in parents)
+            continue
+        tree, *_ = trees.tree(source)
+        require(trees.native_candidate[source], "native empty directories cannot be exported")
+        _identity(author)
+        require(ns >= 0 and b"\0" not in message, "unrepresentable native Git metadata")
+        mapped = tuple(projected[parent] for parent in parents)
+        require(len(set(mapped)) == len(mapped), "duplicate projected Git parents")
+        offset = f"{'-' if zone < 0 else '+'}{abs(zone)//60:02d}{abs(zone)%60:02d}"
+        identity = author + f" {ns//10**9} {offset}".encode()
+        raw = (b"tree " + tree.hex().encode() + b"\n"
+               + b"".join(b"parent " + parent.hex().encode() + b"\n" for parent in mapped)
+               + b"author " + identity + b"\ncommitter " + identity
+               + f"\navc-revision {spelling(ref)}\navc-time-ns {ns}\n\n".encode() + message)
+        projected[ref] = git_hash(b"commit", raw)
+    return projected[tip]
 
 
 def encode_history(corpus, origins=None, limits=HISTORY_LIMITS):

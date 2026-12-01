@@ -436,14 +436,91 @@ pub(super) fn read_basis(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(super) fn verify_advance(
+pub(super) struct AdvanceHere {
+    pub revision: Id,
+    pub root: Id,
+    pub objects: UpdateObjects,
+    pub origins: Vec<GitOrigin>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn prepare_advance_here(
     repo: &Repository,
     previous: Id,
     observed: &TrackedGit,
     https: &crate::git::GitHttpsOptions,
-) -> Result<(Id, Id)> {
-    let (revision, root, _, _) = prepare_advance(repo, previous, observed, https, false)?;
-    Ok((revision, root))
+) -> Result<AdvanceHere> {
+    let before = repo.revision(previous)?;
+    // Keep the existing snapshot-only fast-forward for zero-parent anchors.
+    if before.git_origin.is_some() && before.parents.is_empty() {
+        let (revision, root, _, objects) = prepare_advance(repo, previous, observed, https, false)?;
+        return Ok(AdvanceHere {
+            revision,
+            root,
+            objects,
+            origins: Vec::new(),
+        });
+    }
+    let pinned = observed.tip.revision;
+    let tip = repo.revision(pinned)?;
+    let origin = repo
+        .git_origin(pinned)?
+        .ok_or_else(|| invalid("upstream tip has no verified Git origin"))?;
+    let original = crate::git::GitCommit::decode(observed.commit, origin.raw_commit)?;
+    if origin.commit != observed.commit
+        || origin.tree != original.tree
+        || origin.parents != original.parents
+        || !tip.parents.is_empty()
+    {
+        return Err(invalid("upstream observation differs from its Git anchor"));
+    }
+    git_bridge::verify_imported_revision(pinned, &tip, &original)?;
+    if crate::git::GitTreeHasher::new().tree(&repo.load_root(tip.root)?, tip.root)? != original.tree
+    {
+        return Err(invalid(
+            "upstream observation source differs from its original Git tree",
+        ));
+    }
+
+    let (corridor, engine) =
+        crate::git::with_upstream_store(&observed.upstream, observed.commit, https, |store| {
+            // Never infer the projection from a trailer, cache, or branch mapping.
+            let base = repo.prepare_git_export(store, previous)?.commit;
+            store.import_linear(base, &original, tip.root, MAX_REPLAY)
+        })?;
+    let mut records = BTreeMap::new();
+    let mut total = 0;
+    for (id, object) in engine.objects() {
+        let bytes = encode_bounded(object)?;
+        budget(&mut total, bytes.len())?;
+        records.insert(id, bytes);
+    }
+    let mut parent = previous;
+    let mut origins = Vec::with_capacity(corridor.len());
+    for (commit, root) in corridor {
+        let object = Object::Revision(git_bridge::imported_revision(&commit, root, Some(parent)));
+        let payload = encode_bounded(&object)?;
+        budget(&mut total, payload.len())?;
+        budget(&mut total, commit.raw.len())?;
+        parent = object.id()?;
+        if records.len() >= MAX_OBJECTS {
+            return Err(Error::Limit("linear Git update objects"));
+        }
+        records.insert(parent, payload);
+        origins.push(GitOrigin {
+            revision: parent,
+            commit: commit.oid,
+            tree: commit.tree,
+            parents: commit.parents,
+            raw_commit: commit.raw,
+        });
+    }
+    Ok(AdvanceHere {
+        revision: parent,
+        root: tip.root,
+        objects: repo.prepare_objects(records)?,
+        origins,
+    })
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -678,6 +755,11 @@ fn find_base(repo: &Repository, head: Id, rebase: bool) -> Result<(Id, GitOrigin
     let mut id = head;
     for _ in 0..=MAX_REPLAY {
         if let Some(origin) = repo.git_origin(id)? {
+            if !repo.revision(id)?.parents.is_empty() {
+                return Err(invalid(
+                    "use same-folder git update to continue shared Git history without dropping native parents",
+                ));
+            }
             if id == head && rebase {
                 return Err(invalid("no local commits to replay; omit --rebase"));
             }

@@ -226,14 +226,23 @@ pub(crate) fn inspect_upstream_ancestry<T>(
     https: &super::GitHttpsOptions,
     evaluate: impl FnOnce(&std::collections::BTreeSet<GitOid>) -> Result<T>,
 ) -> Result<T> {
-    let inspect = |store: &GitStore| {
+    with_upstream_store(upstream, next, https, |store| {
         let ancestry = store.verified_ancestry(next)?;
         let accepted = evaluate(&ancestry)?;
         // Hashing the parent walk does not check the availability of trees
         // and blobs. Also prove connectivity before exposing the result.
         store.connected(next)?;
         Ok(accepted)
-    };
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn with_upstream_store<T>(
+    upstream: &GitUpstream,
+    next: GitOid,
+    https: &super::GitHttpsOptions,
+    inspect: impl FnOnce(&GitStore) -> Result<T>,
+) -> Result<T> {
     if upstream.is_https() {
         let staged = StagedGit::fetch(upstream, next, https, true)?;
         inspect(&staged.store)

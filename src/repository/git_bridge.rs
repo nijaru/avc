@@ -275,8 +275,7 @@ impl Repository {
             }
         };
         self.publish_reference(update, |tx| {
-            insert_objects(tx, prepared.objects)?;
-            insert_origin(tx, &prepared.origin)?;
+            insert_with_origins(tx, prepared.objects, std::slice::from_ref(&prepared.origin))?;
             Ok(prepared.origin.revision)
         })
     }
@@ -441,32 +440,33 @@ impl Repository {
                 if id == revision {
                     check_tip_parents(&parents)?;
                 }
-                // Source trees were prepared before descending into parents.
-                let oid = plan.commit(git, id, value, &parents)?;
-                check_export_mapping(&self.connection, id, oid)?;
-                mapped.insert(id, oid);
-                translations.insert(id, oid);
-            } else if seen.insert(id) {
-                if let Some(origin) = read_origin(&self.connection, id, value, scope.as_ref())? {
+                let oid = if let Some(origin) =
+                    read_origin(&self.connection, id, value, scope.as_ref())?
+                {
                     budget(&mut origin_bytes, origin.raw_commit.len())?;
                     let original = GitCommit::decode(origin.commit, origin.raw_commit)?;
-                    if original.tree != origin.tree
-                        || original.parents != origin.parents
-                        || Object::Revision(anchor(&original, value.root)).id()? != id
-                    {
+                    if original.tree != origin.tree || original.parents != origin.parents {
                         return Err(invalid(
-                            "retained Git origin does not match original commit/anchor",
+                            "retained Git origin fields do not match original commit",
                         ));
                     }
-                    plan.original(&engine, value.root, &original)?;
-                    mapped.insert(id, origin.commit);
+                    verify_imported_revision(id, value, &original)?;
+                    verify_projected_parents(value, &original.parents, &parents)?;
+                    plan.original(&engine, value.root, &original)?
                 } else {
-                    // Preflight source before any writes, even for a revision
-                    // already translated on a previous export.
+                    let oid = plan.commit(git, id, value, &parents)?;
+                    check_export_mapping(&self.connection, id, oid)?;
+                    translations.insert(id, oid);
+                    oid
+                };
+                mapped.insert(id, oid);
+            } else if seen.insert(id) {
+                if value.git_origin.is_none() {
+                    // Validate source even when a prior export cached its OID.
                     plan.tree(git, &engine, value.root)?;
-                    pending.push((id, true));
-                    pending.extend(value.parents.iter().map(|id| (*id, false)));
                 }
+                pending.push((id, true));
+                pending.extend(value.parents.iter().map(|id| (*id, false)));
             }
         }
         let commit = mapped
@@ -504,9 +504,13 @@ fn change(commit: GitOid) -> [u8; 16] {
     change
 }
 pub(super) fn anchor(commit: &GitCommit, root: Id) -> Revision {
+    imported_revision(commit, root, None)
+}
+
+pub(super) fn imported_revision(commit: &GitCommit, root: Id, parent: Option<Id>) -> Revision {
     Revision {
         root,
-        parents: Vec::new(),
+        parents: parent.into_iter().collect(),
         change: change(commit.oid),
         author: commit.author.clone(),
         message: commit.message.clone(),
@@ -515,6 +519,39 @@ pub(super) fn anchor(commit: &GitCommit, root: Id) -> Revision {
         git_origin: Some(*blake3::hash(&commit.raw).as_bytes()),
     }
 }
+pub(super) fn verify_imported_revision(
+    id: Id,
+    native: &Revision,
+    commit: &GitCommit,
+) -> Result<()> {
+    if Object::Revision(imported_revision(
+        commit,
+        native.root,
+        native.parents.first().copied(),
+    ))
+    .id()?
+        != id
+    {
+        return Err(invalid(
+            "Git origin does not match original source/revision",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn verify_projected_parents(
+    native: &Revision,
+    original: &[GitOid],
+    projected: &[GitOid],
+) -> Result<()> {
+    if !native.parents.is_empty() && original != projected {
+        return Err(invalid(
+            "Git continuation requires the exact projected sole parent",
+        ));
+    }
+    Ok(())
+}
+
 fn parent_bytes(origin: &GitOrigin) -> Vec<u8> {
     origin
         .parents
@@ -533,19 +570,27 @@ fn checksum(origin: &GitOrigin) -> Result<[u8; 32]> {
     hash.update(&origin.raw_commit);
     Ok(*hash.finalize().as_bytes())
 }
-pub(super) fn insert_origin(connection: &Connection, origin: &GitOrigin) -> Result<()> {
-    let native = history::read_revision(connection, origin.revision)?;
-    check_origin_binding(&native, origin)?;
-    if let Some(previous) = read_origin_record(connection, origin.revision)? {
-        if previous != *origin {
-            return Err(invalid("Git origin collision"));
+/// Admission holds the writer lock: origin custody and native objects become
+/// visible together, and an existing typed revision must already own its proof.
+pub(super) fn insert_with_origins(
+    connection: &Connection,
+    objects: Vec<(Id, Vec<u8>)>,
+    origins: &[GitOrigin],
+) -> Result<()> {
+    let mut missing = Vec::new();
+    for origin in origins {
+        if read_object_optional(connection, origin.revision)?.is_none() {
+            missing.push(origin);
+        } else if read_origin_record(connection, origin.revision)?.as_ref() != Some(origin) {
+            return Err(invalid(
+                "missing retained Git origin or mismatched origin evidence",
+            ));
         }
-    } else {
-        // A committed fetch/import already had custody; do not repair a
-        // missing origin during an unrelated admission.
-        if previously_admitted_origin(connection, origin.revision)? {
-            return Err(invalid("missing retained Git origin"));
-        }
+    }
+    insert_objects(connection, objects)?;
+    for origin in missing {
+        let native = history::read_revision(connection, origin.revision)?;
+        check_origin_binding(&native, origin)?;
         connection.execute(
             "INSERT INTO git_origins VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
@@ -584,26 +629,14 @@ pub(super) fn read_origin(
 
 fn check_origin_binding(native: &Revision, origin: &GitOrigin) -> Result<()> {
     if native.git_origin != Some(*blake3::hash(&origin.raw_commit).as_bytes())
-        || !native.parents.is_empty()
+        || (!native.parents.is_empty() && origin.parents.len() != 1)
         || native.change != change(origin.commit)
     {
-        return Err(invalid("Git origin is not bound to a native import anchor"));
+        return Err(invalid(
+            "Git origin is not bound to a native import revision",
+        ));
     }
     Ok(())
-}
-
-fn previously_admitted_origin(connection: &Connection, revision: Id) -> Result<bool> {
-    if connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM operations WHERE kind = 'import-git' AND after_revision = ?1
-                       UNION ALL SELECT 1 FROM operations WHERE ref_name IS NOT NULL AND git_commit IS NOT NULL AND after_ref_revision = ?1)",
-        [revision.to_bytes()?.as_slice()], |r| r.get::<_, bool>(0),
-    )? {
-        return Ok(true);
-    }
-    match OriginScope::load(connection)? {
-        Some(scope) => Ok(scope.claim(revision)?.is_some()),
-        None => Ok(false),
-    }
 }
 
 fn read_origin_record(connection: &Connection, revision: Id) -> Result<Option<GitOrigin>> {

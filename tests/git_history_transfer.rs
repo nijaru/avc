@@ -728,6 +728,27 @@ fn literal_v3_rejects_malformed_origins_and_source_binding_before_any_admission(
         ),
     ));
     let template = f.repo.revision(f.anchor).unwrap();
+    let mut wrong_edge = template.clone();
+    wrong_edge.parents = vec![f.head];
+    let mut wrong_edge_records = records.clone();
+    let wrong_edge_id = add_revision(&mut wrong_edge_records, wrong_edge);
+    let mut wrong_edge_claims = [
+        claim.clone(),
+        Claim {
+            revision: wrong_edge_id,
+            ..claim.clone()
+        },
+    ];
+    wrong_edge_claims.sort_by_key(|claim| claim.revision);
+    cases.push((
+        "complete typed continuation with the wrong projected parent",
+        literal(
+            selected.root,
+            Some(wrong_edge_id),
+            &wrong_edge_records,
+            Some(&wrong_edge_claims),
+        ),
+    ));
     let mut wrong_digest = template.clone();
     wrong_digest.git_origin.as_mut().unwrap()[0] ^= 1;
     let mut wrong_digest_records = anchor_records.clone();

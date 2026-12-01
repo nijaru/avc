@@ -740,8 +740,24 @@ class GitHistoryBundleTests(unittest.TestCase):
                 io.BytesIO(self.wire(sorted([self.origin, other]), rows=rows))
             )
         child = anchor(self.store, self.empty, self.raw, parents=(self.head,))
-        with self.assertRaisesRegex(Invalid, "zero native parents"):
+        with self.assertRaisesRegex(Invalid, "requires a typed Git import"):
             verify_history_stream(io.BytesIO(self.wire([child], head=child[0])))
+
+    def test_typed_continuation_binds_the_exact_direct_parent_projection(self):
+        raw = raw_commit(self.empty_tree, (self.origin[1][1:],))
+        anchored = anchor(self.store, self.empty, raw)
+        # Literal tag and owning parent, leaving the exact raw digest unchanged.
+        payload = self.store.objects[anchored[0]]
+        typed = self.store.add(5, payload[:33] + b"\x81" + self.head + payload[34:])
+        self.assertEqual(self.store.node(typed)[1], (self.head,))
+        claim = (typed, anchored[1], raw)
+        wire = self.wire(sorted([claim, self.origin]), head=typed)
+        self.assertEqual(verify_history_stream(io.BytesIO(wire))["roots"][-1], spelling(typed))
+        other_raw = raw_commit(self.empty_tree, message=b"independent\n")
+        other = anchor(self.store, self.empty, other_raw, message=b"independent\n")
+        bad = self.store.add(5, payload[:33] + b"\x81" + other[0] + payload[34:])
+        with self.assertRaisesRegex(Invalid, "exact projected sole parent"):
+            verify_history_stream(io.BytesIO(self.wire(sorted([other, (bad, anchored[1], raw)]), head=bad)))
 
     def test_complete_anchor_identity_not_just_change_id(self):
         for fields in (

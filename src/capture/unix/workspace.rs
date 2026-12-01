@@ -25,6 +25,14 @@ pub(crate) struct Workspace {
     admin: Directory,
 }
 
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        // Closing alone can leave the lock held by a descriptor inherited
+        // by a concurrent fork, even when it will be closed at exec.
+        let _ = fs::flock(&self.admin.fd, FlockOperation::Unlock);
+    }
+}
+
 pub(crate) struct Stage(Directory);
 
 pub(crate) struct Destination<'a> {
@@ -282,6 +290,25 @@ impl Destination<'_> {
         escrow?;
         self.guard()
     }
+}
+
+#[cfg(test)]
+#[test]
+fn workspace_drop_releases_lock_even_while_an_inherited_fd_is_open() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().canonicalize().unwrap();
+    std::fs::create_dir(path.join(".avc")).unwrap();
+    let ws = Workspace::lock(&path).unwrap();
+    // A fork shares the open file description just as dup does. CLOEXEC
+    // only closes the child's copy once the child reaches exec.
+    let inherited = rustix::io::dup(&ws.admin.fd).unwrap();
+    assert!(Workspace::lock(&path).is_err());
+    drop(ws);
+    let next = Workspace::lock(&path).unwrap();
+    assert!(Workspace::lock(&path).is_err());
+    drop(inherited);
+    drop(next);
+    assert!(Workspace::lock(&path).is_ok());
 }
 
 fn guard_edge(parent: &Directory, child: &Directory, context: &str) -> Result<()> {

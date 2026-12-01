@@ -15,6 +15,7 @@ impl Repository {
         let repo = Self::open_for_inspection(project)?;
         let snapshot = repo.connection.unchecked_transaction()?;
         require_live_format(&snapshot)?;
+        branch_switch::require_no_pending(&snapshot, None)?;
         let (staged, saved) = stage_copy(&snapshot, parent(output), BACKUP_ID)?;
         snapshot.commit()?;
         install(staged, output)?;
@@ -70,6 +71,7 @@ impl Repository {
     fn check_snapshot(&self) -> Result<Selection> {
         let connection = &self.connection;
         require_repository_instance(connection)?;
+        branch_switch::require_no_pending(connection, None)?;
         let result: String =
             connection.query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))?;
         if result != "ok" {

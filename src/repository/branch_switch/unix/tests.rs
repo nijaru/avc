@@ -1,0 +1,324 @@
+use super::*;
+use std::{io::Write, process::Command};
+
+const KEY: &str = "local-00000000000000000000000000000001";
+
+struct Seed {
+    _temp: tempfile::TempDir,
+    project: PathBuf,
+    sibling: PathBuf,
+    from: Selection,
+    to: Selection,
+}
+
+impl Seed {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let project = base.join("project");
+        let sibling = base.join("sibling");
+        fs::create_dir(&project).unwrap();
+        fs::write(project.join("a"), b"before a").unwrap();
+        fs::write(project.join("b"), b"before b").unwrap();
+        let mut repo = Repository::init(&project).unwrap();
+        let scope = CaptureScope::recursive(&project, vec![vec![]]).unwrap();
+        repo.commit_worktree(&scope, "Ada", "before", 0, "before")
+            .unwrap();
+        repo.change_branch(BranchAction::New, &"main".parse().unwrap(), 1, "main")
+            .unwrap();
+        let from = repo.status().unwrap();
+        Repository::add_worktree(&project, None, &sibling).unwrap();
+        let mut peer = Repository::open(&sibling).unwrap();
+        peer.change_branch(BranchAction::New, &"topic".parse().unwrap(), 0, "topic")
+            .unwrap();
+        fs::write(sibling.join("a"), b"after a").unwrap();
+        fs::write(sibling.join("b"), b"after b").unwrap();
+        let to = peer
+            .commit_worktree(
+                &CaptureScope::tracked(&sibling).unwrap(),
+                "Ada",
+                "after",
+                1,
+                "after",
+            )
+            .unwrap()
+            .after;
+        fs::write(sibling.join("c"), b"target addition").unwrap();
+        let to = peer
+            .commit_worktree(
+                &CaptureScope::new(&sibling, vec![vec![b"c".to_vec()]]).unwrap(),
+                "Ada",
+                "add c",
+                to.generation,
+                "add c",
+            )
+            .unwrap()
+            .after;
+        peer.change_branch(
+            BranchAction::Detach,
+            &"topic".parse().unwrap(),
+            to.generation,
+            "detach",
+        )
+        .unwrap();
+        Self {
+            _temp: temp,
+            project,
+            sibling,
+            from,
+            to,
+        }
+    }
+
+    fn simulate_exit(&self, at: &str) {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "repository::branch_switch::unix::tests::switch_child",
+            ])
+            .env("AVC_SWITCH_TEST_PROJECT", &self.project)
+            .env("AVC_SWITCH_TEST_EXIT", at)
+            .output()
+            .unwrap();
+        assert_eq!(status.status.code(), Some(86), "{status:?}");
+    }
+}
+
+fn prepare_test(ctx: &mut Context) -> Prepared {
+    let (from, previous) = ctx.repo.branch_context().unwrap();
+    prepare(ctx, &"topic".parse().unwrap(), KEY, from, previous).unwrap()
+}
+
+#[test]
+fn switch_child() {
+    let Some(project) = std::env::var_os("AVC_SWITCH_TEST_PROJECT") else {
+        return;
+    };
+    let project = Path::new(&project);
+    let mut ctx = Context::open(project).unwrap();
+    let prepared = prepare_test(&mut ctx);
+    match std::env::var("AVC_SWITCH_TEST_EXIT").unwrap().as_str() {
+        "prepared" => {}
+        "exchanged" => {
+            let dest = ctx
+                .workspace
+                .destination(&prepared.changes[0].path)
+                .unwrap();
+            dest.effect(&prepared.stage, "0", true, true).unwrap();
+            // Exit immediately after the actual rename, with no dir sync,
+            // postcheck, progress write, receipt, or Rust drop/DB close.
+        }
+        "finished" => {
+            prepared.apply(&mut ctx).unwrap();
+        }
+        point => panic!("unexpected exit point {point}"),
+    }
+    std::process::exit(86);
+}
+
+#[test]
+fn process_death_before_and_after_exchange_and_after_commit_is_reconcilable() {
+    for point in ["prepared", "exchanged", "finished"] {
+        let seed = Seed::new();
+        seed.simulate_exit(point);
+        let mut repo = Repository::open(&seed.project).unwrap();
+        let stage = seed.project.join(".avc").join(stage_name(KEY));
+        let bytes = if point == "prepared" {
+            b"before a".as_slice()
+        } else {
+            b"after a"
+        };
+        assert_eq!(fs::read(seed.project.join("a")).unwrap(), bytes);
+        if point != "finished" {
+            assert_eq!(fs::read(seed.project.join("b")).unwrap(), b"before b");
+            assert_eq!(repo.status().unwrap(), seed.from);
+            assert!(repo.receipt(KEY).unwrap().is_none());
+            assert_eq!(
+                Repository::pending_switch(&seed.project)
+                    .unwrap()
+                    .unwrap()
+                    .1,
+                KEY
+            );
+            // No competing selection operation in the affected worktree.
+            assert!(matches!(
+                repo.commit("Ada", "blocked", seed.from.generation, "blocked"),
+                Err(Error::SwitchPending)
+            ));
+            // The DB boundary protects even writers that don't call publish.
+            assert!(
+                repo.connection
+                    .execute(
+                        "UPDATE selection SET generation = generation + 1 WHERE worktree = 1",
+                        []
+                    )
+                    .is_err()
+            );
+            assert!(repo.connection.execute("UPDATE branches SET worktree = 2, detached_revision = NULL WHERE name = 'topic'", []).is_err());
+            let mut sibling = Repository::open(&seed.sibling).unwrap();
+            assert!(
+                sibling
+                    .change_branch(
+                        BranchAction::Attach,
+                        &"topic".parse().unwrap(),
+                        seed.to.generation + 1,
+                        "compete"
+                    )
+                    .is_err()
+            );
+            fs::write(seed.sibling.join("a"), b"other worktree is independent").unwrap();
+            sibling
+                .commit_worktree(
+                    &CaptureScope::tracked(&seed.sibling).unwrap(),
+                    "Ada",
+                    "separate",
+                    seed.to.generation + 1,
+                    "separate",
+                )
+                .unwrap();
+            assert!(matches!(
+                Repository::backup_to(&seed.project, &seed.project.join("backup")),
+                Err(Error::SwitchPending)
+            ));
+            Repository::resume_switch(&seed.project).unwrap();
+        }
+        let receipt = repo.selection_receipt(KEY).unwrap().unwrap();
+        assert_eq!(receipt.before, seed.from);
+        assert_eq!(receipt.after.revision, seed.to.revision);
+        assert_eq!(receipt.after.generation, seed.from.generation + 1);
+        assert_eq!(repo.status().unwrap(), receipt.after);
+        assert_eq!(fs::read(seed.project.join("a")).unwrap(), b"after a");
+        assert_eq!(fs::read(seed.project.join("b")).unwrap(), b"after b");
+        assert_eq!(fs::read(stage.join("0")).unwrap(), b"before a");
+        assert_eq!(fs::read(stage.join("1")).unwrap(), b"before b");
+        assert_eq!(Repository::pending_switch(&seed.project).unwrap(), None);
+        assert_eq!(
+            Repository::switch_branch(&seed.project, &"topic".parse().unwrap(), KEY).unwrap(),
+            Some(receipt)
+        );
+    }
+}
+
+#[test]
+fn concurrent_atomic_save_is_escrowed_and_later_live_edits_block_resume() {
+    let seed = Seed::new();
+    let mut ctx = Context::open(&seed.project).unwrap();
+    let prepared = prepare_test(&mut ctx);
+    let dest = ctx
+        .workspace
+        .destination(&prepared.changes[0].path)
+        .unwrap();
+    let witness = &prepared.files[0];
+    let check = || {
+        orientation(
+            &dest,
+            &prepared.stage,
+            "0",
+            witness,
+            &prepared.engine,
+            &prepared.changes[0],
+        )
+    };
+    assert!(!check().unwrap());
+    assert!(
+        Context::open(&seed.project).is_err(),
+        "another switch got the held flock"
+    );
+    let saved = seed.project.join("editor-temp");
+    fs::write(&saved, b"new inode with editor data").unwrap();
+    fs::rename(saved, seed.project.join("a")).unwrap();
+    // Model an atomic editor save in the window immediately before rename.
+    dest.effect(&prepared.stage, "0", true, true).unwrap();
+    assert!(check().unwrap_err().to_string().contains("unexpected file"));
+    assert_eq!(fs::read(seed.project.join("a")).unwrap(), b"after a");
+    assert_eq!(fs::read(seed.project.join("b")).unwrap(), b"before b");
+    drop(ctx);
+    let stage = seed.project.join(".avc").join(stage_name(KEY));
+    assert_eq!(
+        fs::read(stage.join("0")).unwrap(),
+        b"new inode with editor data"
+    );
+    fs::write(seed.project.join("a"), b"still later editor save").unwrap();
+    assert!(Repository::resume_switch(&seed.project).is_err());
+    assert_eq!(Repository::abort_switch(&seed.project).unwrap(), KEY);
+    assert_eq!(
+        fs::read(seed.project.join("a")).unwrap(),
+        b"still later editor save"
+    );
+    assert_eq!(fs::read(seed.project.join("b")).unwrap(), b"before b");
+    assert_eq!(
+        fs::read(stage.join("0")).unwrap(),
+        b"new inode with editor data"
+    );
+    assert_eq!(Repository::pending_switch(&seed.project).unwrap(), None);
+    assert_eq!(
+        Repository::open(&seed.project).unwrap().status().unwrap(),
+        seed.from
+    );
+}
+
+#[test]
+fn a_concurrent_creation_is_never_replaced_and_an_abort_does_not_need_escrow() {
+    let seed = Seed::new();
+    let mut ctx = Context::open(&seed.project).unwrap();
+    let prepared = prepare_test(&mut ctx);
+    let change = &prepared.changes[2];
+    assert_eq!(change.path, vec![b"c".to_vec()]);
+    let dest = ctx.workspace.destination(&change.path).unwrap();
+    assert!(
+        !orientation(
+            &dest,
+            &prepared.stage,
+            "2",
+            &prepared.files[2],
+            &prepared.engine,
+            change
+        )
+        .unwrap()
+    );
+    fs::write(seed.project.join("c"), b"editor's new file").unwrap();
+    assert!(dest.effect(&prepared.stage, "2", false, true).is_err());
+    assert_eq!(
+        fs::read(seed.project.join("c")).unwrap(),
+        b"editor's new file"
+    );
+    drop(ctx);
+    let stage = seed.project.join(".avc").join(stage_name(KEY));
+    assert_eq!(fs::read(stage.join("2")).unwrap(), b"target addition");
+    let moved = seed.project.join("moved-stage");
+    fs::rename(&stage, &moved).unwrap();
+    assert!(Repository::resume_switch(&seed.project).is_err());
+    assert_eq!(Repository::abort_switch(&seed.project).unwrap(), KEY);
+    assert_eq!(fs::read(moved.join("2")).unwrap(), b"target addition");
+    assert_eq!(
+        fs::read(seed.project.join("c")).unwrap(),
+        b"editor's new file"
+    );
+    assert_eq!(
+        Repository::open(&seed.project).unwrap().status().unwrap(),
+        seed.from
+    );
+}
+
+#[test]
+fn late_open_fd_bytes_survive_interruption_and_prevent_automatic_resume() {
+    let seed = Seed::new();
+    let mut editor = fs::OpenOptions::new()
+        .append(true)
+        .open(seed.project.join("a"))
+        .unwrap();
+    seed.simulate_exit("exchanged");
+    let stage = seed.project.join(".avc").join(stage_name(KEY));
+    editor.write_all(b" editor added bytes").unwrap();
+    assert!(Repository::resume_switch(&seed.project).is_err());
+    assert_eq!(fs::read(seed.project.join("b")).unwrap(), b"before b");
+    assert_eq!(
+        fs::read(stage.join("0")).unwrap(),
+        b"before a editor added bytes"
+    );
+    assert_eq!(Repository::abort_switch(&seed.project).unwrap(), KEY);
+    assert_eq!(
+        fs::read(stage.join("0")).unwrap(),
+        b"before a editor added bytes"
+    );
+}

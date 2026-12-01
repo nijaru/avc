@@ -324,6 +324,8 @@ impl<'a> PreparedUpdate<'a> {
         if selection_receipt(&tx, self.key, repo.worktree)?.is_some() {
             return Err(Error::RequestKeyReuse(self.key.to_owned()));
         }
+        branch_switch::require_no_pending(&tx, Some(repo.worktree))?;
+        branch_switch::require_no_pending(&tx, Some(worktree))?;
         let current = selection(&tx, repo.worktree)?;
         if current != self.from {
             return Err(Error::Stale {

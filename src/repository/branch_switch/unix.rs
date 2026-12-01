@@ -1,0 +1,607 @@
+use super::*;
+use crate::{
+    capture::workspace::{Binding, Destination, Identity, Stage, Workspace},
+    engine::Difference,
+};
+use std::fmt::Write as _;
+
+#[cfg(test)]
+mod tests;
+
+struct Context {
+    directory: PathBuf,
+    primary: PathBuf,
+    database: Identity,
+    workspace: Workspace,
+    repo: Repository,
+}
+
+impl Context {
+    fn open(project: &Path) -> Result<Self> {
+        let directory = project.canonicalize()?;
+        let workspace = Workspace::lock(&directory)?;
+        let target = OpenTarget::resolve(&directory)?;
+        let primary = target.primary.clone();
+        let database = worktree::database_identity(&primary)?;
+        let repo = Repository::open_target(target)?;
+        let ctx = Self {
+            directory,
+            primary,
+            database,
+            workspace,
+            repo,
+        };
+        ctx.guard(&ctx.repo.connection)?;
+        Ok(ctx)
+    }
+
+    fn guard(&self, connection: &Connection) -> Result<()> {
+        guard(
+            &self.workspace,
+            &self.directory,
+            &self.primary,
+            self.database,
+            connection,
+            self.repo.worktree,
+        )
+    }
+
+    fn physical_scope(&self) -> [Identity; 3] {
+        let [root, admin] = self.workspace.ids();
+        [root, admin, self.database]
+    }
+
+    fn physical(&self, stage: &Stage) -> [u8; 64] {
+        let [root, admin, database] = self.physical_scope();
+        *[root, admin, database, stage.id()]
+            .as_flattened()
+            .first_chunk::<64>()
+            .expect("four identities")
+    }
+
+    fn pending(&self) -> Result<Plan> {
+        let plan = match self
+            .repo
+            .connection
+            .query_row(
+                "SELECT request_key FROM branch_switches WHERE worktree = ?1 AND state = 0",
+                [self.repo.worktree],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            Some(key) => Plan::read(&self.repo.connection, &key)?.0,
+            None => return Err(invalid("no pending branch switch in this directory")),
+        };
+        if &plan.physical[..48] != self.physical_scope().as_flattened() {
+            return Err(invalid(
+                "pending switch belongs to a different physical worktree or store",
+            ));
+        }
+        plan.require_context(&self.repo.connection)?;
+        durability_fence(&self.repo.connection)?;
+        Ok(plan)
+    }
+}
+
+fn guard(
+    workspace: &Workspace,
+    directory: &Path,
+    primary: &Path,
+    database: Identity,
+    connection: &Connection,
+    owner: i64,
+) -> Result<()> {
+    workspace.guard()?;
+    let visible = OpenTarget::resolve(directory)?;
+    if visible.primary != primary
+        || visible.worktree(connection)? != owner
+        || worktree::database_identity(primary)? != database
+    {
+        return Err(invalid("branch switch worktree or store changed"));
+    }
+    Ok(())
+}
+
+fn stage_name(key: &str) -> String {
+    format!("switch-{key}")
+}
+
+pub(super) fn start(
+    project: &Path,
+    target: &BranchName,
+    key: &str,
+) -> Result<Option<SelectionReceipt>> {
+    check_key(key)?;
+    let mut ctx = Context::open(project)?;
+    if let Some(prior) = ctx.repo.selection_receipt(key)? {
+        if matches!(&prior.operation, Operation::BranchSwitch { name } if name == target) {
+            return Ok(Some(prior));
+        }
+        return Err(Error::RequestKeyReuse(key.to_owned()));
+    }
+    require_no_pending(&ctx.repo.connection, Some(ctx.repo.worktree))?;
+    let (from, previous) = ctx.repo.branch_context()?;
+    if previous.as_ref() == Some(target) {
+        return Ok(None);
+    }
+    prepare(&mut ctx, target, key, from, previous)?
+        .apply(&mut ctx)
+        .map(Some)
+}
+
+struct Prepared {
+    plan: Plan,
+    stage: Stage,
+    engine: Engine,
+    changes: Vec<Difference>,
+    files: Vec<Witness>,
+}
+
+impl Prepared {
+    fn apply(&self, ctx: &mut Context) -> Result<SelectionReceipt> {
+        apply(
+            ctx,
+            &self.plan,
+            &self.stage,
+            &self.engine,
+            &self.changes,
+            &self.files,
+        )
+    }
+}
+
+fn prepare(
+    ctx: &mut Context,
+    target: &BranchName,
+    key: &str,
+    from: Selection,
+    previous: Option<BranchName>,
+) -> Result<Prepared> {
+    switch_revision(from)?;
+    history::require_clean_selection(&ctx.repo.connection, from)?;
+    let tip = ctx.repo.frozen_branch_tip(target)?;
+    let to = Selection {
+        revision: Some(tip),
+        root: ctx.repo.revision(tip)?.root,
+        generation: i64::try_from(from.generation)
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .ok_or(Error::Limit("generation"))? as u64,
+    };
+    let engine = ctx.repo.load_roots([from.root, to.root])?;
+    let changes = changes(&engine, from, to)?;
+    // Verify every affected path before creating the lease or doing any live
+    // effects. The later post-rename checks remain essential, not redundant.
+    let mut files = Vec::with_capacity(changes.len());
+    let mut seen = BTreeSet::new();
+    let mut new_names = BTreeSet::new();
+    for change in &changes {
+        let dest = ctx.workspace.destination(&change.path)?;
+        let before = dest.binding()?;
+        match (before, file(&engine, &change.before)?) {
+            (Some(binding), Some((bytes, exec))) if (binding.mode & 0o100 != 0) == exec => {
+                if !seen.insert(binding.id) {
+                    return Err(invalid("switch paths alias the same file"));
+                }
+                dest.verify(binding, bytes)?;
+            }
+            (None, None) => {
+                let name = change.path.last().expect("validated file path");
+                // A filesystem can fold spellings even if neither name
+                // exists yet. Only admit new names with unambiguous ASCII
+                // spellings in a known physical parent for now.
+                if !name.is_ascii()
+                    || !new_names.insert((dest.parent_id(), name.to_ascii_lowercase()))
+                {
+                    return Err(invalid(
+                        "switch cannot safely create files with ambiguous spellings; use worktree add --branch",
+                    ));
+                }
+            }
+            _ => return Err(obstructed(change)),
+        }
+        dest.sync_parent()?;
+        files.push(Witness {
+            parent: dest.parent_id(),
+            before,
+            after: None,
+        });
+    }
+    let stage = ctx.workspace.create_stage(&stage_name(key))?;
+    let mut manifest = format!(
+        "Branch switch {key}\n{} -> {}\n\nFile slots (staged or displaced files, not a backup of the whole tree):\n",
+        switch_revision(from)?,
+        tip
+    );
+    for ((index, change), witness) in changes.iter().enumerate().zip(&mut files) {
+        let slot = index.to_string();
+        if let Some((bytes, exec)) = file(&engine, &change.after)? {
+            let mode = match witness.before {
+                Some(before) if (before.mode & 0o100 != 0) == exec => before.mode,
+                Some(before) => {
+                    (before.mode & !0o111)
+                        | if exec {
+                            (before.mode & 0o444) >> 2 | 0o100
+                        } else {
+                            0
+                        }
+                }
+                None if exec => 0o755,
+                None => 0o644,
+            };
+            witness.after = Some(stage.write(&slot, bytes, mode)?);
+        }
+        writeln!(manifest, "{slot}: {}", display_path(&change.path)).expect("writing to String");
+    }
+    stage.write("paths.txt", manifest.as_bytes(), 0o600)?;
+    ctx.workspace.sync_stage(&stage)?;
+    let plan = Plan {
+        key: key.to_owned(),
+        worktree: ctx.repo.worktree,
+        target: target.clone(),
+        previous,
+        from,
+        to,
+        physical: ctx.physical(&stage),
+        files: files.iter().flat_map(Witness::encode).collect(),
+    };
+    ctx.guard(&ctx.repo.connection)?;
+    plan.acquire(&mut ctx.repo)?;
+    Ok(Prepared {
+        plan,
+        stage,
+        engine,
+        changes,
+        files,
+    })
+}
+
+pub(super) fn resume(project: &Path) -> Result<SelectionReceipt> {
+    let mut ctx = Context::open(project)?;
+    let plan = ctx.pending()?;
+    let stage = ctx.workspace.open_stage(&stage_name(&plan.key))?;
+    if plan.physical != ctx.physical(&stage) {
+        return Err(invalid("pending switch escrow was replaced"));
+    }
+    let engine = ctx.repo.load_roots([plan.from.root, plan.to.root])?;
+    let changes = changes(&engine, plan.from, plan.to)?;
+    let files = plan
+        .files
+        .as_chunks::<FILE_WITNESS>()
+        .0
+        .iter()
+        .map(Witness::decode)
+        .collect::<Result<Vec<_>>>()?;
+    if files.len() != changes.len() {
+        return Err(invalid(
+            "branch switch plan does not cover its source delta",
+        ));
+    }
+    apply(&mut ctx, &plan, &stage, &engine, &changes, &files)
+}
+
+pub(super) fn abort(project: &Path) -> Result<String> {
+    let mut ctx = Context::open(project)?;
+    // Aborting never uses escrow. Even if it was moved or removed by the
+    // user, release the lease for this same physical worktree without effects.
+    let plan = ctx.pending()?;
+    let tx = ctx
+        .repo
+        .connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    plan.require_context(&tx)?;
+    plan.set_state(&tx, 2)?;
+    tx.commit()?;
+    Ok(plan.key)
+}
+
+impl Plan {
+    fn acquire(&self, repo: &mut Repository) -> Result<()> {
+        let tx = repo
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_no_pending(&tx, Some(self.worktree))?;
+        require_available(&tx, &self.target)?;
+        self.require_context(&tx)?;
+        let used: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM operations WHERE request_key = ?1)",
+            [&self.key],
+            |row| row.get(0),
+        )?;
+        if used {
+            return Err(Error::RequestKeyReuse(self.key.clone()));
+        }
+        tx.execute(
+            "INSERT INTO branch_switches VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0)",
+            params![
+                self.key,
+                self.worktree,
+                self.target.as_str(),
+                self.previous.as_ref().map(BranchName::as_str),
+                self.from.generation as i64,
+                switch_revision(self.from)?.to_bytes()?.as_slice(),
+                switch_revision(self.to)?.to_bytes()?.as_slice(),
+                self.physical.as_slice(),
+                self.files,
+                self.checksum()?.as_bytes().as_slice()
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn require_context(&self, connection: &Connection) -> Result<()> {
+        let current = selection(connection, self.worktree)?;
+        if current != self.from {
+            return Err(Error::Stale {
+                expected: self.from.generation,
+                actual: current.generation,
+            });
+        }
+        if branch::attached(connection, self.worktree)? != self.previous {
+            return Err(invalid("branch switch departure attachment changed"));
+        }
+        let pinned: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM branches WHERE name = ?1 AND worktree IS NULL AND detached_revision = ?2)",
+            params![self.target.as_str(), switch_revision(self.to)?.to_bytes()?.as_slice()], |row| row.get(0),
+        )?;
+        if !pinned {
+            return Err(invalid("branch switch target moved or is already attached"));
+        }
+        Ok(())
+    }
+
+    fn set_state(&self, connection: &Connection, state: i64) -> Result<()> {
+        if connection.execute(
+            "UPDATE branch_switches SET state = ?1 WHERE request_key = ?2 AND state = 0 AND checksum = ?3",
+            params![state, self.key, self.checksum()?.as_bytes().as_slice()],
+        )? != 1 {
+            return Err(invalid("branch switch lease changed"));
+        }
+        Ok(())
+    }
+}
+
+fn changes(engine: &Engine, from: Selection, to: Selection) -> Result<Vec<Difference>> {
+    let mut changes = engine.diff_with_limit(from.root, to.root, MAX_FILES)?;
+    // Retained witness slots are indexed by sorted raw paths, independent of
+    // the engine's traversal order.
+    changes.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+    // The graph limit counts content-addressed blobs once; bound the physical
+    // copies as well, including many paths that reference a single large blob.
+    let mut bytes = 0;
+    for change in &changes {
+        for entry in [&change.before, &change.after] {
+            if let Some((payload, _)) = file(engine, entry)? {
+                budget(&mut bytes, payload.len())?;
+            }
+        }
+    }
+    Ok(changes)
+}
+
+fn file<'a>(engine: &'a Engine, entry: &Entry) -> Result<Option<(&'a [u8], bool)>> {
+    match entry {
+        Entry::Absent => Ok(None),
+        Entry::File { blob, executable } => match engine.object(*blob)? {
+            Object::Blob(bytes) => Ok(Some((bytes, *executable))),
+            _ => Err(invalid("branch switch expected a file Blob")),
+        },
+        _ => Err(invalid(
+            "branch switch currently changes regular files in existing directories only; use worktree add --branch for this branch",
+        )),
+    }
+}
+
+fn display_path(path: &[Vec<u8>]) -> String {
+    path.iter()
+        .map(|name| name.escape_ascii().to_string())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn obstructed(change: &Difference) -> Error {
+    invalid(&format!(
+        "switch would overwrite local changes or an occupied path {}; preserve your edits before switching",
+        display_path(&change.path)
+    ))
+}
+
+struct Witness {
+    parent: Identity,
+    before: Option<Binding>,
+    after: Option<Binding>,
+}
+
+impl Witness {
+    fn encode(&self) -> [u8; FILE_WITNESS] {
+        let mut raw = [0; FILE_WITNESS];
+        raw[..16].copy_from_slice(&self.parent);
+        for (value, dst) in [self.before, self.after]
+            .into_iter()
+            .zip(raw[16..].as_chunks_mut::<20>().0)
+        {
+            if let Some(binding) = value {
+                dst[..16].copy_from_slice(&binding.id);
+                dst[16..].copy_from_slice(&binding.mode.to_le_bytes());
+            }
+        }
+        raw
+    }
+
+    fn decode(raw: &[u8; FILE_WITNESS]) -> Result<Self> {
+        let decode = |offset: usize| -> Result<Option<Binding>> {
+            let id: Identity = raw[offset..offset + 16]
+                .try_into()
+                .expect("fixed width identity");
+            let mode = u32::from_le_bytes(
+                raw[offset + 16..offset + 20]
+                    .try_into()
+                    .expect("fixed width mode"),
+            );
+            if id == [0; 16] && mode == 0 {
+                return Ok(None);
+            }
+            if id == [0; 16] || mode > 0o777 {
+                return Err(invalid("invalid branch switch file witness"));
+            }
+            Ok(Some(Binding { id, mode }))
+        };
+        Ok(Self {
+            parent: raw[..16]
+                .try_into()
+                .expect("fixed width directory identity"),
+            before: decode(16)?,
+            after: decode(36)?,
+        })
+    }
+}
+
+// Returns whether this path has already been applied. Identity distinguishes
+// exact before/after orientation, even for identical bytes with a mode change.
+fn orientation(
+    dest: &Destination<'_>,
+    stage: &Stage,
+    slot: &str,
+    witness: &Witness,
+    engine: &Engine,
+    change: &Difference,
+) -> Result<bool> {
+    let before = file(engine, &change.before)?;
+    let after = file(engine, &change.after)?;
+    if dest.parent_id() != witness.parent
+        || before.map(|(_, exec)| exec) != witness.before.map(|b| b.mode & 0o100 != 0)
+        || after.map(|(_, exec)| exec) != witness.after.map(|b| b.mode & 0o100 != 0)
+        || witness.before == witness.after
+    {
+        return Err(invalid(
+            "branch switch file plan or parent directory changed",
+        ));
+    }
+    let live = dest.binding()?;
+    let escrow = stage.binding(slot)?;
+    let applied = match (live, escrow) {
+        pair if pair == (witness.before, witness.after) => false,
+        pair if pair == (witness.after, witness.before) => true,
+        _ => {
+            return Err(invalid(&format!(
+                "unexpected file at {} or in escrow slot {slot}; no automatic rollback",
+                display_path(&change.path)
+            )));
+        }
+    };
+    let (live_bytes, escrow_bytes) = if applied {
+        (after, before)
+    } else {
+        (before, after)
+    };
+    if let (Some(binding), Some((bytes, _))) = (live, live_bytes) {
+        dest.verify(binding, bytes)?;
+    }
+    if let (Some(binding), Some((bytes, _))) = (escrow, escrow_bytes) {
+        stage.verify(slot, binding, bytes)?;
+    }
+    Ok(applied)
+}
+
+fn apply(
+    ctx: &mut Context,
+    plan: &Plan,
+    stage: &Stage,
+    engine: &Engine,
+    changes: &[Difference],
+    files: &[Witness],
+) -> Result<SelectionReceipt> {
+    let paths = || changes.iter().zip(files).enumerate();
+    // Resume only from a completely classified mixed state. No more paths are
+    // touched if any editor/rename/other process has left an unknown binding.
+    for (index, (change, witness)) in paths() {
+        let dest = ctx.workspace.destination(&change.path)?;
+        orientation(&dest, stage, &index.to_string(), witness, engine, change)?;
+    }
+    for (index, (change, witness)) in paths() {
+        let dest = ctx.workspace.destination(&change.path)?;
+        let slot = index.to_string();
+        if !orientation(&dest, stage, &slot, witness, engine, change)? {
+            ctx.guard(&ctx.repo.connection)?;
+            dest.effect(
+                stage,
+                &slot,
+                witness.before.is_some(),
+                witness.after.is_some(),
+            )?;
+        }
+        // Sync before classifying the result, including an unexpected
+        // displaced entry and any rename recovered after process death.
+        dest.sync(stage)?;
+        if !orientation(&dest, stage, &slot, witness, engine, change)? {
+            return Err(invalid("file move did not reach the planned state"));
+        }
+    }
+    for (index, (change, witness)) in paths() {
+        let dest = ctx.workspace.destination(&change.path)?;
+        if !orientation(&dest, stage, &index.to_string(), witness, engine, change)? {
+            return Err(invalid("branch switch files changed before completion"));
+        }
+    }
+    finish(ctx, plan, stage)
+}
+
+fn finish(ctx: &mut Context, plan: &Plan, stage: &Stage) -> Result<SelectionReceipt> {
+    let tx = ctx
+        .repo
+        .connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    guard(
+        &ctx.workspace,
+        &ctx.directory,
+        &ctx.primary,
+        ctx.database,
+        &tx,
+        plan.worktree,
+    )?;
+    ctx.workspace.guard_stage(stage)?;
+    plan.require_context(&tx)?;
+    // Release the guards, freeze the departure, and advance selection and
+    // journal together. No other SQLite writer can see the lease released early.
+    plan.set_state(&tx, 1)?;
+    if let Some(previous) = &plan.previous {
+        branch::apply(
+            &tx,
+            plan.worktree,
+            plan.from,
+            BranchAction::Detach,
+            previous,
+        )?;
+    }
+    branch::apply(
+        &tx,
+        plan.worktree,
+        plan.to,
+        BranchAction::Attach,
+        &plan.target,
+    )?;
+    let before = switch_revision(plan.from)?.to_bytes()?;
+    let after = switch_revision(plan.to)?.to_bytes()?;
+    if tx.execute(
+        "UPDATE selection SET root = ?1, generation = ?2, revision = ?3 WHERE worktree = ?4 AND generation = ?5",
+        params![plan.to.root.to_bytes()?.as_slice(), plan.to.generation as i64, after.as_slice(), plan.worktree, plan.from.generation as i64],
+    )? != 1 {
+        return Err(invalid("branch switch selection CAS invariant"));
+    }
+    tx.execute(
+        "INSERT INTO operations (request_key, kind, before_root, before_generation, before_revision, after_root, after_generation, after_revision, worktree, branch_name) VALUES (?1, 'branch-switch', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![plan.key, plan.from.root.to_bytes()?.as_slice(), plan.from.generation as i64, before.as_slice(), plan.to.root.to_bytes()?.as_slice(),
+            plan.to.generation as i64, after.as_slice(), plan.worktree, plan.target.as_str()],
+    )?;
+    tx.commit()?;
+    Ok(SelectionReceipt {
+        request_key: plan.key.clone(),
+        operation: Operation::BranchSwitch {
+            name: plan.target.clone(),
+        },
+        before: plan.from,
+        after: plan.to,
+    })
+}

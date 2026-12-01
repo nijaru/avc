@@ -76,6 +76,7 @@ impl Repository {
     /// check its tip and ownership after the new directory is published.
     pub(super) fn frozen_branch_tip(&self, name: &BranchName) -> Result<Id> {
         self.ensure_idle()?;
+        branch_switch::require_available(&self.connection, name)?;
         let (owner, tip) =
             stored(&self.connection, name)?.ok_or_else(|| invalid("unknown branch"))?;
         if owner.is_some() {
@@ -194,28 +195,25 @@ pub(super) fn apply(
         if current.as_ref() != Some(name) {
             return Err(invalid("this worktree is not attached to that branch"));
         }
-        let n = connection.execute(
-            "UPDATE branches SET worktree = NULL, detached_revision = ?1 WHERE worktree = ?2 AND name = ?3",
-            params![head.as_slice(), worktree, name.as_str()],
-        )?;
-        if n != 1 {
-            return Err(invalid("branch detach invariant"));
-        }
-        return Ok(());
+        return freeze(connection, worktree, &head, name);
     }
-    if current.is_some() {
-        return Err(invalid("detach the current branch first"));
-    }
+    branch_switch::require_available(connection, name)?;
     let stored = stored(connection, name)?;
     let n = if action == BranchAction::New {
         if stored.is_some() {
             return Err(invalid("branch already exists"));
+        }
+        if let Some(previous) = &current {
+            freeze(connection, worktree, &head, previous)?;
         }
         connection.execute(
             "INSERT INTO branches (name, worktree) VALUES (?1, ?2)",
             params![name.as_str(), worktree],
         )?
     } else {
+        if current.is_some() {
+            return Err(invalid("detach the current branch first"));
+        }
         match stored {
             None => return Err(invalid("unknown branch")),
             Some((Some(_), _)) => {
@@ -235,6 +233,16 @@ pub(super) fn apply(
     };
     if n != 1 {
         return Err(invalid("branch attach invariant"));
+    }
+    Ok(())
+}
+
+fn freeze(connection: &Connection, worktree: i64, tip: &[u8], name: &BranchName) -> Result<()> {
+    if connection.execute(
+        "UPDATE branches SET worktree = NULL, detached_revision = ?1 WHERE worktree = ?2 AND name = ?3",
+        params![tip, worktree, name.as_str()],
+    )? != 1 {
+        return Err(invalid("branch detach invariant"));
     }
     Ok(())
 }

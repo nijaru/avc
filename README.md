@@ -2,7 +2,7 @@
 
 AVC is an experimental local version control system with its own repository format. It stores exact source snapshots and keeps earlier revisions when you amend or rebase. Use Git to work with an existing Git team; Git does not store AVC’s local history or unfinished work.
 
-**Keep the original project and independent backups.** AVC is still `0.0.1`, with an unreleased repository format and no in-place checkout.
+**Keep the original project and independent backups.** AVC is still `0.0.1`, with an unreleased repository format.
 
 ## Build and start
 
@@ -53,6 +53,17 @@ Repeat `--hunk` to pick several. The commit leaves working files untouched and k
 
 ## Work on another branch
 
+Create a branch at the current commit with `avc --experimental branch new NAME`. The files you're editing stay in place. To return to a branch that isn't open elsewhere, switch in the same folder:
+
+```sh
+avc branch list
+avc --experimental branch switch main
+```
+
+AVC checks the files that differ between the branches before changing them. Unrelated edits stay where they are. For now, the switch handles regular files in existing directories on Linux and macOS; follow the [switch and recovery guide](docs/ux.md#switch-branches-in-this-directory) for other changes or an interrupted switch.
+
+To work on two branches side by side, open another directory:
+
 ```sh
 avc --experimental worktree add ../parser-fix
 cd ../parser-fix
@@ -80,9 +91,9 @@ To back out a published commit without rewriting the branch, save its inverse wi
 
 ## Limits and compatibility
 
-The current database schema is **29**. Older stores are refused unchanged. Keep the build that created your backups. [Selected-history export](docs/ux.md#resume-a-capture-in-an-independent-repository) can carry the selected source, authored ancestry, and Git origins into a fresh store. It is not a full backup and does not carry branches, upstream bindings, receipts, worktree registrations, or live files. Plain `export` transfers source, not history.
+The current database schema is **30**. Older stores are refused unchanged. Keep the build that created your backups. [Selected-history export](docs/ux.md#resume-a-capture-in-an-independent-repository) can carry the selected source, authored ancestry, and Git origins into a fresh store. It is not a full backup and does not carry branches, upstream bindings, receipts, worktree registrations, or live files. Plain `export` transfers source, not history.
 
-AVC is for bounded repositories today: 16 MiB per object; a verified closure is bounded by 256 MiB of encoded payloads and 100,000 objects. History operations can reach those limits before the current snapshot does. SQLite WAL with full synchronization is the durability boundary, not a hardware or power-loss guarantee. See [storage limits and recovery](docs/storage.md) and the [supported Git subset](docs/git.md#available-local-round-trip). No native hosting or in-place branch switching is provided.
+AVC is for bounded repositories today: 16 MiB per object; a verified closure is bounded by 256 MiB of encoded payloads and 100,000 objects. History operations can reach those limits before the current snapshot does. SQLite WAL with full synchronization is the durability boundary, not a hardware or power-loss guarantee. See [storage limits and recovery](docs/storage.md) and the [supported Git subset](docs/git.md#available-local-round-trip). Native hosting is not provided.
 
 ## Development
 

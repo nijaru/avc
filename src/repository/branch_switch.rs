@@ -1,0 +1,205 @@
+//! A selection lease spans filesystem effects, without keeping SQLite's write
+//! lock held while talking to the filesystem. Only a checked completion moves
+//! the branch; abort stops the operation without overwriting anything.
+use super::*;
+
+const FILE_WITNESS: usize = 56;
+const MAX_FILES: usize = 512;
+
+pub(super) fn require_no_pending(connection: &Connection, worktree: Option<i64>) -> Result<()> {
+    let pending: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM branch_switches WHERE state = 0 AND (?1 IS NULL OR worktree = ?1))",
+        [worktree], |row| row.get(0),
+    )?;
+    if pending {
+        return Err(Error::SwitchPending);
+    }
+    Ok(())
+}
+
+pub(super) fn require_available(connection: &Connection, branch: &BranchName) -> Result<()> {
+    let reserved: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM branch_switches WHERE state = 0 AND target = ?1)",
+        [branch.as_str()],
+        |row| row.get(0),
+    )?;
+    if reserved {
+        return Err(invalid("branch is reserved by a pending switch"));
+    }
+    Ok(())
+}
+
+impl Repository {
+    /// Inspect the pending operation without accessing source files or escrow.
+    pub fn pending_switch(project: &Path) -> Result<Option<(BranchName, String)>> {
+        let repo = Self::open_for_inspection(project)?;
+        repo.connection
+            .query_row(
+                "SELECT target, request_key FROM branch_switches WHERE worktree = ?1 AND state = 0",
+                [repo.worktree],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?
+            .map(|(name, key)| {
+                check_key(&key)?;
+                Ok((name.parse()?, key))
+            })
+            .transpose()
+    }
+
+    /// Switch to a frozen branch in this physical worktree. Nothing is discarded:
+    /// changed paths must match the authorized before-state, and displaced files
+    /// remain in the private escrow, including writes through old editor FDs.
+    pub fn switch_branch(
+        project: &Path,
+        target: &BranchName,
+        key: &str,
+    ) -> Result<Option<SelectionReceipt>> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::start(project, target, key);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (project, target, key);
+            Err(invalid("branch switch requires Linux or macOS"))
+        }
+    }
+
+    /// Continue applying exactly the plan whose lease is still pending.
+    pub fn resume_switch(project: &Path) -> Result<SelectionReceipt> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::resume(project);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = project;
+            Err(invalid("branch switch requires Linux or macOS"))
+        }
+    }
+
+    /// Release the lease and keep the old branch selected. Leave every live and
+    /// escrow entry as it is, even if some of the file effects already happened.
+    pub fn abort_switch(project: &Path) -> Result<String> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::abort(project);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = project;
+            Err(invalid("branch switch requires Linux or macOS"))
+        }
+    }
+}
+
+fn check_key(key: &str) -> Result<()> {
+    if !key.strip_prefix("local-").is_some_and(|s| {
+        s.len() == 32
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }) {
+        return Err(invalid(
+            "invalid branch switch key (expected local- plus 32 lowercase hex digits)",
+        ));
+    }
+    Ok(())
+}
+
+struct Plan {
+    key: String,
+    worktree: i64,
+    target: BranchName,
+    previous: Option<BranchName>,
+    from: Selection,
+    to: Selection,
+    // Worktree root, .avc, physical database, private stage. None of these
+    // authorize effects in a restored database or a copied working directory.
+    physical: [u8; 64],
+    files: Vec<u8>,
+}
+
+impl Plan {
+    fn checksum(&self) -> Result<blake3::Hash> {
+        let mut h = blake3::Hasher::new();
+        h.update(b"AVCSWITCH01");
+        h.update(self.key.as_bytes());
+        h.update(&self.worktree.to_le_bytes());
+        for name in [Some(&self.target), self.previous.as_ref()] {
+            let raw = name.map_or("", BranchName::as_str).as_bytes();
+            h.update(&(raw.len() as u64).to_le_bytes());
+            h.update(raw);
+        }
+        for selected in [self.from, self.to] {
+            h.update(&selected.generation.to_le_bytes());
+            h.update(&selected.root.to_bytes()?);
+            h.update(&switch_revision(selected)?.to_bytes()?);
+        }
+        h.update(&self.physical);
+        h.update(&self.files);
+        Ok(h.finalize())
+    }
+
+    fn read(connection: &Connection, key: &str) -> Result<(Self, i64)> {
+        check_key(key)?;
+        let (worktree, target, previous, generation, before, after, physical, files, checksum, state) = connection.query_row(
+            "SELECT worktree, target, previous, generation, before_revision, after_revision, physical, files, checksum, state FROM branch_switches WHERE request_key = ?1",
+            [key], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, i64>(3)?, row.get::<_, [u8; 33]>(4)?, row.get::<_, [u8; 33]>(5)?, row.get::<_, [u8; 64]>(6)?, row.get::<_, Vec<u8>>(7)?, row.get::<_, [u8; 32]>(8)?, row.get::<_, i64>(9)?)),
+        )?;
+        if files.len() > MAX_FILES * FILE_WITNESS || files.len() % FILE_WITNESS != 0 {
+            return Err(invalid("invalid switch witness length"));
+        }
+        let generation =
+            u64::try_from(generation).map_err(|_| invalid("negative branch switch generation"))?;
+        let before = Id::from_bytes(&before)?;
+        let after = Id::from_bytes(&after)?;
+        let plan = Self {
+            key: key.to_owned(),
+            worktree,
+            target: target.parse()?,
+            previous: previous.map(|name| name.parse()).transpose()?,
+            from: Selection {
+                generation,
+                revision: Some(before),
+                root: history::read_revision(connection, before)?.root,
+            },
+            to: Selection {
+                generation: generation
+                    .checked_add(1)
+                    .ok_or(Error::Limit("generation"))?,
+                revision: Some(after),
+                root: history::read_revision(connection, after)?.root,
+            },
+            physical,
+            files,
+        };
+        if plan.checksum()?.as_bytes() != &checksum {
+            return Err(invalid("branch switch plan checksum mismatch"));
+        }
+        Ok((plan, state))
+    }
+}
+
+fn switch_revision(selected: Selection) -> Result<Id> {
+    selected
+        .revision
+        .ok_or_else(|| invalid("commit before switching branches"))
+}
+
+pub(super) fn verify_receipt(
+    connection: &Connection,
+    key: &str,
+    owner: Option<i64>,
+    name: &BranchName,
+    before: Selection,
+    after: Selection,
+) -> Result<()> {
+    let (plan, state) = Plan::read(connection, key)?;
+    if state != 1
+        || Some(plan.worktree) != owner
+        || plan.from != before
+        || plan.to != after
+        || &plan.target != name
+    {
+        return Err(invalid("branch switch receipt does not match its plan"));
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unix;

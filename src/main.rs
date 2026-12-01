@@ -111,6 +111,12 @@ enum BranchCommand {
     Detach(BranchDetach),
     /// Free a branch held by a lost linked directory. Run in the primary project.
     Release(BranchTarget),
+    /// Switch branches in this directory without discarding local edits.
+    Switch(BranchTarget),
+    /// Finish an interrupted switch if files still match its recorded states.
+    Resume(BranchDetach),
+    /// Keep the old branch selected without changing any live or escrow files.
+    Abort(BranchDetach),
     List(BranchList),
     Path(BranchPath),
 }
@@ -1134,6 +1140,14 @@ fn load_diff_sources(repo: &Repository, left: Id, right: Id) -> Result<Engine> {
 
 fn status(location: &Project, args: StatusArgs) -> Result<()> {
     let project = &location.root;
+    if let Some((target, key)) = Repository::pending_switch(project)? {
+        outln!(
+            "Switch to {} is incomplete. Some files may already have changed.",
+            target.as_str().escape_debug()
+        )?;
+        outln!("Use `avc --experimental branch resume` or `avc --experimental branch abort`.")?;
+        outln!("File slot map: .avc/switch-{key}/paths.txt\n")?;
+    }
     let directory = args.from.as_deref().unwrap_or(project);
     let tracked = args.tracked || !args.worktree;
     let discover = !args.no_worktree && !args.tracked && !args.worktree;
@@ -1454,6 +1468,12 @@ fn print_receipt(receipt: &SelectionReceipt) -> Result<()> {
             scope.numbers()
         ),
         avc::repository::Operation::Undo { target } => format!(" undo={}", target.escape_debug()),
+        avc::repository::Operation::BranchSwitch { name } => {
+            format!(
+                " operation=branch-switch branch={}",
+                name.as_str().escape_debug()
+            )
+        }
         avc::repository::Operation::Branch { name, .. } => {
             format!(" branch={}", name.as_str().escape_debug())
         }
@@ -1933,6 +1953,9 @@ fn run(cli: CommandLine) -> Result<()> {
                     | BranchCommand::Attach(_)
                     | BranchCommand::Detach(_)
                     | BranchCommand::Release(_)
+                    | BranchCommand::Switch(_)
+                    | BranchCommand::Resume(_)
+                    | BranchCommand::Abort(_)
             })
             | Command::Import(_)
             | Command::Backup(Backups {
@@ -2101,6 +2124,55 @@ fn run(cli: CommandLine) -> Result<()> {
         print_receipt(&receipt)?;
         return Ok(());
     }
+    if let Command::Branch(args) = &cli.command {
+        let switched = match &args.command {
+            BranchCommand::Switch(args) => {
+                let key = new_request_key()?;
+                match Repository::switch_branch(project, &args.name, &key) {
+                    Ok(None) => {
+                        outln!("Already on {}.", args.name.as_str().escape_debug())?;
+                        return Ok(());
+                    }
+                    Ok(Some(receipt)) => Some(receipt),
+                    Err(error) => {
+                        if matches!(Repository::pending_switch(project), Ok(Some(_))) {
+                            errln!(
+                                "A switch is pending. Run `avc status` for recovery steps and the file slot map."
+                            )?;
+                        }
+                        return Err(error.into());
+                    }
+                }
+            }
+            BranchCommand::Resume(_) => Some(Repository::resume_switch(project)?),
+            BranchCommand::Abort(_) => {
+                let key = Repository::abort_switch(project)?;
+                outln!(
+                    "Switch stopped. Branch selection and files left as they were at interruption."
+                )?;
+                outln!(
+                    "Inspect current changes with `avc status`. File slot map: .avc/switch-{key}/paths.txt"
+                )?;
+                return Ok(());
+            }
+            _ => None,
+        };
+        if let Some(receipt) = switched {
+            let avc::repository::Operation::BranchSwitch { name } = &receipt.operation else {
+                return Err("branch switch returned an unrelated receipt".into());
+            };
+            outln!(
+                "Switched to {} in this directory.",
+                name.as_str().escape_debug()
+            )?;
+            print_receipt(&receipt)?;
+            outln!(
+                "Previous file slots: .avc/switch-{}/paths.txt",
+                receipt.request_key
+            )?;
+            return Ok(());
+        }
+    }
     if let Command::Status(args) = cli.command {
         return status(&location, args);
     }
@@ -2168,7 +2240,12 @@ fn run(cli: CommandLine) -> Result<()> {
                     current.ok_or("This worktree is already detached.")?,
                     "Detached",
                 ),
-                BranchCommand::List(_) | BranchCommand::Path(_) | BranchCommand::Release(_) => {
+                BranchCommand::List(_)
+                | BranchCommand::Path(_)
+                | BranchCommand::Release(_)
+                | BranchCommand::Switch(_)
+                | BranchCommand::Resume(_)
+                | BranchCommand::Abort(_) => {
                     unreachable!()
                 }
             };

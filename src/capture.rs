@@ -536,6 +536,9 @@ pub fn report(witnesses: &[u8]) -> Result<CaptureReport> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use unix::workspace;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix {
     use super::*;
     use crate::{
@@ -890,6 +893,8 @@ mod unix {
         guard(&chain, &context)?;
         Ok(File::from(fd))
     }
+
+    pub(crate) mod workspace;
 
     struct Request<'a> {
         root_components: Vec<&'a [u8]>,

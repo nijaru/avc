@@ -17,12 +17,26 @@ By default, `status`/`log` operate locally; `show`/`diff` can read-through-fetch
 
 ### Release candidate: ordinary project work
 
-AVC owns the project’s local history. Git is the path to an existing Git team, not a requirement for local edits or recovery. The release candidate must cover starting or cloning a project, selective commit, amend/rebase and conflict resolution, task switching, fetch/update/push, and recovery from a mistaken local operation.
+AVC owns the project’s local history. Git is the path to an existing Git team, not a requirement for local edits or recovery. The release candidate must cover starting or cloning a project, selective commit, amend/rebase and conflict resolution, branch switching, fetch/update/push, and recovery from a mistaken local operation.
 
 - Keep live files, saved source, and the last commit distinct. `status` shows both comparisons. The routine commit path records tracked edits or explicitly chosen paths without a capture step. It refuses to replace an outstanding saved selection. An explicitly captured selection can still be reviewed and committed by key without reading disk again. New files require explicit inclusion; ignore rules make discovery manageable, not secret-safe.
 - Without `--repository`, commands use the nearest enclosing `.avc`. An invalid marker stops discovery rather than falling back to an outer project. `init` uses only the specified or current directory. Explicit path scopes for capture, status, diff, and worktree commit are relative to the current directory when AVC discovers the project; `--from` or `--repository` makes them relative to the specified directory. Whole-project defaults and stored-source paths such as `show PATH` remain rooted at the project. Scope paths cannot use `..`.
 - Read the current generation at the start of a human command and still check it at publication. Keep explicit pins and retry keys for automation. Use the existing journal to identify and undo local operations; undo never reverts newer editor writes or remote publication.
-- Linked working directories share native history but own separate selections. Use them for parallel tasks; keep a fork for truly independent copies. Safe checkout is a separate filesystem operation and refuses if it cannot protect existing work. Do not make same-directory composed branches, native hosting, or sparse proofs release requirements.
+- Switch branches in the directory your editor already has open. Use linked working directories when you want two branches open at once, and a fork for an independent copy. Keeping multiple branches checked out in one directory at the same time, native hosting, and sparse proofs are not release requirements.
+
+### Switch branches in this directory
+
+Run `avc --experimental branch switch NAME` in your project. The target must not be open in another worktree. The current branch keeps its previous commit; the target's tip becomes the branch you commit to. Save your editor buffers and review `avc status` first. AVC refuses edits that overlap files it needs to change, untracked paths in the way, and saved changes you haven't committed. Unrelated live edits stay in place. AVC cannot see unsaved editor buffers.
+
+On Linux and macOS, this works for regular files in directories present on both branches. A switch can change executable bits and add or remove files in those directories. It refuses directory or symlink changes, hardlinked files, and ambiguous new names. Use `avc --experimental worktree add NEW_DIR --branch NAME` for a detached branch that needs those changes, or `avc branch path NAME` to find a branch that's already open elsewhere.
+
+Switches change files one at a time. After an interruption, `avc status` identifies the pending switch and its file map:
+
+- `avc --experimental branch resume` finishes if each file still matches one of the recorded states.
+- If a file changed since the switch started, inspect the files and use `avc --experimental branch abort` to stop. Abort keeps the old branch selected and doesn't undo any file changes or write over later edits. Review the resulting edits with `avc status` and `avc diff`.
+- The map in `.avc/switch-KEY/paths.txt` identifies the numbered files in that directory. The directory holds files staged for a pending switch and any files it moved aside. An editor that kept an old file open can still write to the moved copy. Inspect it or copy it to a fresh path before removing anything. AVC doesn't delete these files automatically, and a database backup does not include them.
+
+Use another switch to return to the previous branch after a successful switch. `history undo` cannot reverse a file switch.
 
 ### Open a linked working directory
 
@@ -34,7 +48,7 @@ Keep both directories at their original locations. An interrupted add may leave 
 
 ### Name a local branch
 
-In a detached worktree with a commit, run `avc --experimental branch new NAME`. The branch follows this worktree's authored head when you commit, amend, rebase or undo. `avc status` shows its name; `avc branch list` shows the exact tips and which branches are attached. `avc branch path NAME` prints the directory where a branch is open after checking that the registration still matches. For example:
+Run `avc --experimental branch new NAME` after the first commit. It starts the new branch at your current commit and leaves your files and saved edits in place. If you were on another branch, that branch keeps its last commit. The new branch follows this worktree's authored head when you commit, amend, rebase or undo. `avc status` shows its name; `avc branch list` shows the exact tips and which branches are attached. `avc branch path NAME` prints the directory where a branch is open after checking that the registration still matches. For example:
 
 ```sh
 dir=$(avc branch path feature) && cd -- "$dir"

@@ -39,13 +39,14 @@ pub const MAX_CLOSURE_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_OBJECTS: usize = 100_000;
 const MAX_REQUEST_BYTES: usize = 1024;
 const APPLICATION_ID: i64 = 0x41564331;
-// Schema 29 permits paired integration merges and replay scopes.
-const SCHEMA_VERSION: i64 = 29;
+// Schema 30 journals a leased same-directory branch switch.
+const SCHEMA_VERSION: i64 = 30;
 const PRIMARY_WORKTREE: i64 = 1;
 
 mod backup;
 mod branch;
 pub use branch::{BranchAction, BranchInfo, BranchLocation, BranchName};
+mod branch_switch;
 mod capture;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod fresh_project;
@@ -124,6 +125,7 @@ pub enum Error {
     RequestKeyReuse(String),
     NotEmpty,
     RecoveryRequired,
+    SwitchPending,
     DurabilityPending,
     MissingObject(Id),
     NoMergeBase,
@@ -143,6 +145,7 @@ impl fmt::Display for Error {
                 "created worktree at {path:?}, but branch attachment was not acknowledged: {error}; inspect that worktree with status"
             ),
             Self::Invalid(s) => write!(f, "invalid repository data: {s}"),
+            Self::SwitchPending => f.write_str("branch switch pending; use avc --experimental branch resume or branch abort in that worktree"),
             Self::Limit(s) => write!(f, "repository resource limit: {s}"),
             Self::Stale { expected, actual } => {
                 write!(f, "stale selection: expected {expected}, actual {actual}")
@@ -324,6 +327,9 @@ pub enum Operation {
         action: BranchAction,
         name: BranchName,
     },
+    BranchSwitch {
+        name: BranchName,
+    },
     GitBranchUpdate(GitBranchUpdate),
     ImportHistory,
     ImportGit {
@@ -348,6 +354,7 @@ impl Operation {
             Self::Restack { .. } => "restack",
             Self::Select { .. } => "select",
             Self::Branch { action, .. } => action.journal_kind(),
+            Self::BranchSwitch { .. } => "branch-switch",
             Self::GitBranchUpdate(update) => {
                 if update.arrival {
                     "git-update-arrive"
@@ -787,6 +794,7 @@ impl Repository {
             durability_fence(&self.connection)?;
             return self.reconcile(prior, expected_generation, mutation);
         }
+        branch_switch::require_no_pending(&tx, Some(self.worktree))?;
         let before = selection(&tx, self.worktree)?;
         if matches!(
             mutation,
@@ -1111,6 +1119,37 @@ CREATE TABLE branches (
     detached_revision BLOB REFERENCES objects(id) CHECK(length(detached_revision) = 33 AND substr(detached_revision, 1, 1) = X'05'),
     CHECK((worktree IS NULL) != (detached_revision IS NULL))
 ) STRICT;
+CREATE TABLE branch_switches (
+    request_key TEXT PRIMARY KEY CHECK(length(request_key) = 38 AND substr(request_key, 1, 6) = 'local-'),
+    worktree INTEGER NOT NULL REFERENCES worktrees(worktree),
+    target TEXT NOT NULL REFERENCES branches(name),
+    previous TEXT REFERENCES branches(name),
+    generation INTEGER NOT NULL CHECK(generation BETWEEN 0 AND 9223372036854775806),
+    before_revision BLOB NOT NULL REFERENCES objects(id),
+    after_revision BLOB NOT NULL REFERENCES objects(id),
+    physical BLOB NOT NULL CHECK(length(physical) = 64),
+    files BLOB NOT NULL CHECK(length(files) <= 28672 AND length(files) % 56 = 0),
+    checksum BLOB NOT NULL CHECK(length(checksum) = 32),
+    state INTEGER NOT NULL CHECK(state IN (0, 1, 2)),
+    CHECK(previous IS NOT target)
+) STRICT;
+CREATE UNIQUE INDEX switch_pending_worktree ON branch_switches(worktree) WHERE state = 0;
+CREATE UNIQUE INDEX switch_pending_target ON branch_switches(target) WHERE state = 0;
+CREATE TRIGGER switch_plan_state BEFORE UPDATE ON branch_switches
+WHEN OLD.state != 0 OR NEW.state NOT IN (1, 2) OR NEW.request_key != OLD.request_key
+    OR NEW.worktree != OLD.worktree OR NEW.target != OLD.target OR NEW.previous IS NOT OLD.previous
+    OR NEW.generation != OLD.generation OR NEW.before_revision != OLD.before_revision
+    OR NEW.after_revision != OLD.after_revision OR NEW.physical != OLD.physical
+    OR NEW.files != OLD.files OR NEW.checksum != OLD.checksum
+BEGIN SELECT RAISE(ABORT, 'immutable switch plan'); END;
+CREATE TRIGGER switch_plan_no_delete BEFORE DELETE ON branch_switches
+BEGIN SELECT RAISE(ABORT, 'retained switch plan'); END;
+CREATE TRIGGER switch_selection_lease BEFORE UPDATE ON selection
+WHEN EXISTS(SELECT 1 FROM branch_switches WHERE worktree = OLD.worktree AND state = 0)
+BEGIN SELECT RAISE(ABORT, 'branch switch pending; resume or abort in the affected worktree'); END;
+CREATE TRIGGER switch_target_lease BEFORE UPDATE ON branches
+WHEN EXISTS(SELECT 1 FROM branch_switches WHERE target = OLD.name AND state = 0)
+BEGIN SELECT RAISE(ABORT, 'branch reserved by a pending switch'); END;
 CREATE TABLE git_origins (
     revision BLOB PRIMARY KEY REFERENCES objects(id),
     commit_oid BLOB NOT NULL UNIQUE CHECK(length(commit_oid) = 21 AND substr(commit_oid,1,1) = X'01'),
@@ -1128,7 +1167,7 @@ CREATE TABLE git_exports (
 ) STRICT;
 CREATE TABLE operations (
     request_key TEXT PRIMARY KEY CHECK(length(CAST(request_key AS BLOB)) BETWEEN 1 AND 1024),
-    kind TEXT NOT NULL CHECK(kind IN ('source', 'capture', 'commit', 'commit-worktree', 'commit-hunks', 'merge-commit', 'amend', 'rebase', 'revert-source', 'restack', 'import-history', 'import-git', 'undo', 'select', 'branch-new', 'branch-attach', 'branch-detach', 'git-update-arrive', 'git-update-depart', 'ref-set', 'receive-history', 'fetch-git', 'track-git', 'refresh-git', 'push-git')),
+    kind TEXT NOT NULL CHECK(kind IN ('source', 'capture', 'commit', 'commit-worktree', 'commit-hunks', 'merge-commit', 'amend', 'rebase', 'revert-source', 'restack', 'import-history', 'import-git', 'undo', 'select', 'branch-new', 'branch-attach', 'branch-detach', 'branch-switch', 'git-update-arrive', 'git-update-depart', 'ref-set', 'receive-history', 'fetch-git', 'track-git', 'refresh-git', 'push-git')),
     before_root BLOB REFERENCES objects(id),
     before_generation INTEGER CHECK(before_generation >= 0),
     before_revision BLOB REFERENCES objects(id),
@@ -1154,7 +1193,7 @@ CREATE TABLE operations (
     push_oid BLOB CHECK(length(push_oid) = 21 AND substr(push_oid, 1, 1) = X'01'),
     worktree INTEGER REFERENCES worktrees(worktree),
     branch_name TEXT COLLATE BINARY CHECK(length(CAST(branch_name AS BLOB)) BETWEEN 1 AND 1024),
-    CHECK((kind IN ('branch-new', 'branch-attach', 'branch-detach', 'git-update-arrive', 'git-update-depart')) = (branch_name IS NOT NULL)),
+    CHECK((kind IN ('branch-new', 'branch-attach', 'branch-detach', 'branch-switch', 'git-update-arrive', 'git-update-depart')) = (branch_name IS NOT NULL)),
     UNIQUE(worktree, request_key),
     FOREIGN KEY(worktree, undo_target) REFERENCES operations(worktree, request_key),
     CHECK((worktree IS NOT NULL) = (after_generation IS NOT NULL)),
@@ -1187,9 +1226,19 @@ CREATE TABLE operations (
           (kind IN ('rebase', 'restack') AND before_revision IS NOT NULL AND after_revision IS NOT NULL) OR
           (kind = 'revert-source' AND before_root != after_root AND before_revision IS NOT NULL AND before_revision IS after_revision) OR
           (kind = 'select' AND after_revision IS NOT NULL) OR
-          (branch_name IS NOT NULL AND before_root = after_root AND before_revision IS NOT NULL AND before_revision IS after_revision) OR
+          (kind = 'branch-switch' AND before_revision IS NOT NULL AND after_revision IS NOT NULL) OR
+          (branch_name IS NOT NULL AND kind != 'branch-switch' AND before_root = after_root AND before_revision IS NOT NULL AND before_revision IS after_revision) OR
           kind IN ('undo', 'ref-set', 'receive-history', 'fetch-git', 'track-git', 'refresh-git', 'push-git'))
 ) STRICT;
+CREATE TRIGGER switch_request_scope BEFORE INSERT ON operations
+WHEN (NEW.kind = 'branch-switch') != EXISTS(
+    SELECT 1 FROM branch_switches WHERE request_key = NEW.request_key
+)
+OR (NEW.kind = 'branch-switch' AND NOT EXISTS (
+    SELECT 1 FROM branch_switches WHERE request_key = NEW.request_key AND state = 1
+        AND worktree = NEW.worktree AND generation = NEW.before_generation AND target = NEW.branch_name
+        AND before_revision = NEW.before_revision AND after_revision = NEW.after_revision
+)) BEGIN SELECT RAISE(ABORT, 'branch switch request/receipt mismatch'); END;
 CREATE TABLE git_push_acks (
     request_key TEXT PRIMARY KEY REFERENCES operations(request_key)
 ) STRICT;
@@ -1461,7 +1510,7 @@ fn receipt(connection: &Connection, key: &str, worktree: Option<i64>) -> Result<
     let branch_action = BranchAction::from_journal(&kind);
     let git_update = matches!(kind.as_str(), "git-update-arrive" | "git-update-depart");
     let branch_name: Option<String> = row.get(21)?;
-    if (branch_action.is_some() || git_update) != branch_name.is_some() {
+    if (branch_action.is_some() || git_update || kind == "branch-switch") != branch_name.is_some() {
         return Err(invalid("receipt branch attachment name"));
     }
     if kind == "push-git" {
@@ -1538,6 +1587,18 @@ fn receipt(connection: &Connection, key: &str, worktree: Option<i64>) -> Result<
     }
     if let Some(bytes) = import_origins {
         OriginScope::decode(bytes)?;
+    }
+    if kind == "branch-switch" {
+        let name = branch_name
+            .ok_or_else(|| invalid("switch receipt has no branch"))?
+            .parse()?;
+        branch_switch::verify_receipt(connection, key, owner, &name, before, after)?;
+        return Ok(Some(Receipt::Selection(SelectionReceipt {
+            request_key: key.to_owned(),
+            operation: Operation::BranchSwitch { name },
+            before,
+            after,
+        })));
     }
     let update_branch = branch_name
         .as_deref()

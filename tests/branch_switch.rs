@@ -1,0 +1,310 @@
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+
+use avc::{
+    Entry,
+    repository::{Operation, Receipt, Repository},
+};
+use std::{
+    fs::{self, OpenOptions},
+    io::Write,
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+fn avc(path: &Path, args: &[&str]) -> (bool, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_avc"))
+        .current_dir(path)
+        .args(args)
+        .output()
+        .unwrap();
+    let success = output.status.success();
+    (
+        success,
+        String::from_utf8(if success {
+            output.stdout
+        } else {
+            output.stderr
+        })
+        .unwrap(),
+    )
+}
+
+fn ok(path: &Path, args: &[&str]) -> String {
+    let (success, text) = avc(path, args);
+    assert!(success, "{args:?}: {text}");
+    text
+}
+
+fn refuse(path: &Path, args: &[&str], why: &str) {
+    let (success, text) = avc(path, args);
+    assert!(!success && text.contains(why), "{args:?}: {success} {text}");
+}
+
+fn write(path: &Path, relative: &str, bytes: &str) {
+    fs::write(path.join(relative), bytes).unwrap();
+}
+
+fn read(path: &Path, relative: &str) -> String {
+    fs::read_to_string(path.join(relative)).unwrap()
+}
+
+fn commit(path: &Path, message: &str, paths: &[&str]) {
+    let mut args = vec!["--experimental", "commit", "--author", "Ada", "-m", message];
+    args.extend(paths);
+    ok(path, &args);
+}
+
+struct Project {
+    _temp: tempfile::TempDir,
+    primary: PathBuf,
+    topic: PathBuf,
+}
+
+impl Project {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let primary = root.join("project");
+        let topic = root.join("parallel");
+        fs::create_dir_all(primary.join("src")).unwrap();
+        ok(&primary, &["--experimental", "init"]);
+        for (path, bytes) in [
+            ("src/main", "original"),
+            ("src/delete", "obsolete"),
+            ("tool", "tool"),
+            ("notes", "notes"),
+            (".gitignore", "build/\n"),
+        ] {
+            write(&primary, path, bytes);
+        }
+        commit(
+            &primary,
+            "initial",
+            &["src/main", "src/delete", "tool", "notes", ".gitignore"],
+        );
+        ok(&primary, &["--experimental", "branch", "new", "main"]);
+        ok(
+            &primary,
+            &["--experimental", "worktree", "add", "../parallel"],
+        );
+        ok(&topic, &["--experimental", "branch", "new", "topic"]);
+        write(&topic, "src/main", "topic contents");
+        write(&topic, "src/added", "new file");
+        fs::remove_file(topic.join("src/delete")).unwrap();
+        fs::set_permissions(topic.join("tool"), fs::Permissions::from_mode(0o755)).unwrap();
+        // A tracked commit detects the deletion and an explicit capture adds a new path.
+        commit(&topic, "replacement, mode, and removal", &[]);
+        commit(&topic, "addition", &["src/added"]);
+        Self {
+            _temp: temp,
+            primary,
+            topic,
+        }
+    }
+
+    fn detach_topic(&self) {
+        ok(&self.topic, &["--experimental", "branch", "detach"]);
+    }
+}
+
+#[test]
+fn switch_from_an_editor_folder_changes_only_the_branch_delta() {
+    let p = Project::new();
+    let path = &p.primary;
+    let src = path.join("src");
+    let ino = fs::metadata(path).unwrap().ino();
+    let src_ino = fs::metadata(&src).unwrap().ino();
+    let before = Repository::open(path).unwrap().status().unwrap();
+    let topic = Repository::open(&p.topic).unwrap().status().unwrap();
+    let switch = ["--experimental", "branch", "switch", "topic"];
+    refuse(path, &switch, "already attached");
+    p.detach_topic();
+    refuse(
+        path,
+        &["branch", "switch", "topic"],
+        "require --experimental",
+    );
+    write(path, "notes", "uncommitted unrelated edit");
+    let notes_ino = fs::metadata(path.join("notes")).unwrap().ino();
+    fs::create_dir(path.join("build")).unwrap();
+    write(path, "build/data", "ignored build data");
+    write(path, "src/scratch", "new untracked file");
+    let mut editor = OpenOptions::new()
+        .append(true)
+        .open(path.join("src/main"))
+        .unwrap();
+    let original_ino = editor.metadata().unwrap().ino();
+    let result = ok(&src, &switch);
+    let key = result
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("request="))
+        .unwrap();
+    let repo = Repository::open(path).unwrap();
+    let Some(Receipt::Selection(receipt)) = repo.receipt(key).unwrap() else {
+        panic!("expected switch receipt");
+    };
+    assert_eq!(
+        receipt.operation,
+        Operation::BranchSwitch {
+            name: "topic".parse().unwrap()
+        }
+    );
+    assert_eq!(receipt.before, before);
+    assert_eq!(receipt.after.revision, topic.revision);
+    assert_eq!(receipt.after.generation, before.generation + 1);
+    assert_eq!(
+        repo.branch_context().unwrap(),
+        (receipt.after, Some("topic".parse().unwrap()))
+    );
+    assert_eq!(fs::metadata(path).unwrap().ino(), ino);
+    assert_eq!(fs::metadata(&src).unwrap().ino(), src_ino);
+    assert_eq!(read(path, "src/main"), "topic contents");
+    assert_eq!(read(path, "src/added"), "new file");
+    assert!(!src.join("delete").exists());
+    assert_ne!(fs::metadata(path.join("tool")).unwrap().mode() & 0o100, 0);
+    assert_eq!(read(path, "notes"), "uncommitted unrelated edit");
+    assert_eq!(fs::metadata(path.join("notes")).unwrap().ino(), notes_ino);
+    assert_eq!(read(path, "build/data"), "ignored build data");
+    assert_eq!(read(path, "src/scratch"), "new untracked file");
+    assert_eq!(read(&p.topic, "src/main"), "topic contents");
+    // The open editor FD still names the displaced file. Its subsequent save
+    // survives in escrow without changing the new branch's bytes.
+    editor.write_all(b" + late save").unwrap();
+    let stage = path.join(format!(".avc/switch-{key}"));
+    let map = read(&stage, "paths.txt");
+    let slot = map
+        .lines()
+        .find_map(|line| line.strip_suffix(": src/main"))
+        .unwrap();
+    assert_eq!(fs::metadata(stage.join(slot)).unwrap().ino(), original_ino);
+    assert_eq!(read(&stage, slot), "original + late save");
+    assert_eq!(read(path, "src/main"), "topic contents");
+    assert_eq!(
+        Repository::switch_branch(path, &"topic".parse().unwrap(), key).unwrap(),
+        Some(receipt)
+    );
+    assert!(ok(path, &switch).contains("Already on topic"));
+    refuse(
+        path,
+        &["--experimental", "history", "undo"],
+        "undo does not change branch",
+    );
+    ok(path, &["--experimental", "branch", "switch", "main"]);
+    assert_eq!(read(path, "src/main"), "original");
+    assert_eq!(read(path, "src/delete"), "obsolete");
+    assert!(!src.join("added").exists());
+    assert_eq!(read(path, "notes"), "uncommitted unrelated edit");
+    assert_eq!(read(&stage, slot), "original + late save");
+}
+
+#[test]
+fn checks_unchanged_retained_files_before_any_live_effects() {
+    let p = Project::new();
+    p.detach_topic();
+    let path = &p.primary;
+    let repo = Repository::open(path).unwrap();
+    let (before, engine) = repo.load().unwrap();
+    let Entry::File { blob, .. } = engine.read(before.root, &[b"notes".to_vec()]).unwrap() else {
+        panic!("expected notes blob");
+    };
+    let db = rusqlite::Connection::open(path.join(".avc/store.sqlite")).unwrap();
+    db.execute_batch("DROP TRIGGER objects_no_update").unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE objects SET payload = zeroblob(length) WHERE id = ?1",
+            [blob.to_bytes().unwrap().as_slice()]
+        )
+        .unwrap(),
+        1
+    );
+    drop(db);
+    refuse(
+        path,
+        &["--experimental", "branch", "switch", "topic"],
+        "object hash mismatch",
+    );
+    assert_eq!(repo.status().unwrap(), before);
+    assert_eq!(Repository::pending_switch(path).unwrap(), None);
+    assert_eq!(read(path, "src/main"), "original");
+    assert_eq!(read(path, "src/delete"), "obsolete");
+    assert!(!path.join("src/added").exists());
+}
+
+#[test]
+fn create_commit_and_return_without_leaving_the_editor_folder() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().canonicalize().unwrap();
+    ok(&path, &["--experimental", "init"]);
+    write(&path, "note", "main text");
+    commit(&path, "start", &["note"]);
+    ok(&path, &["--experimental", "branch", "new", "main"]);
+    let repo = Repository::open(&path).unwrap();
+    let main = repo.status().unwrap();
+    write(&path, "note", "in-progress editor change");
+    let inode = fs::metadata(path.join("note")).unwrap().ino();
+    ok(&path, &["--experimental", "branch", "new", "fix"]);
+    assert_eq!(fs::metadata(path.join("note")).unwrap().ino(), inode);
+    assert_eq!(read(&path, "note"), "in-progress editor change");
+    refuse(
+        &path,
+        &["--experimental", "branch", "new", "main"],
+        "already exists",
+    );
+    commit(&path, "edit", &[]);
+    let (fix, attached) = repo.branch_context().unwrap();
+    assert_eq!(attached.unwrap().as_str(), "fix");
+    assert_eq!(
+        repo.revision(fix.revision.unwrap()).unwrap().parents,
+        vec![main.revision.unwrap()]
+    );
+    ok(&path, &["--experimental", "branch", "switch", "main"]);
+    assert_eq!(repo.status().unwrap().revision, main.revision);
+    assert_eq!(read(&path, "note"), "main text");
+    ok(&path, &["--experimental", "branch", "switch", "fix"]);
+    assert_eq!(repo.status().unwrap().revision, fix.revision);
+    assert_eq!(read(&path, "note"), "in-progress editor change");
+}
+
+#[test]
+fn overlapping_edits_obstacles_and_saved_drafts_never_start_the_switch() {
+    let p = Project::new();
+    let path = &p.primary;
+    p.detach_topic();
+    let repo = Repository::open(path).unwrap();
+    let selected = repo.status().unwrap();
+    let switch = ["--experimental", "branch", "switch", "topic"];
+    write(path, "src/main", "overlapping live edit");
+    refuse(path, &switch, "local edits");
+    assert_eq!(read(path, "src/main"), "overlapping live edit");
+    write(path, "src/main", "original");
+    write(path, "src/added", "untracked obstacle");
+    refuse(path, &switch, "occupied path src/added");
+    assert_eq!(read(path, "src/added"), "untracked obstacle");
+    fs::remove_file(path.join("src/added")).unwrap();
+    fs::remove_file(path.join("src/main")).unwrap();
+    std::os::unix::fs::symlink("../notes", path.join("src/main")).unwrap();
+    refuse(path, &switch, "regular files only");
+    assert!(
+        fs::symlink_metadata(path.join("src/main"))
+            .unwrap()
+            .is_symlink()
+    );
+    fs::remove_file(path.join("src/main")).unwrap();
+    write(path, "src/main", "original");
+    assert_eq!(repo.status().unwrap(), selected);
+    write(path, "notes", "saved draft");
+    ok(path, &["--experimental", "capture", "notes"]);
+    refuse(path, &switch, "selected-but-uncommitted");
+    assert_eq!(read(path, "src/delete"), "obsolete");
+    assert_eq!(read(path, "src/main"), "original");
+    assert_eq!(repo.status().unwrap().revision, selected.revision);
+    assert_eq!(Repository::pending_switch(path).unwrap(), None);
+    assert!(fs::read_dir(path.join(".avc")).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(b"switch-")
+    }));
+}

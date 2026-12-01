@@ -781,6 +781,17 @@ impl Engine {
             Entry::Conflict(id) => return Err(Error::Conflict(id)),
             _ => return Err(invalid("not a directory")),
         };
+        self.list_directory_with_limit(id, usize::MAX)
+    }
+
+    pub(crate) fn list_directory_with_limit(
+        &self,
+        id: Id,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Entry)>> {
+        if self.count(id)? as usize > limit {
+            return Err(Error::Limit("directory bindings"));
+        }
         let mut bindings = Vec::new();
         self.collect_node(id, &[], &mut bindings)?;
         bindings

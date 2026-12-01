@@ -54,6 +54,18 @@ impl Seed {
             )
             .unwrap()
             .after;
+        fs::create_dir_all(sibling.join("modules/empty")).unwrap();
+        fs::write(sibling.join("modules/code"), b"code").unwrap();
+        let to = peer
+            .commit_worktree(
+                &CaptureScope::recursive(&sibling, vec![vec![b"modules".to_vec()]]).unwrap(),
+                "Ada",
+                "add modules",
+                to.generation,
+                "add modules",
+            )
+            .unwrap()
+            .after;
         peer.change_branch(
             BranchAction::Detach,
             &"topic".parse().unwrap(),
@@ -108,6 +120,13 @@ fn switch_child() {
             // Exit immediately after the actual rename, with no dir sync,
             // postcheck, progress write, receipt, or Rust drop/DB close.
         }
+        "installed-directory" => {
+            let dest = ctx
+                .workspace
+                .destination(&prepared.changes[3].path)
+                .unwrap();
+            dest.effect(&prepared.stage, "3", false, true).unwrap();
+        }
         "finished" => {
             prepared.apply(&mut ctx).unwrap();
         }
@@ -118,12 +137,19 @@ fn switch_child() {
 
 #[test]
 fn process_death_before_and_after_exchange_and_after_commit_is_reconcilable() {
-    for point in ["prepared", "exchanged", "finished"] {
+    for point in ["prepared", "exchanged", "installed-directory", "finished"] {
         let seed = Seed::new();
         seed.simulate_exit(point);
         let mut repo = Repository::open(&seed.project).unwrap();
         let stage = seed.project.join(".avc").join(stage_name(KEY));
-        let bytes = if point == "prepared" {
+        if point == "installed-directory" {
+            assert_eq!(
+                fs::read(seed.project.join("modules/code")).unwrap(),
+                b"code"
+            );
+            assert!(!stage.join("3").exists());
+        }
+        let bytes = if matches!(point, "prepared" | "installed-directory") {
             b"before a".as_slice()
         } else {
             b"after a"
@@ -298,6 +324,47 @@ fn a_concurrent_creation_is_never_replaced_and_an_abort_does_not_need_escrow() {
         Repository::open(&seed.project).unwrap().status().unwrap(),
         seed.from
     );
+}
+
+#[test]
+fn raced_creation_inside_a_removed_directory_survives_in_escrow() {
+    let seed = Seed::new();
+    Repository::switch_branch(&seed.project, &"topic".parse().unwrap(), KEY).unwrap();
+    let key = "local-00000000000000000000000000000002";
+    let mut ctx = Context::open(&seed.project).unwrap();
+    let (from, previous) = ctx.repo.branch_context().unwrap();
+    let p = prepare(&mut ctx, &"main".parse().unwrap(), key, from, previous).unwrap();
+    let change = &p.changes[3];
+    assert_eq!(change.path, vec![b"modules".to_vec()]);
+    let dest = ctx.workspace.destination(&change.path).unwrap();
+    assert!(!orientation(&dest, &p.stage, "3", &p.files[3], &p.engine, change).unwrap());
+    fs::write(
+        seed.project.join("modules/empty/new"),
+        b"editor stayed in this directory",
+    )
+    .unwrap();
+    dest.effect(&p.stage, "3", true, false).unwrap();
+    dest.sync(&p.stage).unwrap();
+    assert!(
+        orientation(&dest, &p.stage, "3", &p.files[3], &p.engine, change)
+            .unwrap_err()
+            .to_string()
+            .contains("unexpected entry new")
+    );
+    drop(ctx);
+    assert!(Repository::resume_switch(&seed.project).is_err());
+    assert_eq!(Repository::abort_switch(&seed.project).unwrap(), key);
+    assert_eq!(
+        Repository::open(&seed.project).unwrap().status().unwrap(),
+        from
+    );
+    let escrow = seed.project.join(".avc").join(stage_name(key)).join("3");
+    assert_eq!(
+        fs::read(escrow.join("empty/new")).unwrap(),
+        b"editor stayed in this directory"
+    );
+    assert_eq!(fs::read(escrow.join("code")).unwrap(), b"code");
+    assert!(!seed.project.join("modules").exists());
 }
 
 #[test]

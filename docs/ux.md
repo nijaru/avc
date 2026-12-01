@@ -28,13 +28,13 @@ AVC owns the project’s local history. Git is the path to an existing Git team,
 
 Run `avc --experimental branch switch NAME` in your project. The target must not be open in another worktree. The current branch keeps its previous commit; the target's tip becomes the branch you commit to. Save your editor buffers and review `avc status` first. AVC refuses edits that overlap files it needs to change, untracked paths in the way, and saved changes you haven't committed. Unrelated live edits stay in place. AVC cannot see unsaved editor buffers.
 
-On Linux and macOS, this works for regular files in directories present on both branches. A switch can change executable bits and add or remove files in those directories. It refuses directory or symlink changes, hardlinked files, and ambiguous new names. Use `avc --experimental worktree add NEW_DIR --branch NAME` for a detached branch that needs those changes, or `avc branch path NAME` to find a branch that's already open elsewhere.
+On Linux and macOS, a switch can change executable bits, update symlinks without following them, and add or remove files or whole directories. Before moving a directory aside, AVC checks all of its contents, including ignored files; move any extra files somewhere safe before trying again. It refuses to replace one entry type with another, move hardlinked files, or create names it cannot distinguish safely. Use `avc --experimental worktree add NEW_DIR --branch NAME` if a branch needs an unsupported change, or `avc branch path NAME` to find a branch that's already open elsewhere.
 
-Switches change files one at a time. After an interruption, `avc status` identifies the pending switch and its file map:
+Switches move one file, symlink, or subtree at a time. After an interruption, `avc status` identifies the pending switch and its path map:
 
 - `avc --experimental branch resume` finishes if each file still matches one of the recorded states.
 - If a file changed since the switch started, inspect the files and use `avc --experimental branch abort` to stop. Abort keeps the old branch selected and doesn't undo any file changes or write over later edits. Review the resulting edits with `avc status` and `avc diff`.
-- The map in `.avc/switch-KEY/paths.txt` identifies the numbered files in that directory. The directory holds files staged for a pending switch and any files it moved aside. An editor that kept an old file open can still write to the moved copy. Inspect it or copy it to a fresh path before removing anything. AVC doesn't delete these files automatically, and a database backup does not include them.
+- The map in `.avc/switch-KEY/paths.txt` identifies the numbered files, links, or directories in escrow. The directory holds files staged for a pending switch and any files it moved aside. An editor that kept an old file open can still write to the moved copy. Inspect it or copy it to a fresh path before removing anything. AVC doesn't delete these files automatically, and a database backup does not include them.
 
 Use another switch to return to the previous branch after a successful switch. `history undo` cannot reverse a file switch.
 

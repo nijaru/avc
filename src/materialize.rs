@@ -101,6 +101,9 @@ pub fn restore_with_limits(
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use unix::restore_at;
+
 #[cfg(unix)]
 mod unix {
     use super::*;
@@ -402,8 +405,30 @@ mod unix {
     ) -> Result<()> {
         preflight(engine, root, limits)?;
         let (parent, name) = parent(destination)?;
-        let root_fd = new_dir(&parent, name)?;
-        sync_dir(&parent)?;
+        write_at(engine, root, &parent, name, limits)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn restore_at(
+        engine: &Engine,
+        root: Id,
+        parent: &OwnedFd,
+        name: &OsStr,
+        limits: Limits,
+    ) -> Result<()> {
+        preflight(engine, root, limits)?;
+        write_at(engine, root, parent, name, limits)
+    }
+
+    fn write_at(
+        engine: &Engine,
+        root: Id,
+        parent: &OwnedFd,
+        name: &OsStr,
+        limits: Limits,
+    ) -> Result<()> {
+        let root_fd = new_dir(parent, name)?;
+        sync_dir(parent)?;
         let mut directories = vec![root_fd];
         let mut walk = Walk::new(engine, root, limits)?;
         while let Some(event) = walk.next()? {
@@ -449,7 +474,7 @@ mod unix {
                 }
             }
         }
-        sync_dir(&parent)
+        sync_dir(parent)
     }
 
     #[cfg(test)]

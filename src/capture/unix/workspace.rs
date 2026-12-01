@@ -4,6 +4,9 @@ use super::*;
 use rustix::fs::{FlockOperation, RenameFlags};
 use std::io::Write;
 
+mod tree;
+pub(crate) use tree::DeltaBudget;
+
 pub(crate) type Identity = [u8; 16];
 
 impl Directory {
@@ -210,13 +213,20 @@ impl Stage {
         binding(&self.0, name.as_bytes(), "switch escrow", false)
     }
 
-    pub(crate) fn verify(&self, name: &str, observed: Binding, expected: &[u8]) -> Result<()> {
+    pub(crate) fn verify(
+        &self,
+        name: &str,
+        observed: Binding,
+        engine: &Engine,
+        entry: &Entry,
+    ) -> Result<()> {
         verify(
             &self.0,
             name.as_bytes(),
             "switch escrow",
             observed,
-            expected,
+            engine,
+            entry,
         )
     }
 }
@@ -245,8 +255,15 @@ impl Destination<'_> {
         binding(self.parent(), self.name, &self.context, true)
     }
 
-    pub(crate) fn verify(&self, found: Binding, expected: &[u8]) -> Result<()> {
-        verify(self.parent(), self.name, &self.context, found, expected)?;
+    pub(crate) fn verify(&self, found: Binding, engine: &Engine, entry: &Entry) -> Result<()> {
+        verify(
+            self.parent(),
+            self.name,
+            &self.context,
+            found,
+            engine,
+            entry,
+        )?;
         self.guard()
     }
 
@@ -355,13 +372,14 @@ fn binding(parent: &Directory, name: &[u8], context: &str, exact: bool) -> Resul
         Err(rustix::io::Errno::NOENT) => return Ok(None),
         Err(error) => return Err(refused(context, error)),
     };
-    if !FileType::from_raw_mode(raw.st_mode).is_file()
-        || raw.st_nlink != 1
-        || raw.st_mode & 0o7000 != 0
+    let kind = FileType::from_raw_mode(raw.st_mode);
+    if (!(kind.is_file() || kind.is_symlink() || kind.is_dir()))
+        || (!kind.is_dir() && raw.st_nlink != 1)
+        || (kind.is_file() && raw.st_mode & 0o7000 != 0)
     {
         return Err(refused(
             context,
-            "switch handles ordinary, non-hardlinked regular files only",
+            "switch refuses special files and hardlinked leaves",
         ));
     }
     let id = identity(&Stat::from(raw, context)?);
@@ -377,14 +395,28 @@ fn binding(parent: &Directory, name: &[u8], context: &str, exact: bool) -> Resul
     }))
 }
 
-fn verify(
+use tree::verify;
+
+fn verify_leaf(
     parent: &Directory,
     name: &[u8],
     context: &str,
     observed: Binding,
     expected: &[u8],
+    expect_symlink: bool,
 ) -> Result<()> {
     let named = lstat(&parent.fd, OsStr::from_bytes(name), context)?;
+    let kind = FileType::from_raw_mode(named.st_mode);
+    if !(if expect_symlink {
+        kind.is_symlink()
+    } else {
+        kind.is_file()
+    }) {
+        return Err(refused(
+            context,
+            "file type has local edits; preserve your edits before switching",
+        ));
+    }
     if usize::try_from(named.st_size).ok() != Some(expected.len()) {
         return Err(refused(
             context,
@@ -392,7 +424,7 @@ fn verify(
         ));
     }
     let (bytes, symlink, _, stat) = leaf(&parent.fd, name, context, expected.len())?;
-    if symlink
+    if symlink != expect_symlink
         || bytes != expected
         || observed.id != identity(&stat)
         || u64::from(observed.mode)

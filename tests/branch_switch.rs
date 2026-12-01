@@ -267,6 +267,116 @@ fn create_commit_and_return_without_leaving_the_editor_folder() {
 }
 
 #[test]
+fn switching_projects_with_new_directories_and_symlinks_checks_the_whole_delta() {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().canonicalize().unwrap();
+    ok(&path, &["--experimental", "init"]);
+    fs::create_dir(path.join("src")).unwrap();
+    write(&path, "src/main", "original");
+    write(&path, ".gitignore", "scratch\n");
+    symlink("src/main", path.join("active")).unwrap();
+    commit(&path, "start", &["src/main", "active", ".gitignore"]);
+    ok(&path, &["--experimental", "branch", "new", "main"]);
+    ok(&path, &["--experimental", "branch", "new", "module"]);
+    fs::create_dir_all(path.join("src/module/empty")).unwrap();
+    fs::create_dir(path.join("src/module/tools")).unwrap();
+    write(&path, "src/module/tools/start", "#!/bin/sh\n");
+    fs::set_permissions(
+        path.join("src/module/tools/start"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    symlink("tools/start", path.join("src/module/run")).unwrap();
+    fs::remove_file(path.join("active")).unwrap();
+    symlink("src/module/run", path.join("active")).unwrap();
+    ok(
+        &path,
+        &[
+            "--experimental",
+            "capture",
+            "--recursive",
+            "src/module",
+            "active",
+        ],
+    );
+    ok(
+        &path,
+        &[
+            "--experimental",
+            "commit",
+            "--saved",
+            "--author",
+            "Ada",
+            "-m",
+            "add module",
+        ],
+    );
+    let repo = Repository::open(&path).unwrap();
+    let before = repo.status().unwrap();
+    let src_inode = fs::metadata(path.join("src")).unwrap().ino();
+    let main = ["--experimental", "branch", "switch", "main"];
+    let module = ["--experimental", "branch", "switch", "module"];
+    write(
+        &path,
+        "src/module/empty/scratch",
+        "ignored but not disposable",
+    );
+    refuse(&path, &main, "unexpected entry scratch");
+    assert_eq!(repo.status().unwrap(), before);
+    assert_eq!(Repository::pending_switch(&path).unwrap(), None);
+    assert_eq!(
+        fs::read_link(path.join("active")).unwrap(),
+        Path::new("src/module/run")
+    );
+    assert_eq!(
+        read(&path, "src/module/empty/scratch"),
+        "ignored but not disposable"
+    );
+    fs::remove_file(path.join("src/module/empty/scratch")).unwrap();
+    ok(&path, &main);
+    assert_eq!(
+        fs::read_link(path.join("active")).unwrap(),
+        Path::new("src/main")
+    );
+    assert!(!path.join("src/module").exists());
+    fs::create_dir(path.join("src/module")).unwrap();
+    refuse(&path, &module, "occupied path src/module");
+    assert!(
+        fs::read_dir(path.join("src/module"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    fs::remove_dir(path.join("src/module")).unwrap();
+    ok(&path, &module);
+    assert_eq!(repo.status().unwrap().revision, before.revision);
+    assert_eq!(fs::metadata(path.join("src")).unwrap().ino(), src_inode);
+    assert_eq!(read(&path, "src/module/tools/start"), "#!/bin/sh\n");
+    assert_ne!(
+        fs::metadata(path.join("src/module/tools/start"))
+            .unwrap()
+            .mode()
+            & 0o100,
+        0
+    );
+    assert!(
+        fs::read_dir(path.join("src/module/empty"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    assert_eq!(
+        fs::read_link(path.join("src/module/run")).unwrap(),
+        Path::new("tools/start")
+    );
+    assert_eq!(
+        fs::read_link(path.join("active")).unwrap(),
+        Path::new("src/module/run")
+    );
+}
+
+#[test]
 fn overlapping_edits_obstacles_and_saved_drafts_never_start_the_switch() {
     let p = Project::new();
     let path = &p.primary;
@@ -284,7 +394,7 @@ fn overlapping_edits_obstacles_and_saved_drafts_never_start_the_switch() {
     fs::remove_file(path.join("src/added")).unwrap();
     fs::remove_file(path.join("src/main")).unwrap();
     std::os::unix::fs::symlink("../notes", path.join("src/main")).unwrap();
-    refuse(path, &switch, "regular files only");
+    refuse(path, &switch, "local edits");
     assert!(
         fs::symlink_metadata(path.join("src/main"))
             .unwrap()

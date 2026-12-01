@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    capture::workspace::{Binding, Destination, Identity, Stage, Workspace},
+    capture::workspace::{Binding, DeltaBudget, Destination, Identity, Stage, Workspace},
     engine::Difference,
 };
 use std::fmt::Write as _;
@@ -179,14 +179,14 @@ fn prepare(
     for change in &changes {
         let dest = ctx.workspace.destination(&change.path)?;
         let before = dest.binding()?;
-        match (before, file(&engine, &change.before)?) {
-            (Some(binding), Some((bytes, exec))) if (binding.mode & 0o100 != 0) == exec => {
+        match (before, &change.before) {
+            (Some(binding), entry) if *entry != Entry::Absent => {
                 if !seen.insert(binding.id) {
                     return Err(invalid("switch paths alias the same file"));
                 }
-                dest.verify(binding, bytes)?;
+                dest.verify(binding, &engine, entry)?;
             }
-            (None, None) => {
+            (None, Entry::Absent) => {
                 let name = change.path.last().expect("validated file path");
                 // A filesystem can fold spellings even if neither name
                 // exists yet. Only admit new names with unambiguous ASCII
@@ -210,13 +210,20 @@ fn prepare(
     }
     let stage = ctx.workspace.create_stage(&stage_name(key))?;
     let mut manifest = format!(
-        "Branch switch {key}\n{} -> {}\n\nFile slots (staged or displaced files, not a backup of the whole tree):\n",
+        "Branch switch {key}\n{} -> {}\n\nSlots (staged or displaced entries, not a backup of the whole tree):\n",
         switch_revision(from)?,
         tip
     );
     for ((index, change), witness) in changes.iter().enumerate().zip(&mut files) {
         let slot = index.to_string();
-        if let Some((bytes, exec)) = file(&engine, &change.after)? {
+        if change.after != Entry::Absent {
+            let exec = matches!(
+                change.after,
+                Entry::File {
+                    executable: true,
+                    ..
+                }
+            );
             let mode = match witness.before {
                 Some(before) if (before.mode & 0o100 != 0) == exec => before.mode,
                 Some(before) => {
@@ -230,7 +237,7 @@ fn prepare(
                 None if exec => 0o755,
                 None => 0o644,
             };
-            witness.after = Some(stage.write(&slot, bytes, mode)?);
+            witness.after = Some(stage.write_entry(&slot, &engine, &change.after, mode)?);
         }
         writeln!(manifest, "{slot}: {}", display_path(&change.path)).expect("writing to String");
     }
@@ -370,28 +377,23 @@ fn changes(engine: &Engine, from: Selection, to: Selection) -> Result<Vec<Differ
     changes.sort_unstable_by(|left, right| left.path.cmp(&right.path));
     // The graph limit counts content-addressed blobs once; bound the physical
     // copies as well, including many paths that reference a single large blob.
-    let mut bytes = 0;
+    let mut budget = DeltaBudget::default();
     for change in &changes {
-        for entry in [&change.before, &change.after] {
-            if let Some((payload, _)) = file(engine, entry)? {
-                budget(&mut bytes, payload.len())?;
-            }
+        if !matches!(
+            (&change.before, &change.after),
+            (Entry::Absent, _)
+                | (_, Entry::Absent)
+                | (Entry::File { .. }, Entry::File { .. })
+                | (Entry::Symlink(_), Entry::Symlink(_))
+        ) {
+            return Err(invalid(
+                "branch switch does not replace one entry type with another; use worktree add --branch",
+            ));
         }
+        budget.check(engine, &change.before, false)?;
+        budget.check(engine, &change.after, true)?;
     }
     Ok(changes)
-}
-
-fn file<'a>(engine: &'a Engine, entry: &Entry) -> Result<Option<(&'a [u8], bool)>> {
-    match entry {
-        Entry::Absent => Ok(None),
-        Entry::File { blob, executable } => match engine.object(*blob)? {
-            Object::Blob(bytes) => Ok(Some((bytes, *executable))),
-            _ => Err(invalid("branch switch expected a file Blob")),
-        },
-        _ => Err(invalid(
-            "branch switch currently changes regular files in existing directories only; use worktree add --branch for this branch",
-        )),
-    }
 }
 
 fn display_path(path: &[Vec<u8>]) -> String {
@@ -468,11 +470,10 @@ fn orientation(
     engine: &Engine,
     change: &Difference,
 ) -> Result<bool> {
-    let before = file(engine, &change.before)?;
-    let after = file(engine, &change.after)?;
+    let (before, after) = (&change.before, &change.after);
     if dest.parent_id() != witness.parent
-        || before.map(|(_, exec)| exec) != witness.before.map(|b| b.mode & 0o100 != 0)
-        || after.map(|(_, exec)| exec) != witness.after.map(|b| b.mode & 0o100 != 0)
+        || (*before == Entry::Absent) != witness.before.is_none()
+        || (*after == Entry::Absent) != witness.after.is_none()
         || witness.before == witness.after
     {
         return Err(invalid(
@@ -491,16 +492,16 @@ fn orientation(
             )));
         }
     };
-    let (live_bytes, escrow_bytes) = if applied {
+    let (live_entry, escrow_entry) = if applied {
         (after, before)
     } else {
         (before, after)
     };
-    if let (Some(binding), Some((bytes, _))) = (live, live_bytes) {
-        dest.verify(binding, bytes)?;
+    if let Some(binding) = live {
+        dest.verify(binding, engine, live_entry)?;
     }
-    if let (Some(binding), Some((bytes, _))) = (escrow, escrow_bytes) {
-        stage.verify(slot, binding, bytes)?;
+    if let Some(binding) = escrow {
+        stage.verify(slot, binding, engine, escrow_entry)?;
     }
     Ok(applied)
 }

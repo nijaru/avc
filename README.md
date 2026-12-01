@@ -60,7 +60,7 @@ avc branch list
 avc --experimental branch switch main
 ```
 
-AVC checks the files that differ between the branches before changing them. Unrelated edits stay where they are. For now, the switch handles regular files in existing directories on Linux and macOS; follow the [switch and recovery guide](docs/ux.md#switch-branches-in-this-directory) for other changes or an interrupted switch.
+AVC checks the files that differ between the branches before changing them. Unrelated edits stay where they are. On Linux and macOS, the switch also handles new or removed directories and symlinks. See the [switch and recovery guide](docs/ux.md#switch-branches-in-this-directory) for limits and what to do after an interruption.
 
 To work on two branches side by side, open another directory:
 

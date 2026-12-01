@@ -3527,10 +3527,31 @@ fn has_secret(data: &[u8]) -> bool {
 fn local_native_push_stages_only_missing_objects_before_borrowing_receiver() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let f = Fixture::new();
+    let mut f = Fixture::new();
+    // Force the corrupt slot below into a later cat-file window. Populate
+    // the old source before native import, so only the edited path is new.
+    let mut filler = Vec::new();
+    for i in 0..40 {
+        let bytes = format!("unchanged {i:02}\n");
+        let oid = hash(&f.git, "blob", bytes.as_bytes());
+        f.listing
+            .extend_from_slice(format!("100644 blob {oid}\tfiller-{i:02}\0").as_bytes());
+        filler.push(oid);
+    }
+    f.tree = text(git(&f.git, &["mktree", "-z"], &f.listing));
+    let old = f.commit.to_string();
+    f.raw = commit_bytes(&f.tree, Some(&old[5..]), b"Wide old source\n");
+    f.commit = hash(&f.git, "commit", &f.raw).parse().unwrap();
+    let new = f.commit.to_string();
+    git(
+        &f.git,
+        &["update-ref", "refs/heads/main", &new[5..], &old[5..]],
+        b"",
+    );
     let (native, mut repo) = f.native();
     let name = track_main(&f, &mut repo);
-    put(&mut repo, "edit", b"README", b"new README\n");
+    let edit = b"new README 2\n";
+    put(&mut repo, "edit", b"README", edit);
     let revision = author(&mut repo, "Native <native@example.test>", "publish").to_string();
     let expected = f.commit.to_string();
     let work = tempfile::tempdir().unwrap();
@@ -3548,7 +3569,7 @@ fn local_native_push_stages_only_missing_objects_before_borrowing_receiver() {
         &wrapper,
         format!(
             r#"#!/bin/sh
-root='' kind='' write='' hash='' batch='' next=''
+root='' kind='' write='' hash='' batch='' cat='' buffered='' next=''
 for arg do
   case "$next" in
     root) root="$arg"; next=''; continue;;
@@ -3558,6 +3579,8 @@ for arg do
     --git-dir) next=root;;
     hash-object) hash=1;;
     --stdin-paths) batch=1;;
+    --batch-command) cat=1;;
+    --buffer) buffered=1;;
     -t) next=kind;;
     -w) write=1;;
   esac
@@ -3575,9 +3598,11 @@ if [ -n "$hash" ]; then
     printf 'check %s\n' "$kind" >> '{}'
   fi
 fi
+if [ -n "$cat" ] && [ -n "$buffered" ]; then printf 'slot batch\n' >> '{}'; fi
 exec '{}' "$@"
 "#,
             remote.display(),
+            commands.display(),
             commands.display(),
             commands.display(),
             git_exe.display()
@@ -3613,12 +3638,16 @@ exec '{}' "$@"
         .unwrap()
     };
 
-    // A well-formed but wrong payload in an old slot is not "present enough".
-    // It must refuse before an intent, before isolated writes or ref effects.
-    let original = hash(&remote, "blob", b"line one\r\nline two\n");
-    let other = hash(&remote, "blob", b"line Xne\r\nline two\n");
+    // A missing candidate slot in the first window cannot authorize writes
+    // when a later window contains a present but same-size corrupt slot.
+    let new_blob = text(git(&remote, &["hash-object", "--stdin"], edit));
+    let original = filler.iter().max().unwrap();
+    let other = hash(&remote, "blob", b"unchanged XX\n");
     let loose = |oid: &str| remote.join("objects").join(&oid[..2]).join(&oid[2..]);
-    let slot = loose(&original);
+    // There are at most 13 non-filler slots other than this blob.
+    assert!(filler.iter().filter(|oid| **oid < new_blob).count() + 13 < 32);
+    assert!(!loose(&new_blob).exists());
+    let slot = loose(original);
     let saved = work.path().join("original");
     fs::rename(&slot, &saved).unwrap();
     fs::copy(loose(&other), &slot).unwrap();
@@ -3628,13 +3657,32 @@ exec '{}' "$@"
     assert!(text(refusal.stderr).contains("stored Git candidate differs from plan"));
     assert!(repo.receipt("sparse-stage").unwrap().is_none());
     assert_eq!(objects(&remote), before);
-    assert!(!fs::read_to_string(&commands).unwrap().contains("write "));
+    assert!(!loose(&new_blob).exists());
+    assert_eq!(
+        text(git(&remote, &["rev-parse", "refs/heads/main"], b"")),
+        &expected[5..]
+    );
+    let refused_calls = fs::read_to_string(&commands).unwrap();
+    assert!(!refused_calls.contains("write "));
+    assert_eq!(
+        refused_calls
+            .lines()
+            .filter(|line| *line == "slot batch")
+            .count(),
+        1
+    );
     fs::rename(saved, slot).unwrap();
 
     fs::write(&commands, "").unwrap();
     success(run());
     let calls = fs::read_to_string(&commands).unwrap();
     assert!(!calls.lines().any(|line| line == "check blob"), "{calls}");
+    // Two full recipient scans plus both isolated and real write readbacks.
+    assert_eq!(
+        calls.lines().filter(|line| *line == "slot batch").count(),
+        4,
+        "{calls}"
+    );
     // One batch per kind for graph projection, private staging qualification,
     // and the actual receiver recheck after intent; never per structured object.
     for kind in ["check tree", "check commit"] {
@@ -3669,10 +3717,7 @@ exec '{}' "$@"
         )),
         &expected[5..]
     );
-    assert_eq!(
-        git(&remote, &["show", "refs/heads/main:README"], b""),
-        b"new README\n"
-    );
+    assert_eq!(git(&remote, &["show", "refs/heads/main:README"], b""), edit);
 }
 
 #[test]

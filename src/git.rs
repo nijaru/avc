@@ -346,23 +346,44 @@ impl GitStore {
 
     fn missing_planned_slots<'a>(
         &self,
-        objects: impl Iterator<Item = (GitOid, Kind, &'a [u8])>,
+        mut objects: impl Iterator<Item = (GitOid, Kind, &'a [u8])>,
     ) -> Result<Vec<GitOid>> {
+        const WINDOW: usize = 32;
         let (missing, status) = self.run_io(
-            &["cat-file", "--batch", "--no-use-mailmap"],
+            &[
+                "cat-file",
+                "--batch-command",
+                "--buffer",
+                "--no-use-mailmap",
+            ],
             |mut stdin, mut stdout| {
                 let mut missing = Vec::new();
-                for (oid, kind, raw) in objects {
-                    // One request in flight: --batch flushes each reply, and
-                    // neither pipe must hold the full input or output.
-                    writeln!(stdin, "{}", oid.hex())?;
-                    match read_object_frame(&mut stdout, oid, kind, MAX_OBJECT_BYTES)? {
-                        // The plan checked the collision-detecting hash and,
-                        // for structured objects, stock Git's grammar.
-                        // Equality carries those checks over to the slot.
-                        Some(actual) if actual == raw => {}
-                        Some(_) => return Err(invalid("stored Git candidate differs from plan")),
-                        None => missing.push(oid),
+                let mut window = Vec::with_capacity(WINDOW);
+                let mut requests = Vec::with_capacity(WINDOW * 50 + 6);
+                loop {
+                    window.extend(objects.by_ref().take(WINDOW));
+                    if window.is_empty() {
+                        break;
+                    }
+                    // Git defers all replies until flush. Queue only this
+                    // bounded window, then drain in order, one payload at a
+                    // time. Neither pipe must fit the object's contents.
+                    for (oid, _, _) in &window {
+                        writeln!(requests, "contents {}", oid.hex())?;
+                    }
+                    requests.extend_from_slice(b"flush\n");
+                    stdin.write_all(&requests)?;
+                    requests.clear();
+                    for (oid, kind, raw) in window.drain(..) {
+                        match read_object_frame(&mut stdout, oid, kind, MAX_OBJECT_BYTES)? {
+                            // Exact equality carries over the plan's SHA1CD
+                            // and stock structured grammar checks.
+                            Some(actual) if actual == raw => {}
+                            Some(_) => {
+                                return Err(invalid("stored Git candidate differs from plan"));
+                            }
+                            None => missing.push(oid),
+                        }
                     }
                 }
                 drop(stdin);

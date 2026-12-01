@@ -141,7 +141,9 @@ For a **foreign Git import anchor**, do **not** assign an arbitrary random Chang
 
 A zero-parent revision is an explicit native history root. Native imports of a *partially known* Git history must mark the foreign ancestry boundary in separate retained import metadata and never imply that the Git commit had no parents; this native root is an **import anchor**, not the authentic Git root. A native revision cannot refer to a foreign Git OID as if it were an AVC RevisionId. Order of multiple parents is intentional first-parent order followed by other parents; parent references are owning edges, unique and acyclic. Changing message/author/parents changes RevisionId; stable ChangeId supports history editing without mutating the old revision.
 
-Immutable detached signatures, external attestations, review/test approvals, and generated changed-path summaries are outside RevisionId. The revision cannot gain new canonical parents after its hash is published; foreign history expansion must be represented through the Git adapter/explicit migration, not a silently changed revision.
+Immutable detached signatures, external attestations, review/test approvals, and generated changed-path summaries are outside RevisionId. The revision cannot gain new canonical parents after its hash is published; foreign history expansion must make distinct native history views, not silently change a revision.
+
+**Before format freeze:** the experimental anchor above does not commit to its foreign-origin declaration. The [Git continuation gate](git.md#design-gate-continue-shared-history) requires the portable identity of Git imports (including anchors) to bind required projection evidence and refuse if it is absent. No replacement bytes are specified here.
 
 ## G. API invariants and availability
 

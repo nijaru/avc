@@ -3548,7 +3548,7 @@ fn local_native_push_stages_only_missing_objects_before_borrowing_receiver() {
         &wrapper,
         format!(
             r#"#!/bin/sh
-root='' kind='' write='' hash='' next=''
+root='' kind='' write='' hash='' batch='' next=''
 for arg do
   case "$next" in
     root) root="$arg"; next=''; continue;;
@@ -3557,6 +3557,7 @@ for arg do
   case "$arg" in
     --git-dir) next=root;;
     hash-object) hash=1;;
+    --stdin-paths) batch=1;;
     -t) next=kind;;
     -w) write=1;;
   esac
@@ -3570,6 +3571,7 @@ if [ -n "$hash" ]; then
     if [ "$root" = '{}' ]; then slot=receiver; else slot=scratch; fi
     printf 'write %s %s\n' "$slot" "$kind" >> '{}'
   else
+    [ -n "$batch" ] || {{ printf 'unexpected unbatched syntax check\n' >&2; exit 98; }}
     printf 'check %s\n' "$kind" >> '{}'
   fi
 fi
@@ -3633,8 +3635,15 @@ exec '{}' "$@"
     success(run());
     let calls = fs::read_to_string(&commands).unwrap();
     assert!(!calls.lines().any(|line| line == "check blob"), "{calls}");
-    assert!(calls.lines().any(|line| line == "check tree"));
-    assert!(calls.lines().any(|line| line == "check commit"));
+    // One batch per kind for graph projection, private staging qualification,
+    // and the actual receiver recheck after intent; never per structured object.
+    for kind in ["check tree", "check commit"] {
+        assert_eq!(
+            calls.lines().filter(|line| *line == kind).count(),
+            3,
+            "{calls}"
+        );
+    }
     let mut writes = calls
         .lines()
         .filter(|line| line.starts_with("write "))

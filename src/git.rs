@@ -39,6 +39,8 @@ pub(crate) use push::{inspect_upstream_ancestry, verify_upstream_advance, with_u
 mod remote;
 pub use remote::{GitHttpsOptions, GitUpstream};
 pub(crate) use remote::{StagedGit, StagedHttpsPush};
+mod syntax;
+use syntax::SyntaxBatch;
 
 #[cfg(test)]
 mod tests;
@@ -224,8 +226,23 @@ impl GitStore {
         args: &[impl AsRef<OsStr>],
         exchange: impl FnOnce(ChildStdin, BufReader<ChildStdout>) -> Result<T>,
     ) -> Result<(T, ExitStatus)> {
+        let mut command = self.command();
+        command.args(args);
+        Self::checked_io(command, |child, stdout| {
+            let stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| invalid("Git stdin unavailable"))?;
+            exchange(stdin, stdout)
+        })
+    }
+
+    fn checked_io<T>(
+        mut command: Command,
+        exchange: impl FnOnce(&mut Child, BufReader<ChildStdout>) -> Result<T>,
+    ) -> Result<(T, ExitStatus)> {
         std::thread::scope(|scope| {
-            let mut child = Reap(self.command().args(args).spawn()?);
+            let mut child = Reap(command.spawn()?);
             let mut stderr = child
                 .0
                 .stderr
@@ -250,17 +267,12 @@ impl GitStore {
                     }
                 })?;
             let result = (|| {
-                let stdin = child
-                    .0
-                    .stdin
-                    .take()
-                    .ok_or_else(|| invalid("Git stdin unavailable"))?;
                 let stdout = child
                     .0
                     .stdout
                     .take()
                     .ok_or_else(|| invalid("Git stdout unavailable"))?;
-                let value = exchange(stdin, BufReader::new(stdout))?;
+                let value = exchange(&mut child.0, BufReader::new(stdout))?;
                 Ok((value, child.0.wait()?))
             })();
             // On EVERY error, kill/reap before joining the stderr reader. In
@@ -448,9 +460,6 @@ impl GitStore {
                     return Err(Error::Limit("linear Git update commits"));
                 }
                 let raw = import.read(cursor, Kind::Commit)?;
-                if self.hash(Kind::Commit, &raw, false)? != cursor {
-                    return Err(invalid("Git continuation commit hash mismatch"));
-                }
                 let commit = parse_commit(cursor, raw)?;
                 let [parent] = commit.parents.as_slice() else {
                     return Err(invalid(
@@ -483,11 +492,12 @@ impl GitStore {
         &self,
         read: impl FnOnce(&mut Import<'_>) -> Result<T>,
     ) -> Result<(T, Engine)> {
-        let (result, status) = self.run_io(
+        let ((output, native, syntax), status) = self.run_io(
             &["cat-file", "--batch", "--no-use-mailmap"],
             |stdin, stdout| {
                 let mut import = Import {
                     store: self,
+                    syntax: SyntaxBatch::default(),
                     stdin,
                     stdout,
                     native: Engine::new(),
@@ -500,13 +510,14 @@ impl GitStore {
                 let output = read(&mut import)?;
                 drop(import.stdin);
                 require_batch_eof(&mut import.stdout)?;
-                Ok((output, import.native))
+                Ok((output, import.native, import.syntax))
             },
         )?;
         if !status.success() {
             return Err(invalid("Git plumbing subprocess failed"));
         }
-        Ok(result)
+        syntax.finish(self)?;
+        Ok((output, native))
     }
 }
 
@@ -616,6 +627,7 @@ impl Bounds {
 
 struct Import<'a> {
     store: &'a GitStore,
+    syntax: SyntaxBatch,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     native: Engine,
@@ -644,12 +656,9 @@ impl Import<'_> {
         if hash_object(kind, &raw)? != oid {
             return Err(invalid("Git object hash mismatch"));
         }
-        // Blob payloads are opaque byte strings. Collision-detecting SHA-1
-        // already checks their exact Git framing and identity. Keep Git's
-        // additional grammar and filesystem-alias validation for trees.
-        if kind == Kind::Tree && self.store.hash(kind, &raw, false)? != oid {
-            return Err(invalid("Git object hash mismatch"));
-        }
+        // Only private scratch can observe these bytes until all grammar
+        // batches and the complete cat-file session have succeeded.
+        self.syntax.add(self.store, kind, oid, &raw)?;
         Ok(raw)
     }
 
@@ -1025,13 +1034,18 @@ impl PlannedObjects {
     }
 
     fn validate_pending(&mut self, store: &GitStore) -> Result<()> {
-        for oid in self.unchecked.drain(..) {
-            let (kind, raw) = &self.objects[&oid];
-            if store.hash(*kind, raw, false)? != oid {
-                return Err(invalid("Git admission hash mismatch"));
-            }
-        }
+        self.check_syntax(store, self.unchecked.iter().copied())?;
+        self.unchecked.clear();
         Ok(())
+    }
+
+    fn check_syntax(&self, store: &GitStore, ids: impl Iterator<Item = GitOid>) -> Result<()> {
+        let mut batch = SyntaxBatch::default();
+        for oid in ids {
+            let (kind, raw) = &self.objects[&oid];
+            batch.add(store, *kind, oid, raw)?;
+        }
+        batch.finish(store)
     }
 }
 
@@ -1064,6 +1078,12 @@ impl GitPlan {
     }
 
     pub fn tree(&mut self, store: &GitStore, engine: &Engine, root: Id) -> Result<GitOid> {
+        let tree = self.plan_tree(engine, root)?;
+        self.verify_syntax(store)?;
+        Ok(tree)
+    }
+
+    pub(crate) fn plan_tree(&mut self, engine: &Engine, root: Id) -> Result<GitOid> {
         let result = (|| {
             if self.failed {
                 return Err(invalid("Git preflight plan has failed"));
@@ -1074,7 +1094,6 @@ impl GitPlan {
             if !info.native_candidate {
                 return Err(invalid("native empty directory entries cannot be exported"));
             }
-            self.planned.validate_pending(store)?;
             self.native_roots.insert(root);
             Ok(info.oid)
         })();
@@ -1109,6 +1128,18 @@ impl GitPlan {
         revision: &Revision,
         parents: &[GitOid],
     ) -> Result<GitOid> {
+        let commit = self.plan_commit(store, revision_id, revision, parents)?;
+        self.verify_syntax(store)?;
+        Ok(commit)
+    }
+
+    pub(crate) fn plan_commit(
+        &mut self,
+        store: &GitStore,
+        revision_id: Id,
+        revision: &Revision,
+        parents: &[GitOid],
+    ) -> Result<GitOid> {
         let result = (|| {
             if self.failed {
                 return Err(invalid("Git preflight plan has failed"));
@@ -1127,10 +1158,17 @@ impl GitPlan {
                     store.object(*parent, Kind::Commit, MAX_OBJECT_BYTES)?;
                 }
             }
-            let oid = self.planned.add(Kind::Commit, raw.as_bytes())?;
-            self.planned.validate_pending(store)?;
-            Ok(oid)
+            self.planned.add(Kind::Commit, raw.as_bytes())
         })();
+        self.failed |= result.is_err();
+        result
+    }
+
+    /// Repository projection may accumulate the graph first, but must finish
+    /// stock grammar checks before returning any planned projection.
+    pub(crate) fn verify_syntax(&mut self, store: &GitStore) -> Result<()> {
+        self.usable_objects()?;
+        let result = self.planned.validate_pending(store);
         self.failed |= result.is_err();
         result
     }
@@ -1219,11 +1257,7 @@ impl PlannedObjects {
         // Check structured-object admission in this store, and check every
         // present slot against the exact bytes in the plan, including blobs.
         // Opaque references outside the plan are not availability claims.
-        for (oid, (kind, raw)) in &self.objects {
-            if *kind != Kind::Blob && store.hash(*kind, raw, false)? != *oid {
-                return Err(invalid("Git admission hash mismatch"));
-            }
-        }
+        self.check_syntax(store, self.objects.keys().copied())?;
         let mut missing = store.missing_planned_slots(
             self.objects
                 .iter()

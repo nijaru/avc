@@ -454,7 +454,7 @@ impl Repository {
                     verify_projected_parents(value, &original.parents, &parents)?;
                     plan.original(&engine, value.root, &original)?
                 } else {
-                    let oid = plan.commit(git, id, value, &parents)?;
+                    let oid = plan.plan_commit(git, id, value, &parents)?;
                     check_export_mapping(&self.connection, id, oid)?;
                     translations.insert(id, oid);
                     oid
@@ -462,8 +462,8 @@ impl Repository {
                 mapped.insert(id, oid);
             } else if seen.insert(id) {
                 if value.git_origin.is_none() {
-                    // Validate source even when a prior export cached its OID.
-                    plan.tree(git, &engine, value.root)?;
+                    // Check source even when a prior export cached its OID.
+                    plan.plan_tree(&engine, value.root)?;
                 }
                 pending.push((id, true));
                 pending.extend(value.parents.iter().map(|id| (*id, false)));
@@ -473,6 +473,7 @@ impl Repository {
             .get(&revision)
             .copied()
             .ok_or_else(|| invalid("missing Git candidate"))?;
+        plan.verify_syntax(git)?;
         Ok(PreparedExport {
             plan,
             commit,

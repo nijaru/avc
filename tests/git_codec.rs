@@ -1393,8 +1393,9 @@ fn source_import_checks_one_complete_batch_before_admitting_objects() {
             "ok" => {
                 let root = result.unwrap();
                 let children = engine.list(root, &[]).unwrap();
-                assert_eq!(children.len(), 2);
-                assert_ne!(children[0].1, children[1].1);
+                assert_eq!(children.len(), 3);
+                assert_ne!(children[0].1, children[2].1);
+                assert_eq!(engine.list(root, &[b"nested".to_vec()]).unwrap().len(), 1);
             }
             fault => {
                 let expected = match fault {
@@ -1402,6 +1403,11 @@ fn source_import_checks_one_complete_batch_before_admitting_objects() {
                     "trailing" => "unexpected trailing Git batch output",
                     "exit" => "Git plumbing subprocess failed",
                     "wrong-blob" => "Git object hash mismatch",
+                    "syntax-short" => "incomplete Git syntax batch",
+                    "syntax-wrong" => "Git syntax batch OID mismatch",
+                    "syntax-trailing" => "unexpected trailing Git batch output",
+                    "syntax-diagnostic" => "emitted diagnostics",
+                    "syntax-exit" => "Git syntax batch failed",
                     _ => panic!("unknown fixture mode {fault}"),
                 };
                 let error = result.unwrap_err().to_string();
@@ -1428,8 +1434,12 @@ fn source_import_checks_one_complete_batch_before_admitting_objects() {
     let (dir, _) = init();
     let first = put(dir.path(), "blob", b"good");
     let second = put(dir.path(), "blob", b"also good");
+    let mut child = Vec::new();
+    tree_entry(&mut child, b"100644", b"inner", first);
+    let child = put(dir.path(), "tree", &child);
     let mut bytes = Vec::new();
     tree_entry(&mut bytes, b"100644", b"first", first);
+    tree_entry(&mut bytes, b"40000", b"nested", child);
     tree_entry(&mut bytes, b"100644", b"second", second);
     let root = put(dir.path(), "tree", &bytes);
     let real_git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
@@ -1442,8 +1452,9 @@ fn source_import_checks_one_complete_batch_before_admitting_objects() {
     std::fs::create_dir(&bin).unwrap();
     let script = bin.join("git");
     let log = dir.path().join("commands");
+    let real = "exec \"$real\" \"$@\"";
     for (mode, body) in [
-        ("ok", "exec \"$real\" \"$@\"".to_owned()),
+        ("ok", real.to_owned()),
         (
             "diagnostic",
             "\"$real\" \"$@\" || exit; printf warning >&2; exit 0".to_owned(),
@@ -1460,10 +1471,36 @@ fn source_import_checks_one_complete_batch_before_admitting_objects() {
                 bare(second),
             ),
         ),
+        (
+            "syntax-short",
+            format!(
+                r#""$real" "$@" > '{0}.out' || exit; IFS= read -r first < '{0}.out'; printf '%s\n' "$first""#,
+                log.display()
+            ),
+        ),
+        ("syntax-wrong", "printf '%040d\\n' 0".to_owned()),
+        (
+            "syntax-trailing",
+            "\"$real\" \"$@\" || exit; printf x".to_owned(),
+        ),
+        (
+            "syntax-diagnostic",
+            "\"$real\" \"$@\" || exit; printf warning >&2; exit 0".to_owned(),
+        ),
+        (
+            "syntax-exit",
+            "\"$real\" \"$@\" || exit; exit 71".to_owned(),
+        ),
     ] {
+        let syntax_mode = mode.starts_with("syntax-");
+        let (objects, syntax) = if syntax_mode {
+            (real, body.as_str())
+        } else {
+            (body.as_str(), real)
+        };
         std::fs::write(&log, "").unwrap();
         std::fs::write(&script, format!(
-            "#!/bin/sh\nreal='{}'\nfor arg do\n  if [ \"$arg\" = cat-file ]; then\n    printf 'cat-file\\n' >> '{}'\n    {body}\n    exit $?\n  fi\ndone\nexec \"$real\" \"$@\"\n", real_git.display(), log.display(),
+            "#!/bin/sh\nreal='{}'\nfor arg do\n  case \"$arg\" in\n    cat-file) printf 'cat-file\\n' >> '{}'\n      {objects}\n      exit $?;;\n    --stdin-paths) printf 'syntax\\n' >> '{}'\n      {syntax}\n      exit $?;;\n  esac\ndone\nexec \"$real\" \"$@\"\n", real_git.display(), log.display(), log.display(),
         )).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
         let result = Command::new(std::env::current_exe().unwrap())
@@ -1477,7 +1514,11 @@ fn source_import_checks_one_complete_batch_before_admitting_objects() {
         assert!(result.status.success(), "{mode}: {result:?}");
         assert_eq!(
             std::fs::read_to_string(&log).unwrap(),
-            "cat-file\n",
+            if mode == "ok" || syntax_mode {
+                "cat-file\nsyntax\n"
+            } else {
+                "cat-file\n"
+            },
             "{mode}"
         );
     }

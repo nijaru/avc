@@ -3,7 +3,8 @@
 //! SQLite WAL/FULL owns canonical payloads, selection and the immutable journal.
 //! Each selection or independent named-reference transition commits with its ACK.
 //! Compression, extents, large-object streaming, deletion and GC are deferred.
-//! All closure operations buffer bounded data (and may hold several copies).
+//! Closure materialization and transfers buffer bounded data. Read-only
+//! revision verification retains graph context, not the historical payloads.
 //! No leases are needed while retained object rows are never removed or changed.
 //!
 //! Requires a trusted administration directory and a local filesystem honoring
@@ -705,6 +706,27 @@ impl Repository {
 
     pub fn load_root(&self, root: Id) -> Result<Engine> {
         self.load_roots([root])
+    }
+
+    /// Check every native owning object and its source context without retaining
+    /// historical payloads. This verifies native custody, not adapter evidence
+    /// or remote Git availability. Source-only verification retains its byte bound.
+    pub fn verify(&self, root: Id) -> Result<()> {
+        self.ensure_idle()?;
+        let mut limits = limits();
+        if root.kind == crate::REVISION_KIND {
+            // A materialized closure's byte budget is not a history lifetime
+            // limit. Object and graph-work bounds, including row size, remain.
+            limits.bytes = usize::MAX;
+        }
+        let mut statement = self
+            .connection
+            .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
+        crate::engine::verify_loaded(root, limits, MAX_OBJECT_BYTES, |id| {
+            let mut rows = statement.query([id.to_bytes()?.as_slice()])?;
+            let row = rows.next()?.ok_or(Error::MissingObject(id))?;
+            Ok(Object::decode(id, checked_payload(row, 0, 1)?)?)
+        })
     }
 
     fn load_roots<const N: usize>(&self, roots: [Id; N]) -> Result<Engine> {

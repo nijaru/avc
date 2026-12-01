@@ -2483,7 +2483,7 @@ fn run(cli: CommandLine) -> Result<()> {
         }
         Command::Verify(args) => {
             let root = selected(&repo, args.root)?;
-            repo.load_root(root)?;
+            repo.verify(root)?;
             outln!("Complete present closure verified: {root}")?;
         }
         Command::Export(args) => {

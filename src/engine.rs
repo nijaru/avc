@@ -1,5 +1,6 @@
 //! In-memory canonical source authority. No filesystem or durable-custody claims.
 use crate::codec::{Entry, Error, Id, Node, Object, Result};
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 mod merge;
 mod proof;
@@ -228,7 +229,8 @@ impl Engine {
         limits: Limits,
         exact: bool,
     ) -> Result<()> {
-        let mut verifier = Verifier::new(&objects, limits);
+        let mut verifier =
+            Verifier::new(|id| objects.get(&id).ok_or(Error::NeedObjects(id)), limits);
         for root in roots {
             verifier.verify(root)?;
         }
@@ -274,7 +276,7 @@ impl Engine {
     ) -> Result<BTreeSet<Id>> {
         let mut verifier = Verifier {
             max_object_bytes,
-            ..Verifier::new(&self.objects, limits)
+            ..Verifier::new(|id| self.object(id), limits)
         };
         verifier.verify(root)?;
         Ok(verifier.visited)
@@ -1037,8 +1039,26 @@ fn validate_nonempty(path: &[Vec<u8>]) -> Result<()> {
     Ok(())
 }
 
-struct Verifier<'a> {
-    objects: &'a BTreeMap<Id, Object>,
+/// Verify an exact graph without materializing it. The caller loads decoded
+/// records on demand and supplies storage errors; the same verifier owns
+/// both in-memory and stored graph checks.
+pub(crate) fn verify_loaded<E: From<Error>>(
+    root: Id,
+    limits: Limits,
+    max_object_bytes: usize,
+    load: impl FnMut(Id) -> std::result::Result<Object, E>,
+) -> std::result::Result<(), E> {
+    Verifier {
+        max_object_bytes,
+        ..Verifier::new(load, limits)
+    }
+    .verify(root)
+}
+
+type VerifyResult<T, E> = std::result::Result<T, E>;
+
+struct Verifier<L> {
+    load: L,
     limits: Limits,
     max_object_bytes: usize,
     visited: BTreeSet<Id>,
@@ -1048,10 +1068,15 @@ struct Verifier<'a> {
     bindings: usize,
     bytes: usize,
 }
-impl<'a> Verifier<'a> {
-    fn new(objects: &'a BTreeMap<Id, Object>, limits: Limits) -> Self {
+impl<L, O, E> Verifier<L>
+where
+    L: FnMut(Id) -> VerifyResult<O, E>,
+    O: Borrow<Object>,
+    E: From<Error>,
+{
+    fn new(load: L, limits: Limits) -> Self {
         Self {
-            objects,
+            load,
             limits,
             max_object_bytes: usize::MAX,
             visited: BTreeSet::new(),
@@ -1062,11 +1087,12 @@ impl<'a> Verifier<'a> {
             bytes: 0,
         }
     }
-    fn object(&mut self, id: Id) -> Result<&'a Object> {
-        let object = self.objects.get(&id).ok_or(Error::NeedObjects(id))?;
+    fn object(&mut self, id: Id) -> VerifyResult<O, E> {
+        let loaded = (self.load)(id)?;
         if self.visited.insert(id) {
+            let object = loaded.borrow();
             if self.visited.len() > self.limits.objects {
-                return Err(Error::Limit("verification objects"));
+                return Err(Error::Limit("verification objects").into());
             }
             let encoded;
             let payload = match object {
@@ -1077,22 +1103,22 @@ impl<'a> Verifier<'a> {
                 }
             };
             if payload.len() > self.max_object_bytes {
-                return Err(Error::Limit("object payload bytes"));
+                return Err(Error::Limit("object payload bytes").into());
             }
             self.bytes = self
                 .bytes
                 .checked_add(payload.len())
                 .ok_or(Error::Limit("verification bytes"))?;
             if self.bytes > self.limits.bytes {
-                return Err(Error::Limit("verification bytes"));
+                return Err(Error::Limit("verification bytes").into());
             }
             if Id::hash(object.kind(), payload)? != id {
-                return Err(invalid("object identity mismatch"));
+                return Err(invalid("object identity mismatch").into());
             }
         }
-        Ok(object)
+        Ok(loaded)
     }
-    fn verify(&mut self, root: Id) -> Result<()> {
+    fn verify(&mut self, root: Id) -> VerifyResult<(), E> {
         // Revision ancestry is iterative: history length is not source depth.
         let mut pending = vec![root];
         let mut seen = BTreeSet::new();
@@ -1100,7 +1126,7 @@ impl<'a> Verifier<'a> {
             if !seen.insert(id) {
                 continue;
             }
-            match self.object(id)? {
+            match self.object(id)?.borrow() {
                 Object::Revision(revision) => {
                     self.source_root(revision.root)?;
                     pending.extend(&revision.parents);
@@ -1108,20 +1134,26 @@ impl<'a> Verifier<'a> {
                 Object::Map(_) | Object::Conflict(_) => {
                     self.source_root(id)?;
                 }
-                _ => return Err(invalid("invalid protected root")),
+                _ => return Err(invalid("invalid protected root").into()),
             }
         }
         Ok(())
     }
-    fn source_root(&mut self, id: Id) -> Result<Bounds> {
-        match self.object(id)? {
+    fn source_root(&mut self, id: Id) -> VerifyResult<Bounds, E> {
+        // A verified directory can also be a root. Path conflicts cannot.
+        if matches!(id.kind, crate::MAP_LEAF_KIND | crate::MAP_BRANCH_KIND)
+            && let Some(&bounds) = self.roots.get(&id)
+        {
+            return Ok(bounds);
+        }
+        match self.object(id)?.borrow() {
             Object::Map(_) => {}
             Object::Conflict(conflict) if conflict.region == 1 => {}
-            _ => return Err(invalid("invalid source-root type/region")),
+            _ => return Err(invalid("invalid source-root type/region").into()),
         }
         self.source(id, 0)
     }
-    fn source(&mut self, id: Id, depth: usize) -> Result<Bounds> {
+    fn source(&mut self, id: Id, depth: usize) -> VerifyResult<Bounds, E> {
         enum Task {
             Visit(Id, usize),
             Finish(Id, bool, Vec<(usize, Entry)>),
@@ -1131,15 +1163,15 @@ impl<'a> Verifier<'a> {
             match task {
                 Task::Visit(current, depth) => {
                     if depth > 256 {
-                        return Err(invalid("source nesting bound"));
+                        return Err(invalid("source nesting bound").into());
                     }
                     if self.roots.contains_key(&current) {
                         continue;
                     }
                     if !self.active.insert(current) {
-                        return Err(invalid("owning cycle"));
+                        return Err(invalid("owning cycle").into());
                     }
-                    let (is_map, entries) = match self.object(current)? {
+                    let (is_map, entries) = match self.object(current)?.borrow() {
                         Object::Map(_) => {
                             let mut entries = Vec::new();
                             self.map(current, &[], &mut entries)?;
@@ -1160,7 +1192,7 @@ impl<'a> Verifier<'a> {
                                 .map(|(entry, _)| (0, entry.clone()))
                                 .collect(),
                         ),
-                        _ => return Err(invalid("expected source value")),
+                        _ => return Err(invalid("expected source value").into()),
                     };
                     let mut dependencies = Vec::new();
                     for (_, entry) in &entries {
@@ -1188,7 +1220,7 @@ impl<'a> Verifier<'a> {
                             .max(name_len + child.bytes + usize::from(is_map && child.depth != 0));
                     }
                     if result.depth > 256 || result.bytes > 4096 {
-                        return Err(invalid("source path bounds"));
+                        return Err(invalid("source path bounds").into());
                     }
                     self.active.remove(&current);
                     self.roots.insert(current, result);
@@ -1197,29 +1229,41 @@ impl<'a> Verifier<'a> {
         }
         Ok(self.roots[&id])
     }
-    fn entry_source(&mut self, entry: &Entry) -> Result<Option<Id>> {
+    fn entry_source(&mut self, entry: &Entry) -> VerifyResult<Option<Id>, E> {
         match entry {
             Entry::Absent => Ok(None),
-            Entry::File { blob, .. } | Entry::Symlink(blob) => match self.object(*blob)? {
-                Object::Blob(_) => Ok(None),
-                _ => Err(invalid("expected blob dependency")),
-            },
+            Entry::File { blob, .. } | Entry::Symlink(blob) => {
+                // Identity validation established the type on the first read.
+                // Never read shared large blobs again just to check the edge.
+                if blob.kind == crate::BLOB_KIND && self.visited.contains(blob) {
+                    return Ok(None);
+                }
+                match self.object(*blob)?.borrow() {
+                    Object::Blob(_) => Ok(None),
+                    _ => Err(invalid("expected blob dependency").into()),
+                }
+            }
             Entry::Directory(id) => {
-                if !matches!(self.object(*id)?, Object::Map(_)) {
-                    return Err(invalid("directory reference kind"));
+                if !matches!(self.object(*id)?.borrow(), Object::Map(_)) {
+                    return Err(invalid("directory reference kind").into());
                 }
                 Ok(Some(*id))
             }
             Entry::Conflict(id) => {
-                match self.object(*id)? {
+                match self.object(*id)?.borrow() {
                     Object::Conflict(conflict) if conflict.region == 0 => {}
-                    _ => return Err(invalid("path conflict region")),
+                    _ => return Err(invalid("path conflict region").into()),
                 }
                 Ok(Some(*id))
             }
         }
     }
-    fn map(&mut self, id: Id, prefix: &[u8], output: &mut Vec<(Vec<u8>, Entry)>) -> Result<u32> {
+    fn map(
+        &mut self,
+        id: Id,
+        prefix: &[u8],
+        output: &mut Vec<(Vec<u8>, Entry)>,
+    ) -> VerifyResult<u32, E> {
         enum Task {
             Visit(Id, usize, Option<u8>),
             Finish(Id, u32, u32, Vec<Id>),
@@ -1233,12 +1277,12 @@ impl<'a> Verifier<'a> {
                     prefix.truncate(length);
                     prefix.extend(slot);
                     if prefix.len() > 510 {
-                        return Err(invalid("radix key bound"));
+                        return Err(invalid("radix key bound").into());
                     }
                     if !active.insert(current) {
-                        return Err(invalid("owning cycle"));
+                        return Err(invalid("owning cycle").into());
                     }
-                    match self.object(current)? {
+                    match self.object(current)?.borrow() {
                         Object::Map(Node::Leaf(entries)) => {
                             for (suffix, entry) in entries {
                                 let mut key = prefix.clone();
@@ -1256,7 +1300,7 @@ impl<'a> Verifier<'a> {
                         }) => {
                             prefix.extend(suffix);
                             if prefix.len() > 510 {
-                                return Err(invalid("radix key bound"));
+                                return Err(invalid("radix key bound").into());
                             }
                             if let Some(entry) = terminal {
                                 self.map_binding(&prefix, entry, output)?;
@@ -1271,19 +1315,19 @@ impl<'a> Verifier<'a> {
                                 pending.push(Task::Visit(*child, prefix.len(), Some(*slot)));
                             }
                         }
-                        _ => return Err(invalid("wrong map dependency kind")),
+                        _ => return Err(invalid("wrong map dependency kind").into()),
                     }
                 }
                 Task::Finish(current, count, mut total, children) => {
                     for child in children {
                         let size = self.counts[&child];
                         if size == 0 {
-                            return Err(invalid("empty radix partition"));
+                            return Err(invalid("empty radix partition").into());
                         }
                         total = total.checked_add(size).ok_or(Error::Limit("map count"))?;
                     }
                     if total != count {
-                        return Err(invalid("forged map count"));
+                        return Err(invalid("forged map count").into());
                     }
                     self.counts.insert(current, count);
                     active.remove(&current);
@@ -1298,7 +1342,7 @@ impl<'a> Verifier<'a> {
         key: &[u8],
         entry: &Entry,
         output: &mut Vec<(Vec<u8>, Entry)>,
-    ) -> Result<()> {
+    ) -> VerifyResult<(), E> {
         let name = bytes_from_nibbles(key)?;
         validate_name(&name)?;
         self.bindings = self
@@ -1306,7 +1350,7 @@ impl<'a> Verifier<'a> {
             .checked_add(1)
             .ok_or(Error::Limit("verification bindings"))?;
         if self.bindings > self.limits.bindings {
-            return Err(Error::Limit("verification bindings"));
+            return Err(Error::Limit("verification bindings").into());
         }
         output.push((name, entry.clone()));
         Ok(())

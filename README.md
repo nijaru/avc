@@ -1,6 +1,6 @@
 # AVC
 
-AVC is an experimental local version control system with its own repository format. It stores exact source snapshots and keeps earlier revisions when you amend or rebase. Use Git to work with an existing Git team; Git does not store AVC’s local history or unfinished work.
+AVC is an experimental native version control system. Its goal is to let a team work together and recover its work without needing another VCS. Today it stores exact source snapshots and keeps earlier revisions when you amend or rebase. Git interoperability lets you bring projects in, collaborate with Git users, and export representable history. Git does not store AVC’s local history or unfinished work.
 
 **Keep the original project and independent backups.** AVC is still `0.0.1`, with an unreleased repository format.
 
@@ -93,7 +93,7 @@ To back out a published commit without rewriting the branch, save its inverse wi
 
 The current database schema is **33**. Older stores are refused unchanged. Keep the build that created your backups. [Selected-history export](docs/ux.md#resume-a-capture-in-an-independent-repository) can carry the selected source, authored ancestry, and Git origins into a fresh store. Git histories exported with the earlier experimental `AVCHIS02` framing are refused. It is not a full backup and does not carry branches, upstream bindings, receipts, worktree registrations, or live files. Plain `export` transfers source, not history.
 
-AVC is for bounded repositories today: 16 MiB per object; a verified closure is bounded by 256 MiB of encoded payloads and 100,000 objects. History operations can reach those limits before the current snapshot does. SQLite WAL with full synchronization is the durability boundary, not a hardware or power-loss guarantee. See [storage limits and recovery](docs/storage.md) and the [supported Git subset](docs/git.md#available-local-round-trip). Native hosting is not provided.
+AVC is for bounded repositories today: 16 MiB per object and 100,000 objects per closure. Buffered operations, including history transfer, cap encoded payloads at 256 MiB. `verify --root REVISION` checks historical payloads on demand, so it does not have that aggregate byte limit. SQLite WAL with full synchronization is the durability boundary, not a hardware or power-loss guarantee. See [storage limits and recovery](docs/storage.md) and the [supported Git subset](docs/git.md#available-local-round-trip). Native hosting is not provided.
 
 ## Development
 

@@ -95,6 +95,77 @@ fn explicit_commits_link_authored_history_without_capturing_source_edits() {
 }
 
 #[test]
+fn cli_verifies_history_beyond_the_buffer_limit_and_refuses_a_damaged_old_blob() {
+    use avc::repository::{MAX_CLOSURE_BYTES, MAX_OBJECT_BYTES};
+    use std::process::Command;
+
+    let project = tempfile::tempdir().unwrap();
+    let mut repo = Repository::init(project.path()).unwrap();
+    let len = MAX_OBJECT_BYTES - 1024;
+    let versions = MAX_CLOSURE_BYTES / len + 1;
+    let mut head = None;
+    let mut oldest = None;
+    for i in 0..versions {
+        let bytes = vec![u8::try_from(i).unwrap(); len];
+        if i == 0 {
+            oldest = Some(Id::hash(avc::BLOB_KIND, &bytes).unwrap());
+        }
+        let (engine, root) = source(&bytes);
+        let edit = repo
+            .commit_source(&engine, root, (i * 2) as u64, &format!("source-{i}"))
+            .unwrap();
+        head = Some(
+            repo.commit(
+                "Author",
+                "update",
+                edit.after.generation,
+                &format!("commit-{i}"),
+            )
+            .unwrap()
+            .after,
+        );
+    }
+    let head = head.unwrap();
+    let revision = head.revision.unwrap();
+    drop(repo);
+    let verify = |id: Id| {
+        Command::new(env!("CARGO_BIN_EXE_avc"))
+            .arg("--repository")
+            .arg(project.path())
+            .args(["verify", "--root", &id.to_string()])
+            .output()
+            .unwrap()
+    };
+    let verified = verify(revision);
+    assert!(verified.status.success(), "{verified:?}");
+
+    // Simulate a damaged store, not an ordinary AVC mutation. The bad bytes
+    // are the same length and only reachable through historical ancestry.
+    let db = rusqlite::Connection::open(project.path().join(".avc/store.sqlite")).unwrap();
+    db.execute_batch("DROP TRIGGER objects_no_update").unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE objects SET payload = ?1 WHERE id = ?2",
+            rusqlite::params![
+                vec![255u8; len],
+                oldest.unwrap().to_bytes().unwrap().as_slice()
+            ],
+        )
+        .unwrap(),
+        1
+    );
+    drop(db);
+    assert!(verify(head.root).status.success());
+    let refused = verify(revision);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("object hash mismatch"));
+    assert_eq!(
+        Repository::open(project.path()).unwrap().status().unwrap(),
+        head
+    );
+}
+
+#[test]
 fn commit_retries_preserve_generated_identity_and_reject_cross_operation_key_reuse() {
     let project = tempfile::tempdir().unwrap();
     let mut repo = Repository::init(project.path()).unwrap();

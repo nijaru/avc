@@ -16,7 +16,7 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::str::FromStr;
 
 use crate::engine::{Engine, Limits};
@@ -222,10 +222,7 @@ impl GitStore {
     fn run_io<T>(
         &self,
         args: &[impl AsRef<OsStr>],
-        exchange: impl FnOnce(
-            std::process::ChildStdin,
-            BufReader<std::process::ChildStdout>,
-        ) -> Result<T>,
+        exchange: impl FnOnce(ChildStdin, BufReader<ChildStdout>) -> Result<T>,
     ) -> Result<(T, ExitStatus)> {
         std::thread::scope(|scope| {
             let mut child = Reap(self.command().args(args).spawn()?);
@@ -425,23 +422,36 @@ impl GitStore {
     }
 
     pub fn import_source(&self, tree: GitOid, engine: &mut Engine) -> Result<Id> {
-        let mut import = Import {
-            store: self,
-            native: Engine::new(),
-            entries: 0,
-            git_budget: Budget::default(),
-            trees: BTreeMap::new(),
-            blobs: BTreeMap::new(),
-            active: BTreeSet::new(),
-        };
-        let (root, _) = import.tree(tree, 0)?;
+        let ((root, native), status) = self.run_io(
+            &["cat-file", "--batch", "--no-use-mailmap"],
+            |stdin, stdout| {
+                let mut import = Import {
+                    store: self,
+                    stdin,
+                    stdout,
+                    native: Engine::new(),
+                    entries: 0,
+                    git_budget: Budget::default(),
+                    trees: BTreeMap::new(),
+                    blobs: BTreeMap::new(),
+                    active: BTreeSet::new(),
+                };
+                let (root, _) = import.tree(tree, 0)?;
+                drop(import.stdin);
+                require_batch_eof(&mut import.stdout)?;
+                Ok((root, import.native))
+            },
+        )?;
+        if !status.success() {
+            return Err(invalid("Git plumbing subprocess failed"));
+        }
         // One final pass budgets the serialized native closure. The scratch
         // engine is bounded by the verified Git byte/object/entry budgets, but
         // radix expansion may exceed the native budget and must not leak into
         // the caller's authority. Bulk construction retains no edit orphans.
         let mut budget = Budget::default();
         let mut records = Vec::new();
-        for (id, object) in import.native.objects() {
+        for (id, object) in native.objects() {
             let raw = object.encode()?;
             budget.add(raw.len())?;
             records.push((id, raw));
@@ -544,6 +554,8 @@ impl Bounds {
 
 struct Import<'a> {
     store: &'a GitStore,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
     native: Engine,
     entries: usize,
     git_budget: Budget,
@@ -552,17 +564,38 @@ struct Import<'a> {
     active: BTreeSet<GitOid>,
 }
 impl Import<'_> {
+    fn read(&mut self, oid: GitOid, kind: Kind) -> Result<Vec<u8>> {
+        if self.git_budget.objects >= MAX_OBJECTS {
+            return Err(Error::Limit("Git closure objects"));
+        }
+        // Keep one request in flight so both pipes stay bounded even when
+        // reading a large object or traversing a wide directory.
+        writeln!(self.stdin, "{}", oid.hex())?;
+        let raw = read_object_frame(
+            &mut self.stdout,
+            oid,
+            kind,
+            MAX_CLOSURE_BYTES - self.git_budget.bytes,
+        )?
+        .ok_or_else(|| invalid("missing Git object"))?;
+        self.git_budget.add(raw.len())?;
+        if hash_object(kind, &raw)? != oid {
+            return Err(invalid("Git object hash mismatch"));
+        }
+        // Blob payloads are opaque byte strings. Collision-detecting SHA-1
+        // already checks their exact Git framing and identity. Keep Git's
+        // additional grammar and filesystem-alias validation for trees.
+        if kind == Kind::Tree && self.store.hash(kind, &raw, false)? != oid {
+            return Err(invalid("Git object hash mismatch"));
+        }
+        Ok(raw)
+    }
+
     fn blob(&mut self, oid: GitOid) -> Result<Id> {
         if let Some(id) = self.blobs.get(&oid) {
             return Ok(*id);
         }
-        if self.git_budget.objects >= MAX_OBJECTS {
-            return Err(Error::Limit("Git closure objects"));
-        }
-        let data = self
-            .store
-            .object(oid, Kind::Blob, MAX_CLOSURE_BYTES - self.git_budget.bytes)?;
-        self.git_budget.add(data.len())?;
+        let data = self.read(oid, Kind::Blob)?;
         let id = self.native.blob(data)?;
         self.blobs.insert(oid, id);
         Ok(id)
@@ -577,13 +610,7 @@ impl Import<'_> {
         if !self.active.insert(oid) {
             return Err(invalid("cyclic Git tree"));
         }
-        if self.git_budget.objects >= MAX_OBJECTS {
-            return Err(Error::Limit("Git closure objects"));
-        }
-        let raw = self
-            .store
-            .object(oid, Kind::Tree, MAX_CLOSURE_BYTES - self.git_budget.bytes)?;
-        self.git_budget.add(raw.len())?;
+        let raw = self.read(oid, Kind::Tree)?;
         let entries = parse_tree(&raw)?;
         self.entries += entries.len();
         if self.entries > MAX_ENTRIES {

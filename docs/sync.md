@@ -1,6 +1,6 @@
 # AVC native synchronization and partial repositories
 
-**Implementation contract (2026-11-04).** This document owns native object availability, remote requests and publication. Canonical source and proof rules live in [format](format.md), durable local ownership in [storage](storage.md), and [foreign Git interoperability](git.md) has its own adapter boundary. Native source control does **not** require a server.
+**Target contract (2026-11-04, scope reviewed 2026-12-01).** Demonstrate the complete local [conditional collaboration workflow](roadmap.md#design-and-release-gates) before committing to a native service or wire format. This document owns native object availability, remote requests and publication. Canonical source and proof rules live in [format](format.md), durable local ownership in [storage](storage.md), and [foreign Git interoperability](git.md) has its own adapter boundary. Native source control does **not** require a server.
 
 **Available offline:** `history receive` admits a complete, pinned native history bundle into an explicit name under its local generation. It requires shared native ancestry and commits the objects and receipt together without moving selection or writing files. See the [independent return workflow](ux.md#return-a-finished-native-revision). It does not implement remote authentication, promise-aware reads or transfer negotiation; the remote protocol below is still a target.
 

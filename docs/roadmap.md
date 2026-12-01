@@ -1,6 +1,6 @@
 # AVC implementation plan and release gates
 
-**Updated 2026-11-29.** The architecture has been **selected and implementation has begun**. This is the single actionable plan for local development. There is no parallel research-first redesign track. Architecture [design](design.md); canonical bytes/conflicts [format](format.md); local durability [storage](storage.md); native sync [sync](sync.md); Git adapter [git](git.md); CLI [UX](ux.md); rationale [research](research.md).
+**Updated 2026-12-01.** This is the implementation and verification plan. See [architecture](design.md), [canonical format](format.md), [storage](storage.md), [native sync](sync.md), [Git](git.md), [UX](ux.md) and [research](research.md) for their contracts and rationale.
 
 **Present state:** a new Rust library and experimental source/history repository and CLI now implement the current format in part. Independent Python vectors and current-format tests replace the retired prototype; this is not a migration of published data. The obsolete codec, old tests and studies remain intact in [the pinned previous repository revision](https://github.com/nijaru/avc/tree/af66a63898f383b596e4828199dc625a80e28a72), not as current normative code. Their old State/provenance kinds, 4 KiB leaves, driver and exact IDs remain superseded. Basic authored commits, first-parent log, selected-history transfer, tip amend, scoped metadata undo, single-change rebase and atomic linear restacking are implemented. The SHA-1 Git adapter imports and fetches exact tips and exports candidate objects with retained origins. Explicit existing leaf and recursive directory capture are implemented; a bounded branch switch and its recovery are implemented; a native sync service is not.
 
@@ -31,6 +31,13 @@
 The stage numbers below group concerns, not a requirement to finish every feature in one stage before starting the next. SQLite-only remains the one backend; no hardware-certification, GC, compression or hosting prerequisite is added. Further checks follow the features they protect. Stages 3 and 4 are partial, Stage 5 has an offline local slice, Stages 6 and 7 are unimplemented, and the format is not frozen.
 
 Current canonical checks are in the README. The independent reference's `--vectors` checks both byte grammar and rooted closure; `AVC_REFERENCE_CHECK=1 cargo test --locked --offline` also checks newly generated Rust roots against Python. The pure cost probe is `cargo run --release --locked --example source_cost -- 10000 [shared]`, not an end-to-end VCS benchmark.
+
+## Design and release gates
+
+1. **Remove measured work without changing guarantees.** Git import batches tree and blob reads; [the local benchmark](research.md#december-2026-design-review) checked exact upstream observations and updated bytes. Continue measuring real commands, separating subprocess cost, stock Git validation and transport.
+2. **Make the collaborative history model portable.** Compare directly importing verified successor commits with any compact continuation under the [Git design gate](git.md#design-gate-continue-shared-history). Verify clone → publish → peer advance → same-folder update → publish on a linear-history branch. Do not freeze a new object or export policy until exact ancestry, multiple import views and transfer pass.
+3. **Keep a portable exit for long histories.** Verify, export and import retained history beyond today's buffered closure size within bounded memory. Test interruption, tamper and exact identity, not just the existence of a database backup.
+4. **Qualify editor recovery and checkout-free work.** Protect dirty data and retain displaced editor saves on interruption; make exact recovery usable without decoding escrow slots. Compare an ordinary editor workflow and an independent conditional-source collaboration against Git + Jujutsu. Measure elapsed/tail time, memory and recovery effort. Do not prioritize a hosted protocol, VFS or composed writable folders before evidence justifies them.
 
 ## Local release candidate
 
@@ -206,4 +213,4 @@ Before declaring the supported format and workflows stable, require the checks b
 - Git interoperability with documented supported subset and exact refusal of lossy states; no silent move of foreign or public refs.
 - No implicit execution of untrusted source hooks or unsafe symlink/path traversal.
 
-**The core architecture is selected; the early Stage 1A experiment is a targeted product/semantic falsification gate, not a second architecture project.** There are no unresolved architecture choices requiring user input. Any future design change must cite a concrete failed invariant, uncovered essential workflow, or controlled material performance advantage. Revise one authoritative contract and dependent code, not a new parallel proposal. Do not start another broad research phase by default.
+Keep the selected architecture unless an exact invariant fails, an essential workflow cannot be represented, or a controlled whole-task measurement warrants a change. Revise the owning contract and dependent code together. The gates above are not a second backend or an open-ended research schedule.

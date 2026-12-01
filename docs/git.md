@@ -130,6 +130,12 @@ AVC first publishes a complete detached worktree at the unused destination. Then
 
 If the command is interrupted, check `status` in both directories. The printed request key can be used with `avc receipt KEY` from the original worktree, or rerun the same `git update --upstream NAME --to PATH` with `--request-key KEY` from there. Use the same mode and, for `--merge`, the same author and message. The retry uses the original absolute destination argument, not a new path lookup, and does not contact Git. If a directory was published but the branch did not move, it remains detached; leave it in place or use a different unused destination for the next attempt. AVC will not replace it.
 
+### Design gate: continue shared history
+
+The current fast-forward cannot advance a native-authored head, even when Git already contains its exact projection. For example, AVC publishes A and a stock Git peer publishes B on top. The current `--merge` route preserves A and B but publishes an extra merge commit, which a linear-history branch can reject. The target workflow retains A in native history, keeps B's original Git identity, and exports the next local change as a Git child of B. This is not implemented.
+
+Use exact Git parent evidence, not source equality, a trailer, or similarity. A revision's Git projection under a given export policy must not depend on the selected branch, importer cache, or destination. Direct import of verified representable intervening commits is the reference model. A compressed continuation is a candidate only if it declares skipped history and owns its immutable projection evidence. A native history transfer, export to a recipient that already owns Git ancestors, and a standalone Git history export are different custody promises. Raw commit links alone don't supply intermediate trees/blobs or side ancestry. Test transfer between independent native stores, overlapping imports, divergent/equal-tree rewrites and connectivity in both kinds of Git recipient before changing the canonical representation. Same-folder behavior must preserve unrelated live edits and handle interruption through the existing guarded workspace boundary.
+
 ### Replay a local change when the upstream moved
 
 For local commits you haven't shared, fetch and run:

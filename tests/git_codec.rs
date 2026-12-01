@@ -1374,6 +1374,114 @@ fn optional_read_requires_exact_missing_framing_and_successful_exit() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn source_import_checks_one_complete_batch_before_admitting_objects() {
+    use std::os::unix::fs::PermissionsExt;
+    const CASE: &str = "source_import_checks_one_complete_batch_before_admitting_objects";
+    if let Ok(dir) = std::env::var("AVC_IMPORT_BATCH_CHILD") {
+        let store = GitStore::open(Path::new(&dir)).unwrap();
+        let root: GitOid = std::env::var("AVC_IMPORT_BATCH_ROOT")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut engine = Engine::new();
+        let empty = engine.empty().unwrap();
+        let result = store.import_source(root, &mut engine);
+        match std::env::var("AVC_IMPORT_BATCH_MODE").unwrap().as_str() {
+            "ok" => {
+                let root = result.unwrap();
+                let children = engine.list(root, &[]).unwrap();
+                assert_eq!(children.len(), 2);
+                assert_ne!(children[0].1, children[1].1);
+            }
+            fault => {
+                let expected = match fault {
+                    "diagnostic" => "emitted diagnostics",
+                    "trailing" => "unexpected trailing Git batch output",
+                    "exit" => "Git plumbing subprocess failed",
+                    "wrong-blob" => "Git object hash mismatch",
+                    _ => panic!("unknown fixture mode {fault}"),
+                };
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains(expected), "{fault}: {error}");
+                assert_eq!(engine.object_count(), 1);
+                assert!(engine.list(empty, &[]).unwrap().is_empty());
+            }
+        }
+        return;
+    }
+    if std::env::var_os("AVC_IMPORT_BATCH_FIXTURE").is_none() {
+        // Isolate writing the executable fixture from concurrent test forks.
+        assert!(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", CASE, "--nocapture"])
+                .env("AVC_IMPORT_BATCH_FIXTURE", "1")
+                .stdout(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        );
+        return;
+    }
+    let (dir, _) = init();
+    let first = put(dir.path(), "blob", b"good");
+    let second = put(dir.path(), "blob", b"also good");
+    let mut bytes = Vec::new();
+    tree_entry(&mut bytes, b"100644", b"first", first);
+    tree_entry(&mut bytes, b"100644", b"second", second);
+    let root = put(dir.path(), "tree", &bytes);
+    let real_git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|path| path.join("git"))
+        .find(|path| path.is_file())
+        .unwrap()
+        .canonicalize()
+        .unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let script = bin.join("git");
+    let log = dir.path().join("commands");
+    for (mode, body) in [
+        ("ok", "exec \"$real\" \"$@\"".to_owned()),
+        (
+            "diagnostic",
+            "\"$real\" \"$@\" || exit; printf warning >&2; exit 0".to_owned(),
+        ),
+        (
+            "trailing",
+            "\"$real\" \"$@\" || exit; printf x; exit 0".to_owned(),
+        ),
+        ("exit", "\"$real\" \"$@\" || exit; exit 71".to_owned()),
+        (
+            "wrong-blob",
+            format!(
+                r#"while IFS= read -r oid; do if [ "$oid" = '{}' ]; then printf '%s blob 9\ncorrupted\n' "$oid"; else printf '%s\n' "$oid" | "$real" "$@" || exit; fi; done"#,
+                bare(second),
+            ),
+        ),
+    ] {
+        std::fs::write(&log, "").unwrap();
+        std::fs::write(&script, format!(
+            "#!/bin/sh\nreal='{}'\nfor arg do\n  if [ \"$arg\" = cat-file ]; then\n    printf 'cat-file\\n' >> '{}'\n    {body}\n    exit $?\n  fi\ndone\nexec \"$real\" \"$@\"\n", real_git.display(), log.display(),
+        )).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", CASE, "--nocapture"])
+            .env("PATH", &bin)
+            .env("AVC_IMPORT_BATCH_CHILD", dir.path())
+            .env("AVC_IMPORT_BATCH_ROOT", root.to_string())
+            .env("AVC_IMPORT_BATCH_MODE", mode)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{mode}: {result:?}");
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "cat-file\n",
+            "{mode}"
+        );
+    }
+}
+
 #[test]
 fn original_cache_does_not_grant_native_empty_directory_representability() {
     let (dir, source) = init();

@@ -173,4 +173,6 @@ A native thin client can prepare the same transformation from authenticated path
 
 ## I. Format conformance before a stable release
 
+Do not freeze revision bytes until the [Git continuation design gate](git.md#design-gate-continue-shared-history) can preserve exact foreign identity and native ancestry across independent stores. This gate does not change the object encodings specified here.
+
 Before this v1 encoding is labeled stable: implement an independent reference encoder/decoder; pin empty map, one file, wide directory, split/collapse, symlink, conflict, revision and long-name byte vectors; compare against the Rust engine; run randomized insertion orders and independent flat-tree oracles; fuzz bounded invalid lengths/tags/path and hash collisions; and prove a real interop round trip (export/import/restore across stores and both codecs). This stable-release gate is cross-implementation conformance and interop, not an exhaustive every-device/every-fault hardware matrix. Fault-case coverage extends with each feature lifecycle (GC checks only when deletion exists) and hardware power-loss behavior is outside the format contract. A demonstrated defect in this unreleased grammar should be corrected explicitly rather than hidden behind reader fallbacks.

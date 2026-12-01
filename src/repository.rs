@@ -722,11 +722,11 @@ impl Repository {
         let mut statement = self
             .connection
             .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
-        crate::engine::verify_loaded(root, limits, MAX_OBJECT_BYTES, |id| {
-            let mut rows = statement.query([id.to_bytes()?.as_slice()])?;
-            let row = rows.next()?.ok_or(Error::MissingObject(id))?;
-            Ok(Object::decode(id, checked_payload(row, 0, 1)?)?)
+        crate::engine::verify_loaded([root], limits, MAX_OBJECT_BYTES, |id| -> Result<_> {
+            query_payload(&mut statement, id, |raw| Ok(Object::decode(id, raw)?))?
+                .ok_or(Error::MissingObject(id))
         })
+        .map(drop)
     }
 
     fn load_roots<const N: usize>(&self, roots: [Id; N]) -> Result<Engine> {
@@ -812,6 +812,23 @@ impl Repository {
         prepared: Vec<(Id, Vec<u8>)>,
         mutation: Mutation<'_>,
     ) -> Result<SelectionReceipt> {
+        let origins = match mutation {
+            Mutation::ImportHistory { origins, .. } => origins,
+            Mutation::ImportGit { origin, .. } => std::slice::from_ref(origin),
+            _ => &[],
+        };
+        self.publish_with(expected_generation, request_key, mutation, |tx| {
+            git_bridge::insert_with_origins(tx, prepared, origins)
+        })
+    }
+
+    fn publish_with(
+        &mut self,
+        expected_generation: u64,
+        request_key: &str,
+        mutation: Mutation<'_>,
+        install: impl FnOnce(&Connection) -> Result<()>,
+    ) -> Result<SelectionReceipt> {
         let expected =
             i64::try_from(expected_generation).map_err(|_| Error::Limit("generation"))?;
         let tx = self
@@ -844,14 +861,7 @@ impl Repository {
         let next = expected
             .checked_add(1)
             .ok_or(Error::Limit("generation exhausted"))?;
-        // Previously verified rows cannot change or disappear. Keep full reads
-        // outside the write transaction except for new concurrent dedup winners.
-        let origins = match mutation {
-            Mutation::ImportHistory { origins, .. } => origins,
-            Mutation::ImportGit { origin, .. } => std::slice::from_ref(origin),
-            _ => &[],
-        };
-        git_bridge::insert_with_origins(&tx, prepared, origins)?;
+        install(&tx)?;
         let after = match mutation {
             Mutation::ImportHistory { root, revision, .. } => Selection {
                 root,
@@ -1991,6 +2001,14 @@ fn with_object_payload<T>(
     use_payload: impl FnOnce(&[u8]) -> Result<T>,
 ) -> Result<Option<T>> {
     let mut statement = connection.prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
+    query_payload(&mut statement, id, use_payload)
+}
+
+fn query_payload<T>(
+    statement: &mut rusqlite::Statement<'_>,
+    id: Id,
+    use_payload: impl FnOnce(&[u8]) -> Result<T>,
+) -> Result<Option<T>> {
     let mut rows = statement.query([id.to_bytes()?.as_slice()])?;
     let Some(row) = rows.next()? else {
         return Ok(None);

@@ -213,9 +213,11 @@ budgets also apply. No Git executable, repository, network, or Rust is required.
 SHA-1 here checks framing/math; it is **not** a collision-detection security
 oracle or proof of provenance.
 
-History caps are 16 MiB per canonical payload or raw origin commit and 256 MiB
-for their combined total; canonical objects and origins each cap at 100,000.
-The same limit flags can tighten payload/object caps, but cannot relax them.
+The Python reference buffers history. Its caps are 16 MiB per canonical
+payload or raw origin commit, 256 MiB in total, and 100,000 each for objects
+and origins. AVC's on-demand `AVCHIS01` transfer can exceed the reference's
+aggregate byte cap without changing the framing. The same limit flags can
+tighten reference payload/object caps, but cannot relax them.
 The history whole-file default accommodates v3 framing:
 `256 MiB + 41 × 100,000 + 62 × 100,000 + 131` bytes.
 `--max-file-bytes` overrides that framing budget. Both parsers emit JSON only

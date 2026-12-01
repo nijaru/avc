@@ -1043,16 +1043,19 @@ fn validate_nonempty(path: &[Vec<u8>]) -> Result<()> {
 /// records on demand and supplies storage errors; the same verifier owns
 /// both in-memory and stored graph checks.
 pub(crate) fn verify_loaded<E: From<Error>>(
-    root: Id,
+    roots: impl IntoIterator<Item = Id>,
     limits: Limits,
     max_object_bytes: usize,
     load: impl FnMut(Id) -> std::result::Result<Object, E>,
-) -> std::result::Result<(), E> {
-    Verifier {
+) -> std::result::Result<BTreeSet<Id>, E> {
+    let mut verifier = Verifier {
         max_object_bytes,
         ..Verifier::new(load, limits)
+    };
+    for root in roots {
+        verifier.verify(root)?;
     }
-    .verify(root)
+    Ok(verifier.visited)
 }
 
 type VerifyResult<T, E> = std::result::Result<T, E>;

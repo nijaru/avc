@@ -1,5 +1,5 @@
 //! Explicit source-only and selected-history transfers. Canonical objects and
-//! optional exact Git origins use bounded owning closures and checked completion.
+//! optional exact Git origins use checked owning closures and completion.
 use super::references::{RefLease, RefUpdate};
 use super::*;
 use crate::{
@@ -36,6 +36,62 @@ impl Format {
 
 mod fork;
 pub use fork::ForkPoint;
+mod native;
+
+struct Header {
+    root: Id,
+    revision: Option<Id>,
+    count: usize,
+    has_origins: bool,
+}
+
+impl Header {
+    fn read(reader: &mut impl Read, hash: &mut blake3::Hasher, format: Format) -> Result<Self> {
+        let magic = read_hashed::<8>(reader, hash)?;
+        let has_origins = matches!(format, Format::History) && magic == *b"AVCHIS03";
+        if magic != *format.markers(has_origins).0 {
+            return Err(invalid("export version/magic"));
+        }
+        let root = Id::from_bytes(&read_hashed::<33>(reader, hash)?)?;
+        let revision = if matches!(format, Format::History) {
+            match read_hashed::<1>(reader, hash)?[0] {
+                0 => None,
+                1 => Some(Id::from_bytes(&read_hashed::<33>(reader, hash)?)?),
+                _ => return Err(invalid("history authored-head tag")),
+            }
+        } else {
+            None
+        };
+        check_roots(root, revision)?;
+        let count = u64::from_le_bytes(read_hashed::<8>(reader, hash)?);
+        if count == 0 || count > MAX_OBJECTS as u64 {
+            return Err(Error::Limit("export object count"));
+        }
+        Ok(Self {
+            root,
+            revision,
+            count: count as usize,
+            has_origins,
+        })
+    }
+
+    fn write(
+        &self,
+        writer: &mut impl Write,
+        hash: &mut blake3::Hasher,
+        format: Format,
+    ) -> Result<()> {
+        write_hashed(writer, hash, format.markers(self.has_origins).0)?;
+        write_hashed(writer, hash, &self.root.to_bytes()?)?;
+        if matches!(format, Format::History) {
+            write_hashed(writer, hash, &[u8::from(self.revision.is_some())])?;
+            if let Some(head) = self.revision {
+                write_hashed(writer, hash, &head.to_bytes()?)?;
+            }
+        }
+        write_hashed(writer, hash, &(self.count as u64).to_le_bytes())
+    }
+}
 
 struct Bundle {
     root: Id,
@@ -72,46 +128,24 @@ impl Bundle {
         })
     }
 
-    fn read(mut reader: impl Read, format: Format) -> Result<Self> {
-        let mut hash = blake3::Hasher::new();
-        let magic = read_hashed::<8>(&mut reader, &mut hash)?;
-        let has_origins = matches!(format, Format::History) && magic == *b"AVCHIS03";
-        let (expected, end) = format.markers(has_origins);
-        if magic != *expected {
-            return Err(invalid("export version/magic"));
-        }
-        let root = Id::from_bytes(&read_hashed::<33>(&mut reader, &mut hash)?)?;
-        let revision = if matches!(format, Format::History) {
-            match read_hashed::<1>(&mut reader, &mut hash)?[0] {
-                0 => None,
-                1 => Some(Id::from_bytes(&read_hashed::<33>(&mut reader, &mut hash)?)?),
-                _ => return Err(invalid("history authored-head tag")),
-            }
-        } else {
-            None
-        };
-        check_roots(root, revision)?;
-        let count = u64::from_le_bytes(read_hashed::<8>(&mut reader, &mut hash)?);
-        if count == 0 || count > MAX_OBJECTS as u64 {
-            return Err(Error::Limit("export object count"));
-        }
+    fn read_body(
+        mut reader: impl Read,
+        mut hash: blake3::Hasher,
+        header: Header,
+        format: Format,
+    ) -> Result<Self> {
+        let Header {
+            root,
+            revision,
+            count,
+            has_origins,
+        } = header;
         let mut records = BTreeMap::new();
         let mut previous = None;
         let mut total = 0;
         for _ in 0..count {
-            let id = Id::from_bytes(&read_hashed::<33>(&mut reader, &mut hash)?)?;
-            if previous.is_some_and(|p| p >= id) {
-                return Err(invalid("export records must be unique and sorted"));
-            }
-            previous = Some(id);
-            let length = bounded_length(u64::from_le_bytes(read_hashed::<8>(
-                &mut reader,
-                &mut hash,
-            )?))?;
-            budget(&mut total, length)?;
-            let mut payload = vec![0; length];
-            reader.read_exact(&mut payload)?;
-            hash.update(&payload);
+            let (id, payload) =
+                read_record(&mut reader, &mut hash, &mut previous, Some(&mut total))?;
             Object::decode(id, &payload)?;
             records.insert(id, payload);
         }
@@ -145,42 +179,21 @@ impl Bundle {
                 origins.push((revision, commit, raw));
             }
         }
-        if read_hashed::<8>(&mut reader, &mut hash)? != *end {
-            return Err(invalid("incomplete export"));
-        }
-        let mut digest = [0; 32];
-        reader.read_exact(&mut digest)?;
-        if digest != *hash.finalize().as_bytes() {
-            return Err(invalid("export checksum"));
-        }
-        require_eof(&mut reader)?;
+        read_completion(reader, hash, format.markers(has_origins).1)?;
         Self::checked(root, revision, records, |_, _| Ok(origins))
     }
 
     fn write(self, mut writer: impl Write, format: Format) -> Result<()> {
-        let (magic, end) = format.markers(!self.origins.is_empty());
+        let header = Header {
+            root: self.root,
+            revision: self.revision,
+            count: self.records.len(),
+            has_origins: !self.origins.is_empty(),
+        };
         let mut hash = blake3::Hasher::new();
-        write_hashed(&mut writer, &mut hash, magic)?;
-        write_hashed(&mut writer, &mut hash, &self.root.to_bytes()?)?;
-        if matches!(format, Format::History) {
-            write_hashed(&mut writer, &mut hash, &[u8::from(self.revision.is_some())])?;
-            if let Some(head) = self.revision {
-                write_hashed(&mut writer, &mut hash, &head.to_bytes()?)?;
-            }
-        }
-        write_hashed(
-            &mut writer,
-            &mut hash,
-            &(self.records.len() as u64).to_le_bytes(),
-        )?;
+        header.write(&mut writer, &mut hash, format)?;
         for (id, payload) in self.records {
-            write_hashed(&mut writer, &mut hash, &id.to_bytes()?)?;
-            write_hashed(
-                &mut writer,
-                &mut hash,
-                &(payload.len() as u64).to_le_bytes(),
-            )?;
-            write_hashed(&mut writer, &mut hash, &payload)?;
+            write_record(&mut writer, &mut hash, id, &payload)?;
         }
         if !self.origins.is_empty() {
             write_hashed(
@@ -199,10 +212,58 @@ impl Bundle {
                 write_hashed(&mut writer, &mut hash, &origin.raw_commit)?;
             }
         }
-        write_hashed(&mut writer, &mut hash, end)?;
-        writer.write_all(hash.finalize().as_bytes())?;
-        Ok(())
+        write_completion(writer, hash, format.markers(header.has_origins).1)
     }
+}
+
+fn read_record(
+    reader: &mut impl Read,
+    hash: &mut blake3::Hasher,
+    previous: &mut Option<Id>,
+    total: Option<&mut usize>,
+) -> Result<(Id, Vec<u8>)> {
+    let id = Id::from_bytes(&read_hashed::<33>(reader, hash)?)?;
+    if previous.is_some_and(|p| p >= id) {
+        return Err(invalid("export records must be unique and sorted"));
+    }
+    *previous = Some(id);
+    let length = bounded_length(u64::from_le_bytes(read_hashed::<8>(reader, hash)?))?;
+    if let Some(total) = total {
+        budget(total, length)?;
+    }
+    let mut payload = vec![0; length];
+    reader.read_exact(&mut payload)?;
+    hash.update(&payload);
+    Ok((id, payload))
+}
+
+fn write_record(
+    writer: &mut impl Write,
+    hash: &mut blake3::Hasher,
+    id: Id,
+    payload: &[u8],
+) -> Result<()> {
+    write_hashed(writer, hash, &id.to_bytes()?)?;
+    write_hashed(writer, hash, &(payload.len() as u64).to_le_bytes())?;
+    write_hashed(writer, hash, payload)
+}
+
+fn read_completion(mut reader: impl Read, mut hash: blake3::Hasher, end: &[u8; 8]) -> Result<()> {
+    if read_hashed::<8>(&mut reader, &mut hash)? != *end {
+        return Err(invalid("incomplete export"));
+    }
+    let mut digest = [0; 32];
+    reader.read_exact(&mut digest)?;
+    if digest != *hash.finalize().as_bytes() {
+        return Err(invalid("export checksum"));
+    }
+    require_eof(&mut reader)
+}
+
+fn write_completion(mut writer: impl Write, mut hash: blake3::Hasher, end: &[u8; 8]) -> Result<()> {
+    write_hashed(&mut writer, &mut hash, end)?;
+    writer.write_all(hash.finalize().as_bytes())?;
+    Ok(())
 }
 
 fn check_origins(
@@ -369,8 +430,7 @@ impl Repository {
     /// This is selected history, not all repository state or foreign Git ancestry.
     pub fn export_history(&self, writer: impl Write) -> Result<Selection> {
         let selected = self.status()?;
-        self.prepare_export(selected.root, selected.revision)?
-            .write(writer, Format::History)?;
+        self.prepare_history_export(selected)?.write(self, writer)?;
         Ok(selected)
     }
 
@@ -388,9 +448,23 @@ impl Repository {
     }
 
     fn write_history_file(&self, selected: Selection, path: &Path) -> Result<Selection> {
-        let bundle = self.prepare_export(selected.root, selected.revision)?;
-        complete_file(path, |output| bundle.write(output, Format::History))?;
+        let bundle = self.prepare_history_export(selected)?;
+        complete_file(path, |output| bundle.write(self, output))?;
         Ok(selected)
+    }
+
+    fn prepare_history_export(&self, selected: Selection) -> Result<HistoryExport> {
+        if let Some(native) = native::Export::prepare(self, selected)? {
+            if selected.revision.is_some() {
+                // As on the origin path, don't treat damaged import scope
+                // metadata as absence of claims.
+                OriginScope::load(&self.connection)?;
+            }
+            return Ok(HistoryExport::Native(native));
+        }
+        Ok(HistoryExport::WithOrigins(
+            self.prepare_export(selected.root, selected.revision)?,
+        ))
     }
 
     /// Verify a complete source-only stream before admission into an untouched
@@ -416,7 +490,7 @@ impl Repository {
     /// known native roots here. Selection and files are never changed.
     pub fn receive_history(
         &mut self,
-        reader: impl Read,
+        mut reader: impl Read,
         name: &RefName,
         revision: Id,
         expected_generation: u64,
@@ -427,20 +501,12 @@ impl Repository {
         if revision.kind != crate::REVISION_KIND {
             return Err(invalid("history receive requires an exact Revision ID"));
         }
-        let bundle = Bundle::read(reader, Format::History)?;
-        if !bundle.origins.is_empty() {
+        let mut hash = blake3::Hasher::new();
+        let header = Header::read(&mut reader, &mut hash, Format::History)?;
+        if header.has_origins {
             return Err(invalid("history receive does not admit Git origins"));
         }
-        if bundle.revision != Some(revision) {
-            return Err(invalid(
-                "history bundle does not match the pinned authored revision",
-            ));
-        }
-        let head = bundle_revision(&bundle.records, revision)?;
-        if bundle.root != head.root {
-            return Err(invalid("history receive requires clean authored source"));
-        }
-
+        let staged = native::Import::read(reader, &header, hash)?;
         // A verified clean native bundle has exactly the owning graph of the
         // pinned revision and no extra metadata to bind into the request key.
         let update = RefUpdate {
@@ -449,7 +515,7 @@ impl Repository {
             key: request_key,
             operation: RefOperation::ReceiveHistory { revision },
         };
-        self.admit_verified_native_history(update, revision, bundle.records)
+        staged.receive(self, header, update, revision)
     }
 
     /// Reconstruct and receive an exact authored direct child of a named native
@@ -574,14 +640,20 @@ impl Repository {
 
     fn import_transfer(
         &mut self,
-        reader: impl Read,
+        mut reader: impl Read,
         request_key: &str,
         format: Format,
     ) -> Result<SelectionReceipt> {
         self.ensure_idle()?;
         check_request_key(request_key)?;
         let prior = self.selection_receipt(request_key)?;
-        let bundle = Bundle::read(reader, format)?;
+        let mut hash = blake3::Hasher::new();
+        let header = Header::read(&mut reader, &mut hash, format)?;
+        if matches!(format, Format::History) && !header.has_origins {
+            let staged = native::Import::read(reader, &header, hash)?;
+            return staged.publish(self, header, request_key, prior);
+        }
+        let bundle = Bundle::read_body(reader, hash, header, format)?;
         self.admit_bundle(bundle, format, request_key, prior)
     }
 
@@ -617,6 +689,20 @@ impl Repository {
         // an old row are corruption, never silently repaired by imported payloads.
         let prepared = self.prepare_objects(bundle.records)?;
         self.publish(0, request_key, prepared, mutation)
+    }
+}
+
+enum HistoryExport {
+    Native(native::Export),
+    WithOrigins(Bundle),
+}
+
+impl HistoryExport {
+    fn write(self, repo: &Repository, writer: impl Write) -> Result<()> {
+        match self {
+            Self::Native(native) => native.write(repo, writer),
+            Self::WithOrigins(bundle) => bundle.write(writer, Format::History),
+        }
     }
 }
 

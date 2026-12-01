@@ -95,7 +95,7 @@ fn explicit_commits_link_authored_history_without_capturing_source_edits() {
 }
 
 #[test]
-fn cli_verifies_history_beyond_the_buffer_limit_and_refuses_a_damaged_old_blob() {
+fn cli_transfers_history_beyond_the_buffer_limit_and_refuses_a_damaged_old_blob() {
     use avc::repository::{MAX_CLOSURE_BYTES, MAX_OBJECT_BYTES};
     use std::process::Command;
 
@@ -128,16 +128,59 @@ fn cli_verifies_history_beyond_the_buffer_limit_and_refuses_a_damaged_old_blob()
     let head = head.unwrap();
     let revision = head.revision.unwrap();
     drop(repo);
-    let verify = |id: Id| {
+    let run = |path: &std::path::Path, args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_avc"))
             .arg("--repository")
-            .arg(project.path())
-            .args(["verify", "--root", &id.to_string()])
+            .arg(path)
+            .args(args)
             .output()
             .unwrap()
     };
+    let verify = |id: Id| run(project.path(), &["verify", "--root", &id.to_string()]);
     let verified = verify(revision);
     assert!(verified.status.success(), "{verified:?}");
+
+    let bundle = project.path().join("large.avc");
+    let export = |path: &std::path::Path| {
+        run(
+            project.path(),
+            &["export", "--history", "--output", path.to_str().unwrap()],
+        )
+    };
+    let exported = export(&bundle);
+    assert!(exported.status.success(), "{exported:?}");
+    assert!(std::fs::metadata(&bundle).unwrap().len() > MAX_CLOSURE_BYTES as u64);
+    let restored = tempfile::tempdir().unwrap();
+    let repo = Repository::init(restored.path()).unwrap();
+    drop(repo);
+    let imported = run(
+        restored.path(),
+        &[
+            "--experimental",
+            "import",
+            "--history",
+            "--input",
+            bundle.to_str().unwrap(),
+            "--request-key",
+            "restore",
+        ],
+    );
+    assert!(imported.status.success(), "{imported:?}");
+    let repo = Repository::open(restored.path()).unwrap();
+    let selection = repo.status().unwrap();
+    assert_eq!(
+        (selection.root, selection.revision),
+        (head.root, Some(revision))
+    );
+    let first_blob = oldest.unwrap();
+    assert!(
+        repo.load_root(repo.log(None, versions).unwrap().last().unwrap().1.root)
+            .unwrap()
+            .object(first_blob)
+            .is_ok()
+    );
+    repo.verify(revision).unwrap();
+    drop(repo);
 
     // Simulate a damaged store, not an ordinary AVC mutation. The bad bytes
     // are the same length and only reachable through historical ancestry.
@@ -146,10 +189,7 @@ fn cli_verifies_history_beyond_the_buffer_limit_and_refuses_a_damaged_old_blob()
     assert_eq!(
         db.execute(
             "UPDATE objects SET payload = ?1 WHERE id = ?2",
-            rusqlite::params![
-                vec![255u8; len],
-                oldest.unwrap().to_bytes().unwrap().as_slice()
-            ],
+            rusqlite::params![vec![255u8; len], first_blob.to_bytes().unwrap().as_slice()],
         )
         .unwrap(),
         1
@@ -159,6 +199,9 @@ fn cli_verifies_history_beyond_the_buffer_limit_and_refuses_a_damaged_old_blob()
     let refused = verify(revision);
     assert!(!refused.status.success(), "{refused:?}");
     assert!(String::from_utf8_lossy(&refused.stderr).contains("object hash mismatch"));
+    let no_output = project.path().join("must-not-create.avc");
+    assert!(!export(&no_output).status.success());
+    assert!(!no_output.exists());
     assert_eq!(
         Repository::open(project.path()).unwrap().status().unwrap(),
         head

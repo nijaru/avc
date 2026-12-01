@@ -129,6 +129,14 @@ pub struct GitStore {
 impl GitStore {
     /// Explicit administration directory only; never discovers a parent repo.
     pub fn open(git_dir: &Path) -> Result<Self> {
+        Self::open_checked(git_dir, false)
+    }
+
+    fn open_bare(git_dir: &Path) -> Result<Self> {
+        Self::open_checked(git_dir, true)
+    }
+
+    fn open_checked(git_dir: &Path, bare: bool) -> Result<Self> {
         let git_dir = git_dir.canonicalize()?;
         if !git_dir.is_dir() {
             return Err(invalid("Git administration path is not a directory"));
@@ -137,11 +145,19 @@ impl GitStore {
             git_dir,
             sync_writes: false,
         };
-        let format = store.small(&["rev-parse", "--show-object-format=storage"], &[], 64)?;
-        if format != b"sha1\n" {
-            return Err(invalid("only SHA-1 Git repositories are supported"));
+        let mut args = vec!["rev-parse", "--show-object-format=storage"];
+        if bare {
+            args.push("--is-bare-repository");
         }
-        Ok(store)
+        // Check both properties during one invocation for a local endpoint.
+        let output = store.small(&args, &[], 64)?;
+        match (bare, output.as_slice()) {
+            (false, b"sha1\n") | (true, b"sha1\ntrue\n") => Ok(store),
+            (true, b"sha1\nfalse\n") => {
+                Err(invalid("local Git transport requires a bare repository"))
+            }
+            _ => Err(invalid("only SHA-1 Git repositories are supported")),
+        }
     }
 
     fn command(&self) -> Command {

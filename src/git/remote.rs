@@ -102,11 +102,7 @@ impl GitUpstream {
         if self.transport != Transport::Bare {
             return Err(invalid("operation requires a trusted local bare endpoint"));
         }
-        let store = GitStore::open(Path::new(&self.remote))?;
-        if store.small(&["rev-parse", "--is-bare-repository"], &[], 16)? != b"true\n" {
-            return Err(invalid("local Git transport requires a bare repository"));
-        }
-        Ok(store)
+        GitStore::open_bare(Path::new(&self.remote))
     }
 
     fn endpoint(&self) -> Result<(OsString, &'static str)> {

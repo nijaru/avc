@@ -1271,6 +1271,34 @@ fn transport_fetches_only_the_requested_branch_and_requires_the_observed_tip() {
             .status
             .success()
     );
+    let other = tempfile::tempdir().unwrap();
+    let work = other.path().join("work");
+    let sha256 = other.path().join("sha256.git");
+    git(
+        other.path(),
+        &["init", "--object-format=sha1", work.to_str().unwrap()],
+        b"",
+    );
+    git(
+        other.path(),
+        &[
+            "init",
+            "--bare",
+            "--object-format=sha256",
+            sha256.to_str().unwrap(),
+        ],
+        b"",
+    );
+    for (endpoint, diagnostic) in [
+        (work.join(".git"), "requires a bare repository"),
+        (sha256, "only SHA-1 Git repositories are supported"),
+    ] {
+        let mut wrong_endpoint = args;
+        wrong_endpoint[4] = endpoint.to_str().unwrap();
+        let refusal = run(&wrong_endpoint);
+        assert!(!refusal.status.success());
+        assert!(text(refusal.stderr).contains(diagnostic));
+    }
     assert_eq!(counts(native.path()), before);
     assert_eq!(repo.receipt("transport").unwrap(), None);
     assert!(fs::read_dir(scratch.path()).unwrap().next().is_none());

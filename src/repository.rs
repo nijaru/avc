@@ -39,8 +39,8 @@ pub const MAX_CLOSURE_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_OBJECTS: usize = 100_000;
 const MAX_REQUEST_BYTES: usize = 1024;
 const APPLICATION_ID: i64 = 0x41564331;
-// Schema 28 records inverse source selections.
-const SCHEMA_VERSION: i64 = 28;
+// Schema 29 permits paired integration merges and replay scopes.
+const SCHEMA_VERSION: i64 = 29;
 const PRIMARY_WORKTREE: i64 = 1;
 
 mod backup;
@@ -1241,7 +1241,7 @@ CREATE TABLE git_branch_updates (
     destination_argument BLOB NOT NULL CHECK(length(destination_argument) BETWEEN 1 AND 65536),
     replay_scope BLOB CHECK(replay_scope IS NULL OR length(replay_scope) BETWEEN 176 AND 4334),
     merged INTEGER NOT NULL CHECK(merged IN (0, 1)),
-    CHECK(departure != arrival AND (merged = 0 OR replay_scope IS NULL)),
+    CHECK(departure != arrival),
     FOREIGN KEY(upstream, generation) REFERENCES operations(ref_name, after_ref_generation)
 ) STRICT;
 CREATE TRIGGER git_branch_updates_no_update BEFORE UPDATE ON git_branch_updates BEGIN SELECT RAISE(ABORT, 'immutable Git branch update'); END;

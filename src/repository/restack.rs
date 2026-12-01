@@ -43,7 +43,7 @@ impl Repository {
             tip,
             scope,
             objects,
-        } = self.prepare_restack(head, base, onto, false)?;
+        } = self.prepare_restack(head, base, onto, false, None)?;
         self.publish(
             expected_generation,
             request_key,
@@ -62,11 +62,20 @@ impl Repository {
         base: Id,
         onto: Id,
         require_resolved: bool,
+        pending_base: Option<&(Id, Vec<u8>)>,
     ) -> Result<PreparedRestack> {
         if base.kind != crate::REVISION_KIND || onto.kind != crate::REVISION_KIND {
             return Err(invalid("restack base and target must be revision IDs"));
         }
-        let input = collect_closure([head, onto], |id| self.read_object(id))?;
+        if pending_base.is_some_and(|(id, _)| *id != onto) {
+            return Err(invalid(
+                "provisional replay base does not match the selected target",
+            ));
+        }
+        let input = collect_closure([head, onto], |id| match pending_base {
+            Some((base, bytes)) if *base == id => Ok(bytes.clone()),
+            _ => self.read_object(id),
+        })?;
         let mut engine = Engine::new();
         engine.import_roots(
             input.iter().map(|(id, bytes)| (*id, bytes.clone())),
@@ -140,7 +149,7 @@ impl Repository {
                 rebase::replay(&mut scratch, original, comparison, tip, root)?;
             if require_resolved && unresolved {
                 return Err(invalid(&format!(
-                    "git update would conflict when replaying {before}; use restack to review and resolve conflicts"
+                    "git update would conflict when replaying {before}; no working directory installed"
                 )));
             }
             let next_root = rewritten.root;

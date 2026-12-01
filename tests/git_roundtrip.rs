@@ -2398,8 +2398,8 @@ fn git_update_merges_a_peers_advance_without_rewriting_native_history() {
     assert_eq!(counts(&native), before);
     assert!(!next.exists());
     refuses(
-        update(&native, &next, "incompatible", &["--merge", "--rebase"]),
-        "cannot be used with",
+        update(&native, &next, "no-suffix", &["--merge", "--rebase"]),
+        "use only --merge",
     );
     refuses(
         update(
@@ -3542,5 +3542,274 @@ fn a_published_change_can_be_reversed_without_rewriting_the_git_branch() {
     assert_eq!(
         repo.revision(target).unwrap().parents,
         [initial.revision.unwrap()]
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn git_update_merges_the_shared_prefix_and_replays_only_unpublished_commits() {
+    let f = Fixture::with_raw_name(false);
+    let dir = f._temp.path().canonicalize().unwrap();
+    let native = dir.join("avc");
+    let remote = f.git.canonicalize().unwrap();
+    let peer = dir.join("peer");
+    let next = dir.join("next");
+    let avatar = "Native <native@example.test>";
+    git(
+        &remote,
+        &["update-ref", "refs/heads/main", &f.commit.to_string()[5..]],
+        b"",
+    );
+    success(
+        Command::new(env!("CARGO_BIN_EXE_avc"))
+            .current_dir(&dir)
+            .args([
+                "--experimental",
+                "git",
+                "clone",
+                remote.to_str().unwrap(),
+                native.to_str().unwrap(),
+                "--branch",
+                "main",
+            ])
+            .output()
+            .unwrap(),
+    );
+    let head = || {
+        Repository::open(&native)
+            .unwrap()
+            .status()
+            .unwrap()
+            .revision
+            .unwrap()
+    };
+    let commit = |path: &str, bytes| {
+        fs::write(native.join(path), bytes).unwrap();
+        success(cli(
+            &native,
+            &[
+                "--experimental",
+                "commit",
+                "--author",
+                avatar,
+                "-m",
+                path,
+                path,
+            ],
+        ));
+        head()
+    };
+    let shared = commit("shared", b"submitted\n".as_slice());
+    let upstream = "origin/main";
+    let push = |project| {
+        success(cli(
+            project,
+            &["--experimental", "git", "push", "--upstream", upstream],
+        ))
+    };
+    push(&native);
+    let tip = || text(git(&remote, &["rev-parse", "refs/heads/main"], b""));
+    let published = tip();
+    let first_local = commit("local", b"unpublished\n");
+    let old_tip = commit("later", b"another unpublished commit\n");
+    git(
+        &dir,
+        &[
+            "clone",
+            "--branch",
+            "main",
+            remote.to_str().unwrap(),
+            peer.to_str().unwrap(),
+        ],
+        b"",
+    );
+    fs::write(peer.join("peer"), b"colleague\n").unwrap();
+    fs::write(peer.join("local"), b"overlapping addition\n").unwrap();
+    git(&peer, &["add", "peer", "local"], b"");
+    let peer_commit = |msg| {
+        git(
+            &peer,
+            &[
+                "-c",
+                "user.name=Peer",
+                "-c",
+                "user.email=peer@example.test",
+                "commit",
+                "-m",
+                msg,
+            ],
+            b"",
+        );
+        git(&peer, &["push", "origin", "main"], b"");
+        tip()
+    };
+    peer_commit("Peer advance");
+    let fetch = || {
+        success(cli(
+            &native,
+            &["--experimental", "git", "fetch", "--upstream", upstream],
+        ))
+    };
+    fetch();
+    let update = |flags: &[&str], key| {
+        cli(
+            &native,
+            &[
+                &[
+                    "--experimental",
+                    "git",
+                    "update",
+                    "--upstream",
+                    upstream,
+                    "--to",
+                    next.to_str().unwrap(),
+                    "--request-key",
+                    key,
+                ][..],
+                flags,
+            ]
+            .concat(),
+        )
+    };
+    let rebase = ["--rebase"];
+    let merge = ["--merge", "--author", avatar];
+    let both = ["--merge", "--rebase", "--author", avatar];
+    let refuses = |out: std::process::Output, reason| {
+        assert!(!out.status.success());
+        let stderr = text(out.stderr);
+        assert!(stderr.contains(reason), "{stderr}");
+    };
+    let prior = counts(&native);
+    refuses(
+        update(&both, "would-conflict"),
+        "would conflict when replaying",
+    );
+    assert_eq!(counts(&native), prior);
+    assert!(!next.exists());
+    assert_eq!(head(), old_tip);
+
+    git(&peer, &["rm", "local"], b"");
+    let advanced = peer_commit("Remove overlap");
+    fetch();
+    let prior = counts(&native);
+    refuses(update(&merge, "merge-only"), "not a proven fast-forward");
+    refuses(
+        update(&rebase, "rebase-only"),
+        "already contains a local commit",
+    );
+    assert_eq!(counts(&native), prior);
+    assert!(!next.exists());
+    let pinned = Repository::open(&native)
+        .unwrap()
+        .git_upstream(&upstream.parse().unwrap())
+        .unwrap()
+        .unwrap();
+    fs::write(native.join("local"), b"uncommitted after capture\n").unwrap();
+    let receipt = success(update(&both, "integrate"));
+    let repo = Repository::open(&next).unwrap();
+    let (arrived, branch) = repo.branch_context().unwrap();
+    assert_eq!(branch.unwrap().as_str(), "main");
+    let result = arrived.revision.unwrap();
+    let mut cursor = result;
+    for previous in [old_tip, first_local] {
+        let after = repo.revision(cursor).unwrap();
+        let before = repo.revision(previous).unwrap();
+        assert_eq!(
+            (after.change, after.author, after.message, after.time_ns),
+            (before.change, before.author, before.message, before.time_ns)
+        );
+        cursor = after.parents[0];
+    }
+    assert_eq!(
+        repo.revision(cursor).unwrap().parents,
+        [shared, pinned.tip.revision]
+    );
+    assert!(receipt.lines().any(|line| line == format!("Merge: {cursor} parents={shared} {}", pinned.tip.revision)));
+    assert_eq!(head(), old_tip);
+    assert!(
+        Repository::open(&native)
+            .unwrap()
+            .branch_context()
+            .unwrap()
+            .1
+            .is_none()
+    );
+    assert_eq!(tip(), advanced);
+    for (file, bytes) in [
+        ("peer", b"colleague\n".as_slice()),
+        ("local", b"unpublished\n"),
+        ("shared", b"submitted\n"),
+        ("later", b"another unpublished commit\n"),
+    ] {
+        assert_eq!(fs::read(next.join(file)).unwrap(), bytes);
+    }
+    assert_eq!(
+        fs::read(native.join("local")).unwrap(),
+        b"uncommitted after capture\n"
+    );
+    let parked_remote = remote.with_extension("parked");
+    let parked_output = next.with_extension("parked");
+    fs::rename(&remote, &parked_remote).unwrap();
+    fs::rename(&next, &parked_output).unwrap();
+    assert_eq!(success(update(&both, "integrate")), receipt);
+    refuses(update(&merge, "integrate"), "request key reused");
+    fs::rename(&parked_remote, &remote).unwrap();
+    fs::rename(&parked_output, &next).unwrap();
+    push(&next);
+    let result_oid = tip();
+    assert_eq!(
+        text(git(
+            &remote,
+            &["rev-parse", &format!("{result_oid}~2^1")],
+            b""
+        )),
+        published
+    );
+    assert_eq!(
+        text(git(
+            &remote,
+            &["rev-parse", &format!("{result_oid}~2^2")],
+            b""
+        )),
+        advanced
+    );
+    git(&peer, &["pull", "--ff-only"], b"");
+    assert_eq!(fs::read(peer.join("local")).unwrap(), b"unpublished\n");
+    assert_eq!(
+        fs::read(peer.join("later")).unwrap(),
+        b"another unpublished commit\n"
+    );
+
+    // A valid private scope checksum and correct endpoint pair are not enough:
+    // cutting out the first rewrite breaks both exact native parent chains.
+    let db = rusqlite::Connection::open(native.join(".avc/store.sqlite")).unwrap();
+    db.execute_batch("DROP TRIGGER git_branch_updates_no_update")
+        .unwrap();
+    let mut forged: Vec<u8> = db
+        .query_row(
+            "SELECT replay_scope FROM git_branch_updates WHERE departure = 'integrate'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let digest = forged.len() - 32;
+    forged.truncate(digest);
+    forged.drain(78..144);
+    forged[74..78].copy_from_slice(&1_u32.to_le_bytes());
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"AVC-RESTACK-SCOPE\0v1\0");
+    hasher.update(&forged);
+    forged.extend_from_slice(hasher.finalize().as_bytes());
+    assert_eq!(
+        db.execute(
+            "UPDATE git_branch_updates SET replay_scope = ?1 WHERE departure = 'integrate'",
+            [forged]
+        )
+        .unwrap(),
+        1
+    );
+    refuses(
+        update(&both, "integrate"),
+        "replay lineage does not match its receipt",
     );
 }

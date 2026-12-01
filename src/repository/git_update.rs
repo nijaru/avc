@@ -9,6 +9,7 @@ pub enum GitUpdateMode<'a> {
     Advance,
     Rebase,
     Merge { author: &'a str, message: &'a str },
+    MergeRebase { author: &'a str, message: &'a str },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -74,13 +75,13 @@ pub(super) fn read_update(
     }
     let observed = Id::from_bytes(&observed)?;
     let (replay, merge_parent) = match (replay, merged) {
-        (Some(bytes), false) => {
+        (Some(bytes), merged) => {
             if bytes.len() > 110 + 66 * MAX_REPLAY {
                 return Err(invalid("Git update replay scope exceeds its limit"));
             }
             let scope = RestackScope::decode(bytes)?;
             let rewrites = scope.rewrites();
-            if scope.onto() != observed
+            if (!merged && scope.onto() != observed)
                 || scope.base() == observed
                 || rewrites.last().map(|pair| (pair.before, pair.after))
                     != Some((previous, revision))
@@ -90,13 +91,26 @@ pub(super) fn read_update(
                     "Git update replay scope does not match its receipt",
                 ));
             }
+            if merged {
+                let integrated = history::read_revision(connection, scope.onto())?;
+                let incoming = history::read_revision(connection, observed)?;
+                if integrated.parents != [scope.base(), observed]
+                    || integrated.root != incoming.root
+                    || !incoming.parents.is_empty()
+                {
+                    return Err(invalid(
+                        "Git update merge-and-replay does not match its receipt",
+                    ));
+                }
+                verify_replay_lineage(connection, &scope, Id::from_bytes(&root)?)?;
+            }
             (
                 Some(Box::new(GitUpdateReplay {
                     base: scope.base(),
-                    onto: observed,
+                    onto: scope.onto(),
                     rewrites: rewrites.to_vec(),
                 })),
-                None,
+                merged.then_some(observed),
             )
         }
         (None, true) => {
@@ -129,6 +143,35 @@ pub(super) fn read_update(
         merge_parent,
         destination_argument,
     })
+}
+
+fn verify_replay_lineage(connection: &Connection, scope: &RestackScope, root: Id) -> Result<()> {
+    let mut previous = scope.base();
+    let mut rewritten = scope.onto();
+    let mut arrived = None;
+    for pair in scope.rewrites() {
+        let before = history::read_revision(connection, pair.before)?;
+        let after = history::read_revision(connection, pair.after)?;
+        if before.parents != [previous]
+            || after.parents != [rewritten]
+            || before.change != after.change
+            || before.author != after.author
+            || before.message != after.message
+            || before.time_ns != after.time_ns
+            || before.timezone_minutes != after.timezone_minutes
+        {
+            return Err(invalid(
+                "Git update replay lineage does not match its receipt",
+            ));
+        }
+        previous = pair.before;
+        rewritten = pair.after;
+        arrived = Some(after.root);
+    }
+    if arrived != Some(root) {
+        return Err(invalid("Git update replay root does not match its receipt"));
+    }
+    Ok(())
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -169,11 +212,15 @@ impl<'a> PreparedUpdate<'a> {
         {
             return Err(reuse());
         }
-        let same_mode = match (mode, update.replay.is_some(), update.merge_parent) {
-            (GitUpdateMode::Advance, false, None) | (GitUpdateMode::Rebase, true, None) => true,
-            (GitUpdateMode::Merge { author, message }, false, Some(_)) => {
+        let same_mode = match (mode, update.replay.as_deref(), update.merge_parent) {
+            (GitUpdateMode::Advance, None, None) | (GitUpdateMode::Rebase, Some(_), None) => true,
+            (GitUpdateMode::Merge { author, message }, None, Some(_)) => {
                 let revision = repo.revision(update.revision)?;
                 revision.author == author && revision.message == message
+            }
+            (GitUpdateMode::MergeRebase { author, message }, Some(replay), Some(_)) => {
+                let merge = repo.revision(replay.onto)?;
+                merge.author == author && merge.message == message
             }
             _ => false,
         };
@@ -208,6 +255,16 @@ impl<'a> PreparedUpdate<'a> {
                     prepare_merge(repo, from, previous, &observed, https, author, message)?;
                 (object.0, root, None, vec![object])
             }
+            GitUpdateMode::MergeRebase { author, message } => {
+                let prepared =
+                    prepare_mixed_update(repo, from, previous, &observed, https, author, message)?;
+                (
+                    prepared.tip,
+                    prepared.root,
+                    Some(prepared.scope),
+                    prepared.objects,
+                )
+            }
             GitUpdateMode::Advance | GitUpdateMode::Rebase => prepare_advance(
                 repo,
                 previous,
@@ -221,7 +278,10 @@ impl<'a> PreparedUpdate<'a> {
             root,
             objects,
             scope,
-            merged: matches!(mode, GitUpdateMode::Merge { .. }),
+            merged: matches!(
+                mode,
+                GitUpdateMode::Merge { .. } | GitUpdateMode::MergeRebase { .. }
+            ),
             from,
             branch,
             upstream,
@@ -420,7 +480,7 @@ fn prepare_advance(
     };
     crate::git::verify_upstream_advance(&observed.upstream, old.commit, new.commit, &local, https)?;
     if rebase {
-        let prepared = repo.prepare_restack(previous, base, revision, true)?;
+        let prepared = repo.prepare_restack(previous, base, revision, true, None)?;
         Ok((
             prepared.tip,
             prepared.root,
@@ -445,22 +505,7 @@ fn prepare_merge(
     if repo.git_origin(previous)?.is_some() {
         return Err(invalid("head is an imported Git snapshot; omit --merge"));
     }
-    let incoming = observed.tip.revision;
-    let origin = repo
-        .git_origin(incoming)?
-        .ok_or_else(|| invalid("upstream tip has no verified Git origin"))?;
-    if observed.commit != origin.commit {
-        return Err(invalid("upstream observation differs from its Git origin"));
-    }
-    history::validate_authoring(author, message)?;
-    let root = repo.revision(incoming)?.root;
-    let (revision, bytes) = history::prepare(
-        &repo.connection,
-        Selection { root, ..from },
-        author,
-        message,
-        Authoring::Merge { parent: incoming },
-    )?;
+    let ((revision, bytes), root) = prepare_integration(repo, from, observed, author, message)?;
     // Preflight the actual merge, including both histories and the new
     // metadata, without writing Git objects or updating export mappings.
     let scratch = crate::git::StagedGit::init()?;
@@ -490,6 +535,120 @@ fn prepare_merge(
         .ok_or_else(|| invalid("git update --merge requires a native head"))?;
     crate::git::verify_upstream_advance(&observed.upstream, old, observed.commit, &[], https)?;
     Ok(((revision, bytes), root))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn prepare_integration(
+    repo: &Repository,
+    from: Selection,
+    observed: &TrackedGit,
+    author: &str,
+    message: &str,
+) -> Result<((Id, Vec<u8>), Id)> {
+    let incoming = observed.tip.revision;
+    let origin = repo
+        .git_origin(incoming)?
+        .ok_or_else(|| invalid("upstream tip has no verified Git origin"))?;
+    if observed.commit != origin.commit {
+        return Err(invalid("upstream observation differs from its Git origin"));
+    }
+    history::validate_authoring(author, message)?;
+    let root = repo.revision(incoming)?.root;
+    let object = history::prepare(
+        &repo.connection,
+        Selection { root, ..from },
+        author,
+        message,
+        Authoring::Merge { parent: incoming },
+    )?;
+    Ok((object, root))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn prepare_mixed_update(
+    repo: &Repository,
+    from: Selection,
+    previous: Id,
+    observed: &TrackedGit,
+    https: &crate::git::GitHttpsOptions,
+    author: &str,
+    message: &str,
+) -> Result<super::restack::PreparedRestack> {
+    let scratch = crate::git::StagedGit::init()?;
+    let translated = repo
+        .prepare_git_export(&scratch.store, previous)?
+        .translations;
+    let base = crate::git::inspect_upstream_ancestry(
+        &observed.upstream,
+        observed.commit,
+        https,
+        |ancestry| shared_native_base(repo, previous, &translated, ancestry, observed.commit),
+    )?;
+    drop(translated);
+    let boundary = Selection {
+        revision: Some(base),
+        ..from
+    };
+    let (integration, _) = prepare_integration(repo, boundary, observed, author, message)?;
+    let output = repo.prepare_restack(previous, base, integration.0, true, Some(&integration))?;
+    // Check the actual replayed graph, not a projection of the old suffix.
+    // Neither merge preparation nor preflight admits any object or writes Git.
+    let prepared: BTreeMap<_, _> = output
+        .objects
+        .iter()
+        .map(|(id, bytes)| (*id, bytes))
+        .collect();
+    repo.plan_git_export(
+        &scratch.store,
+        output.tip,
+        |id| match prepared.get(&id) {
+            Some(bytes) => Ok((*bytes).clone()),
+            None => repo.read_object(id),
+        },
+        |_| Ok(()),
+    )?;
+    Ok(output)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn shared_native_base(
+    repo: &Repository,
+    head: Id,
+    projected: &BTreeMap<Id, crate::git::GitOid>,
+    upstream: &BTreeSet<crate::git::GitOid>,
+    observed: crate::git::GitOid,
+) -> Result<Id> {
+    let mut id = head;
+    for _ in 0..=MAX_REPLAY {
+        let Some(oid) = projected.get(&id) else {
+            // Origin anchors are not native authored revisions and are never
+            // returned from the export planner's translations map.
+            return Err(invalid(
+                "upstream contains no shared native prefix; use only --rebase",
+            ));
+        };
+        if upstream.contains(oid) {
+            if id == head {
+                return Err(invalid(
+                    "upstream already contains the native head; use only --merge",
+                ));
+            }
+            if *oid == observed {
+                return Err(invalid(
+                    "upstream already matches the shared prefix; push the unpublished commits or fetch a newer tip",
+                ));
+            }
+            return Ok(id);
+        }
+        let revision = repo.revision(id)?;
+        let [parent] = revision.parents.as_slice() else {
+            return Err(invalid(
+                "unpublished commits must form a linear suffix above the shared prefix",
+            ));
+        };
+        id = *parent;
+    }
+    Err(Error::Limit("git update unpublished commits (64)"))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

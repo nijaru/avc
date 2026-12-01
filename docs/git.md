@@ -119,7 +119,7 @@ cd ../project-updated
 avc status
 ```
 
-Run `git update` from the attached branch you want to advance, with no pending saved changes. Without `--rebase` or `--merge`, its head must be an imported Git snapshot. The last fetched tip must still match the named upstream branch when checked. AVC verifies the reachable Git commit hashes and checks that their ancestry contains the old snapshot. The walk is bounded to 100,000 commits and 256 MiB of commit payloads. HTTPS uses the same per-command credentials and CA options as `fetch`.
+Run `git update` from the attached branch you want to advance, with no pending saved changes. Without `--rebase` or `--merge`, its head must be an imported Git snapshot. The last fetched tip must still match the named upstream branch when checked. AVC verifies the reachable Git commit hashes and checks that their ancestry contains the old snapshot. The hash walk is bounded to 100,000 commits and 256 MiB of commit payloads. Those bounds do not cap the separate stock Git connectivity check or the full history staged over HTTPS. HTTPS uses the same per-command credentials and CA options as `fetch`.
 
 AVC first publishes a complete detached worktree at the unused destination. Then it moves the branch there in one database transaction if both selections, attachment, and upstream observation are still current. The old worktree stays at its previous revision, detached, with all live files unchanged. Keep the primary directory: the new worktree shares its store. Older Git history stays foreign, and nothing is sent to the remote.
 
@@ -134,7 +134,7 @@ avc --experimental git fetch --upstream origin/main
 avc --experimental git update --rebase --upstream origin/main --to ../project-updated
 ```
 
-This replays up to 64 linear native commits from their Git base and moves the branch to the new directory only after staging the result. The original range must be [exportable to Git](#available-local-round-trip) so AVC can check its exact projected commit identities. It preserves each commit's ChangeId and authoring metadata. The receipt lists the original and rewritten revision IDs. The old worktree, including live edits, stays intact. AVC refuses if the fetched Git history already includes any exact Git projection of those native commits, not just the last one. This checks commit identity, not equivalent or cherry-picked patches. It also refuses a conflict in any replayed commit without installing a directory. If the upstream already contains your exact head, use `--merge` instead.
+This replays up to 64 linear native commits from their Git base and moves the branch to the new directory only after staging the result. The original range must be [exportable to Git](#available-local-round-trip) so AVC can check its exact projected commit identities. It preserves each commit's ChangeId and authoring metadata. The receipt lists the original and rewritten revision IDs. The old worktree, including live edits, stays intact. AVC refuses if the fetched Git history already includes any exact Git projection of those native commits, not just the last one. This checks commit identity, not equivalent or cherry-picked patches. It also refuses a conflict in any replayed commit without installing a directory. If the upstream already contains your exact head, use `--merge` instead. If only the earlier part of your branch is shared, [combine the two flags](#keep-the-shared-prefix-and-replay-unpublished-commits).
 
 To handle conflicts explicitly, fetch and inspect the new anchor:
 
@@ -163,6 +163,18 @@ Set `AVC_AUTHOR` or pass `--author 'Name <email>'`. The message defaults to `Mer
 AVC proves that the exact Git projection of your native head is an ancestor of the fetched tip. It records a new merge commit with your unchanged native head as its first parent and the fetched anchor as its second. Its tree is exactly the fetched tree. Your original directory and Git remote stay untouched. If some of your current commits aren't upstream, this mode refuses rather than discard them.
 
 A later `git push --upstream origin/main` publishes the extra merge commit as a fast-forward, provided the Git tip hasn't moved again. This workflow adds a merge commit to Git history; it isn't suitable for branches that enforce linear history.
+
+### Keep the shared prefix and replay unpublished commits
+
+If a teammate advanced Git after you pushed but you have since made more local commits, use both flags after fetching:
+
+```sh
+avc --experimental git update --merge --rebase --upstream origin/main --to ../project-updated
+```
+
+AVC checks the fetched tip's Git ancestry and finds the latest native commit in the branch whose exact Git projection is already there. It creates the same integration merge at that commit, then replays only the unpublished commits above it. Those commits must form a linear range of at most 64, with no replay conflicts. The new directory has the teammate's files and the replayed commits; the old files and selections stay intact apart from the branch moving to the new directory. `--author` or `AVC_AUTHOR` and `-m` apply to the integration merge, not the replayed commits.
+
+The receipt names the fetched anchor and lists the rewritten revisions. An overlapping replay refuses before publishing a directory or moving the branch. Use this only on branches that permit a merge commit. “Shared” means the exact projected Git commit, not a cherry-pick or an earlier version of the same change. If you rewrote a commit after pushing it, inspect the history and integrate explicitly rather than replaying it automatically.
 
 ## Fetch an exact remote branch tip
 

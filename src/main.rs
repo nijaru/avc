@@ -559,10 +559,10 @@ struct GitUpdate {
     /// Unused directory outside any AVC project.
     #[usage(long)]
     to: PathBuf,
-    /// Replay linear local commits not already in the upstream history; refuse conflicts.
-    #[usage(long, conflicts("--merge"))]
+    /// Replay unpublished linear commits. Add --merge to keep an already-shared native prefix.
+    #[usage(long)]
     rebase: bool,
-    /// Record a merge commit if the upstream already contains the current native head.
+    /// Keep already-shared native history in a merge commit. Add --rebase for unpublished commits above it.
     #[usage(long)]
     merge: bool,
     /// Merge author (Name <email>); defaults to AVC_AUTHOR.
@@ -1483,10 +1483,13 @@ fn print_receipt(receipt: &SelectionReceipt) {
             }
         }
         if let Some(parent) = update.merge_parent {
-            println!(
-                "Merge: {} parents={} {parent}",
-                update.revision, update.previous
-            );
+            let (merge, first_parent) = update
+                .replay
+                .as_ref()
+                .map_or((update.revision, update.previous), |replay| {
+                    (replay.onto, replay.base)
+                });
+            println!("Merge: {merge} parents={first_parent} {parent}");
         }
     }
     if let avc::repository::Operation::Capture { scope } = &receipt.operation {
@@ -2181,9 +2184,16 @@ fn run(cli: CommandLine) -> Result<()> {
                         message = args
                             .message
                             .unwrap_or_else(|| format!("Merge {}", args.upstream.as_str()));
-                        GitUpdateMode::Merge {
-                            author: &author,
-                            message: &message,
+                        if args.rebase {
+                            GitUpdateMode::MergeRebase {
+                                author: &author,
+                                message: &message,
+                            }
+                        } else {
+                            GitUpdateMode::Merge {
+                                author: &author,
+                                message: &message,
+                            }
                         }
                     } else if args.rebase {
                         GitUpdateMode::Rebase

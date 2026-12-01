@@ -204,8 +204,7 @@ pub(crate) fn verify_upstream_advance(
     replayed: &[GitOid],
     https: &super::GitHttpsOptions,
 ) -> Result<()> {
-    let inspect = |store: &GitStore| {
-        let ancestry = store.verified_ancestry(next)?;
+    inspect_upstream_ancestry(upstream, next, https, |ancestry| {
         if previous == next || !ancestry.contains(&previous) {
             return Err(invalid(
                 "observed tip is not a proven fast-forward of the branch's Git base",
@@ -216,9 +215,24 @@ pub(crate) fn verify_upstream_advance(
                 "observed upstream already contains a local commit; git update will not replay it or drop its native history",
             ));
         }
-        // The hashed parent walk proves ancestry, not the availability of
-        // historical trees and blobs. Retain the separate connectivity check.
-        store.connected(next)
+        Ok(())
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn inspect_upstream_ancestry<T>(
+    upstream: &GitUpstream,
+    next: GitOid,
+    https: &super::GitHttpsOptions,
+    evaluate: impl FnOnce(&std::collections::BTreeSet<GitOid>) -> Result<T>,
+) -> Result<T> {
+    let inspect = |store: &GitStore| {
+        let ancestry = store.verified_ancestry(next)?;
+        let accepted = evaluate(&ancestry)?;
+        // Hashing the parent walk does not check the availability of trees
+        // and blobs. Also prove connectivity before exposing the result.
+        store.connected(next)?;
+        Ok(accepted)
     };
     if upstream.is_https() {
         let staged = StagedGit::fetch(upstream, next, https, true)?;

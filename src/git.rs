@@ -35,7 +35,7 @@ pub use foreign::{ForeignView, GitTreeListing, GitUnavailable};
 mod push;
 pub(crate) use push::BarePush;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use push::verify_upstream_advance;
+pub(crate) use push::{inspect_upstream_ancestry, verify_upstream_advance};
 mod remote;
 pub use remote::{GitHttpsOptions, GitUpstream};
 pub(crate) use remote::{StagedGit, StagedHttpsPush};

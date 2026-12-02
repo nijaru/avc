@@ -1228,6 +1228,65 @@ pub(crate) fn visit_bindings<O: Borrow<Object>, E: From<Error>>(
     Ok(())
 }
 
+/// Storage evidence for graph walks that do not consume blob contents.
+/// A blob fact cannot serve as an Object or enter the in-memory authority.
+#[derive(Debug)]
+pub(crate) struct GraphRecord<T> {
+    id: Id,
+    bytes: usize,
+    object: Option<T>,
+}
+
+impl<T: Borrow<Object>> From<DecodedObject<T>> for GraphRecord<T> {
+    fn from(record: DecodedObject<T>) -> Self {
+        Self {
+            id: record.id,
+            bytes: record.bytes,
+            object: Some(record.object),
+        }
+    }
+}
+
+impl<T: Borrow<Object>> GraphRecord<T> {
+    pub(crate) fn blob(id: Id, bytes: &[u8]) -> Result<Self> {
+        Object::verify_blob(id, bytes)?;
+        Ok(Self {
+            id,
+            bytes: bytes.len(),
+            object: None,
+        })
+    }
+
+    pub(crate) fn object(&self) -> Option<&Object> {
+        self.object.as_ref().map(Borrow::borrow)
+    }
+}
+
+pub(crate) fn verify_graph_records<T: Borrow<Object>, E: From<Error>>(
+    roots: impl IntoIterator<Item = Id>,
+    limits: Limits,
+    max_object_bytes: usize,
+    mut load: impl FnMut(Id) -> VerifyResult<GraphRecord<T>, E>,
+) -> VerifyResult<BTreeSet<Id>, E> {
+    let checked = |id| -> VerifyResult<_, E> {
+        let record = load(id)?;
+        if record.id != id {
+            return Err(invalid("decoded object identity mismatch").into());
+        }
+        Ok(record)
+    };
+    let mut verifier = Verifier {
+        max_object_bytes,
+        ..Verifier::with_view(checked, limits, GraphRecord::object, |_, row, budget| {
+            budget.check(row.bytes)
+        })
+    };
+    for root in roots {
+        verifier.verify(root)?;
+    }
+    Ok(verifier.visited)
+}
+
 /// Verify an exact graph without materializing it. The caller loads decoded
 /// records on demand and supplies storage errors; the same verifier owns
 /// both in-memory and stored graph checks.
@@ -1282,6 +1341,7 @@ impl PayloadBudget {
 
 struct Verifier<L, O> {
     load: L,
+    view: fn(&O) -> Option<&Object>,
     payload: fn(Id, &O, PayloadBudget) -> Result<usize>,
     limits: Limits,
     max_object_bytes: usize,
@@ -1322,8 +1382,24 @@ where
         limits: Limits,
         payload: fn(Id, &O, PayloadBudget) -> Result<usize>,
     ) -> Self {
+        Self::with_view(load, limits, |loaded| Some(loaded.borrow()), payload)
+    }
+}
+
+impl<L, O, E> Verifier<L, O>
+where
+    L: FnMut(Id) -> VerifyResult<O, E>,
+    E: From<Error>,
+{
+    fn with_view(
+        load: L,
+        limits: Limits,
+        view: fn(&O) -> Option<&Object>,
+        payload: fn(Id, &O, PayloadBudget) -> Result<usize>,
+    ) -> Self {
         Self {
             load,
+            view,
             payload,
             limits,
             max_object_bytes: usize::MAX,
@@ -1358,12 +1434,12 @@ where
             if !seen.insert(id) {
                 continue;
             }
-            match self.object(id)?.borrow() {
-                Object::Revision(revision) => {
+            match (self.view)(&self.object(id)?) {
+                Some(Object::Revision(revision)) => {
                     self.source_root(revision.root)?;
                     pending.extend(&revision.parents);
                 }
-                Object::Map(_) | Object::Conflict(_) => {
+                Some(Object::Map(_) | Object::Conflict(_)) => {
                     self.source_root(id)?;
                 }
                 _ => return Err(invalid("invalid protected root").into()),
@@ -1378,9 +1454,9 @@ where
         {
             return Ok(bounds);
         }
-        match self.object(id)?.borrow() {
-            Object::Map(_) => {}
-            Object::Conflict(conflict) if conflict.region == 1 => {}
+        match (self.view)(&self.object(id)?) {
+            Some(Object::Map(_)) => {}
+            Some(Object::Conflict(conflict)) if conflict.region == 1 => {}
             _ => return Err(invalid("invalid source-root type/region").into()),
         }
         self.source(id, 0)
@@ -1403,8 +1479,8 @@ where
                     if !self.active.insert(current) {
                         return Err(invalid("owning cycle").into());
                     }
-                    let (is_map, entries) = match self.object(current)?.borrow() {
-                        Object::Map(_) => {
+                    let (is_map, entries) = match (self.view)(&self.object(current)?) {
+                        Some(Object::Map(_)) => {
                             let mut entries = Vec::new();
                             self.map(current, &[], &mut entries)?;
                             (
@@ -1415,7 +1491,7 @@ where
                                     .collect::<Vec<_>>(),
                             )
                         }
-                        Object::Conflict(conflict) => (
+                        Some(Object::Conflict(conflict)) => (
                             false,
                             conflict
                                 .positive
@@ -1467,23 +1543,25 @@ where
             Entry::File { blob, .. } | Entry::Symlink(blob) => {
                 // Identity validation established the type on the first read.
                 // Never read shared large blobs again just to check the edge.
-                if blob.kind == crate::BLOB_KIND && self.visited.contains(blob) {
-                    return Ok(None);
+                if blob.kind != crate::BLOB_KIND {
+                    return Err(invalid("expected blob dependency").into());
                 }
-                match self.object(*blob)?.borrow() {
-                    Object::Blob(_) => Ok(None),
-                    _ => Err(invalid("expected blob dependency").into()),
+                if !self.visited.contains(blob) {
+                    // A loader must establish the identity before admitting a
+                    // record into the visited set. A verified blob has no edges.
+                    self.object(*blob)?;
                 }
+                Ok(None)
             }
             Entry::Directory(id) => {
-                if !matches!(self.object(*id)?.borrow(), Object::Map(_)) {
+                if !matches!((self.view)(&self.object(*id)?), Some(Object::Map(_))) {
                     return Err(invalid("directory reference kind").into());
                 }
                 Ok(Some(*id))
             }
             Entry::Conflict(id) => {
-                match self.object(*id)?.borrow() {
-                    Object::Conflict(conflict) if conflict.region == 0 => {}
+                match (self.view)(&self.object(*id)?) {
+                    Some(Object::Conflict(conflict)) if conflict.region == 0 => {}
                     _ => return Err(invalid("path conflict region").into()),
                 }
                 Ok(Some(*id))
@@ -1514,8 +1592,8 @@ where
                     if !active.insert(current) {
                         return Err(invalid("owning cycle").into());
                     }
-                    match self.object(current)?.borrow() {
-                        Object::Map(Node::Leaf(entries)) => {
+                    match (self.view)(&self.object(current)?) {
+                        Some(Object::Map(Node::Leaf(entries))) => {
                             for (suffix, entry) in entries {
                                 let mut key = prefix.clone();
                                 key.extend(suffix);
@@ -1524,12 +1602,12 @@ where
                             self.counts.insert(current, entries.len() as u32);
                             active.remove(&current);
                         }
-                        Object::Map(Node::Branch {
+                        Some(Object::Map(Node::Branch {
                             count,
                             prefix: suffix,
                             terminal,
                             children,
-                        }) => {
+                        })) => {
                             prefix.extend(suffix);
                             if prefix.len() > 510 {
                                 return Err(invalid("radix key bound").into());
@@ -1592,6 +1670,62 @@ where
 #[cfg(test)]
 mod decoded_tests {
     use super::*;
+
+    #[test]
+    fn blob_facts_check_identity_and_charge_the_same_budget_as_full_records() {
+        let mut engine = Engine::new();
+        let bytes = [7; 128];
+        let blob = engine.blob(bytes.to_vec()).unwrap();
+        let root = engine
+            .directory(vec![
+                (
+                    b"file".to_vec(),
+                    Entry::File {
+                        blob,
+                        executable: false,
+                    },
+                ),
+                (b"link".to_vec(), Entry::Symlink(blob)),
+            ])
+            .unwrap();
+        let map = engine.admitted_object(root).unwrap();
+        let exact = Limits {
+            objects: 2,
+            bindings: 2,
+            bytes: map.encoded_len() + bytes.len(),
+        };
+        let check = |limits, payload: &[u8]| {
+            let mut reads = 0;
+            let ids = verify_graph_records([root], limits, 256, |id| {
+                if id == blob {
+                    reads += 1;
+                    GraphRecord::blob(id, payload)
+                } else {
+                    Ok(DecodedObject::constructed(map.object())?.into())
+                }
+            });
+            assert_eq!(reads, 1);
+            ids
+        };
+        assert_eq!(check(exact, &bytes).unwrap(), BTreeSet::from([root, blob]));
+        assert!(matches!(
+            check(
+                Limits {
+                    bytes: exact.bytes - 1,
+                    ..exact
+                },
+                &bytes
+            ),
+            Err(Error::Limit("verification bytes"))
+        ));
+        assert!(
+            check(exact, &[8; 128])
+                .unwrap_err()
+                .to_string()
+                .contains("hash mismatch")
+        );
+        assert!(GraphRecord::<Object>::blob(root, &bytes).is_err());
+    }
 
     #[test]
     fn consuming_a_snapshot_requires_its_exact_bounded_inventory() {

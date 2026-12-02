@@ -120,11 +120,16 @@ fn check_object_storage(connection: &Connection) -> Result<usize> {
             return Err(invalid("object ID storage type"));
         };
         let id = Id::from_bytes(bytes)?;
-        for dependency in owning_refs(&Object::decode(id, checked_payload(row, 1, 2)?)?) {
-            let present: bool =
-                exists.query_row([dependency.to_bytes()?.as_slice()], |row| row.get(0))?;
-            if !present {
-                return Err(Error::MissingObject(dependency));
+        let payload = checked_payload(row, 1, 2)?;
+        if id.kind == crate::BLOB_KIND {
+            Object::verify_blob(id, payload)?;
+        } else {
+            for dependency in owning_refs(&Object::decode(id, payload)?) {
+                let present: bool =
+                    exists.query_row([dependency.to_bytes()?.as_slice()], |row| row.get(0))?;
+                if !present {
+                    return Err(Error::MissingObject(dependency));
+                }
             }
         }
         objects += 1;

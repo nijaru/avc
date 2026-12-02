@@ -423,8 +423,8 @@ impl Repository {
                 Err(crate::Error::NeedObjects(_)) => Ok(None),
                 Err(error) => Err(error.into()),
             },
-            |id, object| {
-                if matches!(object, Object::Revision(value) if value.parents.is_empty()) {
+            |id, revision| {
+                if revision.parents.is_empty() {
                     roots.insert(id);
                 }
             },

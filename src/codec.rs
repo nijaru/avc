@@ -590,6 +590,14 @@ impl Object {
         }
     }
 
+    /// Verify a blob in place when the caller needs custody but not its bytes.
+    pub(crate) fn verify_blob(id: Id, payload: &[u8]) -> Result<()> {
+        if id.kind != BLOB_KIND {
+            return Err(invalid("expected blob dependency"));
+        }
+        Self::check_payload(id, payload, DecodeLimits::default())
+    }
+
     fn check_payload(id: Id, payload: &[u8], limits: DecodeLimits) -> Result<()> {
         validate_kind(id.kind)?;
         if payload.len() > limits.max_payload_bytes {

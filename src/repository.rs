@@ -19,7 +19,7 @@
 //! stream; EOF is mandatory. This is not a backup of mutable repository state.
 
 use crate::{
-    Entry, Id, Node, Object,
+    Entry, Id, Node, Object, Revision,
     engine::{Engine, Limits},
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
@@ -950,29 +950,34 @@ impl Repository {
         self.verify_graph_visiting(roots, limits, staged, |_, _| ())
     }
 
-    // `visit` observes decoded records during traversal, possibly more than
-    // once. Its observations are usable only if the whole graph verifies.
+    // `visit` observes decoded revisions during traversal. Its observations
+    // are usable only if the whole graph verifies.
     fn verify_graph_visiting<'a>(
         &self,
         roots: impl IntoIterator<Item = Id>,
         limits: Limits,
         mut staged: impl FnMut(Id) -> Result<Option<Cow<'a, Object>>>,
-        mut visit: impl FnMut(Id, &Object),
+        mut visit: impl FnMut(Id, &Revision),
     ) -> Result<BTreeSet<Id>> {
         let mut statement = self
             .connection
             .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
-        use crate::engine::{DecodedObject, verify_decoded};
-        verify_decoded(roots, limits, MAX_OBJECT_BYTES, |id| -> Result<_> {
+        use crate::engine::{DecodedObject, GraphRecord, verify_graph_records};
+        verify_graph_records(roots, limits, MAX_OBJECT_BYTES, |id| -> Result<_> {
             let record = match staged(id)? {
-                Some(object) => DecodedObject::constructed(object)?,
+                Some(object) => DecodedObject::constructed(object)?.into(),
                 None => query_payload(&mut statement, id, |raw| {
-                    Ok(DecodedObject::decode(id, raw)?)
+                    if id.kind == crate::BLOB_KIND {
+                        Ok(GraphRecord::blob(id, raw)?)
+                    } else {
+                        Ok(DecodedObject::decode(id, raw)?.into_overlay().into())
+                    }
                 })?
-                .ok_or(Error::MissingObject(id))?
-                .into_overlay(),
+                .ok_or(Error::MissingObject(id))?,
             };
-            visit(id, record.object());
+            if let Some(Object::Revision(revision)) = record.object() {
+                visit(id, revision);
+            }
             Ok(record)
         })
     }
@@ -2781,9 +2786,7 @@ fn with_verified_object_payload<T>(
 ) -> Result<Option<T>> {
     with_object_payload(connection, id, |payload| {
         if id.kind == crate::BLOB_KIND {
-            if Id::hash(id.kind, payload)? != id {
-                return Err(invalid("object hash mismatch"));
-            }
+            Object::verify_blob(id, payload)?;
         } else {
             check_object_dependencies(connection, &Object::decode(id, payload)?)?;
         }

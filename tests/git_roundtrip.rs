@@ -1060,6 +1060,15 @@ fn actual_cli_roundtrip_guards_mutations_and_reports_foreign_scope() {
     let origins = success(cli(dir.path(), &["git", "origins"]));
     assert!(origins.contains("foreign-parents=1 ancestry=foreign"));
     assert!(success(cli(dir.path(), &["status"])).contains("Git ancestry: not inspected"));
+    let log = success(
+        cli_command(dir.path(), &["log", "--all-parents"])
+            .env("PATH", "")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(log.matches("Revision: ").count(), 1);
+    assert!(log.contains("Boundary: Git import (native history stops here)"));
+    assert!(!log.contains("Parent: "));
     let bytes = dir.path().join("supplier");
     fs::write(&bytes, b"native CLI\r\n").unwrap();
     success(cli(

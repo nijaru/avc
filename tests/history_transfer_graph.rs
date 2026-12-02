@@ -134,3 +134,129 @@ fn native_merge_graph_preserves_parents_and_conflicts_through_transfer_amend_and
     assert_eq!((undo.after.root, undo.after.revision), (left, Some(head)));
     repo.load_root(head).unwrap();
 }
+
+#[test]
+fn log_reviews_incoming_and_local_tips_without_selecting_or_following_git() {
+    use avc::repository::BranchAction;
+    use std::{fs, process::Command};
+
+    let mut engine = Engine::new();
+    let root = engine.empty().unwrap();
+    let mut records: BTreeMap<_, _> = engine
+        .objects()
+        .map(|(id, object)| (id, object.encode().unwrap()))
+        .collect();
+    let mut revision = |change, parents| {
+        let object = Object::Revision(Revision {
+            root,
+            parents,
+            change: [change; 16],
+            author: "Reviewer".into(),
+            message: "native metadata".into(),
+            // Deliberately give the oldest revisions the latest timestamps.
+            time_ns: 6 - i64::from(change),
+            timezone_minutes: 0,
+            git_origin: None,
+        });
+        let id = object.id().unwrap();
+        records.insert(id, object.encode().unwrap());
+        id
+    };
+    let base = revision(1, vec![]);
+    let left = revision(2, vec![base]);
+    let right = revision(3, vec![base]);
+    let merge = revision(4, vec![left, right]);
+    // The first parent is also reachable through the second. A first-discovery
+    // or distance sort can put it before one of its descendants.
+    let tip = revision(5, vec![left, merge]);
+    let project = tempfile::tempdir().unwrap();
+    let mut repo = Repository::init(project.path()).unwrap();
+    repo.import_history(literal(root, tip, &records).as_slice(), "history")
+        .unwrap();
+    repo.set_reference(&"review".parse().unwrap(), tip, 0, "incoming")
+        .unwrap();
+    let selected = repo.select_revision(left, 1, "local-head").unwrap().after;
+    let local = repo
+        .change_branch(
+            BranchAction::New,
+            &"review".parse().unwrap(),
+            selected.generation,
+            "local-name",
+        )
+        .unwrap()
+        .after;
+    fs::write(project.path().join("note"), b"unsaved to history").unwrap();
+    let log = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_avc"))
+            .current_dir(project.path())
+            .env("PATH", "")
+            .arg("log")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let ids = |args: &[&str]| -> Vec<Id> {
+        let result = log(args);
+        assert!(result.status.success(), "{result:?}");
+        String::from_utf8(result.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix("Revision: ")
+                    .map(|id| id.parse().unwrap())
+            })
+            .collect()
+    };
+    assert_eq!(ids(&["--branch", "review"]), [left, base]);
+    assert_eq!(ids(&["--ref", "review"]), [tip, left, base]);
+    assert_eq!(
+        ids(&["--ref", "review", "--all-parents"]),
+        [tip, merge, left, right, base]
+    );
+    assert_eq!(
+        ids(&["--ref", "review", "--exclude", &left.to_string()]),
+        [tip, merge, right]
+    );
+    assert_eq!(ids(&["--ref", "review", "--exclude", &tip.to_string()]), []);
+    assert_eq!(
+        ids(&[
+            "--revision",
+            &tip.to_string(),
+            "--all-parents",
+            "--limit",
+            "2"
+        ]),
+        [tip, merge]
+    );
+    for args in [
+        &["--ref", "absent"][..],
+        &["--branch", "review", "--ref", "review"],
+    ] {
+        let result = log(args);
+        assert!(!result.status.success(), "{result:?}");
+        assert!(result.stdout.is_empty());
+    }
+    assert_eq!(repo.status().unwrap(), local);
+    assert_eq!(
+        fs::read(project.path().join("note")).unwrap(),
+        b"unsaved to history"
+    );
+
+    // A missing second-parent record anywhere in the reviewed range is not
+    // hidden by the display limit. First-parent log still reports its own path.
+    let db = rusqlite::Connection::open(project.path().join(".avc/store.sqlite")).unwrap();
+    db.execute_batch("DROP TRIGGER objects_no_delete").unwrap();
+    db.execute(
+        "DELETE FROM objects WHERE id = ?1",
+        [right.to_bytes().unwrap().as_slice()],
+    )
+    .unwrap();
+    let broken = log(&["--ref", "review", "--all-parents", "--limit", "1"]);
+    assert!(!broken.status.success(), "{broken:?}");
+    assert!(broken.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&broken.stderr).contains(&right.to_string()));
+    let broken_exclude = log(&["--branch", "review", "--exclude", &merge.to_string()]);
+    assert!(!broken_exclude.status.success(), "{broken_exclude:?}");
+    assert!(broken_exclude.stdout.is_empty());
+    assert_eq!(ids(&["--ref", "review"]), [tip, left, base]);
+}

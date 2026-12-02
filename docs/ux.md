@@ -214,6 +214,17 @@ History rewrites create immutable new revisions; a no-op rebase can retain the e
 
 `avc diff` shows unsaved changes to tracked paths. `avc diff --path PATH` reads only that live scope and can show a new file; a scoped scan still verifies the full retained source. `avc diff --saved` shows everything saved for the next commit without reading live files. Both show changed lines by default, and neither changes the selection.
 
+### Review incoming history before merging
+
+`avc log` starts at the current authored head and follows first parents. To see all native revisions brought in by a merge, use `avc log --all-parents`. To inspect an incoming ref without switching branches, exclude your current revision and its ancestors:
+
+```sh
+avc log --ref incoming/main --exclude YOUR_REVISION
+avc log --branch review --all-parents --limit 10
+```
+
+`--exclude` follows both parents even without `--all-parents`. You can start from an exact `--revision`, a local `--branch` (even one open in another worktree), or a native `--ref`. The graph view lists descendants before ancestors, shows shared revisions once, and stops at the native side of a Git import. The limit controls display; the graph view checks all reachable revision metadata for both tips within the history budget. It reads no file bodies and is not a substitute for `verify`.
+
 ### Revert an authored change
 
 Use this when you want a new commit that backs out an earlier one, rather than moving the branch back or rewriting history:

@@ -116,6 +116,30 @@ impl Repository {
         Ok(id)
     }
 
+    /// Pin a local branch's authored revision, regardless of where it is open.
+    /// Read the name and head in one statement; do not inspect working files.
+    pub fn branch_tip(&self, name: &BranchName) -> Result<Option<Id>> {
+        self.ensure_idle()?;
+        let raw: Option<Vec<u8>> = self
+            .connection
+            .query_row(
+                "SELECT coalesce(s.revision, b.detached_revision)
+                 FROM branches b LEFT JOIN selection s ON s.worktree = b.worktree
+                 WHERE b.name = ?1",
+                [name.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        raw.map(|raw| {
+            let id = Id::from_bytes(&raw)?;
+            if id.kind != crate::REVISION_KIND {
+                return Err(invalid("branch tip is not a revision ID"));
+            }
+            Ok(id)
+        })
+        .transpose()
+    }
+
     /// Read one bounded page of local branches without scanning any worktree.
     pub fn branches(
         project: &Path,

@@ -1052,11 +1052,25 @@ struct Undo {
     #[usage(long)]
     request_key: Option<String>,
 }
-/// Show newest-first first-parent history; source edits are not commits.
+/// Show authored history. By default, follow first parents from the selected head.
 #[derive(Args)]
 struct Log {
-    #[usage(long)]
+    /// Start at an exact revision ID.
+    #[usage(long, conflicts("--branch", "--ref"))]
     revision: Option<Id>,
+    /// Start at a local branch's authored tip, even when open elsewhere.
+    #[usage(long, conflicts("--ref"))]
+    branch: Option<BranchName>,
+    /// Start at a named native ref, such as incoming/main.
+    #[usage(long, name = "ref")]
+    name: Option<RefName>,
+    /// Follow both native parents; show descendants before ancestors.
+    #[usage(long)]
+    all_parents: bool,
+    /// Omit this exact revision and its native ancestors; implies --all-parents.
+    #[usage(long)]
+    exclude: Option<Id>,
+    /// Maximum number of revisions to display.
     #[usage(long, default = "20")]
     limit: usize,
 }
@@ -3798,7 +3812,19 @@ fn run(cli: CommandLine) -> Result<()> {
             }
         },
         Command::Log(args) => {
-            let records = repo.log(args.revision, args.limit)?;
+            let start = if let Some(name) = args.branch {
+                Some(repo.branch_tip(&name)?.ok_or("unknown branch")?)
+            } else if let Some(name) = args.name {
+                Some(repo.reference(&name)?.ok_or("unknown native ref")?.revision)
+            } else {
+                args.revision
+            };
+            let graph = args.all_parents || args.exclude.is_some();
+            let records = if graph {
+                repo.log_graph(start, args.exclude, args.limit)?
+            } else {
+                repo.log(start, args.limit)?
+            };
             let mut output = std::io::stdout().lock();
             for (id, revision) in records {
                 let change: String = revision
@@ -3814,6 +3840,9 @@ fn run(cli: CommandLine) -> Result<()> {
                     revision.time_ns,
                     revision.timezone_minutes
                 )?;
+                if graph && revision.git_origin.is_some() && revision.parents.is_empty() {
+                    writeln!(output, "Boundary: Git import (native history stops here)")?;
+                }
                 for parent in revision.parents {
                     writeln!(output, "Parent: {parent}")?;
                 }

@@ -101,7 +101,7 @@ Fresh-directory materialization is implemented. [`recover list` and `recover cap
 
 ## Stage 3 — authoring, history and first-class conflicts
 
-**Implemented:** initial authoring, immutable parent-linked ancestry, random ChangeIds, selection CAS, typed retry receipts, first-parent log, selected-history transfer, tip amend, scoped metadata undo and single-change rebase. Deliver the remaining capabilities in small slices:
+**Implemented:** initial authoring, immutable parent-linked ancestry, random ChangeIds, selection CAS, typed retry receipts, first-parent and all-parent log with exact ancestry exclusion, selected-history transfer, tip amend, scoped metadata undo and single-change rebase. Deliver the remaining capabilities in small slices:
 
 ### Portable authored history — implemented
 

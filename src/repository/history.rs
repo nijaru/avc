@@ -265,16 +265,100 @@ impl Repository {
             if !seen.insert(id) {
                 return Err(invalid("revision ancestry cycle"));
             }
-            let payload = self.read_object(id)?;
-            budget(&mut total, payload.len())?;
-            let Object::Revision(revision) = Object::decode(id, &payload)? else {
-                return Err(invalid("history requires a revision ID"));
-            };
+            let revision = self.read_log_record(id, &mut total)?;
             next = revision.parents.first().copied();
             records.push((id, revision));
         }
         Ok(records)
     }
+
+    /// Inspect both native parent edges, optionally excluding everything
+    /// reachable from another exact revision. Descendants precede ancestors;
+    /// shared revisions appear once and clocks do not determine ordering.
+    /// The limit bounds output, not verification. Both reachable metadata
+    /// graphs are checked within a shared budget, without reading file data.
+    pub fn log_graph(
+        &self,
+        start: Option<Id>,
+        exclude: Option<Id>,
+        limit: usize,
+    ) -> Result<Vec<(Id, Revision)>> {
+        self.ensure_idle()?;
+        if limit > MAX_OBJECTS {
+            return Err(Error::Limit("history records"));
+        }
+        let start = match start {
+            Some(id) => Some(id),
+            None => self.status()?.revision,
+        };
+        if [start, exclude]
+            .into_iter()
+            .flatten()
+            .any(|id| id.kind != crate::REVISION_KIND)
+        {
+            return Err(invalid("history requires a revision ID"));
+        }
+        let mut seen = BTreeMap::new();
+        let mut total = 0;
+        let mut records = Vec::new();
+        // Excluded ancestry is closed under parents, so it can seed the
+        // visited set. The second walk both verifies and orders the difference.
+        for (tip, include) in [(exclude, false), (start, true)] {
+            let Some(tip) = tip else { continue };
+            let mut stack = vec![LogVisit::Enter(tip)];
+            while let Some(visit) = stack.pop() {
+                match visit {
+                    LogVisit::Enter(id) => {
+                        match seen.get(&id) {
+                            Some(LogState::Complete) => continue,
+                            Some(LogState::Active) => {
+                                return Err(invalid("revision ancestry cycle"));
+                            }
+                            None => {}
+                        }
+                        if seen.len() == MAX_OBJECTS {
+                            return Err(Error::Limit("history ancestry records"));
+                        }
+                        seen.insert(id, LogState::Active);
+                        let revision = self.read_log_record(id, &mut total)?;
+                        // LIFO visits the last parent first. Reversing the
+                        // postorder favors the first parent where edges allow.
+                        let parents = revision.parents.clone();
+                        stack.push(LogVisit::Leave(id, include.then_some(revision)));
+                        stack.extend(parents.into_iter().map(LogVisit::Enter));
+                    }
+                    LogVisit::Leave(id, revision) => {
+                        seen.insert(id, LogState::Complete);
+                        if let Some(revision) = revision {
+                            records.push((id, revision));
+                        }
+                    }
+                }
+            }
+        }
+        records.reverse();
+        records.truncate(limit);
+        Ok(records)
+    }
+
+    fn read_log_record(&self, id: Id, total: &mut usize) -> Result<Revision> {
+        let payload = self.read_object(id)?;
+        budget(total, payload.len())?;
+        let Object::Revision(revision) = Object::decode(id, &payload)? else {
+            return Err(invalid("history requires a revision ID"));
+        };
+        Ok(revision)
+    }
+}
+
+enum LogVisit {
+    Enter(Id),
+    Leave(Id, Option<Revision>),
+}
+
+enum LogState {
+    Active,
+    Complete,
 }
 
 pub(super) fn read_revision(connection: &Connection, id: Id) -> Result<Revision> {

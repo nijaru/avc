@@ -121,6 +121,8 @@ avc status
 
 Run this from the attached branch you want to advance, with no pending saved changes. Pull records a fresh Git snapshot, then tries to apply it to the branch and folder you started in. If the attachment or fetched observation changes in the meantime, it stops rather than using the newer state. If an edit blocks the update, the fetch still stands. When the branch already represents the exact fetched Git tip, pull records the fetch but leaves the branch and files alone. HTTPS uses the same per-command credentials and CA options as `fetch`.
 
+Use `avc --experimental git pull --upstream origin/main --rebase` when local commits have not been shared. If upstream advanced from a proven shared prefix, AVC keeps that prefix and replays only the linear suffix not present in the fetched ancestry. It still fast-forwards when the fetched Git history already contains the exact local head, and leaves an unchanged or already-contained tip alone. Another peer may already have a copy of your local commits; the command cannot check that. If replay conflicts, the fetch stays recorded, the editor folder stays unchanged, and you can run `avc --experimental git update --rebase --prepare --upstream origin/main` to resolve it separately.
+
 To review before moving any files, run `git fetch --upstream origin/main`, inspect the observation, and then run `git update --upstream origin/main`. The last fetched tip must still match the named upstream branch when checked.
 
 - If the branch is at a Git import anchor, AVC retains the existing snapshot fast-forward: it checks the reachable commit hashes (up to 100,000 commits and 256 MiB of commit payloads) and separately checks Git connectivity.

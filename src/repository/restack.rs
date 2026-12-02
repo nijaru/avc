@@ -393,7 +393,7 @@ impl Repository {
                     }
                     ReplayMode::GitHere => {
                         return Err(invalid(&format!(
-                            "git update would conflict when replaying {before}; add --prepare to resolve it without changing live files"
+                            "git update would conflict when replaying {before}; use avc --experimental git update --rebase --prepare --upstream NAME to resolve it without changing live files"
                         )));
                     }
                     ReplayMode::Here => {

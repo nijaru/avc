@@ -1001,11 +1001,12 @@ pub(super) fn fetch_git_for_pull(
     Ok(GitPullObservation { basis, receipt })
 }
 
-pub(super) fn advance_git_pull(
+pub(super) fn apply_git_pull(
     project: &Path,
     observation: GitPullObservation,
     key: &str,
     https: &crate::git::GitHttpsOptions,
+    rebase: bool,
 ) -> Result<Option<SelectionReceipt>> {
     check_key(key)?;
     let mut ctx = Context::open(project)?;
@@ -1027,7 +1028,12 @@ pub(super) fn advance_git_pull(
         Ok((from, target, observed))
     };
     let pinned = read(&ctx)?;
-    match prepare_git_for_basis(&mut ctx, &receipt.name, key, https, false, pinned)? {
+    let mode = if rebase {
+        GitHere::PullReplay
+    } else {
+        GitHere::Advance
+    };
+    match prepare_git_for_basis(&mut ctx, &receipt.name, key, https, mode, pinned)? {
         Some(prepared) => prepared.apply(&mut ctx).map(Some),
         None => {
             read(&ctx)?;
@@ -1373,9 +1379,20 @@ fn prepare_git(
 ) -> Result<Prepared> {
     require_no_pending(&ctx.repo.connection, Some(ctx.repo.worktree))?;
     let basis = git_update::read_basis(&ctx.repo, upstream)?;
-    prepare_git_for_basis(ctx, upstream, key, https, rebase, basis)?.ok_or_else(|| invalid(
+    let mode = if rebase {
+        GitHere::Replay
+    } else {
+        GitHere::Advance
+    };
+    prepare_git_for_basis(ctx, upstream, key, https, mode, basis)?.ok_or_else(|| invalid(
         "branch is already based on the observed Git snapshot; fetch first to see newer commits",
     ))
+}
+
+enum GitHere {
+    Advance,
+    Replay,
+    PullReplay,
 }
 
 fn prepare_git_for_basis(
@@ -1383,28 +1400,34 @@ fn prepare_git_for_basis(
     upstream: &RefName,
     key: &str,
     https: &crate::git::GitHttpsOptions,
-    rebase: bool,
+    mode: GitHere,
     (from, target, observed): (Selection, BranchName, TrackedGit),
 ) -> Result<Option<Prepared>> {
+    use git_update::GitPullUpdate::{Advance, Replay};
     let previous = switch_revision(from)?;
-    let (revision, root, admission) = if rebase {
-        let replay = git_update::prepare_rebase_here(&ctx.repo, previous, &observed, https)?;
-        (
-            replay.replay.tip,
-            replay.replay.root,
-            Admission::GitRebase(replay),
-        )
-    } else {
-        let Some(continuation) =
-            git_update::prepare_advance_here(&ctx.repo, previous, &observed, https)?
-        else {
-            return Ok(None);
-        };
-        (
-            continuation.revision,
-            continuation.root,
-            Admission::Git(continuation),
-        )
+    let update = match mode {
+        GitHere::Advance => {
+            git_update::prepare_advance_here(&ctx.repo, previous, &observed, https)?.map(Advance)
+        }
+        GitHere::Replay => Some(Replay(git_update::prepare_rebase_here(
+            &ctx.repo, previous, &observed, https,
+        )?)),
+        GitHere::PullReplay => {
+            git_update::prepare_pull_replay_here(&ctx.repo, previous, &observed, https)?
+        }
+    };
+    let (revision, root, admission) = match update {
+        Some(Advance(candidate)) => (
+            candidate.revision,
+            candidate.root,
+            Admission::Git(candidate),
+        ),
+        Some(Replay(candidate)) => (
+            candidate.replay.tip,
+            candidate.replay.root,
+            Admission::GitRebase(candidate),
+        ),
+        None => return Ok(None),
     };
     let spec = MoveSpec {
         from,

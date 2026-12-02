@@ -662,21 +662,76 @@ pub(super) fn prepare_rebase_here(
     observed: &TrackedGit,
     https: &crate::git::GitHttpsOptions,
 ) -> Result<PreparedReplayHere> {
-    with_replay_base(
-        repo,
-        previous,
-        observed,
-        https,
-        |store, base, onto, objects, mut origins, projected_base| {
-            let mut replay = repo.prepare_git_restack_with(previous, base, onto, objects)?;
-            repo.plan_git_replay(store, replay.tip, &mut replay.objects, &mut origins)?;
-            Ok(PreparedReplayHere {
-                replay,
-                origins,
-                projected_base,
-            })
-        },
-    )
+    with_projected_replay_base(repo, previous, observed, https, |store, shared| {
+        shared.require_divergence(previous)?;
+        replay_here(repo, previous, observed, store, shared)
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) enum GitPullUpdate {
+    Advance(AdvanceHere),
+    Replay(PreparedReplayHere),
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn prepare_pull_replay_here(
+    repo: &Repository,
+    previous: Id,
+    observed: &TrackedGit,
+    https: &crate::git::GitHttpsOptions,
+) -> Result<Option<GitPullUpdate>> {
+    let head = repo.revision(previous)?;
+    if head.git_origin.is_some() && head.parents.is_empty() {
+        return Ok(
+            prepare_advance_here(repo, previous, observed, https)?.map(GitPullUpdate::Advance)
+        );
+    }
+    with_projected_replay_base(repo, previous, observed, https, |store, shared| {
+        if shared.projected == observed.commit {
+            // No unpublished revision needs to be replayed on an older tip.
+            return Ok(None);
+        }
+        if shared.base == previous {
+            return stage_continuation(
+                repo,
+                store,
+                previous,
+                shared.projected,
+                shared.original,
+                shared.root,
+            )
+            .map(GitPullUpdate::Advance)
+            .map(Some);
+        }
+        replay_here(repo, previous, observed, store, shared)
+            .map(GitPullUpdate::Replay)
+            .map(Some)
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn replay_here(
+    repo: &Repository,
+    previous: Id,
+    observed: &TrackedGit,
+    store: &crate::git::GitStore,
+    shared: ProjectedReplayBase,
+) -> Result<PreparedReplayHere> {
+    let base = shared.base;
+    let ReplayStart {
+        onto,
+        objects,
+        mut origins,
+        projected_base,
+    } = shared.stage(repo, store, observed)?;
+    let mut replay = repo.prepare_git_restack_with(previous, base, onto, objects)?;
+    repo.plan_git_replay(store, replay.tip, &mut replay.objects, &mut origins)?;
+    Ok(PreparedReplayHere {
+        replay,
+        origins,
+        projected_base,
+    })
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -694,38 +749,117 @@ pub(super) fn with_replay_base<T>(
         Option<crate::git::GitOid>,
     ) -> Result<T>,
 ) -> Result<T> {
-    let (root, original) = checked_observation(repo, observed)?;
-    crate::git::with_upstream_store(&observed.upstream, observed.commit, https, |store| {
-        let exported = repo.prepare_git_export(store, previous)?;
-        let ancestry = store.verified_ancestry(observed.commit)?;
-        let (base, projected, anchor) =
-            shared_replay_base(repo, previous, &exported.translations, &ancestry)?;
-        drop(exported);
-        if base == previous {
+    with_projected_replay_base(repo, previous, observed, https, |store, shared| {
+        shared.require_divergence(previous)?;
+        let base = shared.base;
+        let start = shared.stage(repo, store, observed)?;
+        run(
+            store,
+            base,
+            start.onto,
+            start.objects,
+            start.origins,
+            start.projected_base,
+        )
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct ReplayStart {
+    onto: Id,
+    objects: StagedObjects,
+    origins: Option<git_bridge::StagedOrigins>,
+    projected_base: Option<crate::git::GitOid>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct ProjectedReplayBase {
+    base: Id,
+    projected: crate::git::GitOid,
+    anchor: bool,
+    root: Id,
+    original: crate::git::GitCommit,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl ProjectedReplayBase {
+    fn require_divergence(&self, previous: Id) -> Result<()> {
+        if self.base == previous {
             return Err(invalid(
                 "upstream already contains the branch head; omit --rebase",
             ));
         }
-        if projected == observed.commit {
+        if self.projected == self.original.oid {
             return Err(invalid(
                 "upstream already matches the shared base; push or fetch a newer tip",
             ));
         }
+        Ok(())
+    }
+
+    fn stage(
+        self,
+        repo: &Repository,
+        store: &crate::git::GitStore,
+        observed: &TrackedGit,
+    ) -> Result<ReplayStart> {
         store.connected(observed.commit)?;
-        let (onto, objects, origins, projected_base) = if anchor {
-            // Preserve the original snapshot-only rebase mode above a
-            // parentless Git anchor. This also permits upstream Git merges.
-            (observed.tip.revision, StagedObjects::default(), None, None)
+        if self.anchor {
+            // Keep snapshot-only replay above an imported anchor, including
+            // Git merges whose full source history AVC does not own.
+            return Ok(ReplayStart {
+                onto: observed.tip.revision,
+                objects: StagedObjects::default(),
+                origins: None,
+                projected_base: None,
+            });
+        }
+        let continuation = stage_continuation(
+            repo,
+            store,
+            self.base,
+            self.projected,
+            self.original,
+            self.root,
+        )?;
+        Ok(ReplayStart {
+            onto: continuation.revision,
+            objects: continuation.objects,
+            origins: continuation.origins,
+            projected_base: Some(self.projected),
+        })
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn with_projected_replay_base<T>(
+    repo: &Repository,
+    previous: Id,
+    observed: &TrackedGit,
+    https: &crate::git::GitHttpsOptions,
+    run: impl FnOnce(&crate::git::GitStore, ProjectedReplayBase) -> Result<T>,
+) -> Result<T> {
+    let (root, original) = checked_observation(repo, observed)?;
+    crate::git::with_upstream_store(&observed.upstream, observed.commit, https, |store| {
+        let exported = repo.prepare_git_export(store, previous)?;
+        let (base, projected, anchor) = if exported.commit == original.oid {
+            // The exact projection already equals the pinned, checked tip.
+            (previous, exported.commit, false)
         } else {
-            let continuation = stage_continuation(repo, store, base, projected, original, root)?;
-            (
-                continuation.revision,
-                continuation.objects,
-                continuation.origins,
-                Some(projected),
-            )
+            let ancestry = store.verified_ancestry(observed.commit)?;
+            shared_replay_base(repo, previous, &exported.translations, &ancestry)?
         };
-        run(store, base, onto, objects, origins, projected_base)
+        drop(exported);
+        run(
+            store,
+            ProjectedReplayBase {
+                base,
+                projected,
+                anchor,
+                root,
+                original,
+            },
+        )
     })
 }
 

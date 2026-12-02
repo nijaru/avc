@@ -593,11 +593,28 @@ impl Repository {
         https: &crate::git::GitHttpsOptions,
     ) -> Result<Option<SelectionReceipt>> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        return unix::advance_git_pull(project, observation, key, https);
+        return unix::apply_git_pull(project, observation, key, https, false);
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (project, observation, key, https);
             Err(invalid("git pull requires Linux or macOS"))
+        }
+    }
+
+    /// Update the originally pinned checkout to the exact Git observation,
+    /// replaying its unpublished linear suffix only if both sides advanced.
+    pub fn replay_git_pull(
+        project: &Path,
+        observation: GitPullObservation,
+        key: &str,
+        https: &crate::git::GitHttpsOptions,
+    ) -> Result<Option<SelectionReceipt>> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::apply_git_pull(project, observation, key, https, true);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (project, observation, key, https);
+            Err(invalid("git pull --rebase requires Linux or macOS"))
         }
     }
 

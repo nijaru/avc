@@ -2061,7 +2061,7 @@ fn git_pull_applies_only_its_exact_observation_to_the_pinned_editor() {
         repeated.after.generation,
         observed.receipt().after.generation
     );
-    let stale = Repository::advance_git_pull(
+    let stale = Repository::replay_git_pull(
         &native,
         observed,
         "local-00000000000000000000000000000011",
@@ -2089,7 +2089,7 @@ fn git_pull_applies_only_its_exact_observation_to_the_pinned_editor() {
     let pinned = repo.branch_context().unwrap();
     assert_eq!(pinned.0.revision, before.revision);
     let key = "local-00000000000000000000000000000012";
-    let stale = Repository::advance_git_pull(&native, observed, key, &https).unwrap_err();
+    let stale = Repository::replay_git_pull(&native, observed, key, &https).unwrap_err();
     assert!(
         stale.to_string().contains("changed during fetch"),
         "{stale}"
@@ -3608,16 +3608,28 @@ fn git_replay_resolves_two_commits_before_moving_the_editor() {
         &["update-ref", "refs/heads/main", &upstream, &published],
         b"",
     );
-    success(cli(
+    let blocked = cli(
         &project,
         &[
             "--experimental",
             "git",
-            "fetch",
+            "pull",
             "--upstream",
             "origin/main",
+            "--rebase",
         ],
-    ));
+    );
+    assert!(!blocked.status.success());
+    let detail = text(blocked.stderr);
+    assert!(
+        detail.contains(&format!("would conflict when replaying {}", original[1])),
+        "{detail}"
+    );
+    assert!(detail.contains("Fetch is recorded"), "{detail}");
+    assert_eq!(repo.branch_context().unwrap(), (before, branch.clone()));
+    assert!(Repository::pending_switch(&project).unwrap().is_none());
+    assert!(!project.join("upstream").exists());
+    assert_eq!(fs::read(project.join("README")).unwrap(), b"local readme\n");
     let pin = repo
         .git_upstream(&"origin/main".parse().unwrap())
         .unwrap()
@@ -5675,6 +5687,62 @@ fn git_update_merges_the_shared_prefix_and_replays_only_unpublished_commits() {
     assert_eq!(fs::read(here.join("editor/note")).unwrap(), b"keep me");
     assert_eq!(fs::metadata(&here).unwrap().ino(), inode);
     assert_eq!(head(), old_tip);
+
+    let pull_editor = dir.join("pull-editor");
+    Repository::add_worktree(&native, Some(old_tip), &pull_editor).unwrap();
+    success(cli(
+        &pull_editor,
+        &["--experimental", "branch", "new", "pull-editor"],
+    ));
+    fs::write(
+        pull_editor.join("shared"),
+        b"unsaved-to-history editor bytes\n",
+    )
+    .unwrap();
+    let pull_inode = fs::metadata(&pull_editor).unwrap().ino();
+    let pull = |editor: &Path| {
+        cli(
+            editor,
+            &[
+                "--experimental",
+                "git",
+                "pull",
+                "--upstream",
+                upstream,
+                "--rebase",
+            ],
+        )
+    };
+    let pulled = success(pull(&pull_editor));
+    assert!(pulled.contains("operation=git-rebase-here"));
+    let pulled_repo = Repository::open(&pull_editor).unwrap();
+    let (new_state, attached) = pulled_repo.branch_context().unwrap();
+    assert_eq!(attached.unwrap().as_str(), "pull-editor");
+    assert_eq!(new_state.revision, linked.status().unwrap().revision);
+    assert_eq!(fs::metadata(&pull_editor).unwrap().ino(), pull_inode);
+    assert_eq!(
+        fs::read(pull_editor.join("shared")).unwrap(),
+        b"unsaved-to-history editor bytes\n"
+    );
+    assert_eq!(fs::read(pull_editor.join("peer")).unwrap(), b"colleague\n");
+    assert_eq!(
+        fs::read(pull_editor.join("later")).unwrap(),
+        b"another unpublished commit\n"
+    );
+    assert!(success(pull(&pull_editor)).contains("already contains the fetched Git tip"));
+    assert_eq!(pulled_repo.status().unwrap(), new_state);
+
+    let pull_ff = dir.join("pull-ff");
+    Repository::add_worktree(&native, Some(shared), &pull_ff).unwrap();
+    success(cli(
+        &pull_ff,
+        &["--experimental", "branch", "new", "pull-ff"],
+    ));
+    assert!(success(pull(&pull_ff)).contains("operation=git-advance-here"));
+    let ff = Repository::open(&pull_ff).unwrap();
+    assert_eq!(ff.status().unwrap().revision, Some(replay.onto));
+    assert_eq!(fs::read(pull_ff.join("peer")).unwrap(), b"colleague\n");
+    assert!(success(pull(&pull_ff)).contains("already contains the fetched Git tip"));
 
     fs::write(native.join("local"), b"uncommitted after capture\n").unwrap();
     let receipt = success(update(&both, "integrate"));

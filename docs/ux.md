@@ -253,6 +253,16 @@ After an interruption during file application, use `branch resume` to finish the
 Use this when you want a new commit that backs out an earlier one, rather than moving the branch back or rewriting history:
 
 ```sh
+avc --experimental revert REVISION -m 'Back out the parser regression'
+```
+
+The target must be an exact single-parent native ancestor of the attached branch. Either parent of a later merge can lead to that ancestor. AVC reverses the change, not the entire snapshot, and makes a new commit with the previous head as its sole parent. The working directory stays open and unrelated edits stay in place. The remote is unchanged until you push.
+
+An outstanding saved selection, an unchanged result, conflicting history, or an edit that would be overwritten stops the operation before it changes files. If file application is interrupted, use `branch resume` or `branch abort`; abort does not reverse any moves already made. To recover a lost reply, use `avc receipt KEY` or retry with the printed `--request-key KEY` and the same revision, author and message. To undo a completed revert with another commit, revert the new revision.
+
+For review or conflict resolution without changing live files, prepare only the saved source:
+
+```sh
 avc --experimental source revert REVISION
 avc diff --saved
 avc --experimental commit --saved -m 'Revert the parser regression'

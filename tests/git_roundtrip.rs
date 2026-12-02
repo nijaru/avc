@@ -4600,21 +4600,36 @@ fn a_published_change_can_be_reversed_without_rewriting_the_git_branch() {
             .status
             .success()
     );
-    success(cli(
-        &native,
-        &[
-            "--experimental",
-            "commit",
-            "--saved",
-            "--author",
-            author,
-            "-m",
-            "Revert regression",
-        ],
-    ));
+    success(cli(&native, &["--experimental", "history", "undo"]));
+    let restored = repo.status().unwrap();
+    assert_eq!(
+        (restored.root, restored.revision),
+        (current.root, current.revision)
+    );
     assert_eq!(success(cli(&native, &args)), receipt);
+    let key = "local-00000000000000000000000000000001";
+    let live = [
+        "--experimental",
+        "revert",
+        &revision,
+        "--author",
+        author,
+        "-m",
+        "Revert regression",
+        "--request-key",
+        key,
+    ];
+    let applied = success(cli(&native, &live));
+    assert_eq!(success(cli(&native, &live)), applied);
     let committed = repo.status().unwrap();
-    assert_eq!(committed.generation, saved.generation + 1);
+    assert_eq!(committed.generation, restored.generation + 1);
+    assert_eq!(committed.root, saved.root);
+    for path in ["README", "later"] {
+        assert_eq!(
+            fs::read(native.join(path)).unwrap(),
+            fs::read(stock.join(path)).unwrap()
+        );
+    }
     let unchanged = cli(&native, &["--experimental", "source", "revert", &revision]);
     assert!(!unchanged.status.success());
     assert!(text(unchanged.stderr).contains("leave the selected source unchanged"));

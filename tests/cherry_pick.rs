@@ -121,7 +121,7 @@ fn cherry_pick_from_a_linked_branch_takes_only_the_requested_change() {
         .unwrap()
     };
     let original_count = count();
-    db.execute_batch("CREATE TRIGGER deny_pick BEFORE INSERT ON branch_switches WHEN NEW.picked_revision IS NOT NULL BEGIN SELECT RAISE(ABORT, 'deny pick lease'); END;").unwrap();
+    db.execute_batch("CREATE TRIGGER deny_pick BEFORE INSERT ON branch_switches WHEN NEW.change_revision IS NOT NULL AND NEW.change_inverse = 0 BEGIN SELECT RAISE(ABORT, 'deny pick lease'); END;").unwrap();
     let denied_key = "local-00000000000000000000000000000002";
     let denied = pick(&project, picked, Some(denied_key));
     assert!(

@@ -267,9 +267,9 @@ pub(super) fn merge_native(
         .transpose()
 }
 
-pub(super) fn cherry_pick(
+pub(super) fn apply_change(
     project: &Path,
-    picked: Id,
+    change: ChangeEdit,
     author: &str,
     message: &str,
     key: &str,
@@ -278,7 +278,16 @@ pub(super) fn cherry_pick(
     history::validate_authoring(author, message)?;
     let mut ctx = Context::open(project)?;
     if let Some(prior) = ctx.repo.selection_receipt(key)? {
-        if matches!(prior.operation, Operation::BranchPick { picked: original, preparation: None, .. } if original == picked)
+        let recorded = match prior.operation {
+            Operation::BranchPick {
+                picked,
+                preparation: None,
+                ..
+            } => Some(ChangeEdit::Pick(picked)),
+            Operation::BranchRevert { reverted, .. } => Some(ChangeEdit::Revert(reverted)),
+            _ => None,
+        };
+        if recorded == Some(change)
             && history::authoring_matches(
                 &ctx.repo.connection,
                 &prior,
@@ -291,48 +300,66 @@ pub(super) fn cherry_pick(
         }
         return Err(Error::RequestKeyReuse(key.to_owned()));
     }
-    prepare_pick(&mut ctx, picked, author, message, key)?.apply(&mut ctx)
+    prepare_change(&mut ctx, change, author, message, key)?.apply(&mut ctx)
 }
 
-fn prepare_pick(
+fn prepare_change(
     ctx: &mut Context,
-    picked: Id,
+    change: ChangeEdit,
     author: &str,
     message: &str,
     key: &str,
 ) -> Result<Prepared> {
-    let (candidate, unresolved) = compose_pick(&ctx.repo, picked)?;
+    let (candidate, unresolved) = compose_change(&ctx.repo, change)?;
     if unresolved {
-        return Err(invalid(
-            "cherry-pick has conflicts; no selection or files changed. Use cherry-pick --prepare REVISION",
-        ));
+        return Err(invalid(match change {
+            ChangeEdit::Pick(_) => {
+                "cherry-pick has conflicts; no selection or files changed. Use cherry-pick --prepare REVISION"
+            }
+            ChangeEdit::Revert(_) => {
+                "revert has conflicts; no selection or files changed. Use source revert REVISION to prepare only the saved source"
+            }
+        }));
     }
     prepare_authored_move(ctx, key, candidate, None, author, message)
 }
 
-fn compose_pick(repo: &Repository, picked: Id) -> Result<(AuthoredMove, bool)> {
+fn compose_change(repo: &Repository, change: ChangeEdit) -> Result<(AuthoredMove, bool)> {
     require_no_pending(&repo.connection, Some(repo.worktree))?;
     require_no_draft(&repo.connection, repo.worktree)?;
     let (from, branch) = repo.branch_context()?;
-    let target = branch.ok_or_else(|| invalid("attach a branch before cherry-picking"))?;
-    switch_revision(from)?;
+    let target = branch.ok_or_else(|| {
+        invalid(match change {
+            ChangeEdit::Pick(_) => "attach a branch before cherry-picking",
+            ChangeEdit::Revert(_) => "attach a branch before reverting",
+        })
+    })?;
+    let head = switch_revision(from)?;
     history::require_clean_selection(&repo.connection, from)?;
-    let (base, revision) = pick_change(&repo.connection, picked)?;
-    let mut engine = repo.load_roots([base, from.root, revision.root])?;
+    let (parent_root, revision) = change.endpoints(&repo.connection, head)?;
+    let (before, after) = if change.is_inverse() {
+        (revision.root, parent_root)
+    } else {
+        (parent_root, revision.root)
+    };
+    let mut engine = repo.load_roots([before, from.root, after])?;
     let merged = engine.merge(
-        base,
+        before,
         from.root,
-        revision.root,
+        after,
         crate::engine::MergeBudget::default(),
     )?;
     if merged.root == from.root {
-        return Err(invalid("cherry-pick would leave the source unchanged"));
+        return Err(invalid(match change {
+            ChangeEdit::Pick(_) => "cherry-pick would leave the source unchanged",
+            ChangeEdit::Revert(_) => "revert would leave the source unchanged",
+        }));
     }
     Ok((
         AuthoredMove {
             from,
             target,
-            history: MoveHistory::Pick(picked),
+            history: MoveHistory::Change(change),
             root: merged.root,
             engine,
         },
@@ -367,7 +394,7 @@ struct MergeCandidate {
 #[derive(Clone, Copy)]
 enum MoveHistory {
     Merge(Id),
-    Pick(Id),
+    Change(ChangeEdit),
 }
 
 struct AuthoredMove {
@@ -455,7 +482,7 @@ pub(super) fn draft_pick(project: &Path, picked: Id, key: &str) -> Result<Select
             _ => Err(Error::RequestKeyReuse(key.to_owned())),
         };
     }
-    let (candidate, unresolved) = compose_pick(&ctx.repo, picked)?;
+    let (candidate, unresolved) = compose_change(&ctx.repo, ChangeEdit::Pick(picked))?;
     if !unresolved {
         return Err(invalid(
             "cherry-pick is conflict-free; use cherry-pick REVISION -m MESSAGE",
@@ -492,7 +519,7 @@ fn save_draft(
             parent,
             root,
         },
-        (MoveHistory::Pick(picked), None) => Mutation::PickPrepare {
+        (MoveHistory::Change(ChangeEdit::Pick(picked)), None) => Mutation::PickPrepare {
             name: &target,
             picked,
             root,
@@ -569,7 +596,7 @@ fn prepare_resolution(
                     "cherry-pick would leave the source unchanged; use cherry-pick --cancel",
                 ));
             }
-            (name, MoveHistory::Pick(picked))
+            (name, MoveHistory::Change(ChangeEdit::Pick(picked)))
         }
         _ => return Err(invalid("invalid integration preparation kind")),
     };
@@ -611,14 +638,15 @@ fn prepare_authored_move(
             MoveHistory::Merge(_) => {
                 "merge still has unresolved conflicts; inspect with avc show and resolve the saved source"
             }
-            MoveHistory::Pick(_) => {
+            MoveHistory::Change(ChangeEdit::Pick(_)) => {
                 "cherry-pick still has unresolved conflicts; inspect with avc show and resolve the saved source"
             }
+            MoveHistory::Change(ChangeEdit::Revert(_)) => "revert still has unresolved conflicts",
         }));
     }
     let (authoring, donor) = match history {
         MoveHistory::Merge(parent) => (Authoring::Merge { parent }, None),
-        MoveHistory::Pick(picked) => (Authoring::Commit, Some(picked)),
+        MoveHistory::Change(change) => (Authoring::Commit, Some(change.revision())),
     };
     let (tip, raw) = history::prepare(
         &ctx.repo.connection,
@@ -987,8 +1015,8 @@ fn prepare_move(
             Some(MoveHistory::Merge(parent)) => Some(parent),
             _ => None,
         },
-        picked: match history {
-            Some(MoveHistory::Pick(picked)) => Some(picked),
+        change: match history {
+            Some(MoveHistory::Change(change)) => Some(change),
             _ => None,
         },
         preparation,
@@ -1070,7 +1098,7 @@ impl Plan {
         install(&tx)?;
         self.verify_replay(&tx)?;
         self.verify_shelf(&tx)?;
-        self.verify_pick(&tx)?;
+        self.verify_change(&tx)?;
         let pin = self
             .upstream
             .as_ref()
@@ -1083,8 +1111,8 @@ impl Plan {
             .map(|shelf| shelf.root().to_bytes())
             .transpose()?;
         tx.execute(
-            "INSERT INTO branch_switches (request_key, worktree, target, previous, generation, before_revision, after_revision, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation, replay_scope, shelf_root, shelf_source, shelf_scope, replay_git_base, picked_revision)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+            "INSERT INTO branch_switches (request_key, worktree, target, previous, generation, before_revision, after_revision, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation, replay_scope, shelf_root, shelf_source, shelf_scope, replay_git_base, change_revision, change_inverse)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
             params![
                 self.key,
                 self.worktree,
@@ -1107,7 +1135,8 @@ impl Plan {
                 self.shelf.as_ref().and_then(ShelfPlan::source),
                 self.shelf.as_ref().and_then(ShelfPlan::scope).map(|hash| hash.as_slice()),
                 self.replay_git_base.map(|oid| oid.to_bytes()),
-                self.picked.map(Id::to_bytes).transpose()?,
+                self.change.map(ChangeEdit::revision).map(Id::to_bytes).transpose()?,
+                self.change.is_some_and(ChangeEdit::is_inverse),
             ],
         )?;
         tx.commit()?;

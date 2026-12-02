@@ -380,13 +380,31 @@ impl Repository {
         key: &str,
     ) -> Result<SelectionReceipt> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        return unix::cherry_pick(project, picked, author, message, key);
+        return unix::apply_change(project, ChangeEdit::Pick(picked), author, message, key);
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (project, picked, author, message, key);
             Err(invalid(
                 "same-directory cherry-pick requires Linux or macOS",
             ))
+        }
+    }
+
+    /// Invert an exact native single-parent ancestor as a new revision.
+    /// Keep the branch and its editor directory attached throughout.
+    pub fn revert_here(
+        project: &Path,
+        reverted: Id,
+        author: &str,
+        message: &str,
+        key: &str,
+    ) -> Result<SelectionReceipt> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::apply_change(project, ChangeEdit::Revert(reverted), author, message, key);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (project, reverted, author, message, key);
+            Err(invalid("same-directory revert requires Linux or macOS"))
         }
     }
 
@@ -587,7 +605,7 @@ struct Plan {
     replay_git_base: Option<crate::git::GitOid>,
     shelf: Option<ShelfPlan>,
     merge_parent: Option<Id>,
-    picked: Option<Id>,
+    change: Option<ChangeEdit>,
     preparation: Option<String>,
     // The on-disk comparison basis is the original authored root, not the
     // resolved saved source used for the selection CAS and operation receipt.
@@ -601,7 +619,7 @@ struct Plan {
 impl Plan {
     fn checksum(&self) -> Result<blake3::Hash> {
         let mut h = blake3::Hasher::new();
-        h.update(b"AVCSWITCH13");
+        h.update(b"AVCSWITCH14");
         h.update(self.key.as_bytes());
         h.update(&self.worktree.to_le_bytes());
         for name in [Some(&self.target), self.previous.as_ref()] {
@@ -653,9 +671,9 @@ impl Plan {
         let preparation = self.preparation.as_deref().unwrap_or_default();
         h.update(&(preparation.len() as u64).to_le_bytes());
         h.update(preparation.as_bytes());
-        if let Some(picked) = self.picked {
-            h.update(&[1]);
-            h.update(&picked.to_bytes()?);
+        if let Some(change) = self.change {
+            h.update(&[if change.is_inverse() { 2 } else { 1 }]);
+            h.update(&change.revision().to_bytes()?);
         } else {
             h.update(&[0]);
         }
@@ -667,9 +685,9 @@ impl Plan {
 
     fn read(connection: &Connection, key: &str) -> Result<(Self, i64)> {
         check_key(key)?;
-        let (worktree, target, previous, generation, before, after, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation, replay, shelf_root, shelf_source, shelf_scope, replay_git_base, picked) = connection.query_row(
-            "SELECT worktree, target, previous, generation, before_revision, after_revision, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation, replay_scope, shelf_root, shelf_source, shelf_scope, replay_git_base, picked_revision FROM branch_switches WHERE request_key = ?1",
-            [key], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, i64>(3)?, row.get::<_, [u8; 33]>(4)?, row.get::<_, [u8; 33]>(5)?, row.get::<_, [u8; 64]>(6)?, row.get::<_, Vec<u8>>(7)?, row.get::<_, [u8; 32]>(8)?, row.get::<_, i64>(9)?, row.get::<_, Option<String>>(10)?, row.get::<_, Option<i64>>(11)?, row.get::<_, Option<[u8; 33]>>(12)?, row.get::<_, Option<[u8; 33]>>(13)?, row.get::<_, [u8; 33]>(14)?, row.get::<_, Option<String>>(15)?, row.get::<_, Option<Vec<u8>>>(16)?, row.get::<_, Option<[u8; 33]>>(17)?, row.get::<_, Option<String>>(18)?, row.get::<_, Option<[u8; 32]>>(19)?, row.get::<_, Option<[u8; 21]>>(20)?, row.get::<_, Option<[u8; 33]>>(21)?)),
+        let (worktree, target, previous, generation, before, after, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation, replay, shelf_root, shelf_source, shelf_scope, replay_git_base, change_revision, change_inverse) = connection.query_row(
+            "SELECT worktree, target, previous, generation, before_revision, after_revision, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation, replay_scope, shelf_root, shelf_source, shelf_scope, replay_git_base, change_revision, change_inverse FROM branch_switches WHERE request_key = ?1",
+            [key], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, i64>(3)?, row.get::<_, [u8; 33]>(4)?, row.get::<_, [u8; 33]>(5)?, row.get::<_, [u8; 64]>(6)?, row.get::<_, Vec<u8>>(7)?, row.get::<_, [u8; 32]>(8)?, row.get::<_, i64>(9)?, row.get::<_, Option<String>>(10)?, row.get::<_, Option<i64>>(11)?, row.get::<_, Option<[u8; 33]>>(12)?, row.get::<_, Option<[u8; 33]>>(13)?, row.get::<_, [u8; 33]>(14)?, row.get::<_, Option<String>>(15)?, row.get::<_, Option<Vec<u8>>>(16)?, row.get::<_, Option<[u8; 33]>>(17)?, row.get::<_, Option<String>>(18)?, row.get::<_, Option<[u8; 32]>>(19)?, row.get::<_, Option<[u8; 21]>>(20)?, row.get::<_, Option<[u8; 33]>>(21)?, row.get::<_, i64>(22)?)),
         )?;
         let shelf = ShelfPlan::decode(shelf_root, shelf_source, shelf_scope)?;
         let upstream = match (upstream, upstream_generation, upstream_revision) {
@@ -758,7 +776,14 @@ impl Plan {
                 .transpose()?,
             shelf,
             merge_parent,
-            picked: picked.as_ref().map(|raw| Id::from_bytes(raw)).transpose()?,
+            change: match (change_revision.as_ref(), change_inverse) {
+                (Some(raw), 0) => Some(ChangeEdit::Pick(Id::from_bytes(raw)?)),
+                (Some(raw), 1) if preparation.is_none() => {
+                    Some(ChangeEdit::Revert(Id::from_bytes(raw)?))
+                }
+                (None, 0) => None,
+                _ => return Err(invalid("invalid workspace change direction")),
+            },
             preparation,
             live_basis,
             physical,
@@ -776,7 +801,7 @@ impl Plan {
         }
         plan.verify_replay(connection)?;
         plan.verify_shelf(connection)?;
-        plan.verify_pick(connection)?;
+        plan.verify_change(connection)?;
         Ok((plan, state))
     }
 
@@ -786,7 +811,7 @@ impl Plan {
                 name == &self.target && Some(*parent) == self.merge_parent
             }
             Operation::PickPrepare { name, picked } => {
-                name == &self.target && Some(*picked) == self.picked
+                name == &self.target && Some(ChangeEdit::Pick(*picked)) == self.change
             }
             _ => false,
         };
@@ -801,8 +826,8 @@ impl Plan {
         Ok(())
     }
 
-    fn verify_pick(&self, connection: &Connection) -> Result<()> {
-        let Some(picked) = self.picked else {
+    fn verify_change(&self, connection: &Connection) -> Result<()> {
+        let Some(change) = self.change else {
             return Ok(());
         };
         if self.upstream.is_some()
@@ -812,17 +837,18 @@ impl Plan {
             || self.switches_attachment()
             || self.live_basis == self.to.root
         {
-            return Err(invalid("invalid workspace cherry-pick scope"));
+            return Err(invalid("invalid workspace single-change scope"));
         }
-        let (_, original) = pick_change(connection, picked)?;
+        let head = switch_revision(self.from)?;
+        let (_, original) = change.endpoints(connection, head)?;
         let authored = history::read_revision(connection, switch_revision(self.to)?)?;
-        if authored.parents != [switch_revision(self.from)?]
+        if authored.parents != [head]
             || authored.change == original.change
             || authored.git_origin.is_some()
             || authored.root != self.to.root
         {
             return Err(invalid(
-                "workspace cherry-pick does not match its authored revision",
+                "workspace change does not match its authored revision",
             ));
         }
         Ok(())
@@ -948,11 +974,9 @@ impl Plan {
                 parent,
                 preparation: self.preparation.clone(),
             },
-            None if let Some(picked) = self.picked => Operation::BranchPick {
-                name: self.target.clone(),
-                picked,
-                preparation: self.preparation.clone(),
-            },
+            None if let Some(change) = self.change => {
+                change.operation(self.target.clone(), self.preparation.clone())
+            }
             None => Operation::BranchAdvance {
                 name: self.target.clone(),
             },
@@ -960,7 +984,54 @@ impl Plan {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ChangeEdit {
+    Pick(Id),
+    Revert(Id),
+}
+
+impl ChangeEdit {
+    fn revision(self) -> Id {
+        match self {
+            Self::Pick(id) | Self::Revert(id) => id,
+        }
+    }
+
+    fn is_inverse(self) -> bool {
+        matches!(self, Self::Revert(_))
+    }
+
+    fn operation(self, name: BranchName, preparation: Option<String>) -> Operation {
+        match self {
+            Self::Pick(picked) => Operation::BranchPick {
+                name,
+                picked,
+                preparation,
+            },
+            Self::Revert(reverted) => Operation::BranchRevert { name, reverted },
+        }
+    }
+
+    fn endpoints(self, connection: &Connection, head: Id) -> Result<(Id, crate::Revision)> {
+        let revision = self.revision();
+        if self.is_inverse() && !history::owns_revision(connection, head, revision)? {
+            return Err(invalid(
+                "revert target is not in the branch's native ancestry",
+            ));
+        }
+        single_parent_change(connection, revision, self.is_inverse())
+    }
+}
+
 pub(super) fn pick_change(connection: &Connection, picked: Id) -> Result<(Id, crate::Revision)> {
+    single_parent_change(connection, picked, false)
+}
+
+fn single_parent_change(
+    connection: &Connection,
+    picked: Id,
+    inverse: bool,
+) -> Result<(Id, crate::Revision)> {
     let changed = history::read_revision(connection, picked)?;
     if let [parent] = changed.parents.as_slice()
         && changed.git_origin.is_none()
@@ -971,9 +1042,11 @@ pub(super) fn pick_change(connection: &Connection, picked: Id) -> Result<(Id, cr
         }
         return Ok((base.root, changed));
     }
-    Err(invalid(
-        "cherry-pick requires a native change with exactly one parent",
-    ))
+    Err(invalid(if inverse {
+        "revert requires a native change with exactly one parent"
+    } else {
+        "cherry-pick requires a native change with exactly one parent"
+    }))
 }
 
 fn switch_revision(selected: Selection) -> Result<Id> {

@@ -42,7 +42,7 @@ pub const MAX_OBJECTS: usize = 100_000;
 const MAX_REQUEST_BYTES: usize = 1024;
 const APPLICATION_ID: i64 = 0x41564331;
 // Native peer receipts do not change the portable history framing.
-const SCHEMA_VERSION: i64 = 50;
+const SCHEMA_VERSION: i64 = 51;
 const PRIMARY_WORKTREE: i64 = 1;
 
 mod backup;
@@ -351,6 +351,10 @@ pub enum Operation {
         picked: Id,
         preparation: Option<String>,
     },
+    BranchRevert {
+        name: BranchName,
+        reverted: Id,
+    },
     PickPrepare {
         name: BranchName,
         picked: Id,
@@ -419,6 +423,7 @@ impl Operation {
             Self::BranchAdvance { .. } => "branch-advance",
             Self::BranchMerge { .. } => "branch-merge",
             Self::BranchPick { .. } => "branch-pick",
+            Self::BranchRevert { .. } => "branch-revert",
             Self::MergePrepare { .. } => "merge-prepare",
             Self::PickPrepare { .. } => "pick-prepare",
             Self::PickCancel { .. } => "pick-cancel",
@@ -1384,7 +1389,7 @@ CREATE TABLE branch_switches (
     before_revision BLOB NOT NULL REFERENCES objects(id),
     after_revision BLOB NOT NULL REFERENCES objects(id),
     before_root BLOB NOT NULL REFERENCES objects(id),
-    preparation TEXT REFERENCES operations(request_key) CHECK(preparation IS NULL OR merge_parent IS NOT NULL OR picked_revision IS NOT NULL),
+    preparation TEXT REFERENCES operations(request_key) CHECK(preparation IS NULL OR merge_parent IS NOT NULL OR change_revision IS NOT NULL),
     physical BLOB NOT NULL CHECK(length(physical) = 64),
     files BLOB NOT NULL CHECK(length(files) <= 28672 AND length(files) % 56 = 0),
     checksum BLOB NOT NULL CHECK(length(checksum) = 32),
@@ -1398,7 +1403,8 @@ CREATE TABLE branch_switches (
     shelf_source TEXT REFERENCES branch_switches(request_key) CHECK(shelf_source IS NULL OR shelf_root IS NOT NULL),
     shelf_scope BLOB CHECK((shelf_scope IS NOT NULL) = (shelf_root IS NOT NULL AND shelf_source IS NULL) AND (shelf_scope IS NULL OR length(shelf_scope) = 32)),
     merge_parent BLOB REFERENCES objects(id) CHECK(merge_parent IS NULL OR (upstream IS NULL AND previous IS target AND before_revision != merge_parent AND before_revision != after_revision AND length(merge_parent) = 33 AND substr(merge_parent, 1, 1) = X'05')),
-    picked_revision BLOB REFERENCES objects(id) CHECK(picked_revision IS NULL OR (upstream IS NULL AND merge_parent IS NULL AND shelf_root IS NULL AND previous IS target AND before_revision != after_revision AND length(picked_revision) = 33 AND substr(picked_revision, 1, 1) = X'05')),
+    change_revision BLOB REFERENCES objects(id) CHECK(change_revision IS NULL OR (upstream IS NULL AND merge_parent IS NULL AND shelf_root IS NULL AND previous IS target AND before_revision != after_revision AND length(change_revision) = 33 AND substr(change_revision, 1, 1) = X'05')),
+    change_inverse INTEGER NOT NULL DEFAULT 0 CHECK(change_inverse IN (0, 1) AND (change_inverse = 0 OR (change_revision IS NOT NULL AND preparation IS NULL))),
     FOREIGN KEY(upstream, upstream_generation) REFERENCES operations(ref_name, after_ref_generation),
     CHECK((upstream IS NULL AND upstream_generation IS NULL AND upstream_revision IS NULL AND (previous IS NOT target OR before_revision != after_revision OR shelf_root IS NOT NULL)) OR
           (upstream IS NOT NULL AND upstream_generation IS NOT NULL AND upstream_revision IS NOT NULL AND previous IS target AND before_revision != after_revision))
@@ -1434,7 +1440,7 @@ WHEN OLD.state != 0 OR NEW.state NOT IN (1, 2) OR NEW.request_key != OLD.request
     OR NEW.upstream IS NOT OLD.upstream OR NEW.upstream_generation IS NOT OLD.upstream_generation
     OR NEW.upstream_revision IS NOT OLD.upstream_revision OR NEW.merge_parent IS NOT OLD.merge_parent
     OR NEW.replay_scope IS NOT OLD.replay_scope OR NEW.replay_git_base IS NOT OLD.replay_git_base
-    OR NEW.picked_revision IS NOT OLD.picked_revision
+    OR NEW.change_revision IS NOT OLD.change_revision OR NEW.change_inverse != OLD.change_inverse
     OR NEW.shelf_root IS NOT OLD.shelf_root OR NEW.shelf_source IS NOT OLD.shelf_source OR NEW.shelf_scope IS NOT OLD.shelf_scope
 BEGIN SELECT RAISE(ABORT, 'immutable switch plan'); END;
 CREATE TRIGGER switch_plan_no_delete BEFORE DELETE ON branch_switches
@@ -1494,7 +1500,7 @@ CREATE TABLE git_exports (
 ) STRICT;
 CREATE TABLE operations (
     request_key TEXT PRIMARY KEY CHECK(length(CAST(request_key AS BLOB)) BETWEEN 1 AND 1024),
-    kind TEXT NOT NULL CHECK(kind IN ('source', 'capture', 'commit', 'commit-worktree', 'commit-hunks', 'merge-commit', 'amend', 'rebase', 'revert-source', 'restack', 'import-history', 'import-git', 'undo', 'select', 'branch-new', 'branch-attach', 'branch-detach', 'branch-switch', 'branch-advance', 'branch-merge', 'branch-pick', 'merge-prepare', 'merge-cancel', 'pick-prepare', 'pick-cancel', 'git-advance-here', 'git-rebase-here', 'shelf-save', 'shelf-apply', 'git-update-arrive', 'git-update-depart', 'ref-set', 'receive-history', 'sync-history', 'fetch-git', 'track-git', 'refresh-git', 'push-git')),
+    kind TEXT NOT NULL CHECK(kind IN ('source', 'capture', 'commit', 'commit-worktree', 'commit-hunks', 'merge-commit', 'amend', 'rebase', 'revert-source', 'restack', 'import-history', 'import-git', 'undo', 'select', 'branch-new', 'branch-attach', 'branch-detach', 'branch-switch', 'branch-advance', 'branch-merge', 'branch-pick', 'branch-revert', 'merge-prepare', 'merge-cancel', 'pick-prepare', 'pick-cancel', 'git-advance-here', 'git-rebase-here', 'shelf-save', 'shelf-apply', 'git-update-arrive', 'git-update-depart', 'ref-set', 'receive-history', 'sync-history', 'fetch-git', 'track-git', 'refresh-git', 'push-git')),
     before_root BLOB REFERENCES objects(id),
     before_generation INTEGER CHECK(before_generation >= 0),
     before_revision BLOB REFERENCES objects(id),
@@ -1520,7 +1526,7 @@ CREATE TABLE operations (
     push_oid BLOB CHECK(length(push_oid) = 21 AND substr(push_oid, 1, 1) = X'01'),
     worktree INTEGER REFERENCES worktrees(worktree),
     branch_name TEXT COLLATE BINARY CHECK(length(CAST(branch_name AS BLOB)) BETWEEN 1 AND 1024),
-    CHECK((kind IN ('branch-new', 'branch-attach', 'branch-detach', 'branch-switch', 'branch-advance', 'branch-merge', 'branch-pick', 'merge-prepare', 'pick-prepare', 'git-advance-here', 'git-rebase-here', 'shelf-save', 'shelf-apply', 'git-update-arrive', 'git-update-depart')) = (branch_name IS NOT NULL)),
+    CHECK((kind IN ('branch-new', 'branch-attach', 'branch-detach', 'branch-switch', 'branch-advance', 'branch-merge', 'branch-pick', 'branch-revert', 'merge-prepare', 'pick-prepare', 'git-advance-here', 'git-rebase-here', 'shelf-save', 'shelf-apply', 'git-update-arrive', 'git-update-depart')) = (branch_name IS NOT NULL)),
     UNIQUE(worktree, request_key),
     FOREIGN KEY(worktree, undo_target) REFERENCES operations(worktree, request_key),
     CHECK((worktree IS NOT NULL) = (after_generation IS NOT NULL)),
@@ -1553,10 +1559,10 @@ CREATE TABLE operations (
           (kind IN ('rebase', 'restack') AND before_revision IS NOT NULL AND after_revision IS NOT NULL) OR
           (kind = 'revert-source' AND before_root != after_root AND before_revision IS NOT NULL AND before_revision IS after_revision) OR
           (kind = 'select' AND after_revision IS NOT NULL) OR
-          (kind IN ('branch-switch', 'branch-advance', 'branch-merge', 'branch-pick', 'git-advance-here', 'git-rebase-here') AND before_revision IS NOT NULL AND after_revision IS NOT NULL) OR
+          (kind IN ('branch-switch', 'branch-advance', 'branch-merge', 'branch-pick', 'branch-revert', 'git-advance-here', 'git-rebase-here') AND before_revision IS NOT NULL AND after_revision IS NOT NULL) OR
           (kind IN ('shelf-save', 'shelf-apply') AND before_revision IS NOT NULL AND before_revision IS after_revision AND before_root = after_root) OR
           (kind IN ('merge-prepare', 'merge-cancel', 'pick-prepare', 'pick-cancel') AND before_revision IS NOT NULL AND before_revision IS after_revision) OR
-          (branch_name IS NOT NULL AND kind NOT IN ('branch-switch', 'branch-advance', 'branch-merge', 'branch-pick', 'merge-prepare', 'pick-prepare', 'git-advance-here', 'git-rebase-here', 'shelf-save', 'shelf-apply') AND before_root = after_root AND before_revision IS NOT NULL AND before_revision IS after_revision) OR
+          (branch_name IS NOT NULL AND kind NOT IN ('branch-switch', 'branch-advance', 'branch-merge', 'branch-pick', 'branch-revert', 'merge-prepare', 'pick-prepare', 'git-advance-here', 'git-rebase-here', 'shelf-save', 'shelf-apply') AND before_root = after_root AND before_revision IS NOT NULL AND before_revision IS after_revision) OR
           kind IN ('undo', 'ref-set', 'receive-history', 'sync-history', 'fetch-git', 'track-git', 'refresh-git', 'push-git'))
 ) STRICT;
 CREATE TRIGGER integration_prepare_scope BEFORE INSERT ON operations
@@ -1565,10 +1571,10 @@ WHEN NEW.kind IN ('merge-prepare', 'pick-prepare') AND NOT EXISTS (
     WHERE m.worktree = NEW.worktree AND m.preparation = NEW.request_key AND b.name = NEW.branch_name
 ) BEGIN SELECT RAISE(ABORT, 'integration preparation requires its active worktree'); END;
 CREATE TRIGGER switch_request_scope BEFORE INSERT ON operations
-WHEN (NEW.kind IN ('branch-switch', 'branch-advance', 'branch-merge', 'branch-pick', 'git-advance-here', 'git-rebase-here', 'shelf-save', 'shelf-apply')) != EXISTS(
+WHEN (NEW.kind IN ('branch-switch', 'branch-advance', 'branch-merge', 'branch-pick', 'branch-revert', 'git-advance-here', 'git-rebase-here', 'shelf-save', 'shelf-apply')) != EXISTS(
     SELECT 1 FROM branch_switches WHERE request_key = NEW.request_key
 )
-OR (NEW.kind IN ('branch-switch', 'branch-advance', 'branch-merge', 'branch-pick', 'git-advance-here', 'git-rebase-here', 'shelf-save', 'shelf-apply') AND NOT EXISTS (
+OR (NEW.kind IN ('branch-switch', 'branch-advance', 'branch-merge', 'branch-pick', 'branch-revert', 'git-advance-here', 'git-rebase-here', 'shelf-save', 'shelf-apply') AND NOT EXISTS (
     SELECT 1 FROM branch_switches WHERE request_key = NEW.request_key AND state = 1
         AND worktree = NEW.worktree AND generation = NEW.before_generation AND target = NEW.branch_name
         AND before_root = NEW.before_root AND before_revision = NEW.before_revision AND after_revision = NEW.after_revision
@@ -1577,7 +1583,8 @@ OR (NEW.kind IN ('branch-switch', 'branch-advance', 'branch-merge', 'branch-pick
                             WHEN replay_scope IS NOT NULL THEN 'git-rebase-here'
                             WHEN upstream IS NOT NULL THEN 'git-advance-here'
                             WHEN merge_parent IS NOT NULL THEN 'branch-merge'
-                            WHEN picked_revision IS NOT NULL THEN 'branch-pick'
+                            WHEN change_inverse = 1 THEN 'branch-revert'
+                            WHEN change_revision IS NOT NULL THEN 'branch-pick'
                             WHEN previous IS target THEN 'branch-advance'
                             ELSE 'branch-switch' END
 )) BEGIN SELECT RAISE(ABORT, 'workspace move request/receipt mismatch'); END;
@@ -1908,6 +1915,7 @@ fn receipt(connection: &Connection, key: &str, worktree: Option<i64>) -> Result<
             | "branch-advance"
             | "branch-merge"
             | "branch-pick"
+            | "branch-revert"
             | "git-advance-here"
             | "git-rebase-here"
             | "shelf-save"

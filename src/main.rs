@@ -75,6 +75,7 @@ enum Command {
     Amend(Amend),
     Merge(NativeMerge),
     CherryPick(CherryPick),
+    Revert(Revert),
     Rebase(Rebase),
     Restack(Restack),
     Git(Git),
@@ -669,6 +670,21 @@ struct CherryPick {
     /// Commit message for the new revision (required for a clean pick or --finish).
     #[usage(short, long)]
     message: Option<String>,
+    /// Author identity, supplied explicitly or through AVC_AUTHOR.
+    #[usage(long)]
+    author: Option<String>,
+    /// Retry with the printed key and the same revision, author and message.
+    #[usage(long)]
+    request_key: Option<String>,
+}
+/// Reverse one exact authored ancestor as a new commit in this editor folder.
+#[derive(Args)]
+struct Revert {
+    /// Exact native ancestor with one parent.
+    revision: Id,
+    /// Commit message for the new revision.
+    #[usage(short, long)]
+    message: String,
     /// Author identity, supplied explicitly or through AVC_AUTHOR.
     #[usage(long)]
     author: Option<String>,
@@ -2289,6 +2305,13 @@ fn cherry_pick(project: &Path, args: &CherryPick) -> Result<()> {
             &key,
         )
     };
+    report_workspace_move(project, result)
+}
+
+fn report_workspace_move(
+    project: &Path,
+    result: avc::repository::Result<SelectionReceipt>,
+) -> Result<()> {
     match result {
         Ok(receipt) => print_workspace_move(&receipt),
         Err(error) => {
@@ -2300,6 +2323,20 @@ fn cherry_pick(project: &Path, args: &CherryPick) -> Result<()> {
             Err(error.into())
         }
     }
+}
+
+fn revert(project: &Path, args: &Revert) -> Result<()> {
+    let key = args.request_key.clone().map_or_else(new_request_key, Ok)?;
+    let author = args
+        .author
+        .clone()
+        .or_else(|| std::env::var("AVC_AUTHOR").ok())
+        .ok_or("revert requires --author or AVC_AUTHOR")?;
+    errln!("Revert request: {key}")?;
+    report_workspace_move(
+        project,
+        Repository::revert_here(project, args.revision, &author, &args.message, &key),
+    )
 }
 
 fn print_workspace_move(receipt: &SelectionReceipt) -> Result<()> {
@@ -2319,6 +2356,10 @@ fn print_workspace_move(receipt: &SelectionReceipt) -> Result<()> {
         )?,
         Operation::BranchPick { name, picked, .. } => outln!(
             "Cherry-picked {picked} onto {} in this directory.",
+            name.as_str().escape_debug()
+        )?,
+        Operation::BranchRevert { name, reverted } => outln!(
+            "Reverted {reverted} on {} in this directory.",
             name.as_str().escape_debug()
         )?,
         Operation::GitAdvanceHere {
@@ -2416,6 +2457,10 @@ fn print_receipt(receipt: &SelectionReceipt) -> Result<()> {
             preparation
                 .as_ref()
                 .map_or_else(String::new, |key| format!(" preparation={key}"))
+        ),
+        avc::repository::Operation::BranchRevert { name, reverted } => format!(
+            " operation=branch-revert branch={} reverted={reverted}",
+            name.as_str().escape_debug()
         ),
         avc::repository::Operation::PickPrepare { name, picked } => format!(
             " operation=pick-prepare branch={} picked={picked}",
@@ -2974,6 +3019,7 @@ fn run(cli: CommandLine) -> Result<()> {
             | Command::Amend(_)
             | Command::Merge(_)
             | Command::CherryPick(_)
+            | Command::Revert(_)
             | Command::Rebase(_)
             | Command::Restack(_)
             | Command::History(History {
@@ -3125,6 +3171,7 @@ fn run(cli: CommandLine) -> Result<()> {
         Command::Pull(args) => return native_pull(project, args),
         Command::Merge(args) => return native_merge(project, args),
         Command::CherryPick(args) => return cherry_pick(project, args),
+        Command::Revert(args) => return revert(project, args),
         Command::Push(args) => return native_push(project, args),
         Command::Restore(args) if args.resume => {
             let key = Repository::resume_file_restore(project)?;
@@ -3394,6 +3441,7 @@ fn run(cli: CommandLine) -> Result<()> {
         | Command::Pull(_)
         | Command::Merge(_)
         | Command::CherryPick(_)
+        | Command::Revert(_)
         | Command::Push(_)
         | Command::PushStatus(_)
         | Command::Peer(_)

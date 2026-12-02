@@ -463,6 +463,11 @@ pub(super) fn undo_selection(
             "undo does not change shelved files; use shelf list or shelf apply",
         ));
     }
+    if matches!(original.operation, Operation::BranchRevert { .. }) {
+        return Err(invalid(
+            "undo does not reverse a workspace revert; use revert on the new revision",
+        ));
+    }
     if matches!(
         original.operation,
         Operation::BranchAdvance { .. }

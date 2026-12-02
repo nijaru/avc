@@ -45,7 +45,7 @@ For a separate folder at that snapshot, run `avc --experimental clone ../shared 
 
 ### Retire a shared name
 
-Run these commands on the repository that owns the published ref, not on a colleague's clone:
+Run these commands in the repository that owns the published ref, or use the authenticated peer form below. A colleague's clone has its own refs.
 
 ```sh
 avc ref show topic
@@ -54,11 +54,21 @@ avc --experimental ref retire topic --expect GENERATION:REVISION --request-key c
 avc --experimental ref reopen topic --expect RETIRED_GENERATION:REVISION --request-key reopen-topic
 ```
 
-Retirement hides the name from `ref list` and stops new fetches and pushes under that name. It leaves the revision, its history, and all existing copies in place. A retired name is not absent: even an old push expecting absence cannot create it. Reopening verifies the retained history before restoring the name at a new generation. Local branches, immutable tags, and bound Git upstreams are separate. There is no remote retirement command; a holder operator runs it locally.
+Retirement hides the name from `ref list` and stops new fetches and pushes under that name. It leaves the revision, its history, and all existing copies in place. A retired name is not absent: even an old push expecting absence cannot create it. Reopening verifies the retained history before restoring the name at a new generation. This does not delete local branches. Immutable tags and bound Git upstreams cannot be retired.
+
+For a TLS peer, use a client certificate listed in the service's `maintainers` grant. You do not need a local project. Inspect the exact store, generation, and revision before changing the name:
+
+```sh
+avc ref show topic --peer "$peer" --tls-config maintainer.json
+avc --experimental ref retire topic --peer "$peer" --tls-config maintainer.json \
+  --store STORE --expect GENERATION:REVISION --request-key close-topic
+```
+
+To reopen, run `ref show` again with `--store STORE`, then use `ref reopen` with the retired generation, the same revision and a new key. On a lost response, repeat the **original** command with the same client certificate, store, name, action, lease and key. A recorded success comes back unchanged even after reopening or another advance. A refusal is not recorded as an outcome; when changing the input, inspect the current state and use a fresh key.
 
 ## Share across machines
 
-`avc --experimental serve` serves one repository for native clone, fetch, pull, and push. Use a trusted filesystem on the server; clients do not open the server's database or working files. The service authenticates both ends with TLS 1.3 and HTTP/2. It uses only the specified CA files, and the server grants access to exact client leaf certificates. Readers can list published refs and download any named ref's owning ancestry. Writers can observe a named ref, create or fast-forward untracked native refs, and look up their own publication results. A write-only certificate cannot list refs. Put a certificate in both lists to grant both permissions. There is no path or per-ref authorization, Git, system credential lookup, redirect, or HTTP/1 fallback.
+`avc --experimental serve` serves one repository for native clone, fetch, pull, and push. Use a trusted filesystem on the server; clients do not open the server's database or working files. The service authenticates both ends with TLS 1.3 and HTTP/2. It uses only the specified CA files, and the server grants access to exact client leaf certificates. Readers can list published refs and download any named ref's owning ancestry. Writers can observe a named ref, create or fast-forward untracked native refs, and look up their own publication results. A write-only certificate cannot list refs. Maintainers can inspect live and retired ref leases and retire or reopen native refs. They cannot download or publish history unless separately granted those permissions, and neither readers nor writers can maintain refs unless explicitly listed in `maintainers`. There is no path or per-ref authorization, Git, system credential lookup, redirect, or HTTP/1 fallback.
 
 Supply JSON configuration files explicitly. PEM paths are absolute or relative to the configuration file, and certificates are leaf-first if a chain is needed. Use provisioned certificates with `serverAuth` or `clientAuth` as appropriate; the endpoint's hostname or IP must match the server certificate. Bind only an address intended for the service. For example, this service config binds to loopback:
 
@@ -67,7 +77,8 @@ Supply JSON configuration files explicitly. PEM paths are absolute or relative t
   "listen": "127.0.0.1:8742",
   "tls": {"ca": "team-ca.pem", "certificate": "server.pem", "key": "server.key"},
   "readers": ["colleague.pem"],
-  "writers": ["colleague.pem"]
+  "writers": ["colleague.pem"],
+  "maintainers": ["maintainer.pem"]
 }
 ```
 

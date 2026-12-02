@@ -31,6 +31,8 @@ impl Format {
 mod fork;
 pub use fork::ForkPoint;
 mod history_stream;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod lifecycle;
 mod origins;
 mod peer;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

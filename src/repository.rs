@@ -42,7 +42,7 @@ pub const MAX_OBJECTS: usize = 100_000;
 const MAX_REQUEST_BYTES: usize = 1024;
 const APPLICATION_ID: i64 = 0x41564331;
 // Native peer receipts do not change the portable history framing.
-const SCHEMA_VERSION: i64 = 62;
+const SCHEMA_VERSION: i64 = 63;
 const PRIMARY_WORKTREE: i64 = 1;
 
 mod backup;
@@ -1916,6 +1916,20 @@ CREATE TRIGGER native_publications_no_update BEFORE UPDATE ON native_publication
 BEGIN SELECT RAISE(ABORT, 'immutable native publication result'); END;
 CREATE TRIGGER native_publications_no_delete BEFORE DELETE ON native_publications
 BEGIN SELECT RAISE(ABORT, 'retained native publication result'); END;
+CREATE TABLE native_ref_lifecycle (
+    principal BLOB NOT NULL CHECK(length(principal) = 32),
+    client_key TEXT NOT NULL CHECK(length(CAST(client_key AS BLOB)) BETWEEN 1 AND 1024),
+    accepted_key TEXT NOT NULL UNIQUE REFERENCES operations(request_key),
+    PRIMARY KEY(principal, client_key)
+) STRICT;
+CREATE TRIGGER native_ref_lifecycle_scope BEFORE INSERT ON native_ref_lifecycle
+WHEN NOT EXISTS (
+    SELECT 1 FROM operations WHERE request_key = new.accepted_key AND kind IN ('ref-retire', 'ref-reopen')
+) BEGIN SELECT RAISE(ABORT, 'invalid native ref lifecycle receipt'); END;
+CREATE TRIGGER native_ref_lifecycle_no_update BEFORE UPDATE ON native_ref_lifecycle
+BEGIN SELECT RAISE(ABORT, 'immutable native ref lifecycle result'); END;
+CREATE TRIGGER native_ref_lifecycle_no_delete BEFORE DELETE ON native_ref_lifecycle
+BEGIN SELECT RAISE(ABORT, 'retained native ref lifecycle result'); END;
 ";
 
 fn check_request_key(key: &str) -> Result<()> {

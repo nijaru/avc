@@ -185,6 +185,107 @@ impl TlsPeer {
         })
     }
 
+    /// Observe an exact live or retired lease with a ref-maintainer grant.
+    pub fn reference_state(&self, name: &RefName) -> Result<(String, RefState)> {
+        let query = RefStateQuery {
+            store: self.store.clone(),
+            name: name.as_str().into(),
+        };
+        let reply: RefStateReply = self.lifecycle_control(REF_STATE, &query)?;
+        self.require_store(&reply.store)?;
+        if reply.name != name.as_str() {
+            return Err(invalid("peer returned a different reference name"));
+        }
+        Ok((reply.store, reply.state.try_into()?))
+    }
+
+    /// Retire an exact live reference on a bound store. Retry with the same key and lease.
+    pub fn retire_reference(
+        &self,
+        name: &RefName,
+        expected: RefValue,
+        key: &str,
+    ) -> Result<RefReceipt> {
+        self.change_reference(LifecycleAction::Retire, name, expected, key)
+    }
+
+    /// Reopen an exact retired reference on a bound store, without moving its revision.
+    pub fn reopen_reference(
+        &self,
+        name: &RefName,
+        expected: RefValue,
+        key: &str,
+    ) -> Result<RefReceipt> {
+        self.change_reference(LifecycleAction::Reopen, name, expected, key)
+    }
+
+    fn change_reference(
+        &self,
+        action: LifecycleAction,
+        name: &RefName,
+        expected: RefValue,
+        key: &str,
+    ) -> Result<RefReceipt> {
+        let store = self
+            .store
+            .as_ref()
+            .ok_or_else(|| invalid("remote reference changes require an exact store pin"))?;
+        check_request_key(key)?;
+        check_lease(expected)?;
+        let next = expected
+            .generation
+            .checked_add(1)
+            .filter(|n| *n <= i64::MAX as u64)
+            .ok_or(Error::Limit("reference generation exhausted"))?;
+        let reply: RefStateReply = self.lifecycle_control(
+            REF_LIFECYCLE,
+            &LifecycleQuery {
+                store: store.clone(),
+                name: name.as_str().into(),
+                action,
+                expected: expected.into(),
+                key: key.into(),
+            },
+        )?;
+        self.require_store(&reply.store)?;
+        let after = RefValue {
+            generation: next,
+            revision: expected.revision,
+        };
+        if reply.name != name.as_str() || RefState::try_from(reply.state)? != action.state(after) {
+            return Err(invalid(
+                "native peer lifecycle receipt disagrees with the requested transition",
+            ));
+        }
+        Ok(RefReceipt {
+            request_key: key.into(),
+            name: name.clone(),
+            before: Some(expected),
+            after,
+            operation: action.operation(after.revision),
+        })
+    }
+
+    fn lifecycle_control(&self, route: &str, query: &impl Serialize) -> Result<RefStateReply> {
+        let body = encode(query)?;
+        runtime()?.block_on(async {
+            timeout(SESSION, async {
+                let response = self.exchange(route, body, None, None).await?;
+                match response.status() {
+                    StatusCode::UNPROCESSABLE_ENTITY => return Err(invalid("native peer refused the reference transition: check the exact lease, reference class, and retained history")),
+                    StatusCode::SERVICE_UNAVAILABLE => return Err(invalid("native peer could not confirm durable storage; retry the exact reference request")),
+                    StatusCode::NOT_FOUND => return Err(invalid("native peer does not support ref maintenance")),
+                    StatusCode::INTERNAL_SERVER_ERROR => return Err(invalid("native peer could not confirm the reference request; retry with the exact same inputs")),
+                    _ => {}
+                }
+                check_response(&response, "native ref lifecycle request key was reused with different input")?;
+                let (parts, stream) = response.into_parts();
+                read_json(&parts.headers, stream).await
+            })
+            .await?
+        })
+    }
+
     pub fn publication(&self, store: &str, key: &str) -> Result<NativePublication> {
         self.require_store(store)?;
         check_request_key(key)?;

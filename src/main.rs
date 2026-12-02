@@ -597,7 +597,7 @@ struct RecoverCapture {
 struct ReceiptArgs {
     request_key: String,
 }
-/// Independent local revision aliases; no checkout, automatic advancement or Git publication.
+/// Named revision aliases; no checkout, automatic advancement or Git publication.
 #[derive(Args)]
 struct References {
     #[usage(subcommand)]
@@ -623,6 +623,15 @@ enum RefCommand {
 #[derive(Args)]
 struct RefShow {
     name: String,
+    /// Inspect an authenticated peer at avc+https://HOST:PORT with a maintainer grant.
+    #[usage(long, requires("--tls-config"))]
+    peer: Option<String>,
+    /// Client certificate, key and CA config.
+    #[usage(long, requires("--peer"))]
+    tls_config: Option<PathBuf>,
+    /// Require this exact peer store ID.
+    #[usage(long, requires("--peer"))]
+    store: Option<String>,
 }
 #[derive(Args)]
 struct RefList {
@@ -651,6 +660,15 @@ struct RefLifecycle {
     /// Stable request identity for exact retry.
     #[usage(long)]
     request_key: String,
+    /// Change a peer ref instead of a local ref; requires a maintainer grant.
+    #[usage(long, requires("--tls-config", "--store"))]
+    peer: Option<String>,
+    /// Client certificate, key and CA config.
+    #[usage(long, requires("--peer"))]
+    tls_config: Option<PathBuf>,
+    /// Exact peer store ID from an authenticated ref show.
+    #[usage(long, requires("--peer"))]
+    store: Option<String>,
 }
 #[derive(Args)]
 struct RefSet {
@@ -1834,6 +1852,62 @@ fn remote_ref_list(endpoint: &str, args: &RefList) -> Result<()> {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (endpoint, args);
+        Err("native TLS exchange requires Linux or macOS".into())
+    }
+}
+fn remote_ref_show(endpoint: &str, args: &RefShow) -> Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let name: RefName = args.name.parse()?;
+        let config = args
+            .tls_config
+            .as_deref()
+            .ok_or("ref show --peer requires --tls-config")?;
+        let peer = TlsPeer::new(endpoint, config)?;
+        let peer = if let Some(store) = &args.store {
+            peer.bind_store(store)?
+        } else {
+            peer
+        };
+        let (store, state) = peer.reference_state(&name)?;
+        outln!("store={store}")?;
+        match state {
+            RefState::Absent => outln!("ref={} state=absent", name.as_str().escape_debug())?,
+            RefState::Live(value) => print_reference(&name, value)?,
+            RefState::Retired(value) => print_retired_reference(&name, value)?,
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (endpoint, args);
+        Err("native TLS exchange requires Linux or macOS".into())
+    }
+}
+fn remote_ref_change(endpoint: &str, args: &RefLifecycle, reopen: bool) -> Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let name = args.name.parse()?;
+        let expected = parse_ref_lease(&args.expect)?;
+        let config = args
+            .tls_config
+            .as_deref()
+            .ok_or("remote ref changes require --tls-config")?;
+        let store = args
+            .store
+            .as_deref()
+            .ok_or("remote ref changes require --store")?;
+        let peer = TlsPeer::new(endpoint, config)?.bind_store(store)?;
+        let receipt = if reopen {
+            peer.reopen_reference(&name, expected, &args.request_key)?
+        } else {
+            peer.retire_reference(&name, expected, &args.request_key)?
+        };
+        print_ref_receipt(&receipt)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (endpoint, args, reopen);
         Err("native TLS exchange requires Linux or macOS".into())
     }
 }
@@ -3674,15 +3748,30 @@ fn run(cli: CommandLine) -> Result<()> {
     if let Command::PushStatus(args) = &cli.command {
         return native_push_status(args);
     }
-    if let Command::Ref(References {
-        command: RefCommand::List(args),
-    }) = &cli.command
-        && let Some(endpoint) = &args.peer
-    {
-        if cli.repository.is_some() {
-            return Err("ref list --peer does not use a local repository".into());
+    if let Command::Ref(References { command }) = &cli.command {
+        let no_local_store = || -> Result<()> {
+            if cli.repository.is_some() {
+                return Err("ref --peer does not use a local repository".into());
+            }
+            Ok(())
+        };
+        match command {
+            RefCommand::List(args) if let Some(endpoint) = &args.peer => {
+                no_local_store()?;
+                return remote_ref_list(endpoint, args);
+            }
+            RefCommand::Show(args) if let Some(endpoint) = &args.peer => {
+                no_local_store()?;
+                return remote_ref_show(endpoint, args);
+            }
+            RefCommand::Retire(args) | RefCommand::Reopen(args)
+                if let Some(endpoint) = &args.peer =>
+            {
+                no_local_store()?;
+                return remote_ref_change(endpoint, args, matches!(command, RefCommand::Reopen(_)));
+            }
+            _ => {}
         }
-        return remote_ref_list(endpoint, args);
     }
     let location = Project::locate(cli.repository)?;
     let project = &location.root;

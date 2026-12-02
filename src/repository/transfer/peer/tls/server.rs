@@ -8,7 +8,9 @@ pub fn serve_native(
     ready: impl FnOnce(SocketAddr) -> std::io::Result<()>,
 ) -> Result<()> {
     let (base, config): (_, ServiceConfig) = config(tls_config)?;
-    if !(1..=128).contains(&(config.readers.len() + config.writers.len())) {
+    if !(1..=128)
+        .contains(&(config.readers.len() + config.writers.len() + config.maintainers.len()))
+    {
         return Err(invalid(
             "native TLS service needs 1..=128 explicit certificate grants",
         ));
@@ -25,6 +27,7 @@ pub fn serve_native(
     };
     let readers = allow(config.readers)?;
     let writers = allow(config.writers)?;
+    let maintainers = allow(config.maintainers)?;
     let primary = OpenTarget::resolve(project)?.primary;
     let project = ProjectPin::new(&primary)?;
     project.open(false)?;
@@ -32,7 +35,8 @@ pub fn serve_native(
         project,
         readers,
         writers,
-        publication_gate: Arc::new(Mutex::new(())),
+        maintainers,
+        write_gate: Arc::new(Mutex::new(())),
         tls: TlsAcceptor::from(Arc::new(config.tls.server(&base)?)),
     });
     runtime()?.block_on(async {
@@ -46,9 +50,10 @@ struct Service {
     project: ProjectPin,
     readers: BTreeSet<[u8; 32]>,
     writers: BTreeSet<[u8; 32]>,
+    maintainers: BTreeSet<[u8; 32]>,
     // Open and receipt recovery fence SQLite's WAL. Don't contend with our
     // own writers for that checkpoint. This gate never waits on the network.
-    publication_gate: Arc<Mutex<()>>,
+    write_gate: Arc<Mutex<()>>,
     tls: TlsAcceptor,
 }
 
@@ -127,7 +132,8 @@ impl Service {
     ) -> Result<()> {
         let read = self.readers.contains(&principal);
         let write = self.writers.contains(&principal);
-        if !read && !write {
+        let maintain = self.maintainers.contains(&principal);
+        if !read && !write && !maintain {
             return send_error(&mut respond, StatusCode::FORBIDDEN);
         }
         if request.method() != Method::POST || request.uri().scheme_str() != Some("https") {
@@ -138,7 +144,8 @@ impl Service {
             .path_and_query()
             .map(|p| p.as_str())
             .unwrap_or("");
-        if (route == REF || (read && route == ROUTE)) && request.headers().contains_key("avc-store")
+        if (((read || write) && route == REF) || (read && route == ROUTE))
+            && request.headers().contains_key("avc-store")
         {
             match header_str(request.headers(), "avc-store") {
                 Ok(store) if check_store(store).is_ok() => {
@@ -151,11 +158,17 @@ impl Service {
         }
         match route {
             ROUTE if read => self.history(request, respond, slot).await,
-            REF => self.observe(request, respond, slot).await,
+            REF if read || write => self.observe(request, respond, slot).await,
             REFS if read => self.references(request, respond, slot).await,
             STATUS if write => self.status(request, respond, principal, slot).await,
             PUSH if write => self.publish(request, respond, principal, slot).await,
-            ROUTE | REFS | STATUS | PUSH => send_error(&mut respond, StatusCode::FORBIDDEN),
+            REF_STATE if maintain => self.ref_state(request, respond, slot).await,
+            REF_LIFECYCLE if maintain => {
+                self.ref_lifecycle(request, respond, principal, slot).await
+            }
+            ROUTE | REF | REFS | STATUS | PUSH | REF_STATE | REF_LIFECYCLE => {
+                send_error(&mut respond, StatusCode::FORBIDDEN)
+            }
             _ => send_error(&mut respond, StatusCode::NOT_FOUND),
         }
     }
@@ -255,6 +268,106 @@ impl Service {
         }
     }
 
+    async fn ref_state(
+        &self,
+        request: Request<h2::RecvStream>,
+        mut respond: Responder,
+        slot: Arc<OwnedSemaphorePermit>,
+    ) -> Result<()> {
+        let (parts, body) = request.into_parts();
+        let Ok(query) = read_json::<RefStateQuery>(&parts.headers, body).await else {
+            return send_error(&mut respond, StatusCode::BAD_REQUEST);
+        };
+        let Ok(name) = query.name.parse::<RefName>() else {
+            return send_error(&mut respond, StatusCode::BAD_REQUEST);
+        };
+        if let Some(store) = query.store {
+            if check_store(&store).is_err() {
+                return send_error(&mut respond, StatusCode::BAD_REQUEST);
+            }
+            if store != self.project.store {
+                return send_error(&mut respond, StatusCode::PRECONDITION_FAILED);
+            }
+        }
+        let project = self.project.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            let state = project.open(false)?.reference_state(&name)?;
+            project.check()?;
+            Ok::<_, Error>(RefStateReply {
+                store: project.store,
+                name: query.name,
+                state: state.into(),
+            })
+        })
+        .await;
+        match result {
+            Ok(Ok(reply)) => send_json(&mut respond, &reply),
+            _ => send_error(&mut respond, StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    }
+
+    async fn ref_lifecycle(
+        &self,
+        request: Request<h2::RecvStream>,
+        mut respond: Responder,
+        principal: [u8; 32],
+        slot: Arc<OwnedSemaphorePermit>,
+    ) -> Result<()> {
+        let (parts, body) = request.into_parts();
+        let Ok(query) = read_json::<LifecycleQuery>(&parts.headers, body).await else {
+            return send_error(&mut respond, StatusCode::BAD_REQUEST);
+        };
+        let (Ok(name), Ok(expected), Ok(()), Ok(())) = (
+            query.name.parse::<RefName>(),
+            RefValue::try_from(query.expected),
+            check_request_key(&query.key),
+            check_store(&query.store),
+        ) else {
+            return send_error(&mut respond, StatusCode::BAD_REQUEST);
+        };
+        if query.store != self.project.store {
+            return send_error(&mut respond, StatusCode::PRECONDITION_FAILED);
+        }
+        let project = self.project.clone();
+        let gate = self.write_gate.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            let _gate = gate
+                .lock()
+                .map_err(|_| invalid("native write worker failed"))?;
+            let receipt = project.open(true)?.change_native_ref(&LifecycleRequest {
+                principal: &principal,
+                key: &query.key,
+                name: &name,
+                action: query.action,
+                expected,
+            })?;
+            project.check()?;
+            Ok::<_, Error>(RefStateReply {
+                store: project.store,
+                name: query.name,
+                state: query.action.state(receipt.after).into(),
+            })
+        })
+        .await;
+        match result {
+            Ok(Ok(reply)) => send_json(&mut respond, &reply),
+            Ok(Err(Error::RequestKeyReuse(_))) => send_error(&mut respond, StatusCode::CONFLICT),
+            Ok(Err(
+                Error::StaleReference { .. }
+                | Error::ReferenceRetired(_)
+                | Error::GitUpstreamRequiresFetch(_)
+                | Error::Invalid(_)
+                | Error::Limit(_),
+            )) => send_error(&mut respond, StatusCode::UNPROCESSABLE_ENTITY),
+            Ok(Err(Error::DurabilityPending)) => {
+                send_error(&mut respond, StatusCode::SERVICE_UNAVAILABLE)
+            }
+            _ => send_error(&mut respond, StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    }
+
     async fn status(
         &self,
         request: Request<h2::RecvStream>,
@@ -274,7 +387,7 @@ impl Service {
             return send_error(&mut respond, StatusCode::BAD_REQUEST);
         }
         let project = self.project.clone();
-        let gate = self.publication_gate.clone();
+        let gate = self.write_gate.clone();
         let result = tokio::task::spawn_blocking(move || {
             let _slot = slot;
             let _gate = gate
@@ -337,7 +450,7 @@ impl Service {
             Err(_) => return send_error(&mut respond, StatusCode::BAD_REQUEST),
         };
         let project = self.project.clone();
-        let gate = self.publication_gate.clone();
+        let gate = self.write_gate.clone();
         let result = tokio::task::spawn_blocking(move || {
             let _slot = slot;
             let _gate = gate

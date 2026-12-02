@@ -871,7 +871,6 @@ fn real_mtls_clone_fetch_pull_and_publish_without_git() {
 #[test]
 fn recover_a_publication_when_the_authenticated_connection_loses_its_reply() {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject as _};
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let holder = root.join("holder");
@@ -883,10 +882,6 @@ fn recover_a_publication_when_the_authenticated_connection_loses_its_reply() {
     let tip = commit(&work, b"author once", "candidate");
     let mut body = Vec::new();
     client_repo.export_history(&mut body).unwrap();
-    assert!(
-        body.len() < 16 * 1024,
-        "request needs no flow-control reads"
-    );
     generate_ca(&root, "ca");
     generate_leaf(&root, "holder", "serverAuth", "2");
     generate_leaf(&root, "client", "clientAuth", "3");
@@ -905,6 +900,42 @@ fn recover_a_publication_when_the_authenticated_connection_loses_its_reply() {
     let (store, lease) = peer.observe(&name).unwrap();
     assert_eq!(lease, None);
 
+    let address = endpoint.strip_prefix("avc+https://").unwrap();
+    let headers = serde_json::json!({"store": store, "name": name.as_str(), "revision": tip.to_string(), "key": key, "expected": null});
+    let req = http::Request::post(format!("https://{address}/v1/publish"))
+        .header("content-type", "application/octet-stream")
+        .header("content-length", body.len())
+        .header("avc-intent", URL_SAFE_NO_PAD.encode(headers.to_string()))
+        .body(())
+        .unwrap();
+    let published = lose_tls_reply(&root, address, req, body, || {
+        server_repo.reference(&name).unwrap()
+    });
+    assert_eq!((published.generation, published.revision), (1, tip));
+    drop(server);
+    let (_server, endpoint) = Server::start(&holder, &service);
+    let recovered = TlsPeer::new(&endpoint, &identity).unwrap();
+    assert!(
+        matches!(recovered.publication(&store, key).unwrap(), NativePublication::Published(r) if r.after == published)
+    );
+    assert!(
+        matches!(recovered.push_history(&work, &store, &name, tip, None, key).unwrap(), NativePublication::Published(r) if r.after == published)
+    );
+    assert_eq!(server_repo.reference(&name).unwrap(), Some(published));
+}
+
+fn lose_tls_reply<T>(
+    root: &Path,
+    address: &str,
+    request: http::Request<()>,
+    body: Vec<u8>,
+    observed: impl Fn() -> Option<T>,
+) -> T {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject as _};
+    assert!(
+        body.len() < 16 * 1024,
+        "request needs no flow-control reads"
+    );
     let mut trust = rustls::RootCertStore::empty();
     trust
         .add(CertificateDer::from_pem_file(root.join("ca.pem")).unwrap())
@@ -921,32 +952,31 @@ fn recover_a_publication_when_the_authenticated_connection_loses_its_reply() {
     )
     .unwrap();
     config.alpn_protocols = vec![b"h2".to_vec()];
-    let address = endpoint.strip_prefix("avc+https://").unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    let published = runtime.block_on(async {
+    runtime.block_on(async {
         tokio::time::timeout(Duration::from_secs(10), async {
             let tcp = tokio::net::TcpStream::connect(address).await.unwrap();
             let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
-                .connect(ServerName::try_from("127.0.0.1").unwrap(), tcp).await.unwrap();
+                .connect(ServerName::try_from("127.0.0.1").unwrap(), tcp)
+                .await
+                .unwrap();
             let blocked = Arc::new(AtomicBool::new(false));
-            let (sender, connection) = h2::client::handshake(WithheldReads(tls, blocked.clone())).await.unwrap();
+            let (sender, connection) = h2::client::handshake(WithheldReads(tls, blocked.clone()))
+                .await
+                .unwrap();
             let client = tokio::spawn(connection);
             let mut sender = sender.ready().await.unwrap();
             blocked.store(true, Ordering::Relaxed);
-            let headers = serde_json::json!({"store": store, "name": name.as_str(), "revision": tip.to_string(), "key": key, "expected": null});
-            let req = http::Request::post(format!("https://{address}/v1/publish"))
-                .header("content-type", "application/octet-stream")
-                .header("content-length", body.len())
-                .header("avc-intent", URL_SAFE_NO_PAD.encode(headers.to_string()))
-                .body(()).unwrap();
-            let (answer, mut send) = sender.send_request(req, false).unwrap();
+            let (answer, mut send) = sender.send_request(request, false).unwrap();
             send.send_data(bytes::Bytes::from(body), true).unwrap();
-            let published = loop {
-                assert!(!client.is_finished(), "client closed before publication");
-                if let Some(value) = server_repo.reference(&name).unwrap() { break value; }
+            let result = loop {
+                assert!(!client.is_finished(), "client closed before admission");
+                if let Some(value) = observed() {
+                    break value;
+                }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             };
             // The reference committed, but the response could not reach the
@@ -954,20 +984,303 @@ fn recover_a_publication_when_the_authenticated_connection_loses_its_reply() {
             client.abort();
             assert!(client.await.unwrap_err().is_cancelled());
             assert!(answer.await.is_err(), "got a reply after transport loss");
-            published
-        }).await.expect("upload should commit while response reads are withheld")
+            result
+        })
+        .await
+        .expect("request should commit while response reads are withheld")
+    })
+}
+
+#[test]
+fn maintain_published_refs_with_an_explicit_grant_and_exact_replay() {
+    use avc::repository::{RefName, RefState, RefValue};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let holder = root.join("holder");
+    fs::create_dir(&holder).unwrap();
+    let mut repo = Repository::init(&holder).unwrap();
+    let revision = commit(&holder, b"reviewed", "topic");
+    let topic: RefName = "topic".parse().unwrap();
+    let race: RefName = "race".parse().unwrap();
+    let tag: RefName = "tags/keep".parse().unwrap();
+    let live = repo
+        .set_reference(&topic, revision, 0, "publish-topic")
+        .unwrap()
+        .after;
+    assert_eq!(
+        repo.set_reference(&race, revision, 0, "publish-race")
+            .unwrap()
+            .after,
+        live
+    );
+    let tagged = repo.create_tag(&tag, revision, "tag").unwrap().after;
+    let selection = repo.status().unwrap();
+    let sender = root.join("colleague");
+    Repository::clone_native(&holder, &race, Some(revision), &sender).unwrap();
+    let candidate = commit(&sender, b"authored by colleague", "follow-up");
+    fs::write(holder.join("tracked"), b"uncommitted editor data").unwrap();
+
+    generate_ca(&root, "ca");
+    generate_leaf(&root, "holder", "serverAuth", "2");
+    for (name, serial) in [
+        ("client", "3"),
+        ("alternate", "4"),
+        ("writer", "5"),
+        ("reader", "6"),
+        ("both", "7"),
+    ] {
+        generate_leaf(&root, name, "clientAuth", serial);
+        fs::write(
+            root.join(format!("{name}.json")),
+            format!(r#"{{"ca":"ca.pem","certificate":"{name}.pem","key":"{name}.key"}}"#),
+        )
+        .unwrap();
+    }
+    let config = root.join("service.json");
+    fs::write(&config, r#"{"listen":"127.0.0.1:0","tls":{"ca":"ca.pem","certificate":"holder.pem","key":"holder.key"},"readers":["reader.pem","both.pem"],"writers":["writer.pem","both.pem"],"maintainers":["client.pem","alternate.pem"]}"#).unwrap();
+    let connect = |endpoint: &str, who: &str| {
+        TlsPeer::new(endpoint, &root.join(format!("{who}.json"))).unwrap()
+    };
+    let (server, endpoint) = Server::start(&holder, &config);
+    let chief = connect(&endpoint, "client");
+    let (store, state) = chief.reference_state(&topic).unwrap();
+    assert_eq!(state, RefState::Live(live));
+    assert_eq!(
+        chief
+            .reference_state(&"unknown".parse().unwrap())
+            .unwrap()
+            .1,
+        RefState::Absent
+    );
+    let chief = chief.bind_store(&store).unwrap();
+    for who in ["reader", "writer", "both"] {
+        let other = connect(&endpoint, who).bind_store(&store).unwrap();
+        assert!(
+            other
+                .reference_state(&topic)
+                .unwrap_err()
+                .to_string()
+                .contains("access denied")
+        );
+        assert!(
+            other
+                .retire_reference(&topic, live, "denied")
+                .unwrap_err()
+                .to_string()
+                .contains("access denied")
+        );
+    }
+    assert!(
+        chief
+            .observe(&topic)
+            .unwrap_err()
+            .to_string()
+            .contains("access denied")
+    );
+    assert!(
+        chief
+            .download(&topic, None)
+            .unwrap_err()
+            .to_string()
+            .contains("access denied")
+    );
+    assert!(
+        chief
+            .publication(&store, "anything")
+            .unwrap_err()
+            .to_string()
+            .contains("access denied")
+    );
+    assert!(chief.retire_reference(&tag, tagged, "protected").is_err());
+    assert_eq!(repo.reference(&tag).unwrap(), Some(tagged));
+    let wrong = if store == "0".repeat(32) {
+        "1".repeat(32)
+    } else {
+        "0".repeat(32)
+    };
+    assert!(
+        connect(&endpoint, "client")
+            .bind_store(&wrong)
+            .unwrap()
+            .retire_reference(&topic, live, "wrong-store")
+            .unwrap_err()
+            .to_string()
+            .contains("store does not match")
+    );
+    assert_eq!(repo.reference(&topic).unwrap(), Some(live));
+
+    let address = endpoint.strip_prefix("avc+https://").unwrap();
+    let key = "close-topic";
+    let body = serde_json::to_vec(&serde_json::json!({
+        "store": store, "name": topic.as_str(), "action": "retire", "key": key,
+        "expected": {"revision": revision.to_string(), "generation": live.generation}
+    }))
+    .unwrap();
+    let req = http::Request::post(format!("https://{address}/v1/ref-lifecycle"))
+        .header("content-type", "application/json")
+        .header("content-length", body.len())
+        .body(())
+        .unwrap();
+    let retired = lose_tls_reply(&root, address, req, body, || {
+        match repo.reference_state(&topic).unwrap() {
+            RefState::Retired(tip) => Some(tip),
+            _ => None,
+        }
     });
-    assert_eq!((published.generation, published.revision), (1, tip));
+    assert_eq!(
+        retired,
+        RefValue {
+            revision,
+            generation: live.generation + 1
+        }
+    );
     drop(server);
-    let (_server, endpoint) = Server::start(&holder, &service);
-    let recovered = TlsPeer::new(&endpoint, &identity).unwrap();
+    let (_server, endpoint) = Server::start(&holder, &config);
+    let chief = connect(&endpoint, "client").bind_store(&store).unwrap();
+    let writer = connect(&endpoint, "writer").bind_store(&store).unwrap();
+    let alternate = connect(&endpoint, "alternate").bind_store(&store).unwrap();
+    let reader = connect(&endpoint, "reader").bind_store(&store).unwrap();
     assert!(
-        matches!(recovered.publication(&store, key).unwrap(), NativePublication::Published(r) if r.after == published)
+        reader
+            .download(&topic, None)
+            .unwrap_err()
+            .to_string()
+            .contains("retired")
     );
     assert!(
-        matches!(recovered.push_history(&work, &store, &name, tip, None, key).unwrap(), NativePublication::Published(r) if r.after == published)
+        !reader
+            .references(None, 20)
+            .unwrap()
+            .refs
+            .iter()
+            .any(|entry| entry.name == topic)
     );
-    assert_eq!(server_repo.reference(&name).unwrap(), Some(published));
+    assert!(
+        matches!(writer.push_history(&sender, &store, &topic, candidate, Some(live), "while-closed").unwrap(), NativePublication::Retired { observed, .. } if observed == retired)
+    );
+
+    // Read and change the remote without a local repository or Git.
+    let shown = success(
+        Command::new(env!("CARGO_BIN_EXE_avc"))
+            .current_dir(&root)
+            .env("PATH", "")
+            .args([
+                "ref",
+                "show",
+                "topic",
+                "--peer",
+                &endpoint,
+                "--tls-config",
+                "alternate.json",
+                "--store",
+                &store,
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        shown.contains("state=retired")
+            && shown.contains(&format!("generation={}", retired.generation))
+    );
+    // Another granted leaf can use the same client key for a distinct operation.
+    let reopened = success(
+        cli(&root)
+            .args([
+                "ref",
+                "reopen",
+                "topic",
+                "--peer",
+                &endpoint,
+                "--tls-config",
+                "alternate.json",
+                "--store",
+                &store,
+                "--request-key",
+                key,
+                "--expect",
+                &format!("{}:{revision}", retired.generation),
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert!(reopened.contains("state=live"));
+    let recovered = success(
+        cli(&root)
+            .args([
+                "ref",
+                "retire",
+                "topic",
+                "--peer",
+                &endpoint,
+                "--tls-config",
+                "client.json",
+                "--store",
+                &store,
+                "--request-key",
+                key,
+                "--expect",
+                &format!("{}:{revision}", live.generation),
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        recovered,
+        format!(
+            "ref=topic revision={revision} generation={} request={key} operation=ref-retire state=retired\n",
+            retired.generation
+        )
+    );
+    assert_eq!(
+        chief.reference_state(&topic).unwrap().1,
+        RefState::Live(RefValue {
+            revision,
+            generation: retired.generation + 1
+        })
+    );
+    let reuse = chief.reopen_reference(&topic, retired, key).unwrap_err();
+    assert!(reuse.to_string().contains("key was reused"), "{reuse}");
+    assert!(
+        alternate
+            .retire_reference(&topic, live, "old-lease")
+            .unwrap_err()
+            .to_string()
+            .contains("exact lease")
+    );
+    assert!(
+        repo.receipt(key).unwrap().is_none(),
+        "remote keys are not local receipts"
+    );
+
+    let (closed, pushed) = std::thread::scope(|scope| {
+        let closed = scope.spawn(|| chief.retire_reference(&race, live, "race-close"));
+        let pushed = writer
+            .push_history(&sender, &store, &race, candidate, Some(live), "race-push")
+            .unwrap();
+        (closed.join().unwrap(), pushed)
+    });
+    match (closed, pushed) {
+        (Ok(receipt), NativePublication::Retired { observed, .. }) => {
+            assert_eq!(receipt.after, observed);
+            assert_eq!(
+                repo.reference_state(&race).unwrap(),
+                RefState::Retired(observed)
+            );
+        }
+        (Err(error), NativePublication::Published(receipt)) => {
+            assert!(error.to_string().contains("exact lease"), "{error}");
+            assert_eq!(
+                repo.reference_state(&race).unwrap(),
+                RefState::Live(receipt.after)
+            );
+        }
+        other => panic!("competing exact leases must have one winner: {other:?}"),
+    }
+    assert_eq!(repo.status().unwrap(), selection);
+    assert_eq!(
+        fs::read(holder.join("tracked")).unwrap(),
+        b"uncommitted editor data"
+    );
 }
 
 #[test]

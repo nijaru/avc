@@ -1,5 +1,8 @@
 //! One-repository authenticated native sync. No peer-supplied paths.
-use super::super::publication::{Outcome, Publication};
+use super::super::{
+    lifecycle::{LifecycleAction, LifecycleRequest},
+    publication::{Outcome, Publication},
+};
 use super::*;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
@@ -28,6 +31,8 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 const ROUTE: &str = "/v1/history";
 const REF: &str = "/v1/ref";
 const REFS: &str = "/v1/refs";
+const REF_STATE: &str = "/v1/ref-state";
+const REF_LIFECYCLE: &str = "/v1/ref-lifecycle";
 const MAX_REF_PAGE: usize = 32;
 const PUSH: &str = "/v1/publish";
 const STATUS: &str = "/v1/publication";
@@ -61,6 +66,8 @@ struct ServiceConfig {
     readers: Vec<PathBuf>,
     #[serde(default)]
     writers: Vec<PathBuf>,
+    #[serde(default)]
+    maintainers: Vec<PathBuf>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -90,17 +97,23 @@ impl TryFrom<LeaseWire> for RefValue {
     type Error = Error;
     fn try_from(value: LeaseWire) -> Result<Self> {
         let revision = value.revision.parse::<Id>()?;
-        if revision.kind != crate::REVISION_KIND
-            || value.generation == 0
-            || value.generation > i64::MAX as u64
-        {
-            return Err(invalid("invalid native peer lease"));
-        }
-        Ok(Self {
+        let value = Self {
             revision,
             generation: value.generation,
-        })
+        };
+        check_lease(value)?;
+        Ok(value)
     }
+}
+
+fn check_lease(value: RefValue) -> Result<()> {
+    if value.revision.kind != crate::REVISION_KIND
+        || value.generation == 0
+        || value.generation > i64::MAX as u64
+    {
+        return Err(invalid("invalid native peer lease"));
+    }
+    Ok(())
 }
 
 #[derive(Deserialize, Serialize)]
@@ -117,6 +130,65 @@ struct VerifiedTip {
 struct RefReply {
     store: String,
     tip: Option<LeaseWire>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RefStateQuery {
+    store: Option<String>,
+    name: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct LifecycleQuery {
+    store: String,
+    name: String,
+    action: LifecycleAction,
+    expected: LeaseWire,
+    key: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(
+    deny_unknown_fields,
+    tag = "state",
+    content = "tip",
+    rename_all = "kebab-case"
+)]
+enum StateWire {
+    Absent,
+    Live(LeaseWire),
+    Retired(LeaseWire),
+}
+
+impl From<RefState> for StateWire {
+    fn from(state: RefState) -> Self {
+        match state {
+            RefState::Absent => Self::Absent,
+            RefState::Live(tip) => Self::Live(tip.into()),
+            RefState::Retired(tip) => Self::Retired(tip.into()),
+        }
+    }
+}
+
+impl TryFrom<StateWire> for RefState {
+    type Error = Error;
+    fn try_from(wire: StateWire) -> Result<Self> {
+        Ok(match wire {
+            StateWire::Absent => Self::Absent,
+            StateWire::Live(tip) => Self::Live(tip.try_into()?),
+            StateWire::Retired(tip) => Self::Retired(tip.try_into()?),
+        })
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RefStateReply {
+    store: String,
+    name: String,
+    state: StateWire,
 }
 
 #[derive(Deserialize, Serialize)]

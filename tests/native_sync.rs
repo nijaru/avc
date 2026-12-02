@@ -631,11 +631,21 @@ fn explicit_pull_merge_uses_the_pinned_branch_and_keeps_the_editor_open() {
         "pull",
         "../holder",
         "--merge",
+        "--prepare",
         "--author",
         "Ada",
         "-m",
         "clean merge",
     ];
+    fs::write(editor.join("b"), b"later working copy edit").unwrap();
+    refuse(&editor, &flags, "file size differs");
+    assert_eq!(
+        fs::read(editor.join("b")).unwrap(),
+        b"later working copy edit"
+    );
+    assert_eq!(repo.status().unwrap().revision, Some(left));
+    assert!(Repository::pending_merge(&editor).unwrap().is_none());
+    fs::write(editor.join("b"), b"base b").unwrap();
     let exact_basis = Repository::pin_branch_advance(&editor).unwrap();
     let output = ok(&editor, &flags);
     let key = output
@@ -678,6 +688,140 @@ fn explicit_pull_merge_uses_the_pinned_branch_and_keeps_the_editor_open() {
         Repository::open(&peer).unwrap().status().unwrap().revision,
         Some(merged)
     );
+}
+
+#[test]
+fn pull_can_save_the_exact_conflict_without_a_separate_merge_command() {
+    use avc::repository::{Error, Operation};
+    use std::os::unix::fs::MetadataExt as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let holder = root.join("holder");
+    let peer = root.join("peer");
+    let editor = root.join("editor");
+    for path in [&holder, &peer] {
+        fs::create_dir(path).unwrap();
+        ok(path, &["--experimental", "init"]);
+    }
+    let base = commit(&peer, "base\n");
+    ok(&peer, &["--experimental", "push", "../holder"]);
+    ok(&root, &["--experimental", "clone", "holder", "editor"]);
+    let inode = fs::metadata(&editor).unwrap().ino();
+    let left = commit(&editor, "editor\n");
+    let right = commit(&peer, "peer\n");
+    ok(&peer, &["--experimental", "push", "../holder"]);
+    fs::write(editor.join("notes"), b"unpublished").unwrap();
+    let incoming = "incoming/main".parse().unwrap();
+    let repo = Repository::open(&editor).unwrap();
+    let before = repo.status().unwrap();
+    refuse(
+        &editor,
+        &["--experimental", "pull", "../holder", "--prepare"],
+        "--merge",
+    );
+    assert!(repo.reference(&incoming).unwrap().is_none());
+    let merge = [
+        "--experimental",
+        "pull",
+        "../holder",
+        "--merge",
+        "--author",
+        "Ada",
+        "-m",
+        "Join peer",
+    ];
+    refuse(&editor, &merge, "merge has unresolved conflicts");
+    assert_eq!(repo.reference(&incoming).unwrap().unwrap().revision, right);
+    assert_eq!(repo.status().unwrap(), before);
+    assert!(Repository::pending_merge(&editor).unwrap().is_none());
+
+    // Even a same-tip branch change cannot receive a draft from a pull that
+    // began on the original branch.
+    let pin = Repository::pin_branch_advance(&editor).unwrap();
+    ok(&editor, &["--experimental", "branch", "new", "other"]);
+    let stale = Repository::merge_or_prepare_pinned_branch(
+        &editor,
+        right,
+        "Ada",
+        "Join peer",
+        "local-00000000000000000000000000000074",
+        &pin,
+    )
+    .unwrap_err();
+    assert!(stale.to_string().contains("changed during fetch"));
+    assert!(Repository::pending_merge(&editor).unwrap().is_none());
+    ok(&editor, &["--experimental", "branch", "switch", "main"]);
+
+    let pin = Repository::pin_branch_advance(&editor).unwrap();
+    let mut args = merge.to_vec();
+    args.push("--prepare");
+    let output = ok(&editor, &args);
+    let draft = Repository::pending_merge(&editor).unwrap().unwrap();
+    assert!(
+        matches!(draft.operation, Operation::MergePrepare { parent, base: common, .. }
+        if parent == right && common == base)
+    );
+    let key = &draft.request_key;
+    assert!(output.contains(&format!("merge --finish {key} -m MESSAGE")));
+    assert_eq!(draft.before.revision, Some(left));
+    assert_eq!(draft.after.revision, Some(left));
+    assert_ne!(draft.after.root, draft.before.root);
+    assert_eq!(fs::read(editor.join("a")).unwrap(), b"editor\n");
+    assert!(Repository::pending_switch(&editor).unwrap().is_none());
+    assert_eq!(repo.reference(&incoming).unwrap().unwrap().revision, right);
+    assert_eq!(
+        Repository::merge_or_prepare_pinned_branch(&editor, right, "Ada", "Join peer", key, &pin)
+            .unwrap()
+            .unwrap(),
+        draft,
+    );
+    assert!(matches!(
+        Repository::merge_pinned_branch(&editor, right, "Ada", "Join peer", key, &pin),
+        Err(Error::RequestKeyReuse(_)),
+    ));
+
+    let preview = ok(&editor, &["show", "a"]);
+    let conflict = preview
+        .lines()
+        .next()
+        .unwrap()
+        .strip_prefix("Conflict ")
+        .unwrap();
+    let edited = root.join("resolution");
+    fs::write(&edited, b"both\n").unwrap();
+    ok(
+        &editor,
+        &[
+            "--experimental",
+            "source",
+            "resolve",
+            "a",
+            "--expect",
+            conflict,
+            "--file",
+            edited.to_str().unwrap(),
+        ],
+    );
+    ok(
+        &editor,
+        &[
+            "--experimental",
+            "merge",
+            "--finish",
+            key,
+            "--author",
+            "Ada",
+            "-m",
+            "Join peer",
+        ],
+    );
+    let merged = repo.status().unwrap().revision.unwrap();
+    assert_eq!(repo.revision(merged).unwrap().parents, [left, right]);
+    assert_eq!(fs::read(editor.join("a")).unwrap(), b"both\n");
+    assert_eq!(fs::read(editor.join("notes")).unwrap(), b"unpublished");
+    assert_eq!(fs::metadata(&editor).unwrap().ino(), inode);
+    assert!(Repository::pending_merge(&editor).unwrap().is_none());
 }
 
 #[test]

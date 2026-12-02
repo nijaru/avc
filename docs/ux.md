@@ -559,7 +559,7 @@ avc ref show incoming/main
 avc --experimental merge "$incoming_revision" -m 'Merge incoming work'
 ```
 
-If you do not need to review first, `avc --experimental pull --merge -m 'Merge incoming work'` fetches and tries the same clean merge on the branch you started from. Supply `--author` or set `AVC_AUTHOR`. If a fast-forward is possible it does not create a merge commit.
+If you do not need to review first, `avc --experimental pull --merge -m 'Merge incoming work'` fetches and tries the same clean merge on the branch you started from. Supply `--author` or set `AVC_AUTHOR`. If a fast-forward is possible it does not create a merge commit. With `--prepare`, pull saves a conflicting candidate instead of asking you to run `merge --prepare` separately. Review and resolve it as below, using the preparation key printed by pull.
 
 Merge finds the unique best common ancestor and composes the two authored snapshots. A clean result is a new revision with ordered parents `[current branch tip, incoming revision]`. It updates the same directory and keeps the branch attached. Saved changes and overlapping edits in the way of file moves cause a refusal. Unrelated edits stay on disk and are not part of the merge. The resulting revision can then be pushed; merge itself changes no shared ref.
 

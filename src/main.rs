@@ -138,9 +138,12 @@ struct NativePull {
     /// Client certificate, key and CA config for an avc+https:// peer.
     #[usage(long)]
     tls_config: Option<PathBuf>,
-    /// Merge cleanly divergent history instead of stopping after fetch.
+    /// Merge divergent history instead of stopping after fetch.
     #[usage(long, requires("--message"))]
     merge: bool,
+    /// Save a conflicting merge without changing live files or the branch tip.
+    #[usage(long, requires("--merge"))]
+    prepare: bool,
     /// Replay your unpublished linear commits on the fetched tip if histories diverged.
     #[usage(long, conflicts("--merge"))]
     rebase: bool,
@@ -2474,13 +2477,27 @@ fn native_pull(project: &Path, args: &NativePull) -> Result<()> {
     errln!("Pull workspace request: {key}")?;
     let revision = fetched.after.revision;
     let moved = if let Some((author, message)) = &merge {
-        Repository::merge_pinned_branch(project, revision, author, message, &key, &basis)
+        if args.prepare {
+            Repository::merge_or_prepare_pinned_branch(
+                project, revision, author, message, &key, &basis,
+            )
+        } else {
+            Repository::merge_pinned_branch(project, revision, author, message, &key, &basis)
+        }
     } else if args.rebase {
         Repository::replay_pinned_branch(project, revision, &key, &basis)
     } else {
         Repository::advance_pinned_branch(project, revision, &key, &basis)
     };
     match moved {
+        Ok(Some(receipt))
+            if matches!(
+                receipt.operation,
+                avc::repository::Operation::MergePrepare { .. }
+            ) =>
+        {
+            print_merge_preparation(&receipt)
+        }
         Ok(Some(receipt)) => print_workspace_move(&receipt),
         Ok(None) => {
             outln!(
@@ -2761,11 +2778,7 @@ fn native_merge(project: &Path, args: &NativeMerge) -> Result<()> {
         let revision = args.revision.ok_or("--prepare requires a revision")?;
         errln!("Merge preparation request: {key}")?;
         let receipt = Repository::prepare_branch_merge(project, revision, &key)?;
-        outln!("Merge candidate saved. Live files and branch tip were not changed.")?;
-        outln!(
-            "Use `avc diff --saved` and `avc show PATH`, then resolve with `avc --experimental source resolve`. Finish or cancel using preparation key {key}."
-        )?;
-        return print_receipt(&receipt);
+        return print_merge_preparation(&receipt);
     }
     let message = args
         .message
@@ -2806,6 +2819,18 @@ fn native_merge(project: &Path, args: &NativeMerge) -> Result<()> {
             Err(error.into())
         }
     }
+}
+
+fn print_merge_preparation(receipt: &SelectionReceipt) -> Result<()> {
+    outln!("Merge candidate saved. Live files and branch tip were not changed.")?;
+    outln!(
+        "Use `avc diff --saved` and `avc show PATH`, then resolve with `avc --experimental source resolve`."
+    )?;
+    let key = &receipt.request_key;
+    outln!(
+        "Run `avc --experimental merge --finish {key} -m MESSAGE` to finish, or `avc --experimental merge --cancel {key}` to cancel."
+    )?;
+    print_receipt(receipt)
 }
 
 #[derive(Clone, Copy)]

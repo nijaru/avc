@@ -242,9 +242,7 @@ fn switch_child() {
             .frozen_branch_tip(&"topic".parse().unwrap())
             .unwrap();
         let pin = pin_pull(&ctx).unwrap();
-        prepare_integration(&mut ctx, onto, KEY, Integration::Replay(&pin))
-            .unwrap()
-            .unwrap()
+        prepare_pull_replay(&mut ctx, onto, KEY, &pin).unwrap()
     } else if point == "replacement-exchanged" {
         let tip = ctx
             .repo
@@ -257,9 +255,8 @@ fn switch_child() {
             .frozen_branch_tip(&"topic".parse().unwrap())
             .unwrap();
         if point == "merge-exchanged" {
-            prepare_merge(&mut ctx, tip, "Ada", "merge topic", KEY, None)
-                .unwrap()
-                .unwrap()
+            let candidate = compose_merge(&ctx, tip, None).unwrap().unwrap();
+            prepare_clean_merge(&mut ctx, candidate, KEY, "Ada", "merge topic").unwrap()
         } else {
             prepare_native(&mut ctx, tip, KEY, None).unwrap().unwrap()
         }

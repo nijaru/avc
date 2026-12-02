@@ -556,6 +556,32 @@ impl Repository {
         key: &str,
         basis: &BranchAdvanceBasis,
     ) -> Result<Option<SelectionReceipt>> {
+        Self::integrate_pinned_merge(project, revision, author, message, key, basis, false)
+    }
+
+    /// Like `merge_pinned_branch`, but save a typed candidate on conflict.
+    /// A `MergePrepare` receipt binds the pinned selection and exact parent,
+    /// not the author or message, which are supplied when finishing the merge.
+    pub fn merge_or_prepare_pinned_branch(
+        project: &Path,
+        revision: Id,
+        author: &str,
+        message: &str,
+        key: &str,
+        basis: &BranchAdvanceBasis,
+    ) -> Result<Option<SelectionReceipt>> {
+        Self::integrate_pinned_merge(project, revision, author, message, key, basis, true)
+    }
+
+    fn integrate_pinned_merge(
+        project: &Path,
+        revision: Id,
+        author: &str,
+        message: &str,
+        key: &str,
+        basis: &BranchAdvanceBasis,
+        save_conflicts: bool,
+    ) -> Result<Option<SelectionReceipt>> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         return unix::advance_native(
             project,
@@ -565,11 +591,20 @@ impl Repository {
                 basis,
                 author,
                 message,
+                save_conflicts,
             },
         );
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            let _ = (project, revision, author, message, key, basis);
+            let _ = (
+                project,
+                revision,
+                author,
+                message,
+                key,
+                basis,
+                save_conflicts,
+            );
             Err(invalid("pull with merge requires Linux or macOS"))
         }
     }

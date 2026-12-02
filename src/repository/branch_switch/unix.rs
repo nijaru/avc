@@ -204,6 +204,7 @@ pub(super) enum Integration<'a> {
         basis: &'a BranchAdvanceBasis,
         author: &'a str,
         message: &'a str,
+        save_conflicts: bool,
     },
     Replay(&'a BranchAdvanceBasis),
 }
@@ -245,8 +246,16 @@ pub(super) fn advance_native(
         let matches = match integration {
             Integration::FastForward(_) => false,
             Integration::Merge {
-                author, message, ..
-            } => matches_merge_receipt(&ctx, &prior, revision, author, message, basis)?,
+                basis: pin,
+                author,
+                message,
+                save_conflicts,
+            } => {
+                (save_conflicts
+                    && matches!(&prior.operation, Operation::MergePrepare { name, parent, .. }
+                        if *parent == revision && *name == pin.branch && prior.before == pin.from))
+                    || matches_merge_receipt(&ctx, &prior, revision, author, message, basis)?
+            }
             Integration::Replay(pin) => match &prior.operation {
                 Operation::RestackHere {
                     branch,
@@ -269,40 +278,48 @@ pub(super) fn advance_native(
         }
         return Err(Error::RequestKeyReuse(key.to_owned()));
     }
-    prepare_integration(&mut ctx, revision, key, integration)?
-        .map(|prepared| prepared.apply(&mut ctx))
-        .transpose()
-}
-
-fn prepare_integration(
-    ctx: &mut Context,
-    revision: Id,
-    key: &str,
-    integration: Integration<'_>,
-) -> Result<Option<Prepared>> {
-    match (
-        prepare_native(ctx, revision, key, integration.basis()),
-        integration,
-    ) {
+    let prepared = match (prepare_native(&mut ctx, revision, key, basis), integration) {
         (
             Err(Error::NotFastForward),
             Integration::Merge {
                 basis,
                 author,
                 message,
+                save_conflicts,
             },
-        ) => prepare_merge(ctx, revision, author, message, key, Some(basis)),
-        (Err(Error::NotFastForward), Integration::Replay(pin)) => {
-            let (from, target) = restack_basis(&ctx.repo, None)?;
-            require_pull_basis(ctx, pin, from, Some(&target))?;
-            let base = ctx
-                .repo
-                .merge_base(switch_revision(from)?, revision)?
-                .revision;
-            restack_at(ctx, from, target, base, revision, key).map(Some)
+        ) => {
+            let Some(candidate) = compose_merge(&ctx, revision, Some(basis))? else {
+                return Ok(None);
+            };
+            if save_conflicts && candidate.unresolved {
+                return save_draft(&mut ctx, candidate.move_spec, key, Some(candidate.base))
+                    .map(Some);
+            }
+            Some(prepare_clean_merge(
+                &mut ctx, candidate, key, author, message,
+            )?)
         }
-        (result, _) => result,
-    }
+        (Err(Error::NotFastForward), Integration::Replay(pin)) => {
+            Some(prepare_pull_replay(&mut ctx, revision, key, pin)?)
+        }
+        (result, _) => result?,
+    };
+    prepared.map(|move_| move_.apply(&mut ctx)).transpose()
+}
+
+fn prepare_pull_replay(
+    ctx: &mut Context,
+    revision: Id,
+    key: &str,
+    pin: &BranchAdvanceBasis,
+) -> Result<Prepared> {
+    let (from, target) = restack_basis(&ctx.repo, None)?;
+    require_pull_basis(ctx, pin, from, Some(&target))?;
+    let base = ctx
+        .repo
+        .merge_base(switch_revision(from)?, revision)?
+        .revision;
+    restack_at(ctx, from, target, base, revision, key)
 }
 
 fn prepare_native(
@@ -492,9 +509,12 @@ pub(super) fn merge_native(
         }
         return Err(Error::RequestKeyReuse(key.to_owned()));
     }
-    prepare_merge(&mut ctx, parent, author, message, key, None)?
-        .map(|prepared| prepared.apply(&mut ctx))
-        .transpose()
+    let Some(candidate) = compose_merge(&ctx, parent, None)? else {
+        return Ok(None);
+    };
+    prepare_clean_merge(&mut ctx, candidate, key, author, message)?
+        .apply(&mut ctx)
+        .map(Some)
 }
 
 fn matches_merge_receipt(
@@ -624,23 +644,19 @@ fn compose_change(repo: &Repository, change: ChangeEdit) -> Result<(AuthoredMove
     ))
 }
 
-fn prepare_merge(
+fn prepare_clean_merge(
     ctx: &mut Context,
-    parent: Id,
+    candidate: MergeCandidate,
+    key: &str,
     author: &str,
     message: &str,
-    key: &str,
-    basis: Option<&BranchAdvanceBasis>,
-) -> Result<Option<Prepared>> {
-    let Some(candidate) = compose_merge(ctx, parent, basis)? else {
-        return Ok(None);
-    };
+) -> Result<Prepared> {
     if candidate.unresolved {
         return Err(invalid(
             "merge has unresolved conflicts; no files or selection changed. Use merge --prepare REVISION to save the candidate for resolution",
         ));
     }
-    prepare_authored_move(ctx, key, candidate.move_spec, None, author, message).map(Some)
+    prepare_authored_move(ctx, key, candidate.move_spec, None, author, message)
 }
 
 struct MergeCandidate {

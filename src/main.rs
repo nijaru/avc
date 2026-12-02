@@ -113,6 +113,8 @@ enum BranchCommand {
     Release(BranchTarget),
     /// Switch branches in this directory without discarding local edits.
     Switch(BranchTarget),
+    /// Fast-forward the branch you're working on to an exact native revision.
+    Advance(BranchAdvance),
     /// Finish an interrupted switch if files still match its recorded states.
     Resume(BranchDetach),
     /// Keep the old branch selected without changing any live or escrow files.
@@ -126,6 +128,13 @@ struct BranchTarget {
 }
 #[derive(Args)]
 struct BranchDetach;
+#[derive(Args)]
+struct BranchAdvance {
+    revision: Id,
+    /// Retry a previous advance using its printed request key.
+    #[usage(long)]
+    request_key: Option<String>,
+}
 /// Print the verified directory of an attached branch.
 #[derive(Args)]
 struct BranchPath {
@@ -1448,6 +1457,10 @@ fn print_workspace_move(receipt: &SelectionReceipt) -> Result<()> {
             "Switched to {} in this directory.",
             name.as_str().escape_debug()
         )?,
+        Operation::BranchAdvance { name } => outln!(
+            "Fast-forwarded {} in this directory.",
+            name.as_str().escape_debug()
+        )?,
         Operation::GitAdvanceHere {
             branch, upstream, ..
         } => outln!(
@@ -1495,6 +1508,12 @@ fn print_receipt(receipt: &SelectionReceipt) -> Result<()> {
         avc::repository::Operation::BranchSwitch { name } => {
             format!(
                 " operation=branch-switch branch={}",
+                name.as_str().escape_debug()
+            )
+        }
+        avc::repository::Operation::BranchAdvance { name } => {
+            format!(
+                " operation=branch-advance branch={}",
                 name.as_str().escape_debug()
             )
         }
@@ -1987,6 +2006,7 @@ fn run(cli: CommandLine) -> Result<()> {
                     | BranchCommand::Detach(_)
                     | BranchCommand::Release(_)
                     | BranchCommand::Switch(_)
+                    | BranchCommand::Advance(_)
                     | BranchCommand::Resume(_)
                     | BranchCommand::Abort(_)
             })
@@ -2177,6 +2197,28 @@ fn run(cli: CommandLine) -> Result<()> {
                     }
                 }
             }
+            BranchCommand::Advance(args) => {
+                let key = match &args.request_key {
+                    Some(key) => key.clone(),
+                    None => new_request_key()?,
+                };
+                errln!("Branch advance request: {key}")?;
+                match Repository::advance_branch_here(project, args.revision, &key) {
+                    Ok(None) => {
+                        outln!("Already at {}.", args.revision)?;
+                        return Ok(());
+                    }
+                    Ok(Some(receipt)) => Some(receipt),
+                    Err(error) => {
+                        if matches!(Repository::pending_switch(project), Ok(Some(_))) {
+                            errln!(
+                                "A workspace operation is pending. Run `avc status` for recovery steps and the file slot map."
+                            )?;
+                        }
+                        return Err(error.into());
+                    }
+                }
+            }
             BranchCommand::Resume(_) => Some(Repository::resume_switch(project)?),
             BranchCommand::Abort(_) => {
                 let key = Repository::abort_switch(project)?;
@@ -2266,6 +2308,7 @@ fn run(cli: CommandLine) -> Result<()> {
                 | BranchCommand::Path(_)
                 | BranchCommand::Release(_)
                 | BranchCommand::Switch(_)
+                | BranchCommand::Advance(_)
                 | BranchCommand::Resume(_)
                 | BranchCommand::Abort(_) => {
                     unreachable!()

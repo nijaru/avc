@@ -130,6 +130,64 @@ pub(super) fn start(
         .map(Some)
 }
 
+pub(super) fn advance_native(
+    project: &Path,
+    revision: Id,
+    key: &str,
+) -> Result<Option<SelectionReceipt>> {
+    check_key(key)?;
+    let mut ctx = Context::open(project)?;
+    if let Some(prior) = ctx.repo.selection_receipt(key)? {
+        if matches!(prior.operation, Operation::BranchAdvance { .. })
+            && prior.after.revision == Some(revision)
+        {
+            return Ok(Some(prior));
+        }
+        return Err(Error::RequestKeyReuse(key.to_owned()));
+    }
+    prepare_native(&mut ctx, revision, key)?
+        .map(|prepared| prepared.apply(&mut ctx))
+        .transpose()
+}
+
+fn prepare_native(ctx: &mut Context, revision: Id, key: &str) -> Result<Option<Prepared>> {
+    require_no_pending(&ctx.repo.connection, Some(ctx.repo.worktree))?;
+    let (from, branch) = ctx.repo.branch_context()?;
+    let target = branch.ok_or_else(|| invalid("attach a branch before advancing it"))?;
+    if revision.kind != crate::REVISION_KIND {
+        return Err(invalid("branch advance requires an exact revision ID"));
+    }
+    let current = switch_revision(from)?;
+    if revision == current {
+        return Ok(None);
+    }
+    history::require_clean_selection(&ctx.repo.connection, from)?;
+    let mut graph_limits = limits();
+    graph_limits.bytes = usize::MAX;
+    let graph = ctx
+        .repo
+        .verify_graph([revision], graph_limits, |_| Ok(None))?;
+    if !graph.contains(&current) {
+        return Err(invalid(
+            "not a fast-forward: the requested revision does not descend from the current branch tip",
+        ));
+    }
+    let to = next(from, revision, ctx.repo.revision(revision)?.root)?;
+    prepare_move(
+        ctx,
+        key,
+        MoveSpec {
+            from,
+            to,
+            previous: Some(target.clone()),
+            target,
+            upstream: None,
+        },
+        None,
+    )
+    .map(Some)
+}
+
 pub(super) fn advance(
     project: &Path,
     upstream: &RefName,
@@ -450,6 +508,9 @@ impl Plan {
             }
             return Ok(());
         }
+        if !self.switches_attachment() {
+            return Ok(());
+        }
         let pinned: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM branches WHERE name = ?1 AND worktree IS NULL AND detached_revision = ?2)",
             params![self.target.as_str(), switch_revision(self.to)?.to_bytes()?.as_slice()], |row| row.get(0),
@@ -668,7 +729,7 @@ fn finish(ctx: &mut Context, plan: &Plan, stage: &Stage) -> Result<SelectionRece
     // Release the guards, freeze the departure, and advance selection and
     // journal together. No other SQLite writer can see the lease released early.
     plan.set_state(&tx, 1)?;
-    if plan.upstream.is_none() {
+    if plan.switches_attachment() {
         if let Some(previous) = &plan.previous {
             branch::apply(
                 &tx,

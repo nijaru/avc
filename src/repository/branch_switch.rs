@@ -64,6 +64,24 @@ impl Repository {
         }
     }
 
+    /// Fast-forward the attached branch to an exact, fully verified revision.
+    /// An already-current revision has no file effects or new receipt.
+    pub fn advance_branch_here(
+        project: &Path,
+        revision: Id,
+        key: &str,
+    ) -> Result<Option<SelectionReceipt>> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::advance_native(project, revision, key);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (project, revision, key);
+            Err(invalid(
+                "same-directory branch advance requires Linux or macOS",
+            ))
+        }
+    }
+
     /// Advance the attached branch to the exact verified upstream snapshot in
     /// this physical directory, retaining every displaced entry in escrow.
     pub fn advance_git_here(
@@ -135,7 +153,7 @@ struct Plan {
 impl Plan {
     fn checksum(&self) -> Result<blake3::Hash> {
         let mut h = blake3::Hasher::new();
-        h.update(b"AVCSWITCH03");
+        h.update(b"AVCSWITCH04");
         h.update(self.key.as_bytes());
         h.update(&self.worktree.to_le_bytes());
         for name in [Some(&self.target), self.previous.as_ref()] {
@@ -169,7 +187,7 @@ impl Plan {
             [key], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, i64>(3)?, row.get::<_, [u8; 33]>(4)?, row.get::<_, [u8; 33]>(5)?, row.get::<_, [u8; 64]>(6)?, row.get::<_, Vec<u8>>(7)?, row.get::<_, [u8; 32]>(8)?, row.get::<_, i64>(9)?, row.get::<_, Option<String>>(10)?, row.get::<_, Option<i64>>(11)?, row.get::<_, Option<[u8; 33]>>(12)?)),
         )?;
         let upstream = match (upstream, upstream_generation, upstream_revision) {
-            (None, None, None) if previous.as_ref() != Some(&target) => None,
+            (None, None, None) if previous.as_ref() != Some(&target) || before != after => None,
             (Some(name), Some(n), Some(pin))
                 if n > 0 && previous.as_ref() == Some(&target) && before != after =>
             {
@@ -225,6 +243,10 @@ impl Plan {
         Ok((plan, state))
     }
 
+    fn switches_attachment(&self) -> bool {
+        self.previous.as_ref() != Some(&self.target)
+    }
+
     fn operation(&self) -> Operation {
         match &self.upstream {
             Some((name, pin)) => Operation::GitAdvanceHere {
@@ -232,7 +254,10 @@ impl Plan {
                 upstream: name.clone(),
                 generation: pin.generation,
             },
-            None => Operation::BranchSwitch {
+            None if self.switches_attachment() => Operation::BranchSwitch {
+                name: self.target.clone(),
+            },
+            None => Operation::BranchAdvance {
                 name: self.target.clone(),
             },
         }

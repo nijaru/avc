@@ -298,6 +298,18 @@ Use the same bundle, pin, name, generation and key after an uncertain response. 
 
 Receiving is local and offline. It moves only the named reference, without requiring a fast-forward. It does not select, materialize or merge anything; dirty selections and live files stay as they were. The pin identifies the revision's content, not the author or sender. Review against exact revision IDs, then [compose and author a merge](#compose-a-native-merge-from-exact-revisions) separately when ready.
 
+### Fast-forward the branch you're working on
+
+Use the exact revision printed by `ref show incoming/task`:
+
+```sh
+avc --experimental branch advance "$finished_revision"
+```
+
+This keeps the branch and directory open in your editor. AVC verifies the received revision's complete native history and requires your current commit to be its ancestor. If the histories diverged, it stops without merging or moving the branch. Saved but uncommitted changes block the advance; on-disk edits outside the incoming changes stay put. If incoming changes overlap your on-disk edits, preserve those edits before retrying. AVC cannot see unsaved editor buffers.
+
+The operation uses the same escrow and [resume or abort commands as branch switch](#switch-branches-in-this-directory). After an uncertain response, retry the same revision with the printed `--request-key KEY` or inspect `avc receipt KEY`. History undo cannot reverse the file moves.
+
 ### Open an authored snapshot beside current work
 
 ```sh

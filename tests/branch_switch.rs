@@ -15,6 +15,7 @@ use std::{
 fn avc(path: &Path, args: &[&str]) -> (bool, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_avc"))
         .current_dir(path)
+        .env("PATH", "")
         .args(args)
         .output()
         .unwrap();
@@ -53,6 +54,113 @@ fn commit(path: &Path, message: &str, paths: &[&str]) {
     let mut args = vec!["--experimental", "commit", "--author", "Ada", "-m", message];
     args.extend(paths);
     ok(path, &args);
+}
+
+#[test]
+fn receive_and_fast_forward_between_independent_native_projects() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let editor = root.join("editor");
+    let peer = root.join("peer");
+    fs::create_dir(&editor).unwrap();
+    ok(&editor, &["--experimental", "init"]);
+    write(&editor, "a", "first");
+    write(&editor, "notes", "keep");
+    commit(&editor, "base", &["a", "notes"]);
+    ok(&editor, &["--experimental", "branch", "new", "main"]);
+    let repo = Repository::open(&editor).unwrap();
+    let before = repo.status().unwrap();
+    let base = before.revision.unwrap().to_string();
+    ok(
+        &editor,
+        &[
+            "--experimental",
+            "history",
+            "fork",
+            "--revision",
+            &base,
+            "--to",
+            "../peer",
+        ],
+    );
+    write(&peer, "a", "second");
+    commit(&peer, "edit", &[]);
+    let tip = Repository::open(&peer)
+        .unwrap()
+        .status()
+        .unwrap()
+        .revision
+        .unwrap()
+        .to_string();
+    ok(&peer, &["export", "--history", "--output", "../change.avc"]);
+    ok(
+        &editor,
+        &[
+            "--experimental",
+            "history",
+            "receive",
+            "--input",
+            "../change.avc",
+            "--revision",
+            &tip,
+            "--into",
+            "incoming/peer",
+            "--expected-generation",
+            "0",
+            "--request-key",
+            "receive-peer",
+        ],
+    );
+    assert_eq!(repo.status().unwrap(), before);
+    write(&editor, "notes", "editor draft");
+    write(&editor, "a", "overlap");
+    let key = "local-0000000000000000000000000000000a";
+    let advance = [
+        "--experimental",
+        "branch",
+        "advance",
+        &tip,
+        "--request-key",
+        key,
+    ];
+    refuse(&editor, &advance, "preserve your local edits");
+    assert!(Repository::pending_switch(&editor).unwrap().is_none());
+    assert!(repo.receipt(key).unwrap().is_none());
+    assert_eq!(read(&editor, "a"), "overlap");
+    write(&editor, "a", "first");
+    assert!(ok(&editor, &advance).contains("operation=branch-advance branch=main"));
+    assert_eq!(repo.branch_context().unwrap().1.unwrap().as_str(), "main");
+    assert_eq!(read(&editor, "a"), "second");
+    assert_eq!(read(&editor, "notes"), "editor draft");
+    assert_eq!(read(&editor, &format!(".avc/switch-{key}/0")), "first");
+    let after = repo.status().unwrap();
+    assert_eq!(after.generation, before.generation + 1);
+    assert_eq!(after.revision.unwrap().to_string(), tip);
+    assert!(ok(&editor, &advance).contains("operation=branch-advance"));
+    assert!(ok(&editor, &["--experimental", "branch", "advance", &tip]).contains("Already at"));
+    refuse(
+        &editor,
+        &[
+            "--experimental",
+            "branch",
+            "advance",
+            &base,
+            "--request-key",
+            key,
+        ],
+        "request key",
+    );
+    refuse(
+        &editor,
+        &["--experimental", "branch", "advance", &base],
+        "not a fast-forward",
+    );
+    refuse(
+        &editor,
+        &["--experimental", "history", "undo"],
+        "undo cannot reverse a workspace advance",
+    );
+    assert_eq!(repo.status().unwrap(), after);
 }
 
 struct Project {

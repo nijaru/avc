@@ -121,12 +121,18 @@ fn switch_child() {
             &crate::git::GitHttpsOptions::default(),
         )
         .unwrap()
+    } else if point == "native-exchanged" {
+        let tip = ctx
+            .repo
+            .frozen_branch_tip(&"topic".parse().unwrap())
+            .unwrap();
+        prepare_native(&mut ctx, tip, KEY).unwrap().unwrap()
     } else {
         prepare_test(&mut ctx)
     };
     match point.as_str() {
         "prepared" => {}
-        "exchanged" | "git-exchanged" => {
+        "exchanged" | "git-exchanged" | "native-exchanged" => {
             let dest = ctx
                 .workspace
                 .destination(&prepared.changes[0].path)
@@ -380,6 +386,36 @@ fn raced_creation_inside_a_removed_directory_survives_in_escrow() {
     );
     assert_eq!(fs::read(escrow.join("code")).unwrap(), b"code");
     assert!(!seed.project.join("modules").exists());
+}
+
+#[test]
+fn interrupted_native_advance_recovers_without_reattaching_the_branch() {
+    let seed = Seed::new();
+    let tip = seed.to.revision.unwrap();
+    seed.simulate_exit("native-exchanged");
+    let repo = Repository::open(&seed.project).unwrap();
+    assert_eq!(repo.status().unwrap(), seed.from);
+    assert!(repo.receipt(KEY).unwrap().is_none());
+    assert_eq!(fs::read(seed.project.join("a")).unwrap(), b"after a");
+    assert_eq!(fs::read(seed.project.join("b")).unwrap(), b"before b");
+    let receipt = Repository::resume_switch(&seed.project).unwrap();
+    assert!(
+        matches!(&receipt.operation, Operation::BranchAdvance { name } if name.as_str() == "main")
+    );
+    assert_eq!(receipt.after.revision, Some(tip));
+    assert_eq!(
+        repo.branch_context().unwrap(),
+        (receipt.after, Some("main".parse().unwrap()))
+    );
+    assert_eq!(
+        repo.frozen_branch_tip(&"topic".parse().unwrap()).unwrap(),
+        tip
+    );
+    assert_eq!(fs::read(seed.project.join("b")).unwrap(), b"after b");
+    assert_eq!(
+        Repository::advance_branch_here(&seed.project, tip, KEY).unwrap(),
+        Some(receipt)
+    );
 }
 
 #[test]

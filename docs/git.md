@@ -139,7 +139,7 @@ avc status
 
 Run this from the attached branch you want to advance, with no pending saved changes. Pull records a fresh Git snapshot, then tries to apply it to the branch and folder you started in. If the attachment or fetched observation changes in the meantime, it stops rather than using the newer state. If an edit blocks the update, the fetch still stands. When the branch already represents the exact fetched Git tip, pull records the fetch but leaves the branch and files alone. HTTPS uses the same per-command credentials and CA options as `fetch`.
 
-Use `avc --experimental git pull --upstream origin/main --rebase` when local commits have not been shared. If upstream advanced from a proven shared prefix, AVC keeps that prefix and replays only the linear suffix not present in the fetched ancestry. It still fast-forwards when the fetched Git history already contains the exact local head, and leaves an unchanged or already-contained tip alone. Another peer may already have a copy of your local commits; the command cannot check that. If replay conflicts, the fetch stays recorded, the editor folder stays unchanged, and you can run `avc --experimental git update --rebase --prepare --upstream origin/main` to resolve it separately.
+Use `avc --experimental git pull --upstream origin/main --rebase` when local commits have not been shared. If upstream advanced from a proven shared prefix, AVC keeps that prefix and replays only the linear suffix not present in the fetched ancestry. It still fast-forwards when the fetched Git history already contains the exact local head, and leaves an unchanged or already-contained tip alone. Another peer may already have a copy of your local commits; the command cannot check that. Add `--prepare` to save the first replay conflict as part of that pull, without changing live files or the branch tip. Without `--prepare`, a conflict leaves only the recorded fetch. You can prepare the replay separately with `avc --experimental git update --rebase --prepare --upstream origin/main`.
 
 To review before moving any files, run `git fetch --upstream origin/main`, inspect the observation, and then run `git update --upstream origin/main`. The last fetched tip must still match the named upstream branch when checked.
 
@@ -185,7 +185,9 @@ The receipt lists both revision IDs for each rewritten commit. ChangeIds and aut
 
 ### Resolve a replay without leaving the editor
 
-If same-folder replay stops on a conflict, prepare it against the same fetched tip:
+Run `avc --experimental git pull --rebase --prepare` to fetch and replay in one command. Add `--merge` and merge authoring metadata if you need to keep a shared native prefix when integrating a Git merge. A clean replay still moves the branch in the same folder. A live edit that blocks installation does not create a replay draft.
+
+If you already fetched and want to prepare the recorded observation instead, use `git update --prepare`. Both commands print the same review and continue steps on conflict:
 
 ```sh
 avc --experimental git update --upstream origin/main --rebase --prepare
@@ -199,7 +201,7 @@ The preparation puts the conflicting step in saved source without moving the bra
 
 Continue needs local Git for projection checks but does not contact the remote. Fetching a newer observation of this upstream, even at the same Git commit, invalidates the preparation. Cancel it and start again; AVC never substitutes the new observation mid-replay. Cancel with `avc --experimental git update --cancel PREPARATION`; it restores the original saved source and does not write working files. If the final move was interrupted, resume it or abort its lease first. Aborting does not undo any file changes that already happened.
 
-Each preparation or continuation has its own request key. Use `avc receipt KEY` or retry with the exact `--request-key KEY` and arguments after losing a reply. The linked-directory `--to` workflow still refuses conflicts.
+Each preparation or continuation has its own request key. After losing a reply, use `avc receipt KEY`. For `git update`, you can also retry with the exact `--request-key KEY` and arguments. Don't run a fresh pull to recover a preparation: it fetches a new observation. The linked-directory `--to` workflow still refuses conflicts.
 
 ### Local mixed-team timing baseline
 

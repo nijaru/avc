@@ -2201,11 +2201,12 @@ fn git_pull_applies_only_its_exact_observation_to_the_pinned_editor() {
         repeated.after.generation,
         observed.receipt().after.generation
     );
-    let stale = Repository::replay_git_pull(
+    let stale = Repository::replay_or_prepare_git_pull(
         &native,
         observed,
         "local-00000000000000000000000000000011",
         &https,
+        None,
     )
     .unwrap_err();
     assert!(
@@ -2229,7 +2230,8 @@ fn git_pull_applies_only_its_exact_observation_to_the_pinned_editor() {
     let pinned = repo.branch_context().unwrap();
     assert_eq!(pinned.0.revision, before.revision);
     let key = "local-00000000000000000000000000000012";
-    let stale = Repository::replay_git_pull(&native, observed, key, &https).unwrap_err();
+    let stale =
+        Repository::replay_or_prepare_git_pull(&native, observed, key, &https, None).unwrap_err();
     assert!(
         stale.to_string().contains("changed during fetch"),
         "{stale}"
@@ -2487,6 +2489,7 @@ fn git_pull_merge_keeps_the_exact_published_head_through_a_peers_second_parent()
                 "pull",
                 "--merge",
                 "--rebase",
+                "--prepare",
                 "--author",
                 who,
             ],
@@ -2494,6 +2497,17 @@ fn git_pull_merge_keeps_the_exact_published_head_through_a_peers_second_parent()
     };
     let folder = fs::metadata(&unpublished).unwrap().ino();
     fs::write(unpublished.join("note"), b"keep live note").unwrap();
+    fs::write(unpublished.join("peer-file"), b"obstructing edit").unwrap();
+    let obstructed = pull_both();
+    assert!(!obstructed.status.success());
+    assert!(text(obstructed.stderr).contains("peer-file"));
+    assert_eq!(local.branch_context().unwrap(), local_pin);
+    assert!(Repository::pending_switch(&unpublished).unwrap().is_none());
+    assert_eq!(
+        fs::read(unpublished.join("peer-file")).unwrap(),
+        b"obstructing edit"
+    );
+    fs::remove_file(unpublished.join("peer-file")).unwrap();
     let output = success(pull_both());
     assert!(output.contains("operation=git-rebase-here"), "{output}");
     let replayed = local.status().unwrap();
@@ -4060,7 +4074,6 @@ fn resolve_replay_in_editor(integrated: bool) {
         .unwrap()
         .unwrap()
         .tip;
-    let first = "local-00000000000000000000000000000081";
     let second = "local-00000000000000000000000000000082";
     let final_key = "local-00000000000000000000000000000083";
     let prep = |key, merge_message: Option<&str>| {
@@ -4133,7 +4146,50 @@ fn resolve_replay_in_editor(integrated: bool) {
     success(cancel(cancelled));
     assert_eq!(repo.status().unwrap().root, before.root);
     assert_eq!(repo.status().unwrap().revision, before.revision);
-    let initial = success(prep(first, message));
+    let wrong = cli(&project, &["--experimental", "git", "pull", "--prepare"]);
+    assert!(!wrong.status.success());
+    assert!(text(wrong.stderr).contains("--rebase"));
+    let upstream_name = "origin/main".parse().unwrap();
+    assert_eq!(
+        repo.git_upstream(&upstream_name).unwrap().unwrap().tip,
+        fresh
+    );
+    let mut args = vec!["--experimental", "git", "pull", "--rebase", "--prepare"];
+    if let Some(message) = message {
+        args.extend([
+            "--merge",
+            "--author",
+            "Ada <ada@example.test>",
+            "-m",
+            message,
+        ]);
+    }
+    let initial = success(cli(&project, &args));
+    let first = initial
+        .split_once("git update --continue ")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .trim_end_matches("`.");
+    let Some(Receipt::Selection(saved)) = repo.receipt(first).unwrap() else {
+        panic!("missing replay checkpoint receipt: {initial}");
+    };
+    let Operation::ReplayPrepare { draft, .. } = saved.operation else {
+        panic!("expected a typed replay draft");
+    };
+    let fetched = repo.git_upstream(&upstream_name).unwrap().unwrap();
+    assert_eq!(fetched.tip.revision, fresh.revision);
+    assert_eq!(fetched.tip.generation, fresh.generation + 1);
+    let git_pin = draft.git.unwrap();
+    assert_eq!(git_pin.upstream, upstream_name);
+    assert_eq!(git_pin.observed, fetched.tip);
+    assert_eq!(draft.checkpoint.base, shared);
+    assert_eq!(draft.checkpoint.blocked, original[1]);
+    assert_eq!(draft.checkpoint.prefix[0].before, original[0]);
+    assert_eq!(draft.checkpoint.prefix.len(), 1);
+    assert!(Repository::pending_switch(&project).unwrap().is_none());
     assert!(initial.contains("rewritten=1"));
     assert!(success(cli(&project, &["status"])).contains(&format!("--continue {first}")));
     assert!(success(cli(&project, &["diff", "--saved"])).contains("README"));
@@ -4169,7 +4225,8 @@ fn resolve_replay_in_editor(integrated: bool) {
     resolve("README", &b"resolved README\n"[..]);
     let offline = root.join("offline.git");
     fs::rename(&remote, &offline).unwrap();
-    assert_eq!(success(prep(first, message)), initial);
+    let retry = success(prep(first, message));
+    assert!(initial.ends_with(&retry), "{initial:?} vs. {retry:?}");
     if integrated {
         for wrong in [None, Some("Different merge message")] {
             let refused = prep(first, wrong);
@@ -5080,8 +5137,14 @@ fn https_pull_reuses_the_verified_snapshot_and_rejects_a_tip_change_while_deepen
     let latest = step(&next_tree, &next, b"Concurrent peer advance\n");
     let key = "local-00000000000000000000000000000051";
     let who = "Ada <ada@example.test>";
-    let stale = Repository::merge_replay_git_pull(&native, pinned, key, &auth, who, "Integrate")
-        .unwrap_err();
+    let stale = Repository::replay_or_prepare_git_pull(
+        &native,
+        pinned,
+        key,
+        &auth,
+        Some((who, "Integrate")),
+    )
+    .unwrap_err();
     assert!(
         matches!(stale, Error::StaleGitTip { expected, actual }
         if expected == next.parse().unwrap() && actual == latest.parse().unwrap()),
@@ -5131,6 +5194,63 @@ fn https_pull_reuses_the_verified_snapshot_and_rejects_a_tip_change_while_deepen
         fs::read(native.join("editor-note")).unwrap(),
         b"keep open and unchanged"
     );
+    // The opt-in conflict path should keep the verified shallow HTTPS stage,
+    // just as the clean pull does. Exercise a fresh peer edit to the same file.
+    fs::write(native.join("peer-file"), b"editor version\n").unwrap();
+    success(cli(
+        &native,
+        &[
+            "--experimental",
+            "commit",
+            "--author",
+            who,
+            "-m",
+            "Editor version",
+            "peer-file",
+        ],
+    ));
+    let authored = repo.status().unwrap();
+    let mut conflicting = listing
+        .split_inclusive(|&b| b == 0)
+        .filter(|entry| !entry.ends_with(b"\tpeer-file\0"))
+        .flatten()
+        .copied()
+        .collect::<Vec<_>>();
+    let peer = hash(&f.git, "blob", b"conflicting peer version\n");
+    conflicting.extend_from_slice(format!("100644 blob {peer}\tpeer-file\0").as_bytes());
+    let tree = text(git(&f.git, &["mktree", "-z"], &conflicting));
+    let incoming = step(&tree, &latest, b"Peer conflicts with editor\n");
+    let start = server.upload_bytes().len();
+    let out = run(&[
+        "pull",
+        "--rebase",
+        "--prepare",
+        "--repository",
+        native.to_str().unwrap(),
+    ]);
+    assert!(out.contains("git update --continue"), "{out}");
+    let uploads = server.upload_bytes();
+    let sizes = &uploads[start..];
+    assert_eq!(
+        sizes.iter().filter(|&&n| n >= payload.len()).count(),
+        1,
+        "{sizes:?}"
+    );
+    assert!(
+        sizes.iter().sum::<usize>() < payload.len() + 256 * 1024,
+        "{sizes:?}"
+    );
+    assert_eq!(repo.status().unwrap().revision, authored.revision);
+    assert_eq!(
+        repo.git_upstream(&upstream).unwrap().unwrap().commit,
+        incoming.parse().unwrap()
+    );
+    assert_eq!(
+        fs::read(native.join("peer-file")).unwrap(),
+        b"editor version\n"
+    );
+    assert_eq!(fs::metadata(&native).unwrap().ino(), inode);
+    assert!(Repository::pending_switch(&native).unwrap().is_none());
     assert_eq!(server.receives(), 0);
     assert!(!server.saw_webdav());
 }

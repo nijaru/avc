@@ -696,6 +696,50 @@ pub(super) struct PreparedReplayHere {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+impl PreparedReplayHere {
+    fn qualify(
+        repo: &Repository,
+        store: &crate::git::GitStore,
+        mut replay: restack::PreparedRestack,
+        mut origins: Option<git_bridge::StagedOrigins>,
+        git_base: Option<GitReplayBase>,
+    ) -> Result<Self> {
+        repo.plan_git_replay(store, replay.tip, &mut replay.objects, &mut origins)?;
+        Ok(Self {
+            replay,
+            origins,
+            git_base,
+        })
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) struct PreparedReplayCheckpoint {
+    pub checkpoint: restack::ReplayCheckpoint,
+    pub candidate: Id,
+    pub objects: StagedObjects,
+    pub origins: Option<git_bridge::StagedOrigins>,
+    pub git_base: Option<GitReplayBase>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl PreparedReplayCheckpoint {
+    pub(super) fn qualify(
+        mut self,
+        repo: &Repository,
+        store: &crate::git::GitStore,
+    ) -> Result<Self> {
+        let tip = self
+            .checkpoint
+            .prefix
+            .last()
+            .map_or(self.checkpoint.onto, |pair| pair.after);
+        repo.plan_git_replay(store, tip, &mut self.objects, &mut self.origins)?;
+        Ok(self)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn prepare_rebase_here(
     repo: &Repository,
     previous: Id,
@@ -713,6 +757,7 @@ pub(super) enum GitPullUpdate {
     Advance(AdvanceHere),
     Replay(PreparedReplayHere),
     Merge(PreparedIntegration),
+    Checkpoint(PreparedReplayCheckpoint),
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -721,6 +766,7 @@ pub(super) fn prepare_pull_replay_here(
     previous: Id,
     observed: &TrackedGit,
     source: GitHistorySource<'_>,
+    save_conflicts: bool,
 ) -> Result<Option<GitPullUpdate>> {
     let head = repo.revision(previous)?;
     if head.git_origin.is_some() && head.parents.is_empty() {
@@ -745,9 +791,17 @@ pub(super) fn prepare_pull_replay_here(
             .map(GitPullUpdate::Advance)
             .map(Some);
         }
-        replay_here(repo, previous, observed, store, shared)
-            .map(GitPullUpdate::Replay)
-            .map(Some)
+        if save_conflicts {
+            let base = shared.base;
+            shared
+                .stage(repo, store, observed)?
+                .plan_with_conflicts(repo, store, previous, base)
+                .map(Some)
+        } else {
+            replay_here(repo, previous, observed, store, shared)
+                .map(GitPullUpdate::Replay)
+                .map(Some)
+        }
     })
 }
 
@@ -763,16 +817,11 @@ fn replay_here(
     let ReplayStart {
         onto,
         objects,
-        mut origins,
-        projected_base,
-    } = shared.stage(repo, store, observed)?;
-    let mut replay = repo.prepare_git_restack_with(previous, base, onto, objects)?;
-    repo.plan_git_replay(store, replay.tip, &mut replay.objects, &mut origins)?;
-    Ok(PreparedReplayHere {
-        replay,
         origins,
-        git_base: projected_base.map(GitReplayBase::Corridor),
-    })
+        git_base,
+    } = shared.stage(repo, store, observed)?;
+    let replay = repo.prepare_git_restack_with(previous, base, onto, objects)?;
+    PreparedReplayHere::qualify(repo, store, replay, origins, git_base)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -787,7 +836,7 @@ pub(super) fn with_replay_base<T>(
         Id,
         StagedObjects,
         Option<git_bridge::StagedOrigins>,
-        Option<crate::git::GitOid>,
+        Option<GitReplayBase>,
     ) -> Result<T>,
 ) -> Result<T> {
     with_projected_replay_base(
@@ -805,7 +854,7 @@ pub(super) fn with_replay_base<T>(
                 start.onto,
                 start.objects,
                 start.origins,
-                start.projected_base,
+                start.git_base,
             )
         },
     )
@@ -816,7 +865,44 @@ struct ReplayStart {
     onto: Id,
     objects: StagedObjects,
     origins: Option<git_bridge::StagedOrigins>,
-    projected_base: Option<crate::git::GitOid>,
+    git_base: Option<GitReplayBase>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl ReplayStart {
+    fn plan_with_conflicts(
+        self,
+        repo: &Repository,
+        store: &crate::git::GitStore,
+        head: Id,
+        base: Id,
+    ) -> Result<GitPullUpdate> {
+        let Self {
+            onto,
+            objects,
+            origins,
+            git_base,
+        } = self;
+        match repo.prepare_replay_until_conflict(head, base, onto, objects, None)? {
+            restack::ReplayProgress::Complete(replay) => {
+                PreparedReplayHere::qualify(repo, store, replay, origins, git_base)
+                    .map(GitPullUpdate::Replay)
+            }
+            restack::ReplayProgress::Blocked {
+                checkpoint,
+                candidate,
+                objects,
+            } => PreparedReplayCheckpoint {
+                checkpoint,
+                candidate,
+                objects,
+                origins,
+                git_base,
+            }
+            .qualify(repo, store)
+            .map(GitPullUpdate::Checkpoint),
+        }
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -858,7 +944,7 @@ impl ProjectedReplayBase {
                 onto: observed.tip.revision,
                 objects: StagedObjects::default(),
                 origins: None,
-                projected_base: None,
+                git_base: None,
             });
         }
         let continuation = stage_continuation(
@@ -873,7 +959,7 @@ impl ProjectedReplayBase {
             onto: continuation.revision,
             objects: continuation.objects,
             origins: continuation.origins,
-            projected_base: Some(self.projected),
+            git_base: Some(GitReplayBase::Corridor(self.projected)),
         })
     }
 }
@@ -1190,6 +1276,7 @@ pub(super) fn prepare_pull_merge_replay(
     source: GitHistorySource<'_>,
     author: &str,
     message: &str,
+    save_conflicts: bool,
 ) -> Result<Option<GitPullUpdate>> {
     use GitPullUpdate::{Advance, Merge, Replay};
     history::validate_authoring(author, message)?;
@@ -1254,6 +1341,19 @@ pub(super) fn prepare_pull_merge_replay(
         )?
         .ok_or_else(|| invalid("Git projection stopped before the integration tip"))?;
         return Ok(Some(Merge(PreparedIntegration { object, root })));
+    }
+    if save_conflicts {
+        let (onto, payload) = object;
+        let mut objects = StagedObjects::default();
+        objects.stage(&repo.connection, onto, &payload)?;
+        return ReplayStart {
+            onto,
+            objects,
+            origins: None,
+            git_base: Some(GitReplayBase::Integration),
+        }
+        .plan_with_conflicts(repo, &scratch.store, previous, base)
+        .map(Some);
     }
     Ok(Some(Replay(PreparedReplayHere {
         replay: plan_mixed_replay(repo, &scratch.store, previous, base, object)?,

@@ -708,7 +708,15 @@ impl Repository {
         https: &crate::git::GitHttpsOptions,
     ) -> Result<Option<SelectionReceipt>> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        return unix::apply_git_pull(project, observation, key, https, unix::GitHere::PullReplay);
+        return unix::apply_git_pull(
+            project,
+            observation,
+            key,
+            https,
+            unix::GitHere::PullReplay {
+                save_conflicts: false,
+            },
+        );
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (project, observation, key, https);
@@ -758,12 +766,52 @@ impl Repository {
             observation,
             key,
             https,
-            unix::GitHere::PullMergeReplay { author, message },
+            unix::GitHere::PullMergeReplay {
+                author,
+                message,
+                save_conflicts: false,
+            },
         );
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (project, observation, key, https, author, message);
             Err(invalid("git pull --merge --rebase requires Linux or macOS"))
+        }
+    }
+
+    /// Replay onto the exact fetched Git tip, saving a checkpoint instead of
+    /// moving live files if the replay conflicts. Merge authoring metadata
+    /// selects integration above the shared native prefix before replaying.
+    pub fn replay_or_prepare_git_pull(
+        project: &Path,
+        observation: GitPullObservation,
+        key: &str,
+        https: &crate::git::GitHttpsOptions,
+        integration: Option<(&str, &str)>,
+    ) -> Result<Option<SelectionReceipt>> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::apply_git_pull(
+            project,
+            observation,
+            key,
+            https,
+            match integration {
+                Some((author, message)) => unix::GitHere::PullMergeReplay {
+                    author,
+                    message,
+                    save_conflicts: true,
+                },
+                None => unix::GitHere::PullReplay {
+                    save_conflicts: true,
+                },
+            },
+        );
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (project, observation, key, https, integration);
+            Err(invalid(
+                "git pull --rebase --prepare requires Linux or macOS",
+            ))
         }
     }
 

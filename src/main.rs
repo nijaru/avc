@@ -1036,6 +1036,9 @@ struct GitPull {
     /// Replay unpublished linear commits. With --merge, keep a shared native prefix.
     #[usage(long)]
     rebase: bool,
+    /// Save a replay conflict without changing live files or the branch tip.
+    #[usage(long, requires("--rebase"))]
+    prepare: bool,
     /// Integrate a Git advance that contains your exact head (or prefix with --rebase).
     #[usage(long)]
     merge: bool,
@@ -3664,8 +3667,23 @@ fn git_pull(project: &Path, args: GitPull, https: &GitHttpsOptions) -> Result<()
     let upstream = fetched.receipt().name.clone();
     print_ref_receipt(fetched.receipt())?;
     errln!("Git update request: {update_key}")?;
-    let moved = if let Some((author, message)) = merge {
-        let message = message.unwrap_or_else(|| format!("Merge {}", upstream.as_str()));
+    let merge = merge.map(|(author, message)| {
+        (
+            author,
+            message.unwrap_or_else(|| format!("Merge {}", upstream.as_str())),
+        )
+    });
+    let moved = if args.prepare {
+        Repository::replay_or_prepare_git_pull(
+            project,
+            fetched,
+            &update_key,
+            https,
+            merge
+                .as_ref()
+                .map(|(author, message)| (author.as_str(), message.as_str())),
+        )
+    } else if let Some((author, message)) = merge {
         if args.rebase {
             Repository::merge_replay_git_pull(
                 project,
@@ -3684,7 +3702,7 @@ fn git_pull(project: &Path, args: GitPull, https: &GitHttpsOptions) -> Result<()
         Repository::advance_git_pull(project, fetched, &update_key, https)
     };
     match moved {
-        Ok(Some(receipt)) => print_workspace_move(&receipt),
+        Ok(Some(receipt)) => print_replay_progress(&receipt),
         Ok(None) if args.rebase || args.merge => {
             outln!("The branch you're working on already contains the fetched Git tip.")?;
             Ok(())

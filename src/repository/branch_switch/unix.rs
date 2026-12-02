@@ -1134,9 +1134,27 @@ pub(super) fn apply_git_pull(
         }
         Ok((from, target, observed))
     };
-    let pinned = read(&ctx)?;
-    match prepare_git_for_basis(&mut ctx, &receipt.name, key, source, mode, pinned)? {
-        Some(prepared) => prepared.apply(&mut ctx).map(Some),
+    let (from, target, observed) = read(&ctx)?;
+    match plan_git_update(&ctx.repo, from, &observed, source, mode)? {
+        Some(git_update::GitPullUpdate::Checkpoint(candidate)) => save_git_replay_checkpoint(
+            &mut ctx,
+            from,
+            &target,
+            &receipt.name,
+            observed.tip,
+            key,
+            candidate,
+        )
+        .map(Some),
+        Some(update) => prepare_git_move(
+            &mut ctx,
+            &receipt.name,
+            key,
+            (from, target, observed),
+            update,
+        )?
+        .apply(&mut ctx)
+        .map(Some),
         None => {
             read(&ctx)?;
             Ok(None)
@@ -1276,11 +1294,11 @@ pub(super) fn draft_git_rebase(
     require_no_pending(&ctx.repo.connection, Some(ctx.repo.worktree))?;
     let (from, target, observed) = git_update::read_basis(&ctx.repo, upstream)?;
     let head = switch_revision(from)?;
-    let prepare = |store: &crate::git::GitStore, base, onto, objects, mut origins, basis| {
+    let prepare = |store: &crate::git::GitStore, base, onto, objects, origins, git_base| {
         let restack::ReplayProgress::Blocked {
             checkpoint,
             candidate,
-            mut objects,
+            objects,
         } = ctx
             .repo
             .prepare_replay_until_conflict(head, base, onto, objects, None)?
@@ -1289,21 +1307,16 @@ pub(super) fn draft_git_rebase(
                 "replay is conflict-free; rerun git update without --prepare",
             ));
         };
-        let prefix_tip = checkpoint.prefix.last().map_or(onto, |pair| pair.after);
-        ctx.repo
-            .plan_git_replay(store, prefix_tip, &mut objects, &mut origins)?;
-        let draft = ReplayDraft {
-            git: Some(ReplayGitPin {
-                upstream: upstream.clone(),
-                observed: observed.tip,
-                basis,
-            }),
+        git_update::PreparedReplayCheckpoint {
             checkpoint,
-            previous: None,
-        };
-        Ok((draft, candidate, objects, origins))
+            candidate,
+            objects,
+            origins,
+            git_base,
+        }
+        .qualify(&ctx.repo, store)
     };
-    let (draft, candidate, objects, origins) = if let Some((author, message)) = integration {
+    let candidate = if let Some((author, message)) = integration {
         let (scratch, base, (onto, payload)) = git_update::mixed_replay_base(
             &ctx.repo,
             from,
@@ -1323,27 +1336,48 @@ pub(super) fn draft_git_rebase(
             Some(GitReplayBase::Integration),
         )?
     } else {
-        git_update::with_replay_base(
-            &ctx.repo,
-            head,
-            &observed,
-            https,
-            |store, base, onto, objects, origins, projected_base| {
-                prepare(
-                    store,
-                    base,
-                    onto,
-                    objects,
-                    origins,
-                    projected_base.map(GitReplayBase::Corridor),
-                )
-            },
-        )?
+        git_update::with_replay_base(&ctx.repo, head, &observed, https, prepare)?
     };
-    publish_replay_checkpoint(
+    save_git_replay_checkpoint(
         &mut ctx,
         from,
         &target,
+        upstream,
+        observed.tip,
+        key,
+        candidate,
+    )
+}
+
+fn save_git_replay_checkpoint(
+    ctx: &mut Context,
+    from: Selection,
+    target: &BranchName,
+    upstream: &RefName,
+    observed: RefValue,
+    key: &str,
+    candidate: git_update::PreparedReplayCheckpoint,
+) -> Result<SelectionReceipt> {
+    let git_update::PreparedReplayCheckpoint {
+        checkpoint,
+        candidate,
+        objects,
+        origins,
+        git_base,
+    } = candidate;
+    let draft = ReplayDraft {
+        git: Some(ReplayGitPin {
+            upstream: upstream.clone(),
+            observed,
+            basis: git_base,
+        }),
+        checkpoint,
+        previous: None,
+    };
+    publish_replay_checkpoint(
+        ctx,
+        from,
+        target,
         key,
         &draft,
         candidate,
@@ -1529,11 +1563,26 @@ fn prepare_git(
 pub(super) enum GitHere<'a> {
     Advance,
     Replay,
-    PullReplay,
-    Merge { author: &'a str, message: &'a str },
-    PullMerge { author: &'a str, message: &'a str },
-    PullMergeReplay { author: &'a str, message: &'a str },
-    MergeReplay { author: &'a str, message: &'a str },
+    PullReplay {
+        save_conflicts: bool,
+    },
+    Merge {
+        author: &'a str,
+        message: &'a str,
+    },
+    PullMerge {
+        author: &'a str,
+        message: &'a str,
+    },
+    PullMergeReplay {
+        author: &'a str,
+        message: &'a str,
+        save_conflicts: bool,
+    },
+    MergeReplay {
+        author: &'a str,
+        message: &'a str,
+    },
 }
 
 fn prepare_git_for_basis(
@@ -1542,52 +1591,84 @@ fn prepare_git_for_basis(
     key: &str,
     source: GitHistorySource<'_>,
     mode: GitHere<'_>,
-    (from, target, observed): (Selection, BranchName, TrackedGit),
+    basis: (Selection, BranchName, TrackedGit),
 ) -> Result<Option<Prepared>> {
+    plan_git_update(&ctx.repo, basis.0, &basis.2, source, mode)?
+        .map(|update| prepare_git_move(ctx, upstream, key, basis, update))
+        .transpose()
+}
+
+fn plan_git_update(
+    repo: &Repository,
+    from: Selection,
+    observed: &TrackedGit,
+    source: GitHistorySource<'_>,
+    mode: GitHere<'_>,
+) -> Result<Option<git_update::GitPullUpdate>> {
     use git_update::GitPullUpdate::{Advance, Merge, Replay};
     let previous = switch_revision(from)?;
-    let update = match mode {
+    Ok(match mode {
         GitHere::Advance => {
-            git_update::prepare_advance_here(&ctx.repo, previous, &observed, source)?.map(Advance)
+            git_update::prepare_advance_here(repo, previous, observed, source)?.map(Advance)
         }
         GitHere::Replay => Some(Replay(git_update::prepare_rebase_here(
-            &ctx.repo, previous, &observed, source,
+            repo, previous, observed, source,
         )?)),
-        GitHere::PullReplay => {
-            git_update::prepare_pull_replay_here(&ctx.repo, previous, &observed, source)?
+        GitHere::PullReplay { save_conflicts } => {
+            git_update::prepare_pull_replay_here(repo, previous, observed, source, save_conflicts)?
         }
         GitHere::Merge { author, message } => Some(Merge(git_update::prepare_merge(
-            &ctx.repo, from, &observed, source, author, message,
+            repo, from, observed, source, author, message,
         )?)),
         GitHere::PullMerge { author, message } => {
-            git_update::prepare_pull_merge(&ctx.repo, from, &observed, source, author, message)?
+            git_update::prepare_pull_merge(repo, from, observed, source, author, message)?
         }
-        GitHere::PullMergeReplay { author, message } => git_update::prepare_pull_merge_replay(
-            &ctx.repo, from, &observed, source, author, message,
+        GitHere::PullMergeReplay {
+            author,
+            message,
+            save_conflicts,
+        } => git_update::prepare_pull_merge_replay(
+            repo,
+            from,
+            observed,
+            source,
+            author,
+            message,
+            save_conflicts,
         )?,
         GitHere::MergeReplay { author, message } => Some(Replay(git_update::PreparedReplayHere {
             replay: git_update::prepare_mixed_update(
-                &ctx.repo, from, previous, &observed, source, author, message,
+                repo, from, previous, observed, source, author, message,
             )?,
             origins: None,
             git_base: Some(GitReplayBase::Integration),
         })),
-    };
+    })
+}
+
+fn prepare_git_move(
+    ctx: &mut Context,
+    upstream: &RefName,
+    key: &str,
+    (from, target, observed): (Selection, BranchName, TrackedGit),
+    update: git_update::GitPullUpdate,
+) -> Result<Prepared> {
+    use git_update::GitPullUpdate::{Advance, Checkpoint, Merge, Replay};
     let (revision, root, admission) = match update {
-        Some(Advance(candidate)) => (
+        Advance(candidate) => (
             candidate.revision,
             candidate.root,
             Admission::Git(candidate),
         ),
-        Some(Replay(candidate)) => (
+        Replay(candidate) => (
             candidate.replay.tip,
             candidate.replay.root,
             Admission::GitRebase(candidate),
         ),
-        Some(Merge(git_update::PreparedIntegration {
+        Merge(git_update::PreparedIntegration {
             object: (tip, raw),
             root,
-        })) => {
+        }) => {
             let engine = ctx.repo.load_roots([from.root, root])?;
             let records = ctx.repo.prepare_objects(BTreeMap::from([(tip, raw)]))?;
             (
@@ -1600,7 +1681,7 @@ fn prepare_git_for_basis(
                 },
             )
         }
-        None => return Ok(None),
+        Checkpoint(_) => return Err(invalid("a Git replay checkpoint cannot move live files")),
     };
     let spec = MoveSpec {
         from,
@@ -1610,7 +1691,7 @@ fn prepare_git_for_basis(
         upstream: Some((upstream.clone(), observed.tip)),
         preparation: None,
     };
-    prepare_move(ctx, key, spec, admission).map(Some)
+    prepare_move(ctx, key, spec, admission)
 }
 
 struct MoveSpec {

@@ -376,7 +376,9 @@ fn real_mtls_clone_fetch_pull_and_publish_without_git() {
     );
     assert!(store.revision(c).is_err());
 
-    let lease_arg = format!("{}:{b}", lease.unwrap().generation);
+    let target = NativeFetchTarget::pin(&colleague).unwrap();
+    let lease = lease.unwrap();
+    let lease_arg = format!("{}:{b}", lease.generation);
     let first_push = cli(&colleague)
         .args([
             "push",
@@ -387,6 +389,7 @@ fn real_mtls_clone_fetch_pull_and_publish_without_git() {
             &lease_arg,
             "--request-key",
             "shared-key",
+            "--delta",
             "--store",
             &id,
             "--tls-config",
@@ -397,13 +400,13 @@ fn real_mtls_clone_fetch_pull_and_publish_without_git() {
         .spawn()
         .unwrap();
     let second = other
-        .push_history(&colleague, &id, &main, c, lease, "shared-key")
+        .push_delta_from(&target, &id, &main, c, lease, "shared-key")
         .unwrap();
     let first_result = first_push.wait_with_output().unwrap();
     let current = store.reference(&main).unwrap().unwrap();
     assert_eq!(
         (current.generation, current.revision),
-        (lease.unwrap().generation + 1, c)
+        (lease.generation + 1, c)
     );
     assert_eq!(store.status().unwrap().revision, Some(b));
     assert_eq!(
@@ -435,7 +438,9 @@ fn real_mtls_clone_fetch_pull_and_publish_without_git() {
         .output()
         .unwrap();
     let printed = String::from_utf8_lossy(&publish_next.stderr);
-    assert!(printed.contains(&id) && printed.contains("--request-key"));
+    assert!(
+        printed.contains(&id) && printed.contains("--request-key") && printed.contains("--delta")
+    );
     success(publish_next);
     assert_eq!(store.reference(&main).unwrap().unwrap().revision, d);
     let key = "publish-once";
@@ -502,14 +507,14 @@ fn real_mtls_clone_fetch_pull_and_publish_without_git() {
     let winner = if first_is_winner { &publisher } else { &other };
     let loser = if first_is_winner { &other } else { &publisher };
     assert!(
-        matches!(winner.push_history(&colleague, &id, &main, c, lease, "shared-key").unwrap(), NativePublication::Published(r) if r.after == current)
+        matches!(winner.push_delta_from(&target, &id, &main, c, lease, "shared-key").unwrap(), NativePublication::Published(r) if r.after == current)
     );
     assert!(
-        matches!(loser.push_history(&colleague, &id, &main, c, lease, "shared-key").unwrap(), NativePublication::Stale { observed: Some(v), .. } if v == current)
+        matches!(loser.push_delta_from(&target, &id, &main, c, lease, "shared-key").unwrap(), NativePublication::Stale { observed: Some(v), .. } if v == current)
     );
     assert!(
         winner
-            .push_history(&colleague, &id, &main, d, Some(current), "shared-key")
+            .push_history(&colleague, &id, &main, c, Some(lease), "shared-key")
             .unwrap_err()
             .to_string()
             .contains("key was reused")

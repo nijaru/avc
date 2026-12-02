@@ -169,7 +169,9 @@ impl Service {
         })
         .await;
         match result {
-            Ok(Ok(reply)) => send_json(&mut respond, &reply),
+            Ok(Ok(reply)) => send_json_with(&mut respond, &reply, |response| {
+                response.header(PUBLISH_DELTA, "1")
+            }),
             _ => send_error(&mut respond, StatusCode::INTERNAL_SERVER_ERROR),
         }
     }
@@ -219,9 +221,11 @@ impl Service {
     ) -> Result<()> {
         let (parts, body) = request.into_parts();
         let parsed = (|| {
-            if header_str(&parts.headers, "content-type")? != HISTORY {
-                return Err(invalid("invalid native publication type"));
-            }
+            let delta = match header_str(&parts.headers, "content-type")? {
+                HISTORY => false,
+                DELTA => true,
+                _ => return Err(invalid("invalid native publication type")),
+            };
             let meta = header_str(&parts.headers, "avc-intent")?;
             let json = URL_SAFE_NO_PAD
                 .decode(meta)
@@ -234,9 +238,12 @@ impl Service {
                 return Err(invalid("invalid native publication revision"));
             }
             let expected = query.expected.map(TryInto::try_into).transpose()?;
-            Ok((query.store, query.key, name, rev, expected))
+            if delta && expected.is_none_or(|base: RefValue| base.revision == rev) {
+                return Err(invalid("publication delta needs a strict leased base"));
+            }
+            Ok((query.store, query.key, name, rev, expected, delta))
         })();
-        let Ok((store, key, name, revision, expected)) = parsed else {
+        let Ok((store, key, name, revision, expected, delta)) = parsed else {
             return send_error(&mut respond, StatusCode::BAD_REQUEST);
         };
         if store != self.project.store {
@@ -264,7 +271,12 @@ impl Service {
                 revision,
                 expected,
             };
-            project.open(true)?.receive_publication(file, &request)
+            let mut repo = project.open(true)?;
+            if delta {
+                repo.receive_publication_delta(file, &request)
+            } else {
+                repo.receive_publication(file, &request)
+            }
         })
         .await;
         match result {
@@ -403,8 +415,16 @@ fn send_error(respond: &mut Responder, status: StatusCode) -> Result<()> {
 }
 
 fn send_json(respond: &mut Responder, value: &impl Serialize) -> Result<()> {
+    send_json_with(respond, value, |response| response)
+}
+
+fn send_json_with(
+    respond: &mut Responder,
+    value: &impl Serialize,
+    headers: impl FnOnce(http::response::Builder) -> http::response::Builder,
+) -> Result<()> {
     let bytes = encode(value)?;
-    let response = Response::builder()
+    let response = headers(Response::builder())
         .header(header::CONTENT_TYPE, CONTROL)
         .header(header::CONTENT_LENGTH, bytes.len())
         .body(())

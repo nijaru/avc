@@ -12,6 +12,7 @@ const RECORD_HEADER_BYTES: u64 = 33 + 8;
 
 pub(in crate::repository::transfer) struct DeltaBase {
     revision: Id,
+    tip: Option<Id>,
     ids: BTreeSet<Id>,
 }
 
@@ -48,7 +49,11 @@ impl Export {
                 }
             }
         }
-        Ok(Some(DeltaBase { revision, ids }))
+        Ok(Some(DeltaBase {
+            revision,
+            tip: self.revision,
+            ids,
+        }))
     }
 
     pub(in crate::repository::transfer) fn write_delta(
@@ -60,6 +65,9 @@ impl Export {
         let revision = self
             .revision
             .ok_or_else(|| invalid("delta requires an authored tip"))?;
+        if base.tip != self.revision {
+            return Err(invalid("delta base was prepared for a different tip"));
+        }
         let count = self.ids.len() - base.ids.len();
         if count == 0 || revision == base.revision {
             return Err(invalid("delta requires a strict ancestor"));
@@ -88,6 +96,7 @@ pub(in crate::repository::transfer) struct Delta {
     root: Id,
     revision: Id,
     base: Id,
+    digest: blake3::Hash,
     origins: Option<git_bridge::StagedOrigins>,
 }
 
@@ -139,6 +148,7 @@ impl Delta {
         let origins = has_origins
             .then(|| origins::read(&mut reader, &mut hash))
             .transpose()?;
+        let digest = hash.finalize();
         read_completion(&mut reader, hash, END)?;
         Ok(Self {
             file: reader.into_inner(),
@@ -146,6 +156,7 @@ impl Delta {
             root,
             revision,
             base,
+            digest,
             origins,
         })
     }
@@ -178,6 +189,32 @@ impl Delta {
         repo.publish_reference(update, |tx| {
             prepared.install_with_origins(tx, self.origins)?;
             Ok(revision)
+        })
+    }
+
+    pub(in crate::repository::transfer) fn publish(
+        mut self,
+        repo: &mut Repository,
+        request: &super::super::publication::Publication<'_>,
+    ) -> Result<super::super::publication::Outcome> {
+        if self.revision != request.revision
+            || request.expected.map(|tip| tip.revision) != Some(self.base)
+        {
+            return Err(invalid(
+                "publication delta does not match the leased base and tip",
+            ));
+        }
+        // Even stale or repeated requests must be structurally valid deltas.
+        // This reads the retained base alone before loading any uploaded bytes.
+        let base = Export::authored(repo, self.base)?;
+        self.verify(&repo.connection, &base)?;
+        let intent = request.intent(self.digest)?;
+        if let Some(prior) = request.recover(repo, intent)? {
+            return Ok(prior);
+        }
+        let prepared = Prepared::for_records(self.file, self.index, &repo.connection);
+        request.finish(repo, intent, |tx| {
+            prepared?.install_with_origins(tx, self.origins)
         })
     }
 

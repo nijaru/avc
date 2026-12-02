@@ -119,6 +119,94 @@ fn delta_is_exact_and_publishes_objects_with_the_lease() {
 }
 
 #[test]
+fn publication_delta_validates_retained_history_and_commits_its_outcome_atomically() {
+    use crate::repository::transfer::publication::{Outcome, Publication};
+
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().canonicalize().unwrap().join("sender");
+    let dest = source.with_file_name("receiver");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&dest).unwrap();
+    let mut sender = Repository::init(&source).unwrap();
+    let mut holder = Repository::init(&dest).unwrap();
+    let name = "main".parse().unwrap();
+    let base = edit(&mut sender, &source, "file", b"retained", "base");
+    let before = Repository::push_native(&source, &dest, &name, base, None, "seed")
+        .unwrap()
+        .after;
+    let revision = edit(&mut sender, &source, "file", b"new tip", "next");
+    let wire = bytes(&sender, base, revision);
+    let mut request = Publication {
+        principal: &[2; 32],
+        key: "advance",
+        name: &name,
+        revision,
+        expected: Some(before),
+    };
+    let publish = |holder: &mut Repository, request: &Publication<'_>, bytes: &[u8]| {
+        let mut file = tempfile::tempfile()?;
+        file.write_all(bytes)?;
+        holder.receive_publication_delta(file, request)
+    };
+    let status = |holder: &Repository, request: &Publication<'_>| {
+        holder
+            .publication_status(request.principal, request.key)
+            .unwrap()
+    };
+    holder.connection.execute_batch("CREATE TEMP TRIGGER deny_result BEFORE INSERT ON native_publications BEGIN SELECT RAISE(ABORT, 'denied delta outcome'); END;").unwrap();
+    assert!(
+        publish(&mut holder, &request, &wire)
+            .unwrap_err()
+            .to_string()
+            .contains("denied delta outcome")
+    );
+    assert!(holder.revision(revision).is_err());
+    assert_eq!(holder.reference(&name).unwrap(), Some(before));
+    assert_eq!(status(&holder, &request), None);
+    holder
+        .connection
+        .execute_batch("DROP TRIGGER deny_result")
+        .unwrap();
+    let result = publish(&mut holder, &request, &wire).unwrap();
+    assert!(matches!(&result, Outcome::Published(r) if r.after.revision == revision));
+    assert_eq!(status(&holder, &request), Some(result));
+    assert!(publish(&mut holder, &request, &wire[..wire.len() - 1]).is_err());
+
+    // A stale request for a different child installs nothing.
+    let second = edit(&mut sender, &source, "file", b"other tip", "other");
+    let other = bytes(&sender, base, second);
+    request.revision = second;
+    request.key = "stale";
+    let current = holder.reference(&name).unwrap();
+    assert!(matches!(
+        publish(&mut holder, &request, &other).unwrap(),
+        Outcome::Stale { observed, .. } if observed == current
+    ));
+    assert!(holder.revision(second).is_err());
+
+    // The verified base is required, even for a stale request: neither a
+    // clean wire envelope nor the current tip repairs a damaged base.
+    holder
+        .connection
+        .execute_batch("DROP TRIGGER objects_no_delete")
+        .unwrap();
+    let blob = Id::hash(crate::BLOB_KIND, b"retained").unwrap();
+    holder
+        .connection
+        .execute(
+            "DELETE FROM objects WHERE id = ?1",
+            [blob.to_bytes().unwrap().as_slice()],
+        )
+        .unwrap();
+    request.key = "damaged";
+    assert!(
+        matches!(publish(&mut holder, &request, &other), Err(Error::MissingObject(id)) if id == blob)
+    );
+    assert_eq!(status(&holder, &request), None);
+    assert_eq!(holder.reference(&name).unwrap(), current);
+}
+
+#[test]
 fn the_known_base_can_be_the_second_owning_parent() {
     let root = tempfile::tempdir().unwrap();
     let left = root.path().canonicalize().unwrap().join("left");

@@ -8,6 +8,11 @@ pub struct TlsPeer {
     store: Option<String>,
 }
 
+enum Upload {
+    Archive(Option<RefValue>),
+    Delta(RefValue),
+}
+
 impl TlsPeer {
     pub fn new(endpoint: &str, tls_config: &Path) -> Result<Self> {
         let authority = endpoint
@@ -98,15 +103,33 @@ impl TlsPeer {
     }
 
     pub fn observe(&self, name: &RefName) -> Result<(String, Option<RefValue>)> {
-        let answer: RefReply = self.control(
-            REF,
-            &HistoryQuery {
-                name: name.as_str().into(),
-                revision: None,
-            },
-        )?;
-        self.require_store(&answer.store)?;
-        Ok((answer.store, answer.tip.map(TryInto::try_into).transpose()?))
+        let (store, tip, _) = self.observe_for_push(name)?;
+        Ok((store, tip))
+    }
+
+    /// Observe an exact lease and whether this holder accepts delta uploads.
+    pub fn observe_for_push(&self, name: &RefName) -> Result<(String, Option<RefValue>, bool)> {
+        let body = encode(&HistoryQuery {
+            name: name.as_str().into(),
+            revision: None,
+        })?;
+        runtime()?.block_on(async {
+            timeout(SESSION, async {
+                let response = self.exchange(REF, body, None, None).await?;
+                let delta = response
+                    .headers()
+                    .get(PUBLISH_DELTA)
+                    .is_some_and(|v| v == "1");
+                let answer: RefReply = read_json_response(response).await?;
+                self.require_store(&answer.store)?;
+                Ok((
+                    answer.store,
+                    answer.tip.map(TryInto::try_into).transpose()?,
+                    delta,
+                ))
+            })
+            .await?
+        })
     }
 
     pub fn publication(&self, store: &str, key: &str) -> Result<NativePublication> {
@@ -150,8 +173,44 @@ impl TlsPeer {
         expected: Option<RefValue>,
         key: &str,
     ) -> Result<NativePublication> {
+        self.push_with(
+            project,
+            store,
+            name,
+            revision,
+            Upload::Archive(expected),
+            key,
+        )
+    }
+
+    /// Publish the exact owning difference over the leased tip. Never retries with an archive.
+    pub fn push_delta_from(
+        &self,
+        project: &NativeFetchTarget,
+        store: &str,
+        name: &RefName,
+        revision: Id,
+        expected: RefValue,
+        key: &str,
+    ) -> Result<NativePublication> {
+        self.push_with(project, store, name, revision, Upload::Delta(expected), key)
+    }
+
+    fn push_with(
+        &self,
+        project: &NativeFetchTarget,
+        store: &str,
+        name: &RefName,
+        revision: Id,
+        upload: Upload,
+        key: &str,
+    ) -> Result<NativePublication> {
         self.require_store(store)?;
         check_request_key(key)?;
+        let (expected, format) = match upload {
+            Upload::Archive(lease) => (lease, HISTORY),
+            Upload::Delta(lease) => (Some(lease), DELTA),
+        };
         let query = encode(&PublishQuery {
             store: store.into(),
             key: key.into(),
@@ -166,13 +225,22 @@ impl TlsPeer {
                 left: MAX_HISTORY,
                 exceeded: false,
             };
-            repo.write_authored_history(revision, &mut limited)
+            match upload {
+                Upload::Archive(_) => repo.write_authored_history(revision, &mut limited),
+                Upload::Delta(lease) => {
+                    let export = history_stream::Export::authored(&repo, revision)?;
+                    let base = export.delta_base(&repo, lease.revision)?.ok_or_else(|| {
+                        invalid("not a fast-forward: authored history does not own the peer's leased tip")
+                    })?;
+                    export.write_delta(&repo, &mut limited, base)
+                }
+            }
         })?;
         let length = file.metadata()?.len();
         let result: ResultWire = runtime()?.block_on(async {
             timeout(SESSION, async {
                 let response = self
-                    .exchange(PUSH, query, Some((file, length)), None)
+                    .exchange(PUSH, query, Some((file, length, format)), None)
                     .await?;
                 read_json_response(response).await
             })
@@ -214,7 +282,7 @@ impl TlsPeer {
         &self,
         route: &str,
         body: Vec<u8>,
-        archive: Option<(File, u64)>,
+        upload: Option<(File, u64, &'static str)>,
         have: Option<Id>,
     ) -> Result<Response<h2::RecvStream>> {
         let tcp = timeout(IO_WAIT, TcpStream::connect(self.address.as_str())).await??;
@@ -254,13 +322,13 @@ impl TlsPeer {
                 .header("avc-have", have.to_string())
                 .header("avc-delta", "1");
         }
-        if let Some((_, length)) = &archive {
+        if let Some((_, length, format)) = &upload {
             let meta = URL_SAFE_NO_PAD.encode(&body);
             if meta.len() > MAX_CONTROL {
                 return Err(invalid("native publication control size bound"));
             }
             request = request
-                .header(header::CONTENT_TYPE, HISTORY)
+                .header(header::CONTENT_TYPE, *format)
                 .header(header::CONTENT_LENGTH, *length)
                 .header("avc-intent", meta);
         } else {
@@ -277,7 +345,7 @@ impl TlsPeer {
             .send_request(request, false)
             .map_err(h2_error)?;
         tokio::pin!(response);
-        let response = if let Some((file, length)) = archive {
+        let response = if let Some((file, length, _)) = upload {
             tokio::select! {
                 sent = send_file(request_body, file, length) => {
                     match sent {

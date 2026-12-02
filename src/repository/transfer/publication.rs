@@ -29,16 +29,7 @@ impl Repository {
         request: &Publication<'_>,
     ) -> Result<Outcome> {
         self.ensure_idle()?;
-        check_request_key(request.key)?;
-        if request.revision.kind != crate::REVISION_KIND
-            || request.expected.is_some_and(|v| {
-                v.revision.kind != crate::REVISION_KIND
-                    || v.generation == 0
-                    || v.generation > i64::MAX as u64
-            })
-        {
-            return Err(invalid("invalid native publication lease or revision"));
-        }
+        request.validate()?;
         let mut hash = blake3::Hasher::new();
         let header = Header::read(&mut reader, &mut hash, Format::History)?;
         if header.revision != Some(request.revision) {
@@ -48,6 +39,20 @@ impl Repository {
         }
         let staged = history_stream::Import::read(reader, &header, hash)?;
         staged.receive_publication(self, header, request)
+    }
+
+    pub(super) fn receive_publication_delta(
+        &mut self,
+        file: File,
+        request: &Publication<'_>,
+    ) -> Result<Outcome> {
+        self.ensure_idle()?;
+        request.validate()?;
+        let base = request
+            .expected
+            .ok_or_else(|| invalid("publication delta needs an exact lease"))?;
+        history_stream::delta::Delta::read(file, base.revision, request.revision)?
+            .publish(self, request)
     }
 
     pub(super) fn publication_status(
@@ -66,6 +71,20 @@ impl Repository {
 }
 
 impl Publication<'_> {
+    fn validate(&self) -> Result<()> {
+        check_request_key(self.key)?;
+        if self.revision.kind != crate::REVISION_KIND
+            || self.expected.is_some_and(|v| {
+                v.revision.kind != crate::REVISION_KIND
+                    || v.generation == 0
+                    || v.generation > i64::MAX as u64
+            })
+        {
+            return Err(invalid("invalid native publication lease or revision"));
+        }
+        Ok(())
+    }
+
     fn lease(&self) -> RefLease {
         self.expected
             .map_or(RefLease::Generation(0), RefLease::Exact)

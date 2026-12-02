@@ -152,6 +152,9 @@ struct NativePush {
     /// Exact remote store ID. Required when replaying a TLS publication with --request-key.
     #[usage(long)]
     store: Option<String>,
+    /// Replay a network push that printed --delta. Requires the original exact lease.
+    #[usage(long)]
+    delta: bool,
 }
 /// Configure the repository-wide default native TLS peer.
 #[derive(Args)]
@@ -1722,7 +1725,7 @@ fn native_push(project: &Path, args: &NativePush) -> Result<()> {
         args.peer.as_deref(),
         args.name.as_ref(),
         args.tls_config.as_deref(),
-        args.store.is_some() || args.pin.is_explicit(),
+        args.delta || args.store.is_some() || args.pin.is_explicit(),
     )?;
     let (destination, name) = (&route.peer, &route.name);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1734,19 +1737,23 @@ fn native_push(project: &Path, args: &NativePush) -> Result<()> {
         } else {
             None
         };
-        let (store, observed) = if args.pin.request_key.is_some() {
+        if args.delta && args.pin.request_key.is_none() {
+            return Err("--delta is only for replaying an exact network push".into());
+        }
+        let (store, observed, supports_delta) = if args.pin.request_key.is_some() {
             (
                 args.store
                     .clone()
                     .ok_or("network push replay requires --store from its original request")?,
                 None,
+                false,
             )
         } else {
-            let (store, observed) = peer.observe(name)?;
+            let (store, observed, supports_delta) = peer.observe_for_push(name)?;
             if args.store.as_ref().is_some_and(|id| *id != store) {
                 return Err("native peer store does not match --store".into());
             }
-            (store, observed)
+            (store, observed, supports_delta)
         };
         let (revision, expected, key) = native_sync_scope(
             &args.pin,
@@ -1755,8 +1762,19 @@ fn native_push(project: &Path, args: &NativePush) -> Result<()> {
             destination,
             name,
         )?;
-        errln!("Remote store: --store {store}")?;
-        return match peer.push_from(target, &store, name, revision, expected, &key) {
+        let delta =
+            args.delta || supports_delta && expected.is_some_and(|v| v.revision != revision);
+        let result = if delta {
+            let base = expected
+                .filter(|v| v.revision != revision)
+                .ok_or("--delta requires the original strict leased base")?;
+            errln!("Remote store and upload: --store {store} --delta")?;
+            peer.push_delta_from(target, &store, name, revision, base, &key)
+        } else {
+            errln!("Remote store: --store {store}")?;
+            peer.push_from(target, &store, name, revision, expected, &key)
+        };
+        return match result {
             Ok(outcome) => print_publication(outcome),
             Err(error) => {
                 errln!(
@@ -1766,8 +1784,8 @@ fn native_push(project: &Path, args: &NativePush) -> Result<()> {
             }
         };
     }
-    if args.store.is_some() {
-        return Err("--store requires a native TLS endpoint".into());
+    if args.store.is_some() || args.delta {
+        return Err("--store and --delta require a native TLS endpoint".into());
     }
     let (revision, expected, key) = native_sync_scope(
         &args.pin,

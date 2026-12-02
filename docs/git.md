@@ -172,14 +172,14 @@ Replay changes the local commit and saved source, not the working files. If it p
 
 ### Local mixed-team timing baseline
 
-On an Apple M3 Max, a release build at `e64543e` and Git 2.56.1 ran the same developer loop against separate disposable local bare Git repositories: clone into an editor folder, commit and publish a small edit, then make another small edit, fetch and rebase onto two new Git peer commits, and publish again. The table sums actor time; peer commands and verification were outside the timed region. Both tools kept the same editor folder and its unrelated note. In every trial the final branch contained both peers' changes, retained the exact shared Git commits, and passed `git fsck --strict`.
+On an Apple M3 Max, two AVC release builds and Git 2.56.1 ran the same developer loop against separate disposable local bare Git repositories: clone into an editor folder, commit and publish a small edit, then make another small edit, fetch and rebase onto two new Git peer commits, and publish again. The table sums actor time; peer commands and verification were outside the timed region. Each trial kept the same editor folder and its unrelated note. The final branch contained both peers' changes, retained the exact shared Git commits, and passed `git fsck --strict`.
 
-| Unchanged assets | AVC median (min–max) | Git median (min–max) |
-| --- | ---: | ---: |
-| 16 × 4 KiB | 995 ms (967–1,017) | 174 ms (172–175) |
-| 16 × 4 MiB | 12.70 s (12.63–12.76) | 0.46 s (0.33–0.71) |
+| Unchanged assets | AVC before `dd317ad` | AVC with local pack tuning `98cc644` | Stock Git |
+| --- | ---: | ---: | ---: |
+| 16 × 4 KiB | 1,020 ms (978–1,249) | 1,004 ms (993–1,180) | 193 ms (186–207) |
+| 16 × 4 MiB | 12.73 s (12.65–12.77) | 6.41 s (6.37–6.47) | 0.46 s (0.33–0.59) |
 
-Seven warm paired runs alternated order after an untimed warmup for each size. Stock Git used its default local clone path (which can hard-link objects); AVC fetched a depth-one snapshot into private staging before materializing it. The Git rebase used a separate fetch, as AVC did. This is a local workflow comparison, not an HTTPS benchmark or a comparison of equal durability guarantees. On the 64 MiB fixture AVC spent medians of 5.12 s on clone and 6.30 s on the second commit plus fetch/rebase. The mixed-team workflow works on this fixture, but it is not yet competitive with Git.
+Numbers are medians (min–max) from seven measured runs per tool and size, with order rotated after one warmup per tool and size. Stock Git used its default local clone path (which can hard-link objects) and a separate fetch before rebase. AVC fetched a depth-one snapshot into private staging before materializing it. For trusted local snapshots only, the newer build uses faster pack compression and skips delta search by default, without removing strict Git validation or AVC custody checks. On the 64 MiB fixture, median clone time dropped from 5.14 s to 1.97 s and the second commit plus fetch/rebase from 6.31 s to 3.15 s. The small fixture did not show a clear gain. Even with the improvement, AVC was about 14 times slower than stock Git on the larger fixture. This is a local workflow comparison, not an HTTPS benchmark or a comparison of equal durability guarantees.
 
 ### Keep native history after a teammate advances Git
 

@@ -556,7 +556,7 @@ pub(super) fn prepare_advance_here(
     let (root, original) = checked_observation(repo, observed)?;
     source.with_store(&observed.upstream, observed.commit, |store| {
         // Never infer the projection from a trailer, cache, or branch mapping.
-        let base = repo.prepare_git_export(store, previous)?.commit;
+        let base = repo.git_projection(store, previous)?.commit;
         if base == original.oid {
             return Ok(None);
         }
@@ -704,7 +704,7 @@ impl PreparedReplayHere {
         mut origins: Option<git_bridge::StagedOrigins>,
         git_base: Option<GitReplayBase>,
     ) -> Result<Self> {
-        repo.plan_git_replay(store, replay.tip, &mut replay.objects, &mut origins)?;
+        repo.qualify_git_replay(store, replay.tip, &mut replay.objects, &mut origins)?;
         Ok(Self {
             replay,
             origins,
@@ -734,7 +734,7 @@ impl PreparedReplayCheckpoint {
             .prefix
             .last()
             .map_or(self.checkpoint.onto, |pair| pair.after);
-        repo.plan_git_replay(store, tip, &mut self.objects, &mut self.origins)?;
+        repo.qualify_git_replay(store, tip, &mut self.objects, &mut self.origins)?;
         Ok(self)
     }
 }
@@ -974,15 +974,14 @@ fn with_projected_replay_base<T>(
 ) -> Result<T> {
     let (root, original) = checked_observation(repo, observed)?;
     source.with_store(&observed.upstream, observed.commit, |store| {
-        let exported = repo.prepare_git_export(store, previous)?;
-        let (base, projected, anchor) = if exported.commit == original.oid {
+        let projection = repo.git_projection(store, previous)?;
+        let (base, projected, anchor) = if projection.commit == original.oid {
             // The exact projection already equals the pinned, checked tip.
-            (previous, exported.commit, false)
+            (previous, projection.commit, false)
         } else {
             let ancestry = store.verified_ancestry(observed.commit)?;
-            shared_replay_base(repo, previous, &exported.translations, &ancestry)?
+            shared_replay_base(repo, previous, &projection.translations, &ancestry)?
         };
-        drop(exported);
         run(
             store,
             ProjectedReplayBase {
@@ -1076,7 +1075,7 @@ fn prepare_advance(
     }
     let local = if rebase {
         let scratch = crate::git::StagedGit::init()?;
-        repo.prepare_git_export(&scratch.store, previous)
+        repo.git_projection(&scratch.store, previous)
             .map_err(|error| {
                 invalid(&format!(
                     "cannot verify the local commits' Git projections: {error}"
@@ -1166,7 +1165,7 @@ fn plan_integration(
     // metadata, without writing Git objects or updating export mappings.
     let scratch = crate::git::StagedGit::init()?;
     let mut previous_projection = None;
-    let projected = repo.plan_git_export(
+    let projected = repo.qualify_git_projection(
         &scratch.store,
         revision,
         |id| {
@@ -1287,11 +1286,10 @@ pub(super) fn prepare_pull_merge_replay(
     }
     checked_observation(repo, observed)?;
     let scratch = crate::git::StagedGit::init()?;
-    let git_bridge::PreparedExport {
+    let git_bridge::GitProjection {
         commit: head,
         translations,
-        ..
-    } = repo.prepare_git_export(&scratch.store, previous)?;
+    } = repo.git_projection(&scratch.store, previous)?;
     if head == observed.commit {
         return Ok(None);
     }
@@ -1322,7 +1320,7 @@ pub(super) fn prepare_pull_merge_replay(
         // The previous head and incoming tree were independently projected
         // above. Qualify the new merge and its exact two parents as well.
         let (tip, raw) = &object;
-        repo.plan_git_export(
+        repo.qualify_git_projection(
             &scratch.store,
             *tip,
             |id| {
@@ -1374,7 +1372,7 @@ fn plan_mixed_replay(
         repo.prepare_restack(previous, base, integration.0, true, Some(&integration))?;
     // Check the actual replayed graph, not a projection of the old suffix.
     // Neither merge preparation nor preflight admits any object or writes Git.
-    repo.plan_git_export(
+    repo.qualify_git_projection(
         store,
         output.tip,
         |id| match output.objects.read(id)? {
@@ -1400,9 +1398,7 @@ pub(super) fn mixed_replay_base(
         .revision
         .ok_or_else(|| invalid("Git integration requires an authored revision"))?;
     let scratch = crate::git::StagedGit::init()?;
-    let translated = repo
-        .prepare_git_export(&scratch.store, previous)?
-        .translations;
+    let translated = repo.git_projection(&scratch.store, previous)?.translations;
     let (base, oid) = source.inspect_ancestry(&observed.upstream, observed.commit, |ancestry| {
         shared_native_base(repo, previous, &translated, ancestry)
     })?;

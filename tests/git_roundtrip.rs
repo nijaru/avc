@@ -2303,6 +2303,50 @@ fn git_pull_applies_only_its_exact_observation_to_the_pinned_editor() {
         repo.git_upstream(&upstream).unwrap().unwrap().tip.revision,
         authored.revision.unwrap()
     );
+
+    // A projection-only pull must check retained mappings even at an equal
+    // Git tip. This mapping is not a substitute for deriving the identity.
+    let revision = authored.revision.unwrap();
+    repo.export_git(&f.git, revision).unwrap();
+    let git_before = objects(&f.git);
+    let db = rusqlite::Connection::open(native.join(".avc/store.sqlite")).unwrap();
+    db.execute_batch("DROP TRIGGER git_exports_no_update")
+        .unwrap();
+    let mut wrong = [9_u8; 21];
+    wrong[0] = 1;
+    assert_eq!(
+        db.execute(
+            "UPDATE git_exports SET commit_oid = ?1 WHERE revision = ?2",
+            rusqlite::params![wrong.as_slice(), revision.to_bytes().unwrap().as_slice()],
+        )
+        .unwrap(),
+        1
+    );
+    let refused = cli(
+        &native,
+        &[
+            "--experimental",
+            "git",
+            "pull",
+            "--rebase",
+            "--prepare",
+            "--upstream",
+            "origin/main",
+        ],
+    );
+    assert!(!refused.status.success(), "{refused:?}");
+    let error = text(refused.stderr);
+    assert!(
+        error.contains("retained Git export mapping disagrees"),
+        "{error}"
+    );
+    assert_eq!(repo.status().unwrap(), authored);
+    assert_eq!(objects(&f.git), git_before);
+    assert_eq!(
+        fs::read(native.join("authored")).unwrap(),
+        b"native authored bytes\n"
+    );
+    assert!(Repository::pending_switch(&native).unwrap().is_none());
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

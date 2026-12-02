@@ -455,12 +455,34 @@ impl Repository {
         git: &GitStore,
         revision: Id,
     ) -> Result<PreparedExport> {
+        let (plan, projection) =
+            self.project_retained_history(git, revision, GitPlan::history())?;
+        Ok(PreparedExport {
+            plan,
+            commit: projection.commit,
+            translations: projection.translations,
+        })
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn git_projection(&self, git: &GitStore, revision: Id) -> Result<GitProjection> {
+        self.project_retained_history(git, revision, GitPlan::history_projection())
+            .map(|(_, projection)| projection)
+    }
+
+    fn project_retained_history(
+        &self,
+        git: &GitStore,
+        revision: Id,
+        plan: GitPlan,
+    ) -> Result<(GitPlan, GitProjection)> {
         let mut row = self
             .connection
             .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
         self.project_git_history(
             git,
             revision,
+            plan,
             |id| {
                 query_payload(&mut row, id, |raw| Ok(DecodedObject::decode(id, raw)?))?
                     .ok_or(Error::MissingObject(id))
@@ -472,36 +494,39 @@ impl Repository {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(super) fn plan_git_export(
+    pub(super) fn qualify_git_projection(
         &self,
         git: &GitStore,
         revision: Id,
         mut read: impl FnMut(Id) -> Result<Vec<u8>>,
         project_tip: impl FnMut(&[GitOid]) -> Result<bool>,
-    ) -> Result<Option<PreparedExport>> {
+    ) -> Result<Option<GitProjection>> {
         self.project_git_history(
             git,
             revision,
+            GitPlan::history_projection(),
             |id| Ok(DecodedObject::decode(id, &read(id)?)?),
             |_| Ok(None),
             project_tip,
         )
+        .map(|result| result.map(|(_, projection)| projection))
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(super) fn plan_git_replay(
+    pub(super) fn qualify_git_replay(
         &self,
         git: &GitStore,
         revision: Id,
         objects: &mut StagedObjects,
         origins: &mut Option<StagedOrigins>,
-    ) -> Result<PreparedExport> {
+    ) -> Result<()> {
         let mut row = self
             .connection
             .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
         self.project_git_history(
             git,
             revision,
+            GitPlan::history_projection(),
             |id| match objects.read(id)? {
                 Some(bytes) => Ok(DecodedObject::decode(id, &bytes)?),
                 None => query_payload(&mut row, id, |raw| {
@@ -519,6 +544,7 @@ impl Repository {
             },
             |_| Ok(true),
         )?
+        .map(|_| ())
         .ok_or_else(|| invalid("Git replay unexpectedly stopped before projecting the tip"))
     }
 
@@ -526,10 +552,11 @@ impl Repository {
         &self,
         git: &GitStore,
         revision: Id,
+        mut plan: GitPlan,
         mut load: impl FnMut(Id) -> Result<DecodedObject>,
         mut staged_origin: impl FnMut(Id) -> Result<Option<GitCommit>>,
         mut project_tip: impl FnMut(&[GitOid]) -> Result<bool>,
-    ) -> Result<Option<PreparedExport>> {
+    ) -> Result<Option<(GitPlan, GitProjection)>> {
         if revision.kind != crate::REVISION_KIND {
             return Err(invalid("Git export requires a revision"));
         }
@@ -547,7 +574,6 @@ impl Repository {
         )?;
         let mut load = |id| load(id).map(DecodedObject::into_object);
         let scope = OriginScope::load(&self.connection)?;
-        let mut plan = GitPlan::history();
         let mut mapped = BTreeMap::new();
         let mut translations = BTreeMap::new();
         let mut seen = BTreeSet::new();
@@ -614,16 +640,23 @@ impl Repository {
             .copied()
             .ok_or_else(|| invalid("missing Git candidate"))?;
         plan.verify_syntax(git)?;
-        Ok(Some(PreparedExport {
+        Ok(Some((
             plan,
-            commit,
-            translations,
-        }))
+            GitProjection {
+                commit,
+                translations,
+            },
+        )))
     }
 }
 
 pub(super) struct PreparedExport {
     pub plan: GitPlan,
+    pub commit: GitOid,
+    pub translations: BTreeMap<Id, GitOid>,
+}
+
+pub(super) struct GitProjection {
     pub commit: GitOid,
     pub translations: BTreeMap<Id, GitOid>,
 }

@@ -1250,13 +1250,21 @@ impl GitPlan {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn history_projection() -> Self {
+        Self {
+            planned: PlannedObjects::history_projection(),
+            ..Self::history()
+        }
+    }
+
     fn source_tree<O: Borrow<Object>>(
         &mut self,
         load: &mut impl FnMut(Id) -> Result<O>,
         root: Id,
     ) -> Result<TreeInfo> {
-        self.sources.directory(load, root, 0, &mut |_, kind, raw| {
-            self.planned.add(kind, raw)
+        self.sources.directory(load, root, 0, &mut |id, kind, raw| {
+            self.planned.add_source(id, kind, raw)
         })
     }
 

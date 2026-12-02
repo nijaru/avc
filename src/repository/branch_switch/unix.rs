@@ -1507,7 +1507,7 @@ pub(super) fn continue_replay(
 fn check_replay_projection(repo: &Repository, tip: Id, objects: &mut StagedObjects) -> Result<()> {
     // No remote access. The isolated Git store only supplies stock syntax checks.
     let git = crate::git::StagedGit::init()?;
-    repo.plan_git_replay(&git.store, tip, objects, &mut None)?;
+    repo.qualify_git_replay(&git.store, tip, objects, &mut None)?;
     Ok(())
 }
 

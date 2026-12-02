@@ -1276,7 +1276,7 @@ struct History {
 enum HistoryCommand {
     /// Select a stored revision's source/head; clean selected source required, no checkout.
     Select(SelectRevision),
-    /// List recent local operations that changed the selected source or head.
+    /// List before and after selections for local operations, newest first.
     Operations(Operations),
     /// Undo the latest local selection change, without changing live files.
     Undo(Undo),
@@ -1336,6 +1336,9 @@ struct SelectRevision {
 }
 #[derive(Args)]
 struct Operations {
+    /// Continue below this generation, excluding the operation at the cursor.
+    #[usage(long)]
+    before: Option<u64>,
     /// Number of operations to show (1–100).
     #[usage(long, default = "20")]
     limit: usize,
@@ -4310,20 +4313,29 @@ fn run(cli: CommandLine) -> Result<()> {
         command: HistoryCommand::Operations(args),
     }) = &cli.command
     {
-        let operations = Repository::selection_operations(project, args.limit)?;
+        let operations = Repository::selection_operations_before(project, args.before, args.limit)?;
         if operations.is_empty() {
-            outln!("No local selection operations.")?;
+            if args.before.is_some() {
+                outln!("No earlier local selection operations.")?;
+            } else {
+                outln!("No local selection operations.")?;
+            }
         }
+        let revision = |selection: Selection| {
+            selection
+                .revision
+                .map_or_else(|| "unborn".to_owned(), |id| id.to_string())
+        };
         for operation in operations {
             outln!(
-                "generation={} operation={} request={:?} revision={}",
+                "generation={} operation={} request={:?} before-root={} after-root={} before-revision={} after-revision={}",
                 operation.after.generation,
                 operation.kind,
                 operation.request_key,
-                operation
-                    .after
-                    .revision
-                    .map_or_else(|| "unborn".to_owned(), |id| id.to_string()),
+                operation.before.root,
+                operation.after.root,
+                revision(operation.before),
+                revision(operation.after),
             )?;
         }
         return Ok(());

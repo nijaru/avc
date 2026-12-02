@@ -20,7 +20,24 @@ mod selection_tests;
 pub struct SelectionOperation {
     pub request_key: String,
     pub kind: &'static str,
+    pub before: Selection,
     pub after: Selection,
+}
+
+fn read_selection_operation(
+    connection: &Connection,
+    worktree: i64,
+    key: &str,
+) -> Result<SelectionOperation> {
+    check_request_key(key)?;
+    let prior = selection_receipt(connection, key, worktree)?
+        .ok_or_else(|| invalid("missing selection operation"))?;
+    Ok(SelectionOperation {
+        request_key: prior.request_key,
+        kind: prior.operation.as_str(),
+        before: prior.before,
+        after: prior.after,
+    })
 }
 
 impl Repository {
@@ -166,35 +183,55 @@ impl Repository {
     /// read-only view of committed metadata, not a durability acknowledgement.
     /// Independent reference updates and Git publication are not included.
     pub fn selection_operations(project: &Path, limit: usize) -> Result<Vec<SelectionOperation>> {
+        Self::selection_operations_before(project, None, limit)
+    }
+
+    /// Page through this worktree's operations strictly below a generation.
+    /// Each page is checked in one read snapshot, starting at the current
+    /// selection or at the before-selection of the operation at the cursor.
+    pub fn selection_operations_before(
+        project: &Path,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<SelectionOperation>> {
         if !(1..=100).contains(&limit) {
             return Err(Error::Limit("selection operation list (1..=100 records)"));
         }
         let repo = Self::open_for_inspection(project)?;
         let tx = repo.connection.unchecked_transaction()?;
         let selected = selection(&tx, repo.worktree)?;
+        let mut tip = match before {
+            Some(0 | 1) => return Ok(Vec::new()),
+            Some(cursor) if cursor <= selected.generation => {
+                let key: String = tx
+                    .query_row(
+                        "SELECT request_key FROM operations WHERE worktree = ?1 AND after_generation = ?2",
+                        params![repo.worktree, cursor as i64],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .ok_or_else(|| invalid("missing selection operation at cursor"))?;
+                read_selection_operation(&tx, repo.worktree, &key)?.before
+            }
+            _ => selected,
+        };
         let mut statement = tx.prepare(
-            "SELECT request_key FROM operations WHERE worktree = ?1
-             ORDER BY after_generation DESC LIMIT ?2",
+            "SELECT request_key FROM operations WHERE worktree = ?1 AND after_generation <= ?2
+             ORDER BY after_generation DESC LIMIT ?3",
         )?;
-        let mut rows = statement.query(params![repo.worktree, limit as i64])?;
-        let mut tip = selected;
+        let mut rows =
+            statement.query(params![repo.worktree, tip.generation as i64, limit as i64])?;
         let mut operations = Vec::new();
         while let Some(row) = rows.next()? {
             let key: String = row.get(0)?;
-            check_request_key(&key)?;
-            let prior = selection_receipt(&tx, &key, repo.worktree)?
-                .ok_or_else(|| invalid("missing selection operation"))?;
+            let prior = read_selection_operation(&tx, repo.worktree, &key)?;
             if prior.after != tip {
                 return Err(invalid(
-                    "selection operation chain does not match selection",
+                    "selection operation chain does not match page boundary",
                 ));
             }
             tip = prior.before;
-            operations.push(SelectionOperation {
-                request_key: prior.request_key,
-                kind: prior.operation.as_str(),
-                after: prior.after,
-            });
+            operations.push(prior);
         }
         if operations.len() < limit && tip.generation != 0 {
             return Err(invalid("missing selection operation"));

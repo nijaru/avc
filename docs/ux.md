@@ -204,7 +204,7 @@ To record an already-saved selection, use `avc diff --saved` and then `avc --exp
 
 **Amend a saved change:** `avc --experimental amend` replaces the current commit with its saved source. It does not read or update working files. It retains the ChangeId, parents, author and message unless you override author or message. For a message-only edit, use `amend -m MESSAGE` without capturing files. The timestamp is new, and the predecessor remains available for undo. For an exact retry, specify `--author AUTHOR -m MESSAGE --expected-generation N --request-key KEY` (the pinned form also accepts `AVC_AUTHOR`).
 
-**Undo a local operation:** `avc history operations [--limit N]` lists recent selection changes, newest first, with their request keys and generations. It does not list independent reference updates or remote publications. `avc --experimental history undo` restores the most recent operation's prior source and head if that operation still owns the current selection. It leaves live files and remotes alone. Running it again immediately refuses rather than silently undoing the undo.
+**Undo a local operation:** `avc history operations` lists recorded selection changes in this worktree, newest first. It shows the request key, generation, and saved source and authored revision before and after each operation. Use `--before GENERATION` with the last generation shown for the next page; `--limit N` defaults to 20 and accepts 1–100. It does not show pending operations, independent reference updates or remote publications. `avc --experimental history undo` restores the most recent operation's prior source and head if that operation still owns the current selection. It leaves live files and remotes alone. Running it again immediately refuses rather than silently undoing the undo.
 
 For automation or to reverse an undo deliberately, use `avc --experimental history undo OPERATION_KEY --expected-generation N --request-key KEY`. This form requires the operation and generation to match, and an exact retry returns its original receipt. Undo retains objects and advances the generation. Selected-history export does not transfer private undo receipts or superseded revisions outside its owning graph.
 
@@ -427,6 +427,10 @@ avc --repository ../project-recovered status
 Use unused paths for the backup and destination. The snapshot includes the database's committed selection, history, refs, receipts and private captures, even when those transactions still live in the WAL. It does not include uncaptured edits, working files, credentials or the rest of your environment. Keep it private and make a separate backup of ordinary files. To reopen stored source beside the recovered repository, use `restore --to NEW_DIR` from that repository.
 
 This recovers the same local repository identity with the same physical schema, not an independent clone or a portable exchange format. For sharing selected history or carrying it to another schema, use `export --history`. Never substitute a raw copy of `store.sqlite`. Restore does not overwrite anything; if interrupted, inspect the new directory and retry at a different path.
+
+### Recover a superseded revision into a fresh directory
+
+After an amend or rebase, the old revision may no longer appear in `avc log`. Run `avc history operations`, find the operation, and copy its `before-revision`. Use `avc receipt KEY` to inspect the request, then run `avc --experimental restore --revision REVISION --to ../recovered` with the old revision. To recover the saved source instead, pass `--root` with the `before-root` from the list. They can differ: before an amend, the saved source can already include edits that haven't been authored. Restore verifies the source and requires an unused destination; it does not undo the operation or change your working files.
 
 ### Recover captured work into a fresh directory
 

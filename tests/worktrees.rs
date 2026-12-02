@@ -102,7 +102,10 @@ fn linked_directories_share_history_without_sharing_selection_or_receipts() {
         Repository::selection_operations(&other, 10).unwrap()[0].request_key,
         "other draft"
     );
-    assert!(!cli(&task, &["history", "operations"]).contains("primary draft"));
+    let task_operations = cli(&task, &["history", "operations", "--before", "2"]);
+    assert!(task_operations.contains("task draft"));
+    assert!(!task_operations.contains("primary draft"));
+    assert!(!task_operations.contains("other draft"));
     assert_eq!(
         task_repo.capture(&task_scope, 0, "task draft").unwrap(),
         one

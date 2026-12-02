@@ -328,6 +328,105 @@ fn commit_observes_tracked_changes_or_named_paths_without_saving_in_between() {
     assert_eq!(fs::read(p.join("a")).unwrap(), b"later a\n");
 }
 
+#[cfg(unix)]
+#[test]
+fn operation_page_recovers_an_amended_revision_without_the_amend_response() {
+    let project = tempfile::tempdir().unwrap();
+    let p = project.path().canonicalize().unwrap();
+    let live = p.join("file");
+    success(&p, &["--experimental", "init"]);
+    fs::write(&live, b"original authored bytes\n").unwrap();
+    success(
+        &p,
+        &[
+            "--experimental",
+            "commit",
+            "--author",
+            "Ada",
+            "-m",
+            "original",
+            "file",
+        ],
+    );
+    let repo = Repository::open(&p).unwrap();
+    let original = repo.status().unwrap();
+    let old_head = original.revision.unwrap().to_string();
+
+    fs::write(&live, b"saved for amendment\n").unwrap();
+    success(&p, &["--experimental", "capture", "file"]);
+    let saved = repo.status().unwrap();
+    assert_ne!(original.root, saved.root);
+    drop(success(&p, &["--experimental", "amend", "-m", "rewritten"]));
+    let amended = repo.status().unwrap();
+    let new_head = amended.revision.unwrap().to_string();
+    assert_ne!(old_head, new_head);
+    let log = String::from_utf8(success(&p, &["log"]).stdout).unwrap();
+    assert!(log.contains(&new_head) && !log.contains(&old_head));
+
+    let operations = |args: &[&str]| {
+        let mut cmd = vec!["history", "operations"];
+        cmd.extend_from_slice(args);
+        String::from_utf8(success(&p, &cmd).stdout).unwrap()
+    };
+    let first = operations(&["--limit", "1"]);
+    assert_eq!(first.lines().count(), 1);
+    let fields: std::collections::HashMap<_, _> = first
+        .split_ascii_whitespace()
+        .map(|field| field.split_once('=').unwrap())
+        .collect();
+    assert_eq!(fields["operation"], "amend");
+    assert_eq!(fields["before-root"], saved.root.to_string());
+    assert_eq!(fields["after-root"], amended.root.to_string());
+    assert_eq!(fields["before-revision"], old_head);
+    assert_eq!(fields["after-revision"], new_head);
+    let key = fields["request"]
+        .strip_prefix('"')
+        .unwrap()
+        .strip_suffix('"')
+        .unwrap();
+    let receipt = String::from_utf8(success(&p, &["receipt", key]).stdout).unwrap();
+    assert!(receipt.contains(&new_head));
+
+    // Append a newer operation before continuing the page. The generation
+    // cursor still excludes the amend and any newer selections.
+    fs::write(&live, b"newer saved draft\n").unwrap();
+    success(&p, &["--experimental", "capture", "file"]);
+    let later = repo.status().unwrap();
+    fs::write(&live, b"newer live edits\n").unwrap();
+    let previous = operations(&["--before", fields["generation"], "--limit", "1"]);
+    assert!(
+        previous.starts_with("generation=2 operation=capture "),
+        "{previous}"
+    );
+    let first_commit = operations(&["--before", "2"]);
+    assert!(first_commit.starts_with("generation=1 operation=commit-worktree "));
+    assert!(first_commit.contains("before-revision=unborn"));
+    assert!(operations(&["--before", "1"]).contains("No earlier local selection operations."));
+    assert!(
+        operations(&["--before", &u64::MAX.to_string(), "--limit", "1"])
+            .starts_with("generation=4 operation=capture ")
+    );
+
+    let recovered = p.join("recovered");
+    success(
+        &p,
+        &[
+            "--experimental",
+            "restore",
+            "--revision",
+            fields["before-revision"],
+            "--to",
+            recovered.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        fs::read(recovered.join("file")).unwrap(),
+        b"original authored bytes\n"
+    );
+    assert_eq!(repo.status().unwrap(), later);
+    assert_eq!(fs::read(live).unwrap(), b"newer live edits\n");
+}
+
 #[test]
 fn operations_find_latest_selection_and_plain_undo_leaves_files_and_refs_alone() {
     let project = tempfile::tempdir().unwrap();

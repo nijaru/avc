@@ -42,7 +42,7 @@ pub const MAX_OBJECTS: usize = 100_000;
 const MAX_REQUEST_BYTES: usize = 1024;
 const APPLICATION_ID: i64 = 0x41564331;
 // Native peer receipts do not change the portable history framing.
-const SCHEMA_VERSION: i64 = 66;
+const SCHEMA_VERSION: i64 = 67;
 const PRIMARY_WORKTREE: i64 = 1;
 
 mod backup;

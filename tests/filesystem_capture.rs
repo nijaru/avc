@@ -2170,7 +2170,7 @@ fn report_requires_immediate_scanned_parent_and_actual_raw_name_absence() {
 
 #[test]
 fn report_refuses_duplicate_absence_administrative_paths_invalid_modes_and_old_versions() {
-    for mode in [0, 1, 4, 255] {
+    for mode in [0, 1, 5, 255] {
         let input = evidence_fixture(
             mode,
             [0, 0, 1, 1],
@@ -2211,7 +2211,20 @@ fn report_refuses_duplicate_absence_administrative_paths_invalid_modes_and_old_v
         CaptureMode::RecursiveRemovingMissing
     );
     assert_eq!(CaptureMode::try_from(3).unwrap(), CaptureMode::Tracked);
-    assert!(CaptureMode::try_from(4).is_err());
+    assert_eq!(
+        CaptureMode::try_from(4).unwrap(),
+        CaptureMode::IncludeUntracked
+    );
+    assert!(CaptureMode::try_from(5).is_err());
+    assert!(report(&evidence_fixture(4, [0, 0, 0, 0], &[])).is_err());
+    assert!(
+        report(&evidence_fixture(
+            4,
+            [0, 0, 1, 0],
+            &[evidence_scanned(&[], &[b"ignored"])]
+        ))
+        .is_ok()
+    );
     assert!(report(&evidence_fixture(3, [0, 0, 0, 0], &[])).is_err());
     assert!(
         report(&evidence_fixture(

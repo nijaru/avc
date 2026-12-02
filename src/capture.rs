@@ -35,7 +35,7 @@
 //!
 //! Private witness v3 grammar (all integers little-endian; strict EOF):
 //! `AVCOBS03`, mode u8 (0=Leaves, 1=Recursive, 2=RecursiveRemovingMissing,
-//! 3=Tracked), raw absolute root (u32 length + bytes), root-chain count u32, that many 72-byte
+//! 3=Tracked, 4=IncludeUntracked), raw absolute root (u32 length + bytes), root-chain count u32, that many 72-byte
 //! stats (from `/` through root), files/symlinks/scanned-directories/removed counts
 //! (four u64), record count u32, then records. Each record is path (u32 component
 //! count, each u32 length + raw bytes), kind u8, then kind-specific data:
@@ -43,7 +43,7 @@
 //! 3=scanned directory: stat + u32 raw child-name count + each u32 length/raw name
 //! (sorted, unique, including excluded live names, from enumeration through EOF);
 //! 4=UNOBSERVED exclusion, 5=absent old binding: no further data. Kind 5 requires
-//! mode 2 or 3, a nonempty nonadministrative path, and a scanned immediate parent whose
+//! mode 2, 3 or 4, a nonempty nonadministrative path, and a scanned immediate parent whose
 //! full name list lacks that raw basename. Records follow sorted-scope,
 //! sorted-live-child depth-first traversal; Base-only exclusions/absences follow
 //! that directory's live children. Ancestor records may repeat. Exclusions also
@@ -71,11 +71,16 @@ pub enum CaptureMode {
     Recursive = 1,
     RecursiveRemovingMissing = 2,
     Tracked = 3,
+    IncludeUntracked = 4,
 }
 
 impl CaptureMode {
+    fn whole_project(self) -> bool {
+        matches!(self, Self::Tracked | Self::IncludeUntracked)
+    }
+
     fn removes_missing(self) -> bool {
-        matches!(self, Self::RecursiveRemovingMissing | Self::Tracked)
+        self.whole_project() || self == Self::RecursiveRemovingMissing
     }
 }
 
@@ -88,6 +93,7 @@ impl TryFrom<u8> for CaptureMode {
             1 => Ok(Self::Recursive),
             2 => Ok(Self::RecursiveRemovingMissing),
             3 => Ok(Self::Tracked),
+            4 => Ok(Self::IncludeUntracked),
             _ => Err(refused("mode", "unknown capture mode")),
         }
     }
@@ -112,10 +118,10 @@ pub(crate) fn administrative(name: &[u8]) -> bool {
 /// Validate the entire scope without filesystem access. The caller may retain
 /// its own sorted representation; this function owns the shared scope policy.
 pub(crate) fn validate_paths(paths: &[Vec<Vec<u8>>], mode: CaptureMode) -> Result<()> {
-    if mode == CaptureMode::Tracked && !matches!(paths, [root] if root.is_empty()) {
+    if mode.whole_project() && !matches!(paths, [root] if root.is_empty()) {
         return Err(refused(
             "paths",
-            "tracked mode requires exactly the root scope",
+            "whole-project mode requires exactly the root scope",
         ));
     }
     if paths.is_empty() || paths.len() > 1024 {
@@ -394,7 +400,7 @@ pub fn report(witnesses: &[u8]) -> Result<CaptureReport> {
             return Err(refused("witnesses", "path byte limit"));
         }
         let kind = input.take(1)?[0];
-        if mode == CaptureMode::Tracked
+        if mode.whole_project()
             && (kind == 0
                 || path
                     .split_last()
@@ -402,7 +408,7 @@ pub fn report(witnesses: &[u8]) -> Result<CaptureReport> {
         {
             return Err(refused(
                 "witnesses",
-                "tracked evidence requires scanned parents",
+                "whole-project evidence requires scanned parents",
             ));
         }
         if kind != 4 && path.iter().any(|name| administrative(name)) {
@@ -499,10 +505,10 @@ pub fn report(witnesses: &[u8]) -> Result<CaptureReport> {
             return Err(refused("witnesses", "expanded entry limit"));
         }
     }
-    if mode == CaptureMode::Tracked && !scanned.contains_key(&Vec::new()) {
+    if mode.whole_project() && !scanned.contains_key(&Vec::new()) {
         return Err(refused(
             "witnesses",
-            "tracked evidence requires a scanned root",
+            "whole-project evidence requires a scanned root",
         ));
     }
     for path in &observed {
@@ -1067,6 +1073,21 @@ mod unix {
         rule_lines: usize,
     }
 
+    const RULE_FILE: &[u8] = b".gitignore";
+
+    struct Rules {
+        witness: Stat,
+        patterns: ignore::gitignore::Gitignore,
+    }
+
+    impl Rules {
+        fn require_unchanged(&self, fd: &OwnedFd, path: &[Vec<u8>]) -> Result<()> {
+            let context = format!("{path:?}/.gitignore changed during observation");
+            let raw = lstat(fd, OsStr::from_bytes(RULE_FILE), &context)?;
+            require_same(&self.witness, &Stat::from(raw, &context)?, &context)
+        }
+    }
+
     fn match_path(path: &[Vec<u8>]) -> std::path::PathBuf {
         // Only string matching; the matcher never gets filesystem authority.
         let mut relative = std::path::PathBuf::from("/");
@@ -1096,8 +1117,7 @@ mod unix {
             fd: &OwnedFd,
             path: &[Vec<u8>],
             names: &[Vec<u8>],
-        ) -> Result<Option<ignore::gitignore::Gitignore>> {
-            const RULE_FILE: &[u8] = b".gitignore";
+        ) -> Result<Option<Rules>> {
             const MAX_RULE_BYTES: usize = 256 * 1024;
             if names
                 .binary_search_by(|name| name.as_slice().cmp(RULE_FILE))
@@ -1105,33 +1125,32 @@ mod unix {
             {
                 return Ok(None);
             }
-            let context =
-                format!("{path:?}/.gitignore (use status --tracked to skip ignore rules)");
+            let context = format!("{path:?}/.gitignore");
             let raw = lstat(fd, OsStr::from_bytes(RULE_FILE), &context)?;
+            let witness = Stat::from(raw, &context)?;
             let kind = FileType::from_raw_mode(raw.st_mode);
-            if kind.is_symlink() || kind.is_dir() {
-                return Ok(None);
-            }
-            let (bytes, symlink, _, witness) =
-                leaf(fd, RULE_FILE, &context, MAX_RULE_BYTES - self.rule_bytes)?;
-            require_same(&Stat::from(raw, &context)?, &witness, &context)?;
-            debug_assert!(!symlink);
-            self.rule_bytes += bytes.len();
-            let rules = checked(
-                &context,
-                "read UTF-8 ignore rules",
-                std::str::from_utf8(&bytes),
-            )?;
             let mut builder = ignore::gitignore::GitignoreBuilder::new(match_path(path));
-            for line in rules.trim_start_matches('\u{feff}').lines() {
-                self.rule_lines += 1;
-                if self.rule_lines > 4096 {
-                    return Err(refused(&context, "ignore rule line limit exceeds 4096"));
+            if !kind.is_symlink() && !kind.is_dir() {
+                let (bytes, symlink, _, read) =
+                    leaf(fd, RULE_FILE, &context, MAX_RULE_BYTES - self.rule_bytes)?;
+                require_same(&witness, &read, &context)?;
+                debug_assert!(!symlink);
+                self.rule_bytes += bytes.len();
+                let rules = checked(
+                    &context,
+                    "read UTF-8 ignore rules",
+                    std::str::from_utf8(&bytes),
+                )?;
+                for line in rules.trim_start_matches('\u{feff}').lines() {
+                    self.rule_lines += 1;
+                    if self.rule_lines > 4096 {
+                        return Err(refused(&context, "ignore rule line limit exceeds 4096"));
+                    }
+                    checked(&context, "parse ignore rule", builder.add_line(None, line))?;
                 }
-                checked(&context, "parse ignore rule", builder.add_line(None, line))?;
             }
-            let rules = checked(&context, "compile ignore rules", builder.build())?;
-            Ok((!rules.is_empty()).then_some(rules))
+            let patterns = checked(&context, "compile ignore rules", builder.build())?;
+            Ok(Some(Rules { witness, patterns }))
         }
     }
 
@@ -1163,7 +1182,7 @@ mod unix {
         entries: Vec<(Vec<u8>, Entry)>,
         prior: std::collections::BTreeMap<Vec<u8>, Entry>,
         before: Stat,
-        rules: Option<ignore::gitignore::Gitignore>,
+        rules: Option<Rules>,
         ignored: bool,
     }
 
@@ -1173,7 +1192,7 @@ mod unix {
         }
         let mut candidate = None;
         for rules in stack.iter().rev().filter_map(|frame| frame.rules.as_ref()) {
-            let matched = rules.matched(
+            let matched = rules.patterns.matched(
                 candidate.get_or_insert_with(|| match_path(path)).as_path(),
                 directory,
             );
@@ -1435,9 +1454,9 @@ mod unix {
                     path.push(name.clone());
                     let context = format!("{path:?}");
                     let prior = frame.prior.remove(&name).unwrap_or(Entry::Absent);
-                    let untracked = self.mode == CaptureMode::Tracked && prior == Entry::Absent;
-                    // Stored tracked evidence remains names-only for untracked
-                    // paths. Plain status may report them separately using metadata.
+                    let untracked = self.mode.whole_project() && prior == Entry::Absent;
+                    // Tracked evidence remains names-only for untracked paths.
+                    // Plain status may report them separately using metadata.
                     if untracked
                         && !administrative(&name)
                         && (self.discovery.is_none() || frame.ignored)
@@ -1468,21 +1487,24 @@ mod unix {
                         }
                         continue;
                     }
-                    if untracked {
-                        let discovery = self.discovery.as_mut().expect("discovery requested");
-                        if !ignored(&stack, &path, directory) {
-                            discovery.record(path, directory)?;
+                    let is_ignored = (untracked || directory)
+                        && self.discovery.is_some()
+                        && ignored(&stack, &path, directory);
+                    if untracked && self.mode == CaptureMode::Tracked {
+                        if !is_ignored {
+                            self.discovery
+                                .as_mut()
+                                .expect("discovery requested")
+                                .record(path, directory)?;
                         }
                         continue;
                     }
+                    if untracked && is_ignored {
+                        continue;
+                    }
                     guard(chain, &context)?;
-                    let raw = lstat(
-                        &chain.last().expect("scan directory present").fd,
-                        OsStr::from_bytes(&name),
-                        &context,
-                    )?;
-                    if FileType::from_raw_mode(raw.st_mode).is_dir() {
-                        if self.mode == CaptureMode::Tracked
+                    if directory {
+                        if self.mode.whole_project()
                             && matches!(prior, Entry::File { .. } | Entry::Symlink(_))
                         {
                             return Err(refused(
@@ -1496,8 +1518,7 @@ mod unix {
                             &context,
                         )?;
                         chain.push(child);
-                        let ignored = self.discovery.is_some() && ignored(&stack, &path, true);
-                        stack.push(self.frame(chain, path, prior, ignored)?);
+                        stack.push(self.frame(chain, path, prior, is_ignored)?);
                     } else {
                         let value = self.read_leaf(chain, &path, &prior)?;
                         stack
@@ -1543,6 +1564,10 @@ mod unix {
                     }
                 }
                 let context = format!("{:?}", frame.path);
+                if let Some(rules) = &frame.rules {
+                    let fd = &chain.last().expect("scan directory present").fd;
+                    rules.require_unchanged(fd, &frame.path)?;
+                }
                 guard_enumerated(chain, &frame.before, &context)?;
                 let value = Entry::Directory(self.engine.directory(frame.entries)?);
                 if let Some(parent) = stack.last_mut() {
@@ -1623,7 +1648,7 @@ mod unix {
         evidence.append(&[0; 36])?; // four u64 counts and one u32 record count
         let mut scanner = Scanner {
             engine,
-            discovery: discover.then(Discovery::default),
+            discovery: (discover || mode == CaptureMode::IncludeUntracked).then(Discovery::default),
             evidence,
             captured: 0,
             expanded: 0,
@@ -1793,6 +1818,29 @@ mod unix {
             std::fs::write(&path, b"after!").unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
             assert!(require_same(&before, &stat(&file, "test").unwrap(), "test").is_err());
+        }
+
+        #[test]
+        fn rule_witness_detects_a_rewrite_without_a_membership_change() {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let path = root.join(".gitignore");
+            std::fs::write(&path, b"secret\n").unwrap();
+            let fd: OwnedFd = File::open(&root).unwrap().into();
+            let before = stat(&fd, "test").unwrap();
+            let rules = Discovery::default()
+                .rules(&fd, &[], &[RULE_FILE.to_vec()])
+                .unwrap()
+                .unwrap();
+            assert!(rules.patterns.matched("/secret", false).is_ignore());
+            rules.require_unchanged(&fd, &[]).unwrap();
+            std::fs::write(&path, b"public\n").unwrap();
+            File::open(&path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH)
+                .unwrap();
+            assert_eq!(before, stat(&fd, "test").unwrap());
+            assert!(rules.require_unchanged(&fd, &[]).is_err());
         }
 
         #[test]

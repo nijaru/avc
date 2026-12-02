@@ -40,6 +40,10 @@ impl CaptureScope {
     pub fn tracked(directory: &Path) -> Result<Self> {
         Self::with_mode(directory, vec![vec![]], CaptureMode::Tracked)
     }
+    /// Observe tracked changes and non-ignored new paths, including subdirectories.
+    pub fn including_untracked(directory: &Path) -> Result<Self> {
+        Self::with_mode(directory, vec![vec![]], CaptureMode::IncludeUntracked)
+    }
     fn with_mode(
         directory: &Path,
         mut paths: Vec<Vec<Vec<u8>>>,
@@ -718,15 +722,23 @@ mod tests {
         let tracked = CaptureScope::tracked(directory).unwrap();
         assert!(tracked.encode().starts_with(b"AVCCAP03\x03"));
         assert_eq!(CaptureScope::decode(&tracked.encode()).unwrap(), tracked);
-        let mut nonroot = recursive.encode();
-        nonroot[8] = CaptureMode::Tracked as u8;
-        assert!(CaptureScope::decode(&nonroot).is_err());
+        let including = CaptureScope::including_untracked(directory).unwrap();
+        assert!(including.encode().starts_with(b"AVCCAP03\x04"));
+        assert_eq!(
+            CaptureScope::decode(&including.encode()).unwrap(),
+            including
+        );
+        for mode in [CaptureMode::Tracked, CaptureMode::IncludeUntracked] {
+            let mut nonroot = recursive.encode();
+            nonroot[8] = mode as u8;
+            assert!(CaptureScope::decode(&nonroot).is_err());
+        }
     }
 
     #[test]
     fn stored_scope_rejects_unknown_mode_old_version_and_trailing_or_noncanonical_data() {
         let root = CaptureScope::recursive(Path::new("/input"), vec![Vec::new()]).unwrap();
-        for mode in [0, 4, 255] {
+        for mode in [0, 5, 255] {
             let mut bytes = root.encode();
             bytes[8] = mode;
             assert!(CaptureScope::decode(&bytes).is_err());

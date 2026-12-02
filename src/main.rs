@@ -706,6 +706,18 @@ struct Commit {
     /// Commit the current saved source without reading live files.
     #[usage(long)]
     saved: bool,
+    /// Also commit non-ignored new files and directories throughout the project.
+    #[usage(
+        long,
+        conflicts(
+            "--saved",
+            "--capture",
+            "--expected-generation",
+            "--request-key",
+            "--merge-parent"
+        )
+    )]
+    include_untracked: bool,
     /// Exact retry key for use with --capture or --expected-generation.
     #[usage(long)]
     request_key: Option<String>,
@@ -755,8 +767,14 @@ struct Capture {
     #[usage(long, requires("--recursive"))]
     remove_missing: bool,
     /// Capture all selected bindings, including proven deletions; do not read new paths.
-    #[usage(long, conflicts("--recursive", "--remove-missing"))]
+    #[usage(
+        long,
+        conflicts("--recursive", "--remove-missing", "--include-untracked")
+    )]
     tracked: bool,
+    /// Capture tracked edits and non-ignored new paths throughout the source directory.
+    #[usage(long, conflicts("--recursive", "--remove-missing"))]
+    include_untracked: bool,
     /// Expected selection generation for a pinned capture.
     #[usage(long)]
     expected_generation: Option<u64>,
@@ -764,7 +782,10 @@ struct Capture {
     #[usage(long)]
     request_key: Option<String>,
     /// Relative scopes; missing tracked paths need --remove-missing and an existing parent.
-    #[usage(required_unless("--tracked"), conflicts("--tracked"))]
+    #[usage(
+        required_unless("--tracked", "--include-untracked"),
+        conflicts("--tracked", "--include-untracked")
+    )]
     paths: Vec<PathBuf>,
 }
 /// Merge a divergent native revision into the branch and editor folder you're using.
@@ -2626,7 +2647,12 @@ fn commit(repo: &mut Repository, location: &Project, args: Commit) -> Result<Sel
                 return Err("--merge-parent requires --saved, --capture or --expected-generation".into());
             }
             let generation = repo.status()?.generation;
-            let scope = if args.paths.is_empty() {
+            let scope = if args.include_untracked {
+                if !args.paths.is_empty() {
+                    return Err("--include-untracked scans the whole project; omit named paths".into());
+                }
+                CaptureScope::including_untracked(&location.root)?
+            } else if args.paths.is_empty() {
                 CaptureScope::tracked(&location.root)?
             } else {
                 CaptureScope::recursive_removing_missing(&location.root, location.scope_paths(None, args.paths)?)?
@@ -3191,6 +3217,8 @@ fn print_receipt(receipt: &SelectionReceipt) -> Result<()> {
                     "recursive with removal of proven-missing bindings (parent coverage required)",
                 avc::capture::CaptureMode::Tracked =>
                     "tracked (untracked paths omitted; includes proven deletions)",
+                avc::capture::CaptureMode::IncludeUntracked =>
+                    "tracked and non-ignored new paths (includes proven deletions)",
             }
         )?;
         for path in scope.paths() {
@@ -4740,7 +4768,9 @@ fn run(cli: CommandLine) -> Result<()> {
                 selection_operation(&repo, args.expected_generation, args.request_key)?;
             let paths = location.scope_paths(args.from.as_deref(), args.paths)?;
             let directory = args.from.as_deref().unwrap_or(project);
-            let scope = if args.tracked {
+            let scope = if args.include_untracked {
+                CaptureScope::including_untracked(directory)?
+            } else if args.tracked {
                 CaptureScope::tracked(directory)?
             } else if args.remove_missing {
                 CaptureScope::recursive_removing_missing(directory, paths)?

@@ -407,6 +407,206 @@ fn plain_status_distinguishes_saved_and_live_edits_to_one_path() {
 }
 
 #[test]
+fn commit_includes_untracked_paths_without_reading_ignored_outputs_or_using_git() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut repo = Repository::init(root).unwrap();
+    fs::create_dir(root.join("generated")).unwrap();
+    fs::write(root.join("generated/kept.tmp"), b"base").unwrap();
+    fs::write(root.join("removed"), b"base").unwrap();
+    repo.capture(
+        &CaptureScope::recursive(root, vec![vec![]]).unwrap(),
+        0,
+        "base-files",
+    )
+    .unwrap();
+    repo.commit("Example", "Base", 1, "base-commit").unwrap();
+    fs::remove_file(root.join("removed")).unwrap();
+    fs::write(
+        root.join("generated/kept.tmp"),
+        b"edited even though ignored",
+    )
+    .unwrap();
+    fs::write(root.join("generated/noisy.tmp"), b"ignored output").unwrap();
+    fs::create_dir_all(root.join("fresh/sub")).unwrap();
+    fs::write(root.join("fresh/.gitignore"), b"!allow.tmp\n/sub/private\n").unwrap();
+    fs::write(root.join("fresh/allow.tmp"), b"yes").unwrap();
+    fs::write(root.join("fresh/hide.tmp"), b"no").unwrap();
+    fs::write(root.join("fresh/sub/private"), b"no").unwrap();
+    fs::write(root.join("fresh/sub/visible"), b"yes").unwrap();
+    let external = tempfile::NamedTempFile::new().unwrap();
+    fs::write(external.path(), b"visible\n").unwrap();
+    symlink(external.path(), root.join("fresh/sub/.gitignore")).unwrap();
+    fs::create_dir(root.join("build")).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(root.join("build/would-block"))
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let db = Connection::open(root.join(".avc/store.sqlite")).unwrap();
+    let before = repo.status().unwrap();
+    let totals = counts(&db);
+    let git_free = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_avc"))
+            .env("PATH", root.join("no-git-here"))
+            .arg("--repository")
+            .arg(root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let commit = |extra: &[&str]| {
+        git_free(
+            &[
+                &[
+                    "--experimental",
+                    "commit",
+                    "--include-untracked",
+                    "--author",
+                    "Example",
+                    "-m",
+                    "All intended paths",
+                ][..],
+                extra,
+            ]
+            .concat(),
+        )
+    };
+    fs::write(root.join(".gitignore"), b"\xff").unwrap();
+    refused(commit(&[]), "UTF-8 ignore rules");
+    refused(commit(&["fresh"]), "omit named paths");
+    assert_eq!(counts(&db), totals);
+    assert_eq!(repo.status().unwrap(), before);
+    fs::write(root.join(".gitignore"), b"/generated/\nbuild/\n*.tmp\n").unwrap();
+
+    let output = ok(commit(&[]));
+    let key = output
+        .split_ascii_whitespace()
+        .find_map(|part| part.strip_prefix("request="))
+        .unwrap();
+    let Some(avc::repository::Receipt::Selection(receipt)) = repo.receipt(key).unwrap() else {
+        panic!("missing worktree commit receipt");
+    };
+    assert_eq!(receipt.before, before);
+    let (selected, engine) = repo.load().unwrap();
+    assert_eq!(selected, receipt.after);
+    let lookup = |path: &str| {
+        engine
+            .read(
+                selected.root,
+                &path
+                    .split('/')
+                    .map(|name| name.as_bytes().to_vec())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()
+    };
+    for path in [
+        ".gitignore",
+        "fresh/allow.tmp",
+        "fresh/sub/visible",
+        "generated/kept.tmp",
+    ] {
+        assert!(matches!(lookup(path), avc::Entry::File { .. }), "{path}");
+    }
+    for path in [
+        "fresh/hide.tmp",
+        "fresh/sub/private",
+        "generated/noisy.tmp",
+        "build",
+        "removed",
+        ".avc",
+    ] {
+        assert_eq!(lookup(path), avc::Entry::Absent, "{path}");
+    }
+    assert!(matches!(
+        lookup("fresh/sub/.gitignore"),
+        avc::Entry::Symlink(_)
+    ));
+    let avc::Entry::File { blob, .. } = lookup("generated/kept.tmp") else {
+        unreachable!()
+    };
+    assert_eq!(
+        engine.object(blob).unwrap(),
+        &Object::Blob(b"edited even though ignored".to_vec())
+    );
+    assert!(root.join("build/would-block").exists());
+    assert_eq!(
+        repo.revision(selected.revision.unwrap()).unwrap().parents,
+        [before.revision.unwrap()]
+    );
+    let witnesses = repo.capture_observation(key).unwrap().unwrap();
+    assert!(witnesses.starts_with(b"AVCOBS03\x04"));
+    assert_eq!(
+        avc::capture::report(&witnesses).unwrap().removed,
+        [vec![b"removed".to_vec()]]
+    );
+
+    fs::remove_file(root.join("fresh/sub/visible")).unwrap();
+    let replay = repo
+        .commit_worktree(
+            &CaptureScope::including_untracked(root).unwrap(),
+            "Example",
+            "All intended paths",
+            before.generation,
+            key,
+        )
+        .unwrap();
+    assert_eq!(replay, receipt);
+    assert!(
+        repo.commit_worktree(
+            &CaptureScope::tracked(root).unwrap(),
+            "Example",
+            "All intended paths",
+            before.generation,
+            key
+        )
+        .is_err()
+    );
+
+    fs::write(root.join("fresh/sub/visible"), b"review this version\n").unwrap();
+    let saved = ok(git_free(&[
+        "--experimental",
+        "capture",
+        "--include-untracked",
+    ]));
+    assert!(
+        saved.contains("Capture mode: tracked and non-ignored new paths"),
+        "{saved}"
+    );
+    let capture = saved
+        .split_ascii_whitespace()
+        .find_map(|part| part.strip_prefix("request="))
+        .unwrap();
+    assert_eq!(repo.status().unwrap().revision, selected.revision);
+    fs::write(root.join("fresh/sub/visible"), b"later editor change\n").unwrap();
+    let diff = ok(git_free(&["diff", "--text", "--capture", capture]));
+    assert!(diff.contains("+review this version"), "{diff}");
+    assert!(!diff.contains("later editor change"), "{diff}");
+    ok(git_free(&[
+        "--experimental",
+        "commit",
+        "--capture",
+        capture,
+        "--author",
+        "Example",
+        "-m",
+        "Reviewed capture",
+    ]));
+    assert_eq!(
+        ok(git_free(&["show", "fresh/sub/visible"])),
+        "review this version\n"
+    );
+    assert_eq!(
+        fs::read(root.join("fresh/sub/visible")).unwrap(),
+        b"later editor change\n"
+    );
+}
+
+#[test]
 fn plain_status_lists_new_names_and_applies_project_ignore_rules_only_to_discovery() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

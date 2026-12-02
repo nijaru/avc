@@ -580,8 +580,7 @@ impl Continuation<'_> {
         if self.seen.insert(id) && self.seen.len() > MAX_OBJECTS {
             return Err(Error::Limit("linear Git update objects"));
         }
-        self.objects
-            .stage(&self.repo.connection, id, &encode_bounded(object)?)
+        self.objects.stage_object(&self.repo.connection, id, object)
     }
 }
 

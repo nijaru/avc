@@ -454,7 +454,7 @@ fn stage_source(
     root: Id,
 ) -> Result<()> {
     for id in scratch.verify_bounded_closure(root, limits(), MAX_OBJECT_BYTES)? {
-        objects.stage(&repo.connection, id, &encode_bounded(scratch.object(id)?)?)?;
+        objects.stage_object(&repo.connection, id, scratch.object(id)?)?;
     }
     Ok(())
 }

@@ -187,6 +187,8 @@ On an Apple M3 Max, two AVC release builds and Git 2.56.1 ran the same developer
 
 Numbers are medians (min–max) from seven measured runs per tool and size, with order rotated after one warmup per tool and size. Stock Git used its default local clone path (which can hard-link objects) and a separate fetch before rebase. AVC fetched a depth-one snapshot into private staging before materializing it. For trusted local snapshots only, the newer build uses faster pack compression and skips delta search by default, without removing strict Git validation or AVC custody checks. On the 64 MiB fixture, median clone time dropped from 5.14 s to 1.97 s and the second commit plus fetch/rebase from 6.31 s to 3.15 s. The small fixture did not show a clear gain. Even with the improvement, AVC was about 14 times slower than stock Git on the larger fixture. This is a local workflow comparison, not an HTTPS benchmark or a comparison of equal durability guarantees.
 
+A later check repeated that loop against `7fa492a` to measure borrowing retained SQLite payloads during replay instead of copying them. With 64 MiB of unchanged assets, the median for the second commit, fetch, and replay went from 3.151 s (3.145–3.166) to 3.084 s (3.079–3.111). Total editor time went from 6.432 s (6.409–6.478) to 6.364 s (6.335–6.402); stock Git took 0.460 s (0.348–0.824). The 64 KiB results overlapped. This removes some replay overhead, but the large mixed workflow remains about 14 times slower than stock Git on this fixture.
+
 ### Keep native history after a teammate advances Git
 
 Prefer the same-folder update for linear advances. To take the fetched files and keep both histories in an explicit merge when the upstream contains your native head, fetch and run:

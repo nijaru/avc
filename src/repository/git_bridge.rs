@@ -483,12 +483,22 @@ impl Repository {
         objects: &mut StagedObjects,
         origins: &mut Option<StagedOrigins>,
     ) -> Result<PreparedExport> {
+        let mut row = self
+            .connection
+            .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
         self.project_git_history(
             git,
             revision,
             |id| match objects.read(id)? {
                 Some(bytes) => Ok(Object::decode(id, &bytes)?),
-                None => Ok(Object::decode(id, &self.read_object(id)?)?),
+                None => query_payload(&mut row, id, |raw| {
+                    let object = Object::decode(id, raw)?;
+                    // A staged dependency cannot stand in for a missing
+                    // dependency of a retained object.
+                    check_object_dependencies(&self.connection, &object)?;
+                    Ok(object)
+                })?
+                .ok_or(Error::MissingObject(id)),
             },
             |id| match origins.as_mut() {
                 Some(origins) => origins.optional_commit(id),

@@ -15,6 +15,18 @@ impl StagedObjects {
         self.index.keys()
     }
 
+    pub(super) fn stage_object(
+        &mut self,
+        connection: &Connection,
+        id: Id,
+        object: &Object,
+    ) -> Result<()> {
+        match object {
+            Object::Blob(bytes) => self.stage(connection, id, bytes),
+            _ => self.stage(connection, id, &encode_bounded(object)?),
+        }
+    }
+
     pub(super) fn stage(&mut self, connection: &Connection, id: Id, payload: &[u8]) -> Result<()> {
         bounded_length(payload.len() as u64)?;
         if let Some(existing) = self.read(id)? {
@@ -23,10 +35,14 @@ impl StagedObjects {
             }
             return Ok(());
         }
-        if let Some(existing) = read_object_optional(connection, id)? {
+        if with_verified_object_payload(connection, id, |existing| {
             if existing != payload {
                 return Err(invalid("object collision"));
             }
+            Ok(())
+        })?
+        .is_some()
+        {
             return Ok(());
         }
         if self.index.len() >= MAX_OBJECTS {
@@ -62,11 +78,14 @@ impl StagedObjects {
         // Check all concurrent winners before any insert. Installing a child
         // first must not mask an already damaged retained parent.
         for id in self.index.keys().copied().collect::<Vec<_>>() {
-            if let Some(existing) = read_object_optional(tx, id)? {
-                if self.read(id)?.as_deref() != Some(existing.as_slice()) {
+            if with_verified_object_payload(tx, id, |existing| {
+                if self.read(id)?.as_deref() != Some(existing) {
                     return Err(invalid("object collision"));
                 }
-            } else {
+                Ok(())
+            })?
+            .is_none()
+            {
                 missing.push(id);
             }
         }
@@ -143,6 +162,39 @@ mod tests {
         objects.install(&tx).unwrap();
         tx.commit().unwrap();
         repo.verify(parent).unwrap();
+    }
+
+    #[test]
+    fn retained_blob_must_match_in_both_staging_and_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut repo = Repository::init(dir.path()).unwrap();
+        let blob = Id::hash(crate::BLOB_KIND, b"good").unwrap();
+        let mut objects = StagedObjects::default();
+        objects.stage(&repo.connection, blob, b"good").unwrap();
+        let tx = repo.connection.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO objects VALUES (?1, 4, ?2)",
+            params![blob.to_bytes().unwrap().as_slice(), b"evil"],
+        )
+        .unwrap();
+        let mut fresh = StagedObjects::default();
+        assert!(matches!(
+            fresh.stage(&tx, blob, b"good"),
+            Err(error) if error.to_string().contains("object hash mismatch")
+        ));
+        assert!(matches!(
+            objects.install(&tx),
+            Err(error) if error.to_string().contains("object hash mismatch")
+        ));
+        tx.rollback().unwrap();
+        objects.install(&repo.connection).unwrap();
+        assert!(matches!(
+            fresh.stage(&repo.connection, blob, b"evil"),
+            Err(error) if error.to_string().contains("object collision")
+        ));
+        fresh.stage(&repo.connection, blob, b"good").unwrap();
+        assert_eq!(fresh.ids().count(), 0);
+        objects.install(&repo.connection).unwrap();
     }
 
     #[test]

@@ -2642,21 +2642,42 @@ fn owning_refs(object: &Object) -> Vec<Id> {
 }
 
 fn read_object_optional(connection: &Connection, id: Id) -> Result<Option<Vec<u8>>> {
+    with_verified_object_payload(connection, id, |payload| Ok(payload.to_vec()))
+}
+
+/// Read a retained row without allocating an owned payload just to compare it
+/// against a candidate. A framed blob has no grammar beyond its typed hash.
+fn with_verified_object_payload<T>(
+    connection: &Connection,
+    id: Id,
+    use_payload: impl FnOnce(&[u8]) -> Result<T>,
+) -> Result<Option<T>> {
     with_object_payload(connection, id, |payload| {
-        // A caller reading a single object must still check each direct
-        // dependency exists. Never treat damage as a missing admission slot.
-        for reference in owning_refs(&Object::decode(id, payload)?) {
-            let exists: bool = connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM objects WHERE id = ?1)",
-                [reference.to_bytes()?.as_slice()],
-                |row| row.get(0),
-            )?;
-            if !exists {
-                return Err(Error::MissingObject(reference));
+        if id.kind == crate::BLOB_KIND {
+            if Id::hash(id.kind, payload)? != id {
+                return Err(invalid("object hash mismatch"));
             }
+        } else {
+            check_object_dependencies(connection, &Object::decode(id, payload)?)?;
         }
-        Ok(payload.to_vec())
+        use_payload(payload)
     })
+}
+
+fn check_object_dependencies(connection: &Connection, object: &Object) -> Result<()> {
+    // A caller reading a single object must still check each direct dependency
+    // exists. Never treat damage as a missing admission slot.
+    for reference in owning_refs(object) {
+        let exists: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM objects WHERE id = ?1)",
+            [reference.to_bytes()?.as_slice()],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(Error::MissingObject(reference));
+        }
+    }
+    Ok(())
 }
 
 /// Check the row framing before using its borrowed payload. Callers must

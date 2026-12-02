@@ -174,7 +174,7 @@ pub(crate) fn observe_project(
             CaptureMode::Tracked,
             true,
         )?;
-        engine.verify_bounded_closure(result.0.root, limits(), MAX_OBJECT_BYTES)?;
+        engine.verify_admitted_roots([result.0.root], limits(), MAX_OBJECT_BYTES)?;
         Ok(result)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -242,7 +242,7 @@ fn observe_with_roots<const N: usize>(
         use crate::repository::{MAX_OBJECT_BYTES, limits};
         let (observation, _) = unix::observe(engine, base, directory, paths, mode, false)?;
         let owning =
-            engine.verify_bounded_roots(roots(observation.root), limits(), MAX_OBJECT_BYTES)?;
+            engine.verify_admitted_roots(roots(observation.root), limits(), MAX_OBJECT_BYTES)?;
         Ok((observation, owning))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]

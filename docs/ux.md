@@ -232,6 +232,8 @@ History rewrites create immutable new revisions; a no-op rebase can retain the e
 
 `avc diff` shows unsaved changes to tracked paths. `avc diff --path PATH` reads only that live scope and can show a new file; a scoped scan still verifies the full retained source. `avc diff --saved` shows everything saved for the next commit without reading live files. Both show changed lines by default, and neither changes the selection.
 
+On a local M3 Max, a small text edit followed by `status`, `diff --path FILE`, and `commit … FILE` took 207 ms (205–209) with 64 MiB of unchanged tracked assets, down from 302 ms (299–304) on `08ef625`. The commands still check every retained source object they use and verify the candidate's complete owning graph. The candidate check no longer rehashes immutable bytes already checked in the same command. At 64 KiB of assets the medians were 34.7 and 35.1 ms, with overlapping ranges. These are seven alternating warm trials per build. Each trial checked the review output, committed bytes, unrelated live note and editor directory. Final verification checked the history and unchanged assets. The test did not include a network or compare against Git.
+
 ### Review incoming history before merging
 
 `avc log` starts at the current authored head and follows first parents. To see all native revisions brought in by a merge, use `avc log --all-parents`. To inspect an incoming ref without switching branches, exclude your current revision and its ancestors:

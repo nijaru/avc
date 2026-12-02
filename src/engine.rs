@@ -10,8 +10,9 @@ pub(crate) use proof::{decode_path_node, read_history_binding, read_path_scoped}
 
 pub type Path = Vec<Vec<u8>>;
 
-/// Immutable result of checking one record's exact canonical bytes. Edges and
-/// source bounds still need verification in context before installing it.
+/// Immutable record bound to its exact canonical bytes. Edges and source
+/// bounds still need verification in context.
+#[derive(Debug)]
 pub(crate) struct DecodedObject {
     id: Id,
     bytes: usize,
@@ -25,6 +26,20 @@ impl DecodedObject {
             bytes: payload.len(),
             object: Object::decode(id, payload)?,
         })
+    }
+
+    fn constructed(object: Object) -> Result<Self> {
+        let encoded;
+        let payload = match &object {
+            Object::Blob(bytes) => bytes.as_slice(),
+            _ => {
+                encoded = object.encode()?;
+                encoded.as_slice()
+            }
+        };
+        let id = Id::hash(object.kind(), payload)?;
+        let bytes = payload.len();
+        Ok(Self { id, bytes, object })
     }
 
     pub(crate) fn object(&self) -> &Object {
@@ -107,7 +122,7 @@ impl Default for Limits {
 /// objects prepared by a failed operation may remain; no root is published.
 #[derive(Default)]
 pub struct Engine {
-    objects: BTreeMap<Id, Object>,
+    objects: BTreeMap<Id, DecodedObject>,
     counts: BTreeMap<Id, u32>,
     roots: BTreeMap<Id, Bounds>,
     metrics: BTreeMap<Id, Metrics>,
@@ -117,10 +132,13 @@ impl Engine {
         Self::default()
     }
     pub fn object(&self, id: Id) -> Result<&Object> {
-        self.objects.get(&id).ok_or(Error::NeedObjects(id))
+        self.objects
+            .get(&id)
+            .map(DecodedObject::object)
+            .ok_or(Error::NeedObjects(id))
     }
     pub fn objects(&self) -> impl Iterator<Item = (Id, &Object)> {
-        self.objects.iter().map(|(id, o)| (*id, o))
+        self.objects.iter().map(|(id, o)| (*id, o.object()))
     }
     pub fn object_count(&self) -> usize {
         self.objects.len()
@@ -159,9 +177,10 @@ impl Engine {
     }
 
     pub(crate) fn store(&mut self, object: Object) -> Result<Id> {
-        let id = object.id()?;
+        let object = DecodedObject::constructed(object)?;
+        let id = object.id;
         if let Some(previous) = self.objects.get(&id) {
-            if previous != &object {
+            if previous.object() != object.object() {
                 return Err(invalid("object hash collision"));
             }
         } else {
@@ -285,19 +304,18 @@ impl Engine {
             return Err(invalid("surplus objects in decoded closure"));
         }
         for (id, object) in &objects {
+            if object.id != *id {
+                return Err(invalid("decoded object identity mismatch"));
+            }
             if let Some(prior) = self.objects.get(id)
-                && prior != object.object()
+                && prior.object() != object.object()
             {
                 return Err(invalid("object collision"));
             }
         }
         self.counts.extend(verifier.counts);
         self.roots.extend(verifier.roots);
-        self.objects.extend(
-            objects
-                .into_values()
-                .map(|decoded| (decoded.id, decoded.object)),
-        );
+        self.objects.extend(objects);
         let maps: Vec<_> = self
             .roots
             .keys()
@@ -344,7 +362,7 @@ impl Engine {
         self.objects
             .into_iter()
             .map(|(id, object)| {
-                let bytes = match object {
+                let bytes = match object.into_object() {
                     Object::Blob(bytes) => bytes,
                     other => other.encode()?,
                 };
@@ -367,6 +385,20 @@ impl Engine {
             verifier.verify(root)?;
         }
         Ok(verifier.visited)
+    }
+
+    /// Recheck contextual validity and exact closure budgets for a derived
+    /// candidate. Only this engine's immutable, canonically identified
+    /// objects can satisfy the loader; no retained bounds bypass the walk.
+    pub(crate) fn verify_admitted_roots(
+        &self,
+        roots: impl IntoIterator<Item = Id>,
+        limits: Limits,
+        max_object_bytes: usize,
+    ) -> Result<BTreeSet<Id>> {
+        verify_decoded(roots, limits, max_object_bytes, |id| {
+            self.objects.get(&id).ok_or(Error::NeedObjects(id))
+        })
     }
 
     pub fn read(&self, root: Id, path: &[Vec<u8>]) -> Result<Entry> {
@@ -1167,15 +1199,15 @@ pub(crate) fn verify_loaded<O: Borrow<Object>, E: From<Error>>(
 
 /// Same contextual checks as `verify_loaded`, but without rehashing or
 /// re-encoding records already checked by the canonical decoder.
-pub(crate) fn verify_decoded<E: From<Error>>(
+pub(crate) fn verify_decoded<O: Borrow<Object> + Borrow<DecodedObject>, E: From<Error>>(
     roots: impl IntoIterator<Item = Id>,
     limits: Limits,
     max_object_bytes: usize,
-    mut load: impl FnMut(Id) -> std::result::Result<DecodedObject, E>,
+    mut load: impl FnMut(Id) -> std::result::Result<O, E>,
 ) -> std::result::Result<BTreeSet<Id>, E> {
     let checked = |id| -> VerifyResult<_, E> {
         let object = load(id)?;
-        if object.id != id {
+        if Borrow::<DecodedObject>::borrow(&object).id != id {
             return Err(invalid("decoded object identity mismatch").into());
         }
         Ok(object)
@@ -1183,7 +1215,7 @@ pub(crate) fn verify_decoded<E: From<Error>>(
     let mut verifier = Verifier {
         max_object_bytes,
         ..Verifier::with_payload(checked, limits, |_, object, bounds| {
-            bounds.check(object.bytes)
+            bounds.check(Borrow::<DecodedObject>::borrow(object).bytes)
         })
     };
     for root in roots {
@@ -1562,6 +1594,89 @@ mod decoded_tests {
         assert_eq!(records.len(), 2);
         for (id, bytes) in records {
             assert_eq!(Object::decode(id, &bytes).unwrap().id().unwrap(), id);
+        }
+    }
+
+    #[test]
+    fn admitted_candidate_and_independent_check_agree_on_union_budgets() {
+        let mut original = Engine::new();
+        let blob = original.blob(vec![1; 400]).unwrap();
+        let file = Entry::File {
+            blob,
+            executable: false,
+        };
+        let root = original
+            .directory(vec![(b"kept".to_vec(), file.clone())])
+            .unwrap();
+        let records = original
+            .into_verified_records(root, Limits::default(), 512)
+            .unwrap();
+        let mut engine = Engine::new();
+        engine.import(records, root, Limits::default()).unwrap();
+        let fresh = engine.blob(vec![2; 400]).unwrap();
+        let next = engine
+            .directory(vec![
+                (b"kept".to_vec(), file),
+                (
+                    b"new".to_vec(),
+                    Entry::File {
+                        blob: fresh,
+                        executable: true,
+                    },
+                ),
+            ])
+            .unwrap();
+        engine.blob(vec![3; 600]).unwrap(); // Unreachable scratch is not charged.
+        let roots = [root, next];
+        let ids = BTreeSet::from([root, blob, next, fresh]);
+        let exact = ids
+            .iter()
+            .map(|id| engine.object(*id).unwrap().encode().unwrap().len())
+            .sum();
+        let budgets = Limits {
+            bytes: exact,
+            objects: ids.len(),
+            bindings: 3,
+        };
+        assert_eq!(
+            engine.verify_admitted_roots(roots, budgets, 400).unwrap(),
+            ids
+        );
+        assert_eq!(
+            engine.verify_bounded_roots(roots, budgets, 400).unwrap(),
+            ids
+        );
+        for (limits, per_object) in [
+            (budgets, 399),
+            (
+                Limits {
+                    bytes: exact - 1,
+                    ..budgets
+                },
+                400,
+            ),
+            (
+                Limits {
+                    objects: 3,
+                    ..budgets
+                },
+                400,
+            ),
+            (
+                Limits {
+                    bindings: 2,
+                    ..budgets
+                },
+                400,
+            ),
+        ] {
+            let candidate = engine
+                .verify_admitted_roots(roots, limits, per_object)
+                .unwrap_err();
+            let independent = engine
+                .verify_bounded_roots(roots, limits, per_object)
+                .unwrap_err();
+            assert_eq!(candidate.to_string(), independent.to_string());
         }
     }
 

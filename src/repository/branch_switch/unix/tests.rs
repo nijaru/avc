@@ -123,6 +123,40 @@ fn switch_child() {
             point == "git-replay-exchanged",
         )
         .unwrap()
+    } else if point == "git-replay-resolution-exchanged" {
+        let from = ctx.repo.status().unwrap();
+        let retained = require_draft(
+            &ctx.repo.connection,
+            ctx.repo.worktree,
+            DRAFT,
+            from,
+            Some(DraftKind::GitRebase),
+        )
+        .unwrap();
+        let Operation::GitRebasePrepare { name, draft } = retained.operation else {
+            panic!("missing Git replay draft")
+        };
+        let restack::ReplayProgress::Complete(mut replay) = ctx
+            .repo
+            .prepare_replay_until_conflict(
+                from.revision.unwrap(),
+                draft.checkpoint.base,
+                draft.checkpoint.onto,
+                StagedObjects::default(),
+                Some(restack::Resolution {
+                    checkpoint: &draft.checkpoint,
+                    root: from.root,
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("unexpected second conflict")
+        };
+        let git = crate::git::StagedGit::init().unwrap();
+        ctx.repo
+            .plan_git_replay(&git.store, replay.tip, &mut replay.objects, &mut None)
+            .unwrap();
+        prepare_git_rebase_move(&mut ctx, KEY, DRAFT, from, name, *draft, replay).unwrap()
     } else if matches!(point.as_str(), "shelf-prepared" | "shelf-exchanged") {
         let scope = CaptureScope::tracked(&ctx.directory).unwrap();
         shelf::prepare_shelf(&mut ctx, KEY, shelf::Request::Save(&scope)).unwrap()
@@ -220,6 +254,7 @@ fn switch_child() {
         "exchanged"
         | "git-exchanged"
         | "git-replay-exchanged"
+        | "git-replay-resolution-exchanged"
         | "shelf-exchanged"
         | "shelf-apply-exchanged"
         | "shelf-resolution-exchanged"
@@ -1002,20 +1037,25 @@ fn interrupted_revert_retains_the_old_branch_until_exact_finish() {
 
 #[test]
 fn interrupted_git_advance_resumes_the_reserved_observation_without_contacting_git() {
-    interrupted_git_move(false, true);
+    interrupted_git_move(false, true, false);
 }
 
 #[test]
 fn interrupted_git_replay_resumes_and_preserves_the_original_native_tip() {
-    interrupted_git_move(true, false);
+    interrupted_git_move(true, false, false);
 }
 
 #[test]
 fn interrupted_shared_prefix_replay_resumes_with_exact_continuation_origins() {
-    interrupted_git_move(true, true);
+    interrupted_git_move(true, true, false);
 }
 
-fn interrupted_git_move(rebase: bool, publish_prefix: bool) {
+#[test]
+fn interrupted_git_resolution_resumes_with_saved_resolution_and_live_before_image() {
+    interrupted_git_move(true, true, true);
+}
+
+fn interrupted_git_move(rebase: bool, publish_prefix: bool, conflict: bool) {
     use crate::git::{GitHttpsOptions, GitOid, GitUpstream};
     fn git(path: &Path, args: &[&str]) -> String {
         let out = Command::new("git")
@@ -1093,16 +1133,25 @@ fn interrupted_git_move(rebase: bool, publish_prefix: bool) {
         git(&peer, &["fetch", remote_path, "main"]);
         git(&peer, &["reset", "--hard", "FETCH_HEAD"]);
         if rebase {
-            repo.commit(
-                "Native <native@example.test>",
-                "Unpublished B",
-                repo.status().unwrap().generation,
-                "author-b",
-            )
-            .unwrap()
-            .after
-            .revision
-            .unwrap()
+            let prior = repo.status().unwrap();
+            let receipt = if conflict {
+                fs::write(editor.join("a"), b"local").unwrap();
+                repo.commit_worktree(
+                    &CaptureScope::tracked(&editor).unwrap(),
+                    "Native <native@example.test>",
+                    "Unpublished B",
+                    prior.generation,
+                    "author-b",
+                )
+            } else {
+                repo.commit(
+                    "Native <native@example.test>",
+                    "Unpublished B",
+                    prior.generation,
+                    "author-b",
+                )
+            };
+            receipt.unwrap().after.revision.unwrap()
         } else {
             authored
         }
@@ -1111,8 +1160,22 @@ fn interrupted_git_move(rebase: bool, publish_prefix: bool) {
     };
     let second = commit(b"second");
     let pinned = repo.refresh_git(&name, 1, second, "fetch-second").unwrap();
+    let authored_departure = repo.status().unwrap();
+    if conflict {
+        let drafted = Repository::prepare_git_rebase(&editor, &name, DRAFT, &options).unwrap();
+        let root = repo.revision(pinned.after.revision).unwrap().root;
+        repo.commit_source(
+            &repo.load_root(root).unwrap(),
+            root,
+            drafted.after.generation,
+            "resolve",
+        )
+        .unwrap();
+    }
     let departure = repo.branch_context().unwrap();
-    let exit = if rebase {
+    let exit = if conflict {
+        "git-replay-resolution-exchanged"
+    } else if rebase {
         "git-replay-exchanged"
     } else {
         "git-exchanged"
@@ -1120,7 +1183,21 @@ fn interrupted_git_move(rebase: bool, publish_prefix: bool) {
     simulate_exit(&editor, exit);
     let stage = editor.join(".avc").join(stage_name(KEY));
     assert_eq!(fs::read(editor.join("a")).unwrap(), b"second");
-    assert_eq!(fs::read(stage.join("0")).unwrap(), b"first");
+    assert_eq!(
+        fs::read(stage.join("0")).unwrap(),
+        if conflict {
+            &b"local"[..]
+        } else {
+            &b"first"[..]
+        }
+    );
+    if conflict {
+        let (plan, state) = Plan::read(&repo.connection, KEY).unwrap();
+        assert_eq!(state, 0);
+        assert_eq!(plan.from, departure.0);
+        assert_eq!(plan.live_basis, authored_departure.root);
+        assert_ne!(plan.live_basis, plan.from.root);
+    }
     assert_eq!(repo.branch_context().unwrap(), departure);
     assert!(repo.receipt(KEY).unwrap().is_none());
     let third = commit(b"third");
@@ -1187,7 +1264,15 @@ fn interrupted_git_move(rebase: bool, publish_prefix: bool) {
     } else {
         Repository::advance_git_here
     };
-    assert_eq!(update(&editor, &name, KEY, &options).unwrap(), completed);
+    if conflict {
+        assert_eq!(
+            Repository::continue_git_rebase(&editor, DRAFT, KEY).unwrap(),
+            completed
+        );
+        assert!(update(&editor, &name, KEY, &options).is_err());
+    } else {
+        assert_eq!(update(&editor, &name, KEY, &options).unwrap(), completed);
+    }
     assert_eq!(repo.git_upstream(&name).unwrap().unwrap().commit, third);
     assert_eq!(fs::read(editor.join("a")).unwrap(), b"second");
     if rebase {

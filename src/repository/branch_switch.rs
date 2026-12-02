@@ -57,6 +57,7 @@ pub(super) enum DraftKind {
     Pick,
     Revert,
     Shelf,
+    GitRebase,
 }
 
 impl DraftKind {
@@ -66,6 +67,7 @@ impl DraftKind {
             Operation::PickPrepare { .. } => Some(Self::Pick),
             Operation::RevertPrepare { .. } => Some(Self::Revert),
             Operation::ShelfPrepare { .. } => Some(Self::Shelf),
+            Operation::GitRebasePrepare { .. } => Some(Self::GitRebase),
             _ => None,
         }
     }
@@ -77,6 +79,7 @@ impl DraftKind {
             Self::Pick => Operation::PickCancel { preparation },
             Self::Revert => Operation::RevertCancel { preparation },
             Self::Shelf => Operation::ShelfCancel { preparation },
+            Self::GitRebase => Operation::GitRebaseCancel { preparation },
         }
     }
 }
@@ -107,6 +110,9 @@ pub(super) fn require_no_draft(connection: &Connection, worktree: i64) -> Result
                 Some(DraftKind::Shelf) => {
                     "a shelf application is active; run avc status, then finish or cancel it"
                 }
+                Some(DraftKind::GitRebase) => {
+                    "a Git replay is active; run avc status, then continue or cancel it"
+                }
                 None => "an invalid integration preparation reserves this worktree",
             },
         ));
@@ -123,7 +129,7 @@ pub(super) fn read_preparation(
     // Check the kind before decoding; a malformed cancellation must not
     // recursively follow arbitrary operation links.
     let prepared: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM operations WHERE request_key = ?1 AND worktree = ?2 AND kind IN ('merge-prepare', 'pick-prepare', 'revert-prepare', 'shelf-prepare'))",
+        "SELECT EXISTS(SELECT 1 FROM operations WHERE request_key = ?1 AND worktree = ?2 AND kind IN ('merge-prepare', 'pick-prepare', 'revert-prepare', 'shelf-prepare', 'git-rebase-prepare'))",
         params![key, worktree], |row| row.get(0),
     )?;
     if !prepared {
@@ -148,6 +154,7 @@ pub(super) fn require_draft(
             Some(DraftKind::Pick) => "not the active cherry-pick preparation in this worktree",
             Some(DraftKind::Revert) => "not the active revert preparation in this worktree",
             Some(DraftKind::Shelf) => "not the active shelf preparation in this worktree",
+            Some(DraftKind::GitRebase) => "not the active Git replay preparation in this worktree",
             None => "not the active integration preparation in this worktree",
         })
     };
@@ -161,7 +168,8 @@ pub(super) fn require_draft(
     let (Operation::MergePrepare { name, .. }
     | Operation::PickPrepare { name, .. }
     | Operation::RevertPrepare { name, .. }
-    | Operation::ShelfPrepare { name, .. }) = &draft.operation
+    | Operation::ShelfPrepare { name, .. }
+    | Operation::GitRebasePrepare { name, .. }) = &draft.operation
     else {
         return Err(invalid("invalid integration preparation kind"));
     };
@@ -175,6 +183,15 @@ pub(super) fn require_draft(
         ));
     }
     Ok(draft)
+}
+
+pub(super) fn draft_basis(connection: &Connection, draft: &SelectionReceipt) -> Result<Id> {
+    match draft.operation {
+        Operation::GitRebasePrepare { .. } => {
+            history::authored_root(connection, draft.before.revision)
+        }
+        _ => Ok(draft.before.root),
+    }
 }
 
 pub(super) fn close_draft(connection: &Connection, worktree: i64, key: &str) -> Result<()> {
@@ -629,6 +646,47 @@ impl Repository {
         }
     }
 
+    /// Save the first unresolved replay step against a pinned Git observation.
+    pub fn prepare_git_rebase(
+        project: &Path,
+        upstream: &RefName,
+        key: &str,
+        https: &crate::git::GitHttpsOptions,
+    ) -> Result<SelectionReceipt> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::draft_git_rebase(project, upstream, key, https);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (project, upstream, key, https);
+            Err(invalid("same-directory Git replay requires Linux or macOS"))
+        }
+    }
+
+    /// Accept one exact saved resolution. Stop at the next conflict or apply
+    /// the completed replay here. No upstream contact is needed.
+    pub fn continue_git_rebase(
+        project: &Path,
+        preparation: &str,
+        key: &str,
+    ) -> Result<SelectionReceipt> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::continue_git_rebase(project, preparation, key);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (project, preparation, key);
+            Err(invalid("same-directory Git replay requires Linux or macOS"))
+        }
+    }
+
+    /// Discard the saved candidate and leave live files as they are.
+    pub fn cancel_git_rebase(
+        project: &Path,
+        preparation: &str,
+        key: &str,
+    ) -> Result<SelectionReceipt> {
+        Self::cancel_draft(project, preparation, key, DraftKind::GitRebase)
+    }
+
     /// Continue applying exactly the plan whose lease is still pending.
     pub fn resume_switch(project: &Path) -> Result<SelectionReceipt> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -866,7 +924,7 @@ impl Plan {
             return Err(invalid("branch switch plan checksum mismatch"));
         }
         if let Some(key) = &plan.preparation {
-            plan.verify_draft(&read_preparation(connection, worktree, key)?)?;
+            plan.verify_draft(connection, &read_preparation(connection, worktree, key)?)?;
         } else if plan.from.root != plan.live_basis {
             return Err(invalid(
                 "workspace move has a different saved and authored basis",
@@ -878,7 +936,7 @@ impl Plan {
         Ok((plan, state))
     }
 
-    fn verify_draft(&self, draft: &SelectionReceipt) -> Result<()> {
+    fn verify_draft(&self, connection: &Connection, draft: &SelectionReceipt) -> Result<()> {
         let mut resolution = self.to.root;
         let matches = match &draft.operation {
             Operation::MergePrepare { name, parent, .. } => {
@@ -889,6 +947,16 @@ impl Plan {
             }
             Operation::RevertPrepare { name, reverted } => {
                 name == &self.target && Some(ChangeEdit::Revert(*reverted)) == self.change
+            }
+            Operation::GitRebasePrepare { name, draft } => {
+                resolution = self.from.root;
+                name == &self.target
+                    && self.replay.is_some()
+                    && self
+                        .upstream
+                        .as_ref()
+                        .is_some_and(|(name, pin)| name == &draft.upstream && *pin == draft.pin)
+                    && self.replay_git_base == draft.projected_base
             }
             Operation::ShelfPrepare { name, source } => match &self.shelf {
                 Some(ShelfPlan::Apply {
@@ -904,7 +972,7 @@ impl Plan {
         };
         if !matches
             || draft.before.revision != self.from.revision
-            || draft.before.root != self.live_basis
+            || draft_basis(connection, draft)? != self.live_basis
             || draft.after.generation > self.from.generation
             || self.from.root != resolution
         {
@@ -955,11 +1023,10 @@ impl Plan {
                 .iter()
                 .any(|pair| pair.before == pair.after)
             || self.switches_attachment()
-            || self.from.root != self.live_basis
+            || (self.preparation.is_none() && self.from.root != self.live_basis)
             || self.merge_parent.is_some()
             || self.change.is_some()
             || self.shelf.is_some()
-            || self.preparation.is_some()
         {
             return Err(invalid("invalid workspace replay scope"));
         }
@@ -967,14 +1034,32 @@ impl Plan {
         if let Some((_, pin)) = &self.upstream {
             git_update::verify_replay_observation(
                 connection,
-                scope,
+                scope.base(),
+                scope.onto(),
                 pin.revision,
                 self.replay_git_base,
             )?;
         } else if self.replay_git_base.is_some() {
             return Err(invalid("native replay cannot claim a Git observation"));
         }
-        restack::verify_replay_lineage(connection, scope, self.to.root)
+        restack::verify_replay_lineage(connection, scope, self.to.root)?;
+        if let Some(key) = &self.preparation {
+            let prepared = read_preparation(connection, self.worktree, key)?;
+            self.verify_draft(connection, &prepared)?;
+            let Operation::GitRebasePrepare { draft, .. } = prepared.operation else {
+                return Err(invalid(
+                    "workspace replay requires a Git replay preparation",
+                ));
+            };
+            draft.checkpoint.verify_continuation(
+                connection,
+                scope.base(),
+                scope.onto(),
+                scope.rewrites(),
+                self.from.root,
+            )?;
+        }
+        Ok(())
     }
 
     fn verify_shelf(&self, connection: &Connection) -> Result<()> {
@@ -1050,6 +1135,7 @@ impl Plan {
                 branch: self.target.clone(),
                 upstream: name.clone(),
                 generation: pin.generation,
+                preparation: self.preparation.clone(),
                 replay: Box::new(GitUpdateReplay {
                     base: scope.base(),
                     onto: scope.onto(),

@@ -49,7 +49,7 @@ impl GitHttpsOptions {
         self.authorization.is_some()
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         !self.has_auth() && self.ca_file.is_none()
     }
 }

@@ -802,7 +802,9 @@ pub(super) fn update_git(
             )
             | (
                 Operation::GitRebaseHere {
-                    upstream: observed, ..
+                    upstream: observed,
+                    preparation: None,
+                    ..
                 },
                 true,
             ) => observed == upstream,
@@ -815,6 +817,187 @@ pub(super) fn update_git(
         };
     }
     prepare_git(&mut ctx, upstream, key, https, rebase)?.apply(&mut ctx)
+}
+
+pub(super) fn draft_git_rebase(
+    project: &Path,
+    upstream: &RefName,
+    key: &str,
+    https: &crate::git::GitHttpsOptions,
+) -> Result<SelectionReceipt> {
+    check_key(key)?;
+    let mut ctx = Context::open(project)?;
+    if let Some(prior) = ctx.repo.selection_receipt(key)? {
+        return if matches!(&prior.operation, Operation::GitRebasePrepare { draft, .. } if draft.upstream == *upstream && draft.previous.is_none())
+        {
+            Ok(prior)
+        } else {
+            Err(Error::RequestKeyReuse(key.to_owned()))
+        };
+    }
+    require_no_pending(&ctx.repo.connection, Some(ctx.repo.worktree))?;
+    let (from, target, observed) = git_update::read_basis(&ctx.repo, upstream)?;
+    let head = switch_revision(from)?;
+    let (draft, candidate, objects, origins) = git_update::with_replay_base(
+        &ctx.repo,
+        head,
+        &observed,
+        https,
+        |store, base, onto, objects, mut origins, projected_base| {
+            let restack::ReplayProgress::Blocked {
+                checkpoint,
+                candidate,
+                mut objects,
+            } = ctx
+                .repo
+                .prepare_replay_until_conflict(head, base, onto, objects, None)?
+            else {
+                return Err(invalid(
+                    "replay is conflict-free; use git update --rebase without --prepare",
+                ));
+            };
+            let prefix_tip = checkpoint.prefix.last().map_or(onto, |pair| pair.after);
+            ctx.repo
+                .plan_git_replay(store, prefix_tip, &mut objects, &mut origins)?;
+            let draft = GitReplayDraft {
+                upstream: upstream.clone(),
+                pin: observed.tip,
+                projected_base,
+                checkpoint,
+                previous: None,
+            };
+            Ok((draft, candidate, objects, origins))
+        },
+    )?;
+    ctx.guard(&ctx.repo.connection)?;
+    ctx.repo.publish_with(
+        from.generation,
+        key,
+        Mutation::GitRebasePrepare {
+            name: &target,
+            draft: &draft,
+            root: candidate,
+        },
+        |tx| Install::Replay(objects, origins).install(tx),
+    )
+}
+
+pub(super) fn continue_git_rebase(
+    project: &Path,
+    preparation: &str,
+    key: &str,
+) -> Result<SelectionReceipt> {
+    check_key(key)?;
+    check_key(preparation)?;
+    let mut ctx = Context::open(project)?;
+    if let Some(prior) = ctx.repo.selection_receipt(key)? {
+        let previous = match &prior.operation {
+            Operation::GitRebasePrepare { draft, .. } => draft.previous.as_deref(),
+            Operation::GitRebaseHere { preparation, .. } => preparation.as_deref(),
+            _ => None,
+        };
+        return if previous == Some(preparation) {
+            Ok(prior)
+        } else {
+            Err(Error::RequestKeyReuse(key.to_owned()))
+        };
+    }
+    require_no_pending(&ctx.repo.connection, Some(ctx.repo.worktree))?;
+    let from = ctx.repo.status()?;
+    let retained = require_draft(
+        &ctx.repo.connection,
+        ctx.repo.worktree,
+        preparation,
+        from,
+        Some(DraftKind::GitRebase),
+    )?;
+    let Operation::GitRebasePrepare {
+        name: target,
+        draft,
+    } = retained.operation
+    else {
+        return Err(invalid("missing Git replay checkpoint"));
+    };
+    draft.require_pin(&ctx.repo.connection)?;
+    let progress = ctx.repo.prepare_replay_until_conflict(
+        switch_revision(from)?,
+        draft.checkpoint.base,
+        draft.checkpoint.onto,
+        StagedObjects::default(),
+        Some(restack::Resolution {
+            checkpoint: &draft.checkpoint,
+            root: from.root,
+        }),
+    )?;
+    // No remote access: the verified prefix and imported commits were admitted
+    // with each checkpoint. This isolated store supplies stock Git syntax checks.
+    let git = crate::git::StagedGit::init()?;
+    match progress {
+        restack::ReplayProgress::Blocked {
+            checkpoint,
+            candidate,
+            mut objects,
+        } => {
+            let prefix_tip = checkpoint
+                .prefix
+                .last()
+                .ok_or_else(|| invalid("replay failed to advance its prefix"))?
+                .after;
+            ctx.repo
+                .plan_git_replay(&git.store, prefix_tip, &mut objects, &mut None)?;
+            let draft = GitReplayDraft {
+                checkpoint,
+                previous: Some(preparation.to_owned()),
+                ..*draft
+            };
+            ctx.guard(&ctx.repo.connection)?;
+            ctx.repo.publish_with(
+                from.generation,
+                key,
+                Mutation::GitRebasePrepare {
+                    name: &target,
+                    draft: &draft,
+                    root: candidate,
+                },
+                |tx| Install::Replay(objects, None).install(tx),
+            )
+        }
+        restack::ReplayProgress::Complete(mut replay) => {
+            ctx.repo
+                .plan_git_replay(&git.store, replay.tip, &mut replay.objects, &mut None)?;
+            prepare_git_rebase_move(&mut ctx, key, preparation, from, target, *draft, replay)?
+                .apply(&mut ctx)
+        }
+    }
+}
+
+fn prepare_git_rebase_move(
+    ctx: &mut Context,
+    key: &str,
+    preparation: &str,
+    from: Selection,
+    target: BranchName,
+    draft: GitReplayDraft,
+    replay: restack::PreparedRestack,
+) -> Result<Prepared> {
+    let spec = MoveSpec {
+        from,
+        to: next(from, replay.tip, replay.root)?,
+        previous: Some(target.clone()),
+        target,
+        upstream: Some((draft.upstream, draft.pin)),
+        preparation: Some(preparation.to_owned()),
+    };
+    prepare_move(
+        ctx,
+        key,
+        spec,
+        Admission::GitRebase(git_update::PreparedReplayHere {
+            replay,
+            origins: None,
+            projected_base: draft.projected_base,
+        }),
+    )
 }
 
 fn prepare_git(
@@ -1014,7 +1197,7 @@ fn prepare_move(
             projected_base,
         }) => (
             ctx.repo
-                .load_roots_with([from.root, to.root], |id| replay.objects.read(id))?,
+                .load_roots_with([live_basis, to.root], |id| replay.objects.read(id))?,
             None,
             Some(replay.scope),
             projected_base,
@@ -1262,7 +1445,7 @@ impl Plan {
         }
         if let Some(preparation) = &self.preparation {
             let draft = require_draft(connection, self.worktree, preparation, current, None)?;
-            self.verify_draft(&draft)?;
+            self.verify_draft(connection, &draft)?;
         } else {
             require_no_draft(connection, self.worktree)?;
         }

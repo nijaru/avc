@@ -635,6 +635,14 @@ pub(super) fn undo_selection(
             "undo cannot reverse a workspace advance, merge or cherry-pick",
         ));
     }
+    if matches!(
+        original.operation,
+        Operation::GitRebasePrepare { .. } | Operation::GitRebaseCancel { .. }
+    ) {
+        return Err(invalid(
+            "undo cannot change Git replay preparation state; use git update --cancel",
+        ));
+    }
     if matches!(original.operation, Operation::RestackHere { .. }) {
         return Err(invalid(
             "undo cannot reverse the file effects of restack --here",

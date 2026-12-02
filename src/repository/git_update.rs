@@ -150,19 +150,20 @@ pub(super) fn read_update(
 /// immutable plan binds that projection without needing Git during recovery.
 pub(super) fn verify_replay_observation(
     connection: &Connection,
-    scope: &RestackScope,
+    base: Id,
+    onto: Id,
     pinned: Id,
     projected_base: Option<crate::git::GitOid>,
 ) -> Result<()> {
     let mismatch = || invalid("workspace replay does not match its Git observation");
     let Some(base_oid) = projected_base else {
-        return if scope.onto() == pinned {
+        return if onto == pinned {
             Ok(())
         } else {
             Err(mismatch())
         };
     };
-    if scope.onto() == pinned {
+    if onto == pinned {
         return Err(mismatch());
     }
     let claims = OriginScope::load(connection)?;
@@ -182,7 +183,7 @@ pub(super) fn verify_replay_observation(
         return Err(mismatch());
     }
     let mut expected = original.oid;
-    let mut cursor = scope.onto();
+    let mut cursor = onto;
     for index in 0..MAX_REPLAY {
         let (revision, commit) = read(cursor)?;
         if expected != commit.oid
@@ -194,7 +195,7 @@ pub(super) fn verify_replay_observation(
         else {
             return Err(mismatch());
         };
-        if *parent == scope.base() {
+        if *parent == base {
             return if *parent_oid == base_oid {
                 Ok(())
             } else {
@@ -648,6 +649,38 @@ pub(super) fn prepare_rebase_here(
     observed: &TrackedGit,
     https: &crate::git::GitHttpsOptions,
 ) -> Result<PreparedReplayHere> {
+    with_replay_base(
+        repo,
+        previous,
+        observed,
+        https,
+        |store, base, onto, objects, mut origins, projected_base| {
+            let mut replay = repo.prepare_git_restack_with(previous, base, onto, objects)?;
+            repo.plan_git_replay(store, replay.tip, &mut replay.objects, &mut origins)?;
+            Ok(PreparedReplayHere {
+                replay,
+                origins,
+                projected_base,
+            })
+        },
+    )
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn with_replay_base<T>(
+    repo: &Repository,
+    previous: Id,
+    observed: &TrackedGit,
+    https: &crate::git::GitHttpsOptions,
+    run: impl FnOnce(
+        &crate::git::GitStore,
+        Id,
+        Id,
+        StagedObjects,
+        Option<git_bridge::StagedOrigins>,
+        Option<crate::git::GitOid>,
+    ) -> Result<T>,
+) -> Result<T> {
     let (root, original) = checked_observation(repo, observed)?;
     crate::git::with_upstream_store(&observed.upstream, observed.commit, https, |store| {
         let exported = repo.prepare_git_export(store, previous)?;
@@ -666,7 +699,7 @@ pub(super) fn prepare_rebase_here(
             ));
         }
         store.connected(observed.commit)?;
-        let (onto, objects, mut origins, projected_base) = if anchor {
+        let (onto, objects, origins, projected_base) = if anchor {
             // Preserve the original snapshot-only rebase mode above a
             // parentless Git anchor. This also permits upstream Git merges.
             (observed.tip.revision, StagedObjects::default(), None, None)
@@ -679,13 +712,7 @@ pub(super) fn prepare_rebase_here(
                 Some(projected),
             )
         };
-        let mut replay = repo.prepare_git_restack_with(previous, base, onto, objects)?;
-        repo.plan_git_replay(store, replay.tip, &mut replay.objects, &mut origins)?;
-        Ok(PreparedReplayHere {
-            replay,
-            origins,
-            projected_base,
-        })
+        run(store, base, onto, objects, origins, projected_base)
     })
 }
 

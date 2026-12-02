@@ -158,17 +158,23 @@ The command keeps the branch attached, preserves unrelated edits, and leaves the
 
 The receipt lists both revision IDs for each rewritten commit. ChangeIds and authoring metadata are preserved, and original revisions remain readable. Replay conflicts and obstructing live changes stop before working files change. An interruption after file changes start uses `branch resume` or `branch abort`, just like the [same-folder fast-forward](#fast-forward-in-your-current-working-directory). Resume and exact receipt retries do not contact Git. For replay above an original snapshot anchor, add `--to ../project-updated` if you want all live files to stay in the old, then-detached directory. If the upstream already contains your exact head, omit `--rebase` for a same-folder fast-forward. If a shared-prefix advance is not linear and your branch permits a new merge commit, see [the linked-directory integration workflow](#keep-the-shared-prefix-and-replay-unpublished-commits).
 
-To handle conflicts explicitly, fetch and inspect the new anchor:
+### Resolve a replay without leaving the editor
+
+If same-folder replay stops on a conflict, prepare it against the same fetched tip:
 
 ```sh
-avc --experimental git fetch --upstream origin/main
-avc git upstream show origin/main
-avc --experimental rebase --onto NEW_ANCHOR_REVISION
+avc --experimental git update --upstream origin/main --rebase --prepare
+avc diff --saved
+avc show PATH
+avc --experimental source resolve PATH --expect CONFLICT --file SEPARATE_FILE
+avc --experimental git update --continue PREPARATION
 ```
 
-Use the native `revision=` from `upstream show`, not the Git OID. This replays **one native commit**. For multiple commits, [restack](ux.md#atomic-linear-restacking) the exact range that has not already integrated. `rebase` and `restack` do not infer that range or prove ancestry across a foreign boundary. Do not replay a commit already present upstream or use this as a shortcut for an unknown or rewritten history.
+The preparation puts the conflicting step in saved source without moving the branch or changing live files. Enter its printed key, also shown by `avc status`. Continue accepts the resolved source for that commit, preserving its metadata. If another commit conflicts, resolve that step and continue with the **new** preparation key. Only when the entire replay is ready does AVC apply the checked file changes and move the branch. Preserve overlapping live edits before continuing, and save any editor buffers before the final move.
 
-Replay changes the local commit and saved source, not the working files. If it produces a conflict, [inspect the variants and resolve it](ux.md#resolve-one-exact-conflict), then run `avc --experimental amend` to record the saved resolution. Push still checks that the exact new Git parent is current. Before resuming edits, open the rewritten tip with `avc --experimental worktree add ../updated`; committing live paths from the old directory can put the old bytes back. To keep a named branch when moving, detach it first, then open the tip with `worktree add ../updated --branch NAME`.
+Continue needs local Git for projection checks but does not contact the remote. Fetching a newer observation of this upstream, even at the same Git commit, invalidates the preparation. Cancel it and start again; AVC never substitutes the new observation mid-replay. Cancel with `avc --experimental git update --cancel PREPARATION`; it restores the original saved source and does not write working files. If the final move was interrupted, resume it or abort its lease first. Aborting does not undo any file changes that already happened.
+
+Each preparation or continuation has its own request key. Use `avc receipt KEY` or retry with the exact `--request-key KEY` and arguments after losing a reply. The linked-directory `--to` workflow still refuses conflicts.
 
 ### Local mixed-team timing baseline
 

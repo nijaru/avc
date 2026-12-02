@@ -864,14 +864,35 @@ struct GitFetch {
 #[derive(Args)]
 struct GitUpdate {
     /// Use the last fetched snapshot of this bound upstream.
-    #[usage(long)]
-    upstream: RefName,
+    #[usage(long, conflicts("--continue", "--cancel"))]
+    upstream: Option<RefName>,
     /// Put the updated branch in this unused directory, leaving current files alone.
     #[usage(long)]
     to: Option<PathBuf>,
     /// Replay unpublished linear commits here (or in the new worktree with --to).
     #[usage(long)]
     rebase: bool,
+    /// Save the first unresolved step of a same-directory rebase.
+    #[usage(
+        long,
+        requires("--rebase", "--upstream"),
+        conflicts("--to", "--merge", "--continue", "--cancel")
+    )]
+    prepare: bool,
+    /// Accept the saved resolution for this exact replay preparation.
+    #[usage(
+        long,
+        value_name = "PREPARATION",
+        conflicts("--cancel", "--rebase", "--to", "--merge")
+    )]
+    r#continue: Option<String>,
+    /// Cancel this exact replay preparation without changing live files.
+    #[usage(
+        long,
+        value_name = "PREPARATION",
+        conflicts("--rebase", "--to", "--merge")
+    )]
+    cancel: Option<String>,
     /// Keep shared native history in a merge commit in --to.
     #[usage(long, requires("--to"))]
     merge: bool,
@@ -1518,22 +1539,29 @@ fn status(location: &Project, args: StatusArgs) -> Result<()> {
     };
     let prepared_operation = if let Some(draft) = &report.preparation {
         use avc::repository::Operation;
-        let (title, command, subject, shelf) = match &draft.operation {
-            Operation::MergePrepare { parent, .. } => ("Merge", "merge", parent.to_string(), false),
+        let (title, command, subject) = match &draft.operation {
+            Operation::MergePrepare { parent, .. } => ("Merge", "merge", parent.to_string()),
             Operation::PickPrepare { picked, .. } => {
-                ("Cherry-pick", "cherry-pick", picked.to_string(), false)
+                ("Cherry-pick", "cherry-pick", picked.to_string())
             }
-            Operation::RevertPrepare { reverted, .. } => {
-                ("Revert", "revert", reverted.to_string(), false)
-            }
+            Operation::RevertPrepare { reverted, .. } => ("Revert", "revert", reverted.to_string()),
             Operation::ShelfPrepare { source, .. } => {
-                ("Application", "shelf", format!("shelf {source}"), true)
+                ("Application", "shelf", format!("shelf {source}"))
             }
+            Operation::GitRebasePrepare { draft, .. } => (
+                "Git replay",
+                "Git replay",
+                draft.checkpoint.blocked.to_string(),
+            ),
             _ => return Err("invalid active integration receipt".into()),
         };
         let key = &draft.request_key;
         outln!("{title} of {subject} is prepared ({key}).")?;
-        if shelf {
+        if command == "Git replay" {
+            outln!(
+                "Resolve the saved source, then run `avc --experimental git update --continue {key}` or `avc --experimental git update --cancel {key}`.\n"
+            )?;
+        } else if command == "shelf" {
             outln!(
                 "Resolve the saved source, then run `avc --experimental shelf finish {key}` or `avc --experimental shelf cancel {key}`.\n"
             )?;
@@ -2427,6 +2455,23 @@ fn report_workspace_move(
     }
 }
 
+fn print_git_rebase_progress(receipt: &SelectionReceipt) -> Result<()> {
+    if let avc::repository::Operation::GitRebasePrepare { draft, .. } = &receipt.operation {
+        print_receipt(receipt)?;
+        outln!(
+            "Replay stopped at {}. Branch and live files unchanged.",
+            draft.checkpoint.blocked
+        )?;
+        outln!(
+            "Review `avc diff --saved`, resolve the saved conflicts, then run `avc --experimental git update --continue {}`.",
+            receipt.request_key
+        )?;
+        Ok(())
+    } else {
+        print_workspace_move(receipt)
+    }
+}
+
 fn print_workspace_move(receipt: &SelectionReceipt) -> Result<()> {
     use avc::repository::Operation;
     match &receipt.operation {
@@ -2601,12 +2646,27 @@ fn print_receipt(receipt: &SelectionReceipt) -> Result<()> {
             branch,
             upstream,
             generation,
+            preparation,
             ..
         } => format!(
-            " operation=git-rebase-here branch={} upstream={} upstream-generation={generation}",
+            " operation=git-rebase-here branch={} upstream={} upstream-generation={generation}{}",
             branch.as_str().escape_debug(),
             upstream.as_str().escape_debug(),
+            preparation
+                .as_ref()
+                .map_or_else(String::new, |key| format!(" preparation={key}")),
         ),
+        avc::repository::Operation::GitRebasePrepare { name, draft } => format!(
+            " operation=git-rebase-prepare branch={} upstream={} upstream-generation={} blocked={} rewritten={}",
+            name.as_str().escape_debug(),
+            draft.upstream.as_str().escape_debug(),
+            draft.pin.generation,
+            draft.checkpoint.blocked,
+            draft.checkpoint.prefix.len()
+        ),
+        avc::repository::Operation::GitRebaseCancel { preparation } => {
+            format!(" operation=git-rebase-cancel preparation={preparation}")
+        }
         avc::repository::Operation::RestackHere {
             branch, base, onto, ..
         } => format!(
@@ -3696,6 +3756,40 @@ fn run(cli: CommandLine) -> Result<()> {
                 }
                 GitCommand::Fetch(args) => print_ref_receipt(&fetch_git(&mut repo, args, &https)?)?,
                 GitCommand::Update(args) => {
+                    let key = args.request_key.map_or_else(new_request_key, Ok)?;
+                    errln!("Git update request: {}", key.escape_debug())?;
+                    let pending_hint = |_: &avc::repository::Error| {
+                        if matches!(Repository::pending_switch(project), Ok(Some(_))) {
+                            let _ = errln!(
+                                "An update is pending. Run `avc status` for recovery steps."
+                            );
+                        }
+                    };
+                    if let Some(preparation) = args.r#continue.or(args.cancel.clone()) {
+                        if !https.is_empty() {
+                            return Err("HTTPS options cannot be used when continuing or cancelling a replay".into());
+                        }
+                        drop(repo);
+                        if args.cancel.is_some() {
+                            return print_receipt(&Repository::cancel_git_rebase(
+                                project,
+                                &preparation,
+                                &key,
+                            )?);
+                        }
+                        let receipt = Repository::continue_git_rebase(project, &preparation, &key)
+                            .inspect_err(pending_hint)?;
+                        return print_git_rebase_progress(&receipt);
+                    }
+                    let upstream = args
+                        .upstream
+                        .ok_or("git update needs --upstream, --continue, or --cancel")?;
+                    if args.prepare {
+                        drop(repo);
+                        return print_git_rebase_progress(&Repository::prepare_git_rebase(
+                            project, &upstream, &key, &https,
+                        )?);
+                    }
                     let author;
                     let message;
                     let mode = if args.merge {
@@ -3705,7 +3799,7 @@ fn run(cli: CommandLine) -> Result<()> {
                             .ok_or("git update --merge needs --author or AVC_AUTHOR")?;
                         message = args
                             .message
-                            .unwrap_or_else(|| format!("Merge {}", args.upstream.as_str()));
+                            .unwrap_or_else(|| format!("Merge {}", upstream.as_str()));
                         if args.rebase {
                             GitUpdateMode::MergeRebase {
                                 author: &author,
@@ -3722,20 +3816,10 @@ fn run(cli: CommandLine) -> Result<()> {
                     } else {
                         GitUpdateMode::Advance
                     };
-                    let key = match args.request_key {
-                        Some(key) => key,
-                        None => new_request_key()?,
-                    };
-                    errln!("Git update request: {}", key.escape_debug())?;
                     drop(repo);
                     if let Some(to) = &args.to {
                         let receipt = Repository::update_git_worktree(
-                            project,
-                            &args.upstream,
-                            to,
-                            &key,
-                            &https,
-                            mode,
+                            project, &upstream, to, &key, &https, mode,
                         )?;
                         print_receipt(&receipt)?;
                         outln!(
@@ -3748,13 +3832,7 @@ fn run(cli: CommandLine) -> Result<()> {
                             Repository::advance_git_here
                         };
                         let receipt =
-                            update(project, &args.upstream, &key, &https).inspect_err(|_| {
-                                if matches!(Repository::pending_switch(project), Ok(Some(_))) {
-                                    let _ = errln!(
-                                        "An update is pending. Run `avc status` for recovery steps."
-                                    );
-                                }
-                            })?;
+                            update(project, &upstream, &key, &https).inspect_err(pending_hint)?;
                         print_workspace_move(&receipt)?;
                     }
                 }

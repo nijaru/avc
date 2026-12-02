@@ -327,7 +327,9 @@ impl Repository {
         let tx = self.connection.unchecked_transaction()?;
         let selected = selection(&tx, self.worktree)?;
         let basis = branch_switch::active_draft(&tx, self.worktree, selected)?
-            .map_or(selected.root, |draft| draft.before.root);
+            .map_or(Ok(selected.root), |draft| {
+                branch_switch::draft_basis(&tx, &draft)
+            })?;
         tx.commit()?;
         Ok((selected, basis))
     }

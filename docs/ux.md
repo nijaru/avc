@@ -60,6 +60,17 @@ Run `avc --experimental branch detach` before giving up a worktree. It keeps the
 
 Detach before retiring a linked directory. If the directory is lost, or you restored its database backup, run `avc --experimental branch release NAME` from the primary project. It freezes the lost worktree's authored tip without changing either selection's source or any files. It refuses an intact original worktree. Use `worktree add --branch` to reopen the authored tip; this does not recover live edits or rebind the old directory.
 
+### Rename or remove a local branch
+
+Switch away from a branch (or detach it) before renaming it. From a branch that already contains a finished topic, you can remove the topic name:
+
+```sh
+avc --experimental branch rename old-name new-name
+avc --experimental branch delete finished-topic
+```
+
+Delete verifies the detached branch's exact tip is in the attached branch's authored history, including either parent of a merge. A squash or rebase that replaced the tip does not count as merging that exact revision. Neither command touches files, published refs, or saved edits, and neither can take a branch reserved by an interrupted switch. To check an uncertain result, use `avc branch receipt KEY` with the printed key. The receipt keeps the old tip; to reopen it, run `avc --experimental worktree add NEW_DIR --revision ID`. You can reuse the old branch name. Replaying the original command with its request key does not change a new branch at that name.
+
 ## 2. Starting and cloning
 
 **Available Git clone (Linux or macOS):** [`avc --experimental git clone URL PATH --branch NAME`](git.md#clone-one-git-branch) opens a fresh native project at a branch's current source. It starts a local branch and records `origin/NAME` for later fetch and push. The older Git ancestry remains a foreign boundary. Use `--commit` to require a particular fetched tip. [Fetch and push](git.md#fetch-and-push-a-bound-branch) use the named binding; fetch updates the recorded upstream snapshot, and push publishes the current commit under the last accepted Git tip. Neither touches working files.

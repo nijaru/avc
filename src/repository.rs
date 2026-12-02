@@ -42,12 +42,14 @@ pub const MAX_OBJECTS: usize = 100_000;
 const MAX_REQUEST_BYTES: usize = 1024;
 const APPLICATION_ID: i64 = 0x41564331;
 // Native peer receipts do not change the portable history framing.
-const SCHEMA_VERSION: i64 = 39;
+const SCHEMA_VERSION: i64 = 40;
 const PRIMARY_WORKTREE: i64 = 1;
 
 mod backup;
 mod branch;
-pub use branch::{BranchAction, BranchInfo, BranchLocation, BranchName};
+pub use branch::{
+    BranchAction, BranchInfo, BranchLocation, BranchName, BranchNameChange, BranchNameReceipt,
+};
 mod branch_switch;
 pub use branch_switch::BranchAdvanceBasis;
 mod capture;
@@ -1294,8 +1296,8 @@ CREATE TABLE branches (
 CREATE TABLE branch_switches (
     request_key TEXT PRIMARY KEY CHECK(length(request_key) = 38 AND substr(request_key, 1, 6) = 'local-'),
     worktree INTEGER NOT NULL REFERENCES worktrees(worktree),
-    target TEXT NOT NULL REFERENCES branches(name),
-    previous TEXT REFERENCES branches(name),
+    target TEXT NOT NULL CHECK(length(CAST(target AS BLOB)) BETWEEN 1 AND 1024),
+    previous TEXT CHECK(length(CAST(previous AS BLOB)) BETWEEN 1 AND 1024),
     generation INTEGER NOT NULL CHECK(generation BETWEEN 0 AND 9223372036854775806),
     before_revision BLOB NOT NULL REFERENCES objects(id),
     after_revision BLOB NOT NULL REFERENCES objects(id),
@@ -1316,6 +1318,10 @@ CREATE TABLE branch_switches (
 CREATE INDEX switch_pending_upstream ON branch_switches(upstream) WHERE state = 0 AND upstream IS NOT NULL;
 CREATE UNIQUE INDEX switch_pending_worktree ON branch_switches(worktree) WHERE state = 0;
 CREATE UNIQUE INDEX switch_pending_target ON branch_switches(target) WHERE state = 0;
+CREATE TRIGGER switch_plan_names BEFORE INSERT ON branch_switches
+WHEN NOT EXISTS(SELECT 1 FROM branches WHERE name = NEW.target) OR
+    (NEW.previous IS NOT NULL AND NOT EXISTS(SELECT 1 FROM branches WHERE name = NEW.previous AND worktree = NEW.worktree))
+BEGIN SELECT RAISE(ABORT, 'workspace move requires live branch names at admission'); END;
 CREATE TRIGGER switch_plan_observation BEFORE INSERT ON branch_switches
 WHEN NEW.upstream IS NOT NULL AND NOT EXISTS (
     SELECT 1 FROM operations r JOIN git_origins o ON o.revision = NEW.after_revision AND o.commit_oid = r.git_commit
@@ -1341,6 +1347,26 @@ BEGIN SELECT RAISE(ABORT, 'branch switch pending; resume or abort in the affecte
 CREATE TRIGGER switch_target_lease BEFORE UPDATE ON branches
 WHEN EXISTS(SELECT 1 FROM branch_switches WHERE target = OLD.name AND state = 0)
 BEGIN SELECT RAISE(ABORT, 'branch reserved by a pending switch'); END;
+CREATE TRIGGER branch_move_name BEFORE UPDATE OF name ON branches
+WHEN NEW.name != OLD.name AND (OLD.worktree IS NOT NULL OR EXISTS(
+    SELECT 1 FROM branch_switches WHERE state = 0 AND (target = OLD.name OR previous = OLD.name)
+)) BEGIN SELECT RAISE(ABORT, 'cannot rename an attached or reserved branch'); END;
+CREATE TRIGGER branch_remove_name BEFORE DELETE ON branches
+WHEN OLD.worktree IS NOT NULL OR EXISTS(
+    SELECT 1 FROM branch_switches WHERE state = 0 AND (target = OLD.name OR previous = OLD.name)
+) BEGIN SELECT RAISE(ABORT, 'cannot delete an attached or reserved branch'); END;
+CREATE TABLE branch_name_changes (
+    request_key TEXT PRIMARY KEY CHECK(length(CAST(request_key AS BLOB)) BETWEEN 1 AND 1024),
+    name TEXT NOT NULL CHECK(length(CAST(name AS BLOB)) BETWEEN 1 AND 1024),
+    tip BLOB NOT NULL REFERENCES objects(id) CHECK(length(tip) = 33 AND substr(tip, 1, 1) = X'05'),
+    renamed_to TEXT CHECK(renamed_to != name AND length(CAST(renamed_to AS BLOB)) BETWEEN 1 AND 1024),
+    merged_into BLOB REFERENCES objects(id) CHECK(length(merged_into) = 33 AND substr(merged_into, 1, 1) = X'05'),
+    CHECK((renamed_to IS NULL) != (merged_into IS NULL))
+) STRICT;
+CREATE TRIGGER branch_name_changes_no_update BEFORE UPDATE ON branch_name_changes
+BEGIN SELECT RAISE(ABORT, 'immutable branch name receipt'); END;
+CREATE TRIGGER branch_name_changes_no_delete BEFORE DELETE ON branch_name_changes
+BEGIN SELECT RAISE(ABORT, 'retained branch name receipt'); END;
 CREATE TABLE merge_drafts (
     worktree INTEGER PRIMARY KEY REFERENCES selection(worktree),
     preparation TEXT NOT NULL UNIQUE REFERENCES operations(request_key) DEFERRABLE INITIALLY DEFERRED

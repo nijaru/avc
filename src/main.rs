@@ -6,9 +6,9 @@ use avc::git::{
 };
 use avc::repository::BranchAdvanceBasis;
 use avc::repository::{
-    BranchAction, BranchLocation, BranchName, CaptureScope, GitPushObservation, GitPushReceipt,
-    GitPushResult, GitUpdateMode, HunkSelection, RefName, RefOperation, RefReceipt, RefValue,
-    Repository, Selection, SelectionReceipt,
+    BranchAction, BranchLocation, BranchName, BranchNameChange, BranchNameReceipt, CaptureScope,
+    GitPushObservation, GitPushReceipt, GitPushResult, GitUpdateMode, HunkSelection, RefName,
+    RefOperation, RefReceipt, RefValue, Repository, Selection, SelectionReceipt,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use avc::repository::{NativeFetchTarget, NativePublication, TlsPeer, serve_native};
@@ -237,6 +237,10 @@ enum BranchCommand {
     Detach(BranchDetach),
     /// Free a branch held by a lost linked directory. Run in the primary project.
     Release(BranchTarget),
+    Rename(BranchRename),
+    Delete(BranchDelete),
+    /// Show the recorded result of a branch rename or deletion.
+    Receipt(ReceiptArgs),
     /// Switch branches in this directory without discarding local edits.
     Switch(BranchTarget),
     /// Fast-forward the branch you're working on to an exact native revision.
@@ -251,6 +255,23 @@ enum BranchCommand {
 #[derive(Args)]
 struct BranchTarget {
     name: BranchName,
+}
+/// Rename a detached branch without changing the tip or files.
+#[derive(Args)]
+struct BranchRename {
+    name: BranchName,
+    to: BranchName,
+    /// Retry a previous rename using its printed request key.
+    #[usage(long)]
+    request_key: Option<String>,
+}
+/// Delete a detached branch whose tip is in the current branch's history.
+#[derive(Args)]
+struct BranchDelete {
+    name: BranchName,
+    /// Retry a previous deletion using its printed request key.
+    #[usage(long)]
+    request_key: Option<String>,
 }
 #[derive(Args)]
 struct BranchDetach;
@@ -1839,6 +1860,39 @@ fn native_pull(project: &Path, args: &NativePull) -> Result<()> {
     }
 }
 
+fn publish_branch_name(
+    repo: &mut Repository,
+    name: &BranchName,
+    action: BranchNameChange,
+    key: Option<String>,
+) -> Result<()> {
+    let key = key.map_or_else(new_request_key, Ok)?;
+    errln!("Branch name request: --request-key {key}")?;
+    print_branch_name_receipt(&repo.change_detached_branch_name(name, action, &key)?)
+}
+
+fn print_branch_name_receipt(receipt: &BranchNameReceipt) -> Result<()> {
+    match &receipt.change {
+        BranchNameChange::Rename(target) => outln!(
+            "Renamed branch {:?} to {:?}.",
+            receipt.name.as_str(),
+            target.as_str()
+        )?,
+        BranchNameChange::DeleteMerged => {
+            outln!("Deleted merged branch {:?}.", receipt.name.as_str())?
+        }
+    }
+    outln!(
+        "Retained tip: {}. Request: {}. Files unchanged.",
+        receipt.tip,
+        receipt.key.escape_debug()
+    )?;
+    if let Some(merged_into) = receipt.merged_into {
+        outln!("Tip was contained in {merged_into}.")?;
+    }
+    Ok(())
+}
+
 fn print_git_push(receipt: &GitPushReceipt) -> Result<()> {
     outln!(
         "upstream={} remote={:?} branch={:?} generation={} expected={} candidate={} revision={} request={} publication={}",
@@ -2655,6 +2709,8 @@ fn run(cli: CommandLine) -> Result<()> {
                     | BranchCommand::Attach(_)
                     | BranchCommand::Detach(_)
                     | BranchCommand::Release(_)
+                    | BranchCommand::Rename(_)
+                    | BranchCommand::Delete(_)
                     | BranchCommand::Switch(_)
                     | BranchCommand::Advance(_)
                     | BranchCommand::Resume(_)
@@ -3026,8 +3082,34 @@ fn run(cli: CommandLine) -> Result<()> {
             unreachable!()
         }
         Command::Branch(args) => {
+            let command = match args.command {
+                BranchCommand::Rename(args) => {
+                    return publish_branch_name(
+                        &mut repo,
+                        &args.name,
+                        BranchNameChange::Rename(args.to),
+                        args.request_key,
+                    );
+                }
+                BranchCommand::Delete(args) => {
+                    return publish_branch_name(
+                        &mut repo,
+                        &args.name,
+                        BranchNameChange::DeleteMerged,
+                        args.request_key,
+                    );
+                }
+                BranchCommand::Receipt(args) => {
+                    return print_branch_name_receipt(
+                        &repo
+                            .branch_name_receipt(&args.request_key)?
+                            .ok_or("no such branch name receipt")?,
+                    );
+                }
+                command => command,
+            };
             let (selection, current) = repo.branch_context()?;
-            let (action, name, verb) = match args.command {
+            let (action, name, verb) = match command {
                 BranchCommand::New(args) => (BranchAction::New, args.name, "Created and attached"),
                 BranchCommand::Attach(args) => (BranchAction::Attach, args.name, "Attached"),
                 BranchCommand::Detach(_) => (
@@ -3038,6 +3120,9 @@ fn run(cli: CommandLine) -> Result<()> {
                 BranchCommand::List(_)
                 | BranchCommand::Path(_)
                 | BranchCommand::Release(_)
+                | BranchCommand::Rename(_)
+                | BranchCommand::Delete(_)
+                | BranchCommand::Receipt(_)
                 | BranchCommand::Switch(_)
                 | BranchCommand::Advance(_)
                 | BranchCommand::Resume(_)

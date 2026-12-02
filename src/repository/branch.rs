@@ -58,6 +58,30 @@ pub enum BranchLocation {
     Detached,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BranchNameChange {
+    Rename(BranchName),
+    DeleteMerged,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BranchNameReceipt {
+    pub key: String,
+    pub name: BranchName,
+    pub tip: Id,
+    pub change: BranchNameChange,
+    pub merged_into: Option<Id>,
+}
+
+impl BranchNameReceipt {
+    fn require_intent(self, name: &BranchName, change: &BranchNameChange) -> Result<Self> {
+        if self.name != *name || self.change != *change {
+            return Err(Error::RequestKeyReuse(self.key));
+        }
+        Ok(self)
+    }
+}
+
 impl Repository {
     /// Return the selection and its attached branch from the same read snapshot.
     pub fn branch_context(&self) -> Result<(Selection, Option<BranchName>)> {
@@ -134,6 +158,112 @@ impl Repository {
         Ok(result)
     }
 
+    /// Look up a durable branch-name outcome independently of the current names.
+    pub fn branch_name_receipt(&self, key: &str) -> Result<Option<BranchNameReceipt>> {
+        self.ensure_idle()?;
+        let prior = name_receipt(&self.connection, key)?;
+        if prior.is_some() {
+            durability_fence(&self.connection)?;
+        }
+        Ok(prior)
+    }
+
+    /// Rename a detached branch or remove it if its exact tip is in the current
+    /// attached branch's authored history. Neither operation moves any files.
+    pub fn change_detached_branch_name(
+        &mut self,
+        name: &BranchName,
+        change: BranchNameChange,
+        key: &str,
+    ) -> Result<BranchNameReceipt> {
+        self.ensure_idle()?;
+        if let Some(prior) = self.branch_name_receipt(key)? {
+            return prior.require_intent(name, &change);
+        }
+        let proof = if change == BranchNameChange::DeleteMerged {
+            let (basis, active) = self.branch_context()?;
+            let active = active.ok_or_else(|| {
+                invalid("attach the branch that contains the merged history first")
+            })?;
+            let head = basis
+                .revision
+                .ok_or_else(|| invalid("attached branch has no authored revision"))?;
+            let mut budget = limits();
+            budget.bytes = usize::MAX;
+            Some((
+                basis,
+                active,
+                head,
+                self.verify_graph([head], budget, |_| Ok(None))?,
+            ))
+        } else {
+            None
+        };
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(prior) = name_receipt(&tx, key)? {
+            let prior = prior.require_intent(name, &change)?;
+            tx.commit()?;
+            durability_fence(&self.connection)?;
+            return Ok(prior);
+        }
+        branch_switch::require_available(&tx, name)?;
+        let (owner, tip) = stored(&tx, name)?.ok_or_else(|| invalid("unknown branch"))?;
+        if owner.is_some() {
+            return Err(invalid(
+                "branch is attached; switch away or detach it first",
+            ));
+        }
+        let tip = Id::from_bytes(
+            tip.as_deref()
+                .ok_or_else(|| invalid("detached branch has no tip"))?,
+        )?;
+        let (renamed_to, merged_into) = match (&change, proof) {
+            (BranchNameChange::Rename(target), None) => {
+                branch_switch::require_available(&tx, target)?;
+                if stored(&tx, target)?.is_some() {
+                    return Err(invalid("destination branch already exists"));
+                }
+                tx.execute(
+                    "UPDATE branches SET name = ?1 WHERE name = ?2",
+                    params![target.as_str(), name.as_str()],
+                )?;
+                (Some(target.as_str()), None)
+            }
+            (BranchNameChange::DeleteMerged, Some((basis, active, head, graph))) => {
+                if selection(&tx, self.worktree)? != basis
+                    || attached(&tx, self.worktree)?.as_ref() != Some(&active)
+                {
+                    return Err(invalid(
+                        "the current branch changed during merge verification",
+                    ));
+                }
+                if !graph.contains(&tip) {
+                    return Err(invalid(
+                        "branch tip is not in the current branch's authored history",
+                    ));
+                }
+                tx.execute("DELETE FROM branches WHERE name = ?1", [name.as_str()])?;
+                (None, Some(head))
+            }
+            _ => unreachable!("branch name action and verification disagree"),
+        };
+        let merged_bytes = merged_into.map(Id::to_bytes).transpose()?;
+        tx.execute(
+            "INSERT INTO branch_name_changes(request_key, name, tip, renamed_to, merged_into) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![key, name.as_str(), tip.to_bytes()?.as_slice(), renamed_to, merged_bytes.as_ref().map(<[u8; 33]>::as_slice)],
+        )?;
+        tx.commit()?;
+        Ok(BranchNameReceipt {
+            key: key.into(),
+            name: name.clone(),
+            tip,
+            change,
+            merged_into,
+        })
+    }
+
     /// Change attachment without changing saved or live source. The generation
     /// fence prevents commands prepared before the change from moving the branch.
     pub fn change_branch(
@@ -156,6 +286,30 @@ impl Repository {
             },
         )
     }
+}
+
+fn name_receipt(connection: &Connection, key: &str) -> Result<Option<BranchNameReceipt>> {
+    check_request_key(key)?;
+    let raw = connection.query_row(
+        "SELECT name, tip, renamed_to, merged_into FROM branch_name_changes WHERE request_key = ?1",
+        [key],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, [u8; 33]>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, Option<[u8; 33]>>(3)?)),
+    ).optional()?;
+    raw.map(|(name, tip, renamed_to, merged_into)| {
+        let (change, merged_into) = match (renamed_to, merged_into) {
+            (Some(name), None) => (BranchNameChange::Rename(name.parse()?), None),
+            (None, Some(head)) => (BranchNameChange::DeleteMerged, Some(Id::from_bytes(&head)?)),
+            _ => return Err(invalid("invalid branch name receipt")),
+        };
+        Ok(BranchNameReceipt {
+            key: key.into(),
+            name: name.parse()?,
+            tip: Id::from_bytes(&tip)?,
+            change,
+            merged_into,
+        })
+    })
+    .transpose()
 }
 
 pub(super) fn attached(connection: &Connection, worktree: i64) -> Result<Option<BranchName>> {

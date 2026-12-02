@@ -70,6 +70,8 @@ cd ../parser-fix
 avc --experimental branch new parser-fix
 ```
 
+Rename a detached branch with `avc --experimental branch rename OLD NEW`. After merging a topic, `avc --experimental branch delete NAME` removes its local name if the attached branch contains its exact tip. Both commands keep the history and leave your files in place.
+
 To bring an exact native commit into the branch you're working on, use [`branch advance REVISION`](docs/ux.md#fast-forward-the-branch-youre-working-on). It keeps your folder and refuses to merge divergent history or overwrite overlapping edits.
 
 A linked worktree starts at the current commit. It shares history and refs, but not saved edits or the undo log. Use `avc branch path NAME` to find where an attached branch is open. Use `branch detach` before retiring the directory, then `worktree add ../resume --branch parser-fix` to resume its authored tip in a new directory. [Worktrees and branches](docs/ux.md#open-a-linked-working-directory) explain attachment, loss recovery, and how to make an independent fork instead.

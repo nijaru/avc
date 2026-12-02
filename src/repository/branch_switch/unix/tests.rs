@@ -215,6 +215,24 @@ fn process_death_before_and_after_exchange_and_after_commit_is_reconcilable() {
                     .is_err()
             );
             assert!(repo.connection.execute("UPDATE branches SET worktree = 2, detached_revision = NULL WHERE name = 'topic'", []).is_err());
+            assert!(
+                repo.connection
+                    .execute("DELETE FROM branches WHERE name = 'topic'", [])
+                    .is_err()
+            );
+            assert!(
+                repo.change_detached_branch_name(
+                    &"topic".parse().unwrap(),
+                    crate::repository::BranchNameChange::Rename("renamed".parse().unwrap()),
+                    "rename-reserved",
+                )
+                .is_err()
+            );
+            assert!(
+                repo.branch_name_receipt("rename-reserved")
+                    .unwrap()
+                    .is_none()
+            );
             let mut sibling = Repository::open(&seed.sibling).unwrap();
             assert!(
                 sibling

@@ -375,6 +375,139 @@ fn create_commit_and_return_without_leaving_the_editor_folder() {
 }
 
 #[test]
+fn detach_rename_merge_and_delete_preserve_the_editor_and_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().canonicalize().unwrap();
+    ok(&path, &["--experimental", "init"]);
+    write(&path, "base", "original");
+    commit(&path, "base", &["base"]);
+    ok(&path, &["--experimental", "branch", "new", "main"]);
+    ok(&path, &["--experimental", "branch", "new", "topic"]);
+    write(&path, "payload", "topic content");
+    commit(&path, "topic", &["payload"]);
+    let mut repo = Repository::open(&path).unwrap();
+    let topic = repo.status().unwrap().revision.unwrap();
+    refuse(
+        &path,
+        &["--experimental", "branch", "rename", "topic", "feature"],
+        "branch is attached",
+    );
+    let switched = ok(&path, &["--experimental", "branch", "switch", "main"]);
+    let switch_key = switched
+        .split_whitespace()
+        .find_map(|term| term.strip_prefix("request="))
+        .unwrap();
+    let switch_key = switch_key.trim_matches('"');
+    let original_switch = repo.receipt(switch_key).unwrap().unwrap();
+    write(&path, "base", "unrelated edit");
+    let before = repo.status().unwrap();
+    refuse(
+        &path,
+        &["--experimental", "branch", "delete", "topic"],
+        "not in the current branch",
+    );
+    refuse(
+        &path,
+        &["--experimental", "branch", "rename", "topic", "main"],
+        "already exists",
+    );
+    let rename = [
+        "--experimental",
+        "branch",
+        "rename",
+        "topic",
+        "feature",
+        "--request-key",
+        "rename",
+    ];
+    let renamed = ok(&path, &rename);
+    assert!(renamed.contains(&topic.to_string()));
+    assert_eq!(ok(&path, &["branch", "receipt", "rename"]), renamed);
+    assert_eq!(ok(&path, &rename), renamed);
+    assert_eq!(repo.status().unwrap(), before);
+    write(&path, "independent", "main content");
+    commit(&path, "independent change", &["independent"]);
+    let left = repo.status().unwrap().revision.unwrap();
+    ok(
+        &path,
+        &[
+            "--experimental",
+            "merge",
+            &topic.to_string(),
+            "-m",
+            "merge topic",
+            "--author",
+            "Ada",
+        ],
+    );
+    let merged = repo.status().unwrap();
+    assert_eq!(
+        repo.revision(merged.revision.unwrap()).unwrap().parents,
+        [left, topic]
+    );
+
+    let delete = [
+        "--experimental",
+        "branch",
+        "delete",
+        "feature",
+        "--request-key",
+        "retire",
+    ];
+    let retired = ok(&path, &delete);
+    assert!(retired.contains(&topic.to_string()));
+    assert_eq!(ok(&path, &["branch", "receipt", "retire"]), retired);
+    let names = ok(&path, &["branch", "list"]);
+    assert!(
+        !names.contains("topic") && !names.contains("feature"),
+        "{names}"
+    );
+    assert_eq!(repo.status().unwrap(), merged);
+    assert_eq!(read(&path, "payload"), "topic content");
+    assert_eq!(read(&path, "base"), "unrelated edit");
+    assert_eq!(repo.receipt(switch_key).unwrap(), Some(original_switch));
+
+    // Both names are reusable, but replaying an old removal cannot delete a
+    // new branch that has since taken the same name.
+    ok(&path, &["--experimental", "branch", "new", "feature"]);
+    assert_eq!(ok(&path, &delete), retired);
+    assert_eq!(
+        repo.branch_context().unwrap().1.unwrap().as_str(),
+        "feature"
+    );
+    refuse(
+        &path,
+        &[
+            "--experimental",
+            "branch",
+            "delete",
+            "main",
+            "--request-key",
+            "retire",
+        ],
+        "request key reused",
+    );
+    let key = "no-uncommitted-label";
+    let topic_name = "main".parse().unwrap();
+    let denied = avc::repository::BranchNameChange::Rename("blocked".parse().unwrap());
+    // An insert failure must leave the branch name and its receipt together.
+    let db = rusqlite::Connection::open(path.join(".avc/store.sqlite")).unwrap();
+    db.execute_batch("CREATE TRIGGER test_deny_name_receipt BEFORE INSERT ON branch_name_changes BEGIN SELECT RAISE(ABORT, 'test name receipt failure'); END").unwrap();
+    assert!(
+        repo.change_detached_branch_name(&topic_name, denied, key)
+            .unwrap_err()
+            .to_string()
+            .contains("test name receipt failure")
+    );
+    assert!(repo.branch_name_receipt(key).unwrap().is_none());
+    let names = ok(&path, &["branch", "list"]);
+    assert!(
+        names.contains("main") && !names.contains("blocked"),
+        "{names}"
+    );
+}
+
+#[test]
 fn switching_projects_with_new_directories_and_symlinks_checks_the_whole_delta() {
     use std::os::unix::fs::symlink;
     let temp = tempfile::tempdir().unwrap();

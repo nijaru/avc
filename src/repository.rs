@@ -909,7 +909,7 @@ impl Repository {
             .connection
             .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
         let mut added = BTreeMap::new();
-        walk_closure([right], |id| {
+        walk_closure([right], MAX_CLOSURE_BYTES, |id| {
             if let Some(cached) = engine.admitted_object(id) {
                 return Ok((cached.encoded_len(), owning_refs(cached.object())));
             }
@@ -2707,7 +2707,7 @@ fn gather_closure<T>(
     mut references: impl FnMut(Id, &T) -> Result<Vec<Id>>,
 ) -> Result<BTreeMap<Id, T>> {
     let mut records = BTreeMap::new();
-    walk_closure(roots, |id| {
+    walk_closure(roots, MAX_CLOSURE_BYTES, |id| {
         let (length, record) = fetch(id)?;
         let refs = references(id, &record)?;
         records.insert(id, record);
@@ -2718,6 +2718,7 @@ fn gather_closure<T>(
 
 fn walk_closure(
     roots: impl IntoIterator<Item = Id>,
+    mut remaining_bytes: usize,
     mut visit: impl FnMut(Id) -> Result<(usize, Vec<Id>)>,
 ) -> Result<()> {
     let mut discovered: BTreeSet<_> = roots.into_iter().collect();
@@ -2725,10 +2726,11 @@ fn walk_closure(
         return Err(Error::Limit("closure objects"));
     }
     let mut pending: Vec<_> = discovered.iter().copied().collect();
-    let mut bytes = 0;
     while let Some(id) = pending.pop() {
         let (length, children) = visit(id)?;
-        budget(&mut bytes, bounded_length(length as u64)?)?;
+        remaining_bytes = remaining_bytes
+            .checked_sub(bounded_length(length as u64)?)
+            .ok_or(Error::Limit("closure bytes"))?;
         for child in children {
             if discovered.insert(child) {
                 if discovered.len() > MAX_OBJECTS {

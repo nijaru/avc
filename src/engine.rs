@@ -1327,6 +1327,10 @@ impl<T: Borrow<Object>> GraphRecord<T> {
         self.object.as_ref().map(Borrow::borrow)
     }
 
+    pub(crate) fn encoded_len(&self) -> usize {
+        self.bytes
+    }
+
     pub(crate) fn as_ref(&self) -> GraphRecord<&Object> {
         GraphRecord {
             id: self.id,

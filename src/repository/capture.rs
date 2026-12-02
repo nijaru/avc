@@ -271,6 +271,42 @@ impl Repository {
         Ok((roots, self.load_roots(roots)?))
     }
 
+    /// Saved-only status still verifies every owning byte under the same
+    /// union limits, but the comparison needs maps, not buffered blobs.
+    fn inspect_saved_changes(&self, [head, selected]: [Id; 2]) -> Result<Vec<Difference>> {
+        use crate::engine::{GraphRecord, diff_verified_maps, verify_graph_records};
+        self.ensure_idle()?;
+        let mut statement = self
+            .connection
+            .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
+        let records = gather_closure(
+            [head, selected],
+            |id| {
+                let row = read_graph_record(&mut statement, id)?;
+                Ok((row.encoded_len(), row))
+            },
+            |_, row| Ok(row.object().map_or_else(Vec::new, owning_refs)),
+        )?;
+        let reached = verify_graph_records([head, selected], limits(), MAX_OBJECT_BYTES, |id| {
+            records
+                .get(&id)
+                .map(GraphRecord::as_ref)
+                .ok_or(Error::MissingObject(id))
+        })?;
+        if reached.len() != records.len() {
+            return Err(invalid("surplus objects in decoded closure"));
+        }
+        Ok(diff_verified_maps(
+            head,
+            selected,
+            limits().bindings,
+            |id| match records.get(&id).and_then(GraphRecord::object) {
+                Some(Object::Map(node)) => Ok(node),
+                _ => Err(crate::Error::Invalid("expected directory map".to_owned())),
+            },
+        )?)
+    }
+
     /// Compare selected source to the authored head (or empty source at init),
     /// and optionally inspect live paths against the live basis (saved source
     /// normally, authored root during integration preparation). Verify both retained roots.
@@ -295,12 +331,18 @@ impl Repository {
         let branch = branch::attached(&tx, repo.worktree)?;
         let preparation = branch_switch::active_draft(&tx, repo.worktree, selected)?;
         tx.commit()?;
-        let ([head, root], mut engine) = repo.load_saved_pair(selected)?;
-        let saved = engine.diff(head, root)?;
-        let basis = if preparation.is_some() { head } else { root };
-        let live = live
-            .map(|scope| compare_live(&mut engine, basis, scope, discover))
-            .transpose()?;
+        let (saved, live) = if let Some(scope) = live {
+            let ([head, root], mut engine) = repo.load_saved_pair(selected)?;
+            let saved = engine.diff(head, root)?;
+            let basis = if preparation.is_some() { head } else { root };
+            (
+                saved,
+                Some(compare_live(&mut engine, basis, scope, discover)?),
+            )
+        } else {
+            let head = history::authored_root(&repo.connection, selected.revision)?;
+            (repo.inspect_saved_changes([head, selected.root])?, None)
+        };
         Ok(StatusReport {
             selected,
             branch,

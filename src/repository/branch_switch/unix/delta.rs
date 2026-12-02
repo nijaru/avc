@@ -15,7 +15,7 @@ pub(super) fn retained_delta(
     let mut statement = repo
         .connection
         .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
-    let changes = verified_diff(roots, |id| read_record(&mut statement, id))?;
+    let changes = verified_diff(roots, |id| read_graph_record(&mut statement, id))?;
     // Recheck even these bytes when reloading. A metadata proof is not a
     // substitute for authenticating data handed to workspace materialization.
     materialize(changes, |id| {
@@ -89,17 +89,6 @@ fn materialize(
     let engine = Engine::from_decoded_entries(affected, entries(), limits())?;
     check_changes(&engine, &mut changes)?;
     Ok((engine, changes))
-}
-
-fn read_record(statement: &mut rusqlite::Statement<'_>, id: Id) -> Result<GraphRecord<Object>> {
-    query_payload(statement, id, |raw| {
-        if id.kind == crate::BLOB_KIND {
-            Ok(GraphRecord::blob(id, raw)?)
-        } else {
-            Ok(DecodedObject::decode(id, raw)?.into())
-        }
-    })?
-    .ok_or(Error::MissingObject(id))
 }
 
 fn verify_workspace_roots<T: Borrow<Object>>(
@@ -206,7 +195,7 @@ mod tests {
             bindings: 4,
         };
         let mut verify = |roots, bounds| {
-            verify_workspace_roots(roots, bounds, |id| read_record(&mut statement, id))
+            verify_workspace_roots(roots, bounds, |id| read_graph_record(&mut statement, id))
         };
         let rows = verify([before, after], bounds).unwrap();
         assert!(union_bytes > bounds.bytes);

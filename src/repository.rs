@@ -2823,6 +2823,23 @@ fn with_object_payload<T>(
     query_payload(&mut statement, id, use_payload)
 }
 
+/// Authenticate a stored object for graph walks that only need metadata.
+/// Blob facts bind identity and length without keeping payloads in the view.
+fn read_graph_record(
+    statement: &mut rusqlite::Statement<'_>,
+    id: Id,
+) -> Result<crate::engine::GraphRecord<Object>> {
+    use crate::engine::{DecodedObject, GraphRecord};
+    query_payload(statement, id, |raw| {
+        if id.kind == crate::BLOB_KIND {
+            Ok(GraphRecord::blob(id, raw)?)
+        } else {
+            Ok(DecodedObject::decode(id, raw)?.into())
+        }
+    })?
+    .ok_or(Error::MissingObject(id))
+}
+
 fn query_payload<T>(
     statement: &mut rusqlite::Statement<'_>,
     id: Id,

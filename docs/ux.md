@@ -178,7 +178,7 @@ avc status --worktree --from ../editor-copy src/deleted.rs
 avc status --tracked
 ```
 
-`status` separates three kinds of changes. **Saved but uncommitted** compares selected source to the last authored revision, or empty source before the first commit. **On disk, not saved** compares live files to that same selected source. A path can appear in both sections if you edited it again after capture. `--no-worktree` shows only saved changes, even when live files are unavailable. Both retained roots are verified within a single closure budget.
+`status` separates three kinds of changes. **Saved but uncommitted** compares selected source to the last authored revision, or empty source before the first commit. **On disk, not saved** compares live files to that same selected source. A path can appear in both sections if you edited it again after capture. `--no-worktree` shows only saved changes, even when live files are unavailable. Both retained roots are verified within a single closure budget. When no live comparison is requested, AVC checks the stored file contents without keeping them in memory for the comparison.
 
 **Untracked** lists new names under tracked directories. A new directory is listed as one name; AVC doesn't descend into it or open other untracked contents. Status uses UTF-8 `.gitignore` files in the scanned tree, with nested rules overriding outer rules and no reinclusion under an ignored parent. It doesn't follow symlinked rule files or load global or Git-local excludes. Rules are bounded to 256 KiB and 4,096 lines per scan. `--tracked` omits discovery and skips reading ignore rules as policy. Tracked changes are shown regardless of ignore rules.
 

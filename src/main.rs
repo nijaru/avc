@@ -85,6 +85,7 @@ enum Command {
     Worktree(Worktrees),
     Branch(Branches),
     Log(Log),
+    Blame(Blame),
 }
 /// Initialize without reading or changing existing project files.
 #[derive(Args)]
@@ -1198,6 +1199,15 @@ struct Log {
     /// Maximum number of revisions to display.
     #[usage(long, default = "20")]
     limit: usize,
+}
+/// Attribute lines of an authored file using first-parent history.
+#[derive(Args)]
+struct Blame {
+    /// Exact project-relative file path, with no rename following.
+    path: String,
+    /// Use this exact authored revision instead of the selected head.
+    #[usage(long)]
+    revision: Option<Id>,
 }
 /// Checkout-free conditional source operations. These do not author revisions.
 #[derive(Args)]
@@ -4337,6 +4347,27 @@ fn run(cli: CommandLine) -> Result<()> {
                 )?;
             }
         },
+        Command::Blame(args) => {
+            use avc::repository::LineOrigin;
+
+            let file = repo.blame(args.revision, &source_path(Some(&args.path))?)?;
+            let mut output = std::io::stdout().lock();
+            for (index, line) in file.lines.into_iter().enumerate() {
+                let content = &file.text[line.range];
+                let number = index + 1;
+                let original = line.original_line;
+                match line.origin.as_ref() {
+                    LineOrigin::Native { revision, author } => writeln!(
+                        output,
+                        "{number}\t{revision}:{original}\t{author:?}\t{content:?}"
+                    )?,
+                    LineOrigin::GitBoundary { revision } => writeln!(
+                        output,
+                        "{number}\t{revision}:{original}\t[Git boundary]\t{content:?}"
+                    )?,
+                }
+            }
+        }
         Command::Log(args) => {
             let start = if let Some(name) = args.branch {
                 Some(repo.branch_tip(&name)?.ok_or("unknown branch")?)

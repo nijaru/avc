@@ -199,7 +199,7 @@ Implement [sync.md](sync.md): exact ref resolution, explicit object availability
 
 Extend the Stage 1A **minimal derived composition API** into optional GitButler-style independent/dependent local stacks and reproducible composed source views, explicit hunk assignment, safe `absorb` preview and candidate review/test references. Verify isolation modes: distinct directories, shared directory under cooperative use, and checkout-free conditional agents; measure setup versus collisions and hidden dependency effects.
 
-Exact path history is available for authored revisions without reading file bodies. Profile hosting throughput before adding blame, rename-following, cache tiers, reusable transfer packs, Zstandard dictionaries and physical compaction policy where justified. None of these changes source IDs. Hosted features, Canto integration, CIs and forges are separate products/clients.
+Exact path history is available for authored revisions without reading file bodies. First-parent blame can attribute lines in an authored file and marks the boundary of imported Git history. Rename following is not implemented. Profile hosting throughput before adding cache tiers, reusable transfer packs, Zstandard dictionaries and physical compaction policy where justified. None of these changes source IDs. Hosted features, Canto integration, CIs and forges are separate products/clients.
 
 ## Stage 7 — optional Git protocol frontend on native hosting
 

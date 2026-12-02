@@ -140,6 +140,128 @@ fn native_merge_graph_preserves_parents_and_conflicts_through_transfer_amend_and
 }
 
 #[test]
+fn blame_reads_authored_lines_along_the_first_parent_with_no_git() {
+    use std::{fs, process::Command};
+    let mut engine = Engine::new();
+    let empty = engine.empty().unwrap();
+    let previous = b"keep\r\nreplace\rtail";
+    let merged = b"added\nkeep\r\n\x1breplaced\rtail";
+    let previous_blob = engine.blob(previous.to_vec()).unwrap();
+    let merged_blob = engine.blob(merged.to_vec()).unwrap();
+    let binary_blob = engine.blob(b"binary\0".to_vec()).unwrap();
+    let mut root = |blob, executable| {
+        engine
+            .edit(
+                empty,
+                &[Edit {
+                    path: vec![b"file".to_vec()],
+                    expected: Entry::Absent,
+                    value: Entry::File { blob, executable },
+                }],
+            )
+            .unwrap()
+    };
+    let previous_root = root(previous_blob, false);
+    let binary_root = root(binary_blob, false);
+    let merged_root = root(merged_blob, false);
+    let final_root = root(merged_blob, true);
+    let mut records: BTreeMap<_, _> = engine
+        .objects()
+        .map(|(id, object)| (id, object.encode().unwrap()))
+        .collect();
+    let mut revision = |root, parents, change, author: &str| {
+        let object = Object::Revision(Revision {
+            root,
+            parents,
+            change: [change; 16],
+            author: author.into(),
+            message: "blame fixture".into(),
+            time_ns: 0,
+            timezone_minutes: 0,
+            git_origin: None,
+        });
+        let id = object.id().unwrap();
+        records.insert(id, object.encode().unwrap());
+        id
+    };
+    let birth = revision(empty, vec![], 1, "Root");
+    let original = revision(previous_root, vec![birth], 2, "Original");
+    let binary = revision(binary_root, vec![birth], 3, "Binary");
+    let second = revision(merged_root, vec![binary], 4, "Second parent");
+    let merge = revision(merged_root, vec![original, second], 5, "Merger");
+    let tip = revision(final_root, vec![merge], 6, "Mode only");
+    let temp = tempfile::tempdir().unwrap();
+    let mut repo = Repository::init(temp.path()).unwrap();
+    repo.import_history(literal(final_root, tip, &records).as_slice(), "seed")
+        .unwrap();
+    repo.commit_source(
+        &engine,
+        empty,
+        repo.status().unwrap().generation,
+        "saved-removal",
+    )
+    .unwrap();
+    let selection = repo.status().unwrap();
+    fs::write(temp.path().join("file"), b"different live bytes").unwrap();
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_avc"))
+            .current_dir(temp.path())
+            .env("PATH", "")
+            .args(["blame", "file"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let out = cli(&[]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        format!(
+            concat!(
+                "1\t{0}:1\t\"Merger\"\t\"added\\n\"\n",
+                "2\t{1}:1\t\"Original\"\t\"keep\\r\\n\"\n",
+                "3\t{0}:3\t\"Merger\"\t\"\\u{{1b}}replaced\\r\"\n",
+                "4\t{1}:3\t\"Original\"\t\"tail\"\n",
+            ),
+            merge, original
+        )
+    );
+    let explicit = cli(&["--revision", &original.to_string()]);
+    assert!(explicit.status.success(), "{explicit:?}");
+    assert!(
+        String::from_utf8(explicit.stdout)
+            .unwrap()
+            .contains(&format!("2\t{original}:2"))
+    );
+    let refuse = |out: std::process::Output, diagnostic| {
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(diagnostic),
+            "{out:?}"
+        );
+    };
+    refuse(
+        cli(&["--revision", &second.to_string()]),
+        "binary or non-UTF-8",
+    );
+    assert_eq!(repo.status().unwrap(), selection);
+    assert_eq!(
+        fs::read(temp.path().join("file")).unwrap(),
+        b"different live bytes"
+    );
+    // The second parent's binary blob was irrelevant in the successful run,
+    // but even a single damaged byte on the first-parent route is fatal.
+    let db = rusqlite::Connection::open(temp.path().join(".avc/store.sqlite")).unwrap();
+    db.execute_batch("DROP TRIGGER objects_no_update").unwrap();
+    db.execute(
+        "UPDATE objects SET payload = zeroblob(length) WHERE id = ?1",
+        [previous_blob.to_bytes().unwrap().as_slice()],
+    )
+    .unwrap();
+    refuse(cli(&[]), "object hash mismatch");
+}
+
+#[test]
 fn path_log_filters_exact_bindings_without_reading_file_payloads() {
     use std::{fs, process::Command};
     let mut engine = Engine::new();

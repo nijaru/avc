@@ -4,6 +4,9 @@ use super::*;
 use crate::Revision;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod blame;
+pub use blame::{BlameFile, BlameLine, LineOrigin};
+
 #[cfg(test)]
 #[path = "merge_tests.rs"]
 mod merge_tests;

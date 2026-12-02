@@ -188,6 +188,35 @@ fn review_error(error: &'static str) -> &'static str {
     }
 }
 
+/// One work budget for a whole line history, using the same matching and
+/// terminator-sensitive tokenization as text review.
+pub(crate) struct LineHistory(Work);
+
+impl Default for LineHistory {
+    fn default() -> Self {
+        Self(Work(Budget::default().work))
+    }
+}
+
+impl LineHistory {
+    pub(crate) fn ranges(&mut self, text: &[u8]) -> Limited<Vec<std::ops::Range<usize>>> {
+        let lines = review_lines(text, &mut self.0)?;
+        if lines.len() > 100_000 {
+            return Err("too many lines to annotate");
+        }
+        Ok(lines
+            .into_iter()
+            .map(|line| line.offset..line.offset + line.bytes.len())
+            .collect())
+    }
+
+    pub(crate) fn matches(&mut self, parent: &[u8], child: &[u8]) -> Limited<Vec<(usize, usize)>> {
+        let parent = review_lines(parent, &mut self.0)?;
+        let child = review_lines(child, &mut self.0)?;
+        matching_lines(&parent, &child, &mut self.0)
+    }
+}
+
 /// Apply only the specified, strictly increasing one-based hunk numbers to
 /// the before-image. The hunk stream is the same as numbered text review.
 pub(crate) fn pick_hunks(before: &[u8], after: &[u8], numbers: &[u32]) -> Limited<Vec<u8>> {
@@ -552,12 +581,11 @@ struct Hunk<'a> {
     replacement: &'a [u8],
 }
 
-fn diff<'a>(
+fn matching_lines(
     base: &[Line<'_>],
     side: &[Line<'_>],
-    side_bytes: &'a [u8],
     work: &mut Work,
-) -> Limited<Vec<Hunk<'a>>> {
+) -> Limited<Vec<(usize, usize)>> {
     let mut regions = Vec::new();
     push(&mut regions, (0, base.len(), 0, side.len()), work)?;
     let mut matches = Vec::new();
@@ -597,6 +625,16 @@ fn diff<'a>(
         work.take(1)?;
         Ok(p.cmp(q))
     })?;
+    Ok(matches)
+}
+
+fn diff<'a>(
+    base: &[Line<'_>],
+    side: &[Line<'_>],
+    side_bytes: &'a [u8],
+    work: &mut Work,
+) -> Limited<Vec<Hunk<'a>>> {
+    let matches = matching_lines(base, side, work)?;
     let mut hunks = Vec::new();
     let (mut prev_a, mut prev_b) = (0, 0);
     for (a, b) in matches
@@ -741,6 +779,22 @@ mod tests {
         assert!(pick_hunks(before, after, &[3]).is_err());
         assert!(pick_hunks(before, after, &[2, 2]).is_err());
         assert!(pick_hunks(before, b"binary\0", &[1]).is_err());
+    }
+
+    #[test]
+    fn line_history_uses_exact_endings_and_one_budget() {
+        let mut history = LineHistory::default();
+        assert_eq!(history.ranges(b"same\r\nend").unwrap(), [0..6, 6..9]);
+        assert_eq!(
+            history.matches(b"same\r\nend", b"same\nend").unwrap(),
+            [(1, 1)]
+        );
+        let mut limited = LineHistory(Work(5));
+        assert_eq!(
+            limited.ranges(b"x\n").unwrap(),
+            std::iter::once(0..2).collect::<Vec<_>>()
+        );
+        assert_eq!(limited.matches(b"x\n", b"y\n"), Err(WORK_LIMIT));
     }
 
     #[test]

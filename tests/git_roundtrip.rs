@@ -1223,6 +1223,24 @@ fn actual_cli_roundtrip_guards_mutations_and_reports_foreign_scope() {
             .unwrap(),
     );
     assert_eq!(scoped_log, log);
+    let anchor = log
+        .lines()
+        .next()
+        .unwrap()
+        .strip_prefix("Revision: ")
+        .unwrap();
+    let blamed = success(
+        cli_command(dir.path(), &["blame", "README"])
+            .env("PATH", "")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        blamed,
+        format!(
+            "1\t{anchor}:1\t[Git boundary]\t\"line one\\r\\n\"\n2\t{anchor}:2\t[Git boundary]\t\"line two\\n\"\n"
+        )
+    );
     let bytes = dir.path().join("supplier");
     fs::write(&bytes, b"native CLI\r\n").unwrap();
     success(cli(

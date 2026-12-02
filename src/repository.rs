@@ -65,7 +65,7 @@ pub use git_push::{GitPushObservation, GitPushReceipt, GitPushResult};
 mod git_update;
 pub use git_update::{GitBranchUpdate, GitUpdateMode, GitUpdateReplay};
 mod history;
-pub use history::SelectionOperation;
+pub use history::{BlameFile, BlameLine, LineOrigin, SelectionOperation};
 mod hunk_commit;
 pub use hunk_commit::HunkSelection;
 mod merge_base;

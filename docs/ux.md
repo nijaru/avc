@@ -233,6 +233,12 @@ Run `avc log --path src/parser.rs` to see revisions that changed that exact path
 
 This reads authored metadata and the checked map routes, not working files or file bodies. It cannot verify that the referenced file bytes are available. A conflict above the path leaves the binding unknown, so the command stops rather than claiming an absence. `--limit` counts matching revisions, within fixed scan and map-read limits.
 
+### Find where a line came from
+
+Run `avc blame src/parser.rs` to annotate the file at the selected authored revision, or pass `--revision REVISION` to inspect an older version. Each row lists the current line number, the revision and original line number, the recorded author, and the quoted line. Saved edits and working files are not read.
+
+AVC compares the same path with each first parent using the line matcher from `avc diff`. Lines brought in by a merge are attributed to the merge if they did not match its first parent. Renames are not followed; a file recreated at the same path starts a new history. `[Git boundary]` marks lines already present in an imported snapshot. It does not identify their original author. A required corrupt, conflicted, binary, or over-budget input causes the command to refuse without printing partial results.
+
 ### Take one change without merging its branch
 
 ```sh

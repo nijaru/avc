@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     Revision,
-    git::{GitCommit, GitHttpsOptions, GitOid, GitPlan, GitStore, GitUpstream, StagedGit},
+    git::{BareTag, GitCommit, GitHttpsOptions, GitOid, GitPlan, GitStore, GitUpstream, StagedGit},
 };
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -70,6 +70,45 @@ impl Repository {
                 origin: &prepared.origin,
             },
         )
+    }
+
+    /// Import a directly referenced SHA-1 commit under the same immutable
+    /// native tag name. Annotated or symbolic Git tags are not substituted.
+    pub fn import_git_tag(
+        &mut self,
+        git_dir: &Path,
+        name: &RefName,
+        commit: GitOid,
+        request_key: &str,
+    ) -> Result<RefReceipt> {
+        self.fetch_git_from(
+            name,
+            0,
+            request_key,
+            RefOperation::ImportGitTag { commit },
+            |repo| {
+                let tag = BareTag::open(git_dir, name)?;
+                tag.require_tip(commit)?;
+                let prepared = repo.prepare_git_anchor(tag.store(), commit)?;
+                tag.require_tip(commit)?;
+                Ok(prepared)
+            },
+        )
+    }
+
+    /// Export an immutable native tag as a new direct Git tag in a trusted
+    /// local bare repository. Existing refs, including symbolic ones, are
+    /// never replaced. An uncertain result can be inspected at that exact ref.
+    pub fn export_git_tag(&self, git_dir: &Path, name: &RefName) -> Result<GitOid> {
+        self.ensure_idle()?;
+        let tag = BareTag::open(git_dir, name)?;
+        let revision = self
+            .reference(name)?
+            .ok_or_else(|| invalid("no such native tag"))?
+            .revision;
+        let prepared = self.prepare_git_export(tag.store(), revision)?;
+        tag.create(&prepared.plan, prepared.commit)?;
+        Ok(prepared.commit)
     }
 
     /// Admit one exact local Git tip under a native name's generation, without

@@ -111,6 +111,9 @@ pub enum RefOperation {
     CreateTag {
         revision: Id,
     },
+    ImportGitTag {
+        commit: GitOid,
+    },
     Set {
         revision: Id,
     },
@@ -135,7 +138,8 @@ pub enum RefOperation {
 fn tracked_kind(kind: &str) -> Result<bool> {
     match kind {
         "track-git" | "refresh-git" => Ok(true),
-        "tag-create" | "ref-set" | "receive-history" | "sync-history" | "fetch-git" => Ok(false),
+        "tag-create" | "import-git-tag" | "ref-set" | "receive-history" | "sync-history"
+        | "fetch-git" => Ok(false),
         _ => Err(invalid("reference journal kind")),
     }
 }
@@ -255,13 +259,18 @@ fn require_tag_transition(
         }
         if !matches!(
             operation,
-            RefOperation::CreateTag { .. } | RefOperation::SyncHistory { .. }
+            RefOperation::CreateTag { .. }
+                | RefOperation::ImportGitTag { .. }
+                | RefOperation::SyncHistory { .. }
         ) {
             return Err(invalid(
                 "use ref tag or verified native transfer to create a tag",
             ));
         }
-    } else if matches!(operation, RefOperation::CreateTag { .. }) {
+    } else if matches!(
+        operation,
+        RefOperation::CreateTag { .. } | RefOperation::ImportGitTag { .. }
+    ) {
         return Err(invalid("tag names require the tags/ namespace"));
     }
     Ok(())
@@ -445,6 +454,9 @@ impl Repository {
         let revision = admit(tx)?;
         let (kind, oid, upstream) = match &update.operation {
             RefOperation::CreateTag { .. } => ("tag-create", None, None),
+            RefOperation::ImportGitTag { commit } => {
+                ("import-git-tag", Some(commit.to_bytes()), None)
+            }
             RefOperation::Set { .. } => ("ref-set", None, None),
             RefOperation::ReceiveHistory { .. } => ("receive-history", None, None),
             RefOperation::SyncHistory { .. } => ("sync-history", None, None),
@@ -542,6 +554,7 @@ pub(super) fn decode_receipt(
         ("sync-history", None, None) => RefOperation::SyncHistory {
             revision: after.revision,
         },
+        ("import-git-tag", Some(commit), None) => RefOperation::ImportGitTag { commit },
         ("fetch-git", Some(commit), None) => RefOperation::FetchGit { commit },
         ("track-git", Some(commit), Some(upstream)) if before_generation.is_none() => {
             RefOperation::TrackGit { commit, upstream }

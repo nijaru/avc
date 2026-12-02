@@ -37,7 +37,7 @@ pub use foreign::edit::{ForeignCandidate, ForeignChange, ForeignCommitMetadata, 
 pub use foreign::publish::push_foreign;
 pub use foreign::{ForeignView, GitTreeListing, GitUnavailable};
 mod push;
-pub(crate) use push::BarePush;
+pub(crate) use push::{BarePush, BareTag};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use push::{inspect_upstream_ancestry, verify_upstream_advance, with_upstream_store};
 mod remote;

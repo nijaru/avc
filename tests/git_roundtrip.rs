@@ -219,6 +219,153 @@ fn author(repo: &mut Repository, who: &str, key: &str) -> Id {
         .unwrap()
 }
 #[test]
+fn exchange_pinned_lightweight_tags_without_moving_either_branch() {
+    let f = Fixture::new();
+    let (native, mut repo) = f.native();
+    let original = repo.status().unwrap();
+    let source_oid = f.commit.to_string().replace("sha1:", "");
+    let target = f._temp.path().join("publish.git");
+    git(
+        f._temp.path(),
+        &[
+            "clone",
+            "--bare",
+            f.git.to_str().unwrap(),
+            target.to_str().unwrap(),
+        ],
+        b"",
+    );
+    git(
+        &f.git,
+        &["update-ref", "refs/tags/release/v1", &source_oid],
+        b"",
+    );
+    let annotation = format!(
+        "object {source_oid}\ntype commit\ntag annotated\ntagger Author <author@example.test> 1700000000 +0000\n\nannotation\n"
+    );
+    let tag_object = hash(&f.git, "tag", annotation.as_bytes());
+    git(
+        &f.git,
+        &["update-ref", "refs/tags/annotated", &tag_object],
+        b"",
+    );
+    git(
+        &f.git,
+        &["symbolic-ref", "refs/tags/alias", "refs/heads/main"],
+        b"",
+    );
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_avc"))
+            .current_dir(native.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let import = |name: &str, dir: &Path, oid: &str, key: &str| {
+        cli(&[
+            "--experimental",
+            "git",
+            "import-tag",
+            name,
+            "--git-dir",
+            dir.to_str().unwrap(),
+            "--commit",
+            oid,
+            "--request-key",
+            key,
+        ])
+    };
+    for (name, oid) in [
+        ("annotated", source_oid.as_str()),
+        ("annotated", tag_object.as_str()),
+        ("alias", source_oid.as_str()),
+    ] {
+        let result = import(name, &f.git, oid, "bad-tag");
+        assert!(!result.status.success(), "{result:?}");
+        assert!(repo.receipt("bad-tag").unwrap().is_none());
+    }
+    let result = import("release/v1", &f.git, &source_oid, "import-release");
+    assert!(result.status.success(), "{result:?}");
+    let revision = repo
+        .reference(&"tags/release/v1".parse().unwrap())
+        .unwrap()
+        .unwrap()
+        .revision;
+    assert_eq!(revision, original.revision.unwrap());
+    assert_eq!(
+        repo.git_origin(revision).unwrap().unwrap().raw_commit,
+        f.raw
+    );
+    f.advance();
+    assert_eq!(
+        import(
+            "release/v1",
+            &f._temp.path().join("missing.git"),
+            &source_oid,
+            "import-release"
+        )
+        .stdout,
+        result.stdout
+    );
+    assert_eq!(repo.status().unwrap(), original);
+    assert_eq!(fs::read(native.path().join("live")).unwrap(), b"untouched");
+
+    let export = |name: &str| {
+        cli(&[
+            "--experimental",
+            "git",
+            "export-tag",
+            name,
+            "--git-dir",
+            target.to_str().unwrap(),
+        ])
+    };
+    let result = export("release/v1");
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        text(git(&target, &["rev-parse", "refs/tags/release/v1"], b"")),
+        source_oid
+    );
+    let exists = export("release/v1");
+    assert!(
+        !exists.status.success()
+            && String::from_utf8_lossy(&exists.stderr).contains("already exists"),
+        "{exists:?}"
+    );
+    git(
+        &target,
+        &["symbolic-ref", "refs/tags/v2", "refs/heads/missing"],
+        b"",
+    );
+    put(&mut repo, "native-edit", b"README", b"native release");
+    let native_tip = author(&mut repo, "Author <native@example.test>", "native-release");
+    let v2: RefName = "tags/v2".parse().unwrap();
+    repo.create_tag(&v2, native_tip, "v2").unwrap();
+    assert!(!export("v2").status.success());
+    assert_eq!(
+        git(&target, &["symbolic-ref", "refs/tags/v2"], b""),
+        b"refs/heads/missing\n"
+    );
+    git(&target, &["symbolic-ref", "--delete", "refs/tags/v2"], b"");
+    let result = export("v2");
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        text(git(&target, &["rev-parse", "refs/tags/v2^"], b"")),
+        source_oid
+    );
+    assert_eq!(
+        git(&target, &["show", "refs/tags/v2:README"], b""),
+        b"native release"
+    );
+    assert_eq!(
+        text(git(&target, &["rev-parse", "refs/heads/main"], b"")),
+        source_oid
+    );
+    git(&target, &["fsck", "--strict"], b"");
+    assert_eq!(repo.status().unwrap().revision, Some(native_tip));
+}
+
+#[test]
 fn native_born_history_exports_into_empty_git_and_restores_without_private_origins() {
     let native = tempfile::tempdir().unwrap();
     let targets = tempfile::tempdir().unwrap();

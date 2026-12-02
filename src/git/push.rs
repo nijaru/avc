@@ -10,7 +10,53 @@ use std::{
 
 pub(crate) struct BarePush {
     pub(super) store: GitStore,
-    branch: String,
+    reference: String,
+}
+
+pub(crate) struct BareTag(BarePush);
+
+impl BareTag {
+    pub(crate) fn open(
+        git_dir: &std::path::Path,
+        name: &crate::repository::RefName,
+    ) -> Result<Self> {
+        if !name.is_tag() {
+            return Err(invalid(
+                "Git tag exchange requires an exact tags/NAME label",
+            ));
+        }
+        let mut store = GitStore::open_bare(git_dir)?;
+        store.require_local_objects()?;
+        store.require_absent(
+            &["worktrees", "shallow"],
+            "Git tag exchange requires a non-shallow bare repository without linked worktrees",
+        )?;
+        let reference = format!("refs/{}", name.as_str());
+        store
+            .small(&["check-ref-format", &reference], &[], 0)
+            .map_err(|_| invalid("invalid Git lightweight tag name"))?;
+        store.sync_writes = true;
+        Ok(Self(BarePush { store, reference }))
+    }
+
+    pub(crate) fn store(&self) -> &GitStore {
+        &self.0.store
+    }
+
+    pub(crate) fn require_tip(&self, expected: GitOid) -> Result<()> {
+        match self.0.tip()? {
+            Some(actual) if actual == expected => Ok(()),
+            Some(actual) => Err(crate::repository::Error::StaleGitTip { expected, actual }),
+            None => Err(invalid("no such Git tag")),
+        }
+    }
+
+    pub(crate) fn create(&self, plan: &GitPlan, commit: GitOid) -> Result<()> {
+        self.0.require_absent_tag()?;
+        plan.write(&self.0.store)?;
+        self.0.store.connected(commit)?;
+        self.0.update(None, commit)
+    }
 }
 
 impl BarePush {
@@ -24,7 +70,7 @@ impl BarePush {
         store.sync_writes = true;
         Ok(Self {
             store,
-            branch: upstream.branch().to_owned(),
+            reference: upstream.branch().to_owned(),
         })
     }
 
@@ -83,7 +129,7 @@ impl BarePush {
                 "--sort=refname",
                 "--count=1",
                 "--format=%(refname)%00%(objectname)%00%(symref)",
-                &self.branch,
+                &self.reference,
             ],
             &[],
             8192,
@@ -99,11 +145,15 @@ impl BarePush {
             .collect::<Vec<_>>()
             .try_into()
             .map_err(|_| invalid("Git branch query framing"))?;
-        if refname != self.branch.as_bytes() {
+        if refname != self.reference.as_bytes() {
             return Ok(None);
         }
         if !symref.is_empty() {
-            return Err(invalid("Git push refuses a symbolic branch"));
+            return Err(invalid(if self.reference.starts_with("refs/tags/") {
+                "Git tag exchange refuses a symbolic tag"
+            } else {
+                "Git push refuses a symbolic branch"
+            }));
         }
         parse_oid(oid).map(Some)
     }
@@ -148,10 +198,38 @@ impl BarePush {
         // Confirm dependencies against the actual recipient after installing
         // the plan, not only against the working scratch store.
         self.store.connected(candidate)?;
-        self.update(expected, candidate)
+        self.update(Some(expected), candidate)
     }
 
-    fn update(&self, expected: GitOid, candidate: GitOid) -> Result<()> {
+    fn require_absent_tag(&self) -> Result<()> {
+        if self.tip()?.is_some() {
+            return Err(invalid("Git tag already exists; nothing was published"));
+        }
+        // for-each-ref can omit a dangling symref. Check its type separately,
+        // including again with the named target locked before commit.
+        let status = self
+            .store
+            .command()
+            .args([
+                "symbolic-ref",
+                "--quiet",
+                "--no-recurse",
+                "--",
+                &self.reference,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?;
+        if status.code() != Some(1) {
+            return Err(invalid(
+                "Git tag is symbolic or its absence could not be verified",
+            ));
+        }
+        Ok(())
+    }
+
+    fn update(&self, expected: Option<GitOid>, candidate: GitOid) -> Result<()> {
         let mut child = Reap(
             self.store
                 .command()
@@ -172,18 +250,26 @@ impl BarePush {
         let mut output = BufReader::new(output);
         let mut commit_sent = false;
         let result = (|| -> Result<()> {
-            write!(
-                input,
-                "start\noption no-deref\nupdate {} {} {}\nprepare\n",
-                self.branch,
-                candidate.hex(),
-                expected.hex()
-            )?;
+            input.write_all(b"start\noption no-deref\n")?;
+            if let Some(expected) = expected {
+                writeln!(
+                    input,
+                    "update {} {} {}",
+                    self.reference,
+                    candidate.hex(),
+                    expected.hex()
+                )?;
+            } else {
+                writeln!(input, "create {} {}", self.reference, candidate.hex())?;
+            }
+            input.write_all(b"prepare\n")?;
             expect_line(&mut output, b"start: ok\n")?;
             expect_line(&mut output, b"prepare: ok\n")?;
-            // no-deref alone would replace a symref resolving to the old OID.
-            // With the named ref locked, reject that case before commit.
-            self.require_tip(expected)?;
+            // With the named ref locked, reject symbolic aliases before commit.
+            match expected {
+                Some(expected) => self.require_tip(expected)?,
+                None => self.require_absent_tag()?,
+            }
             commit_sent = true;
             input.write_all(b"commit\n")?;
             expect_line(&mut output, b"commit: ok\n")?;
@@ -202,7 +288,7 @@ impl BarePush {
         acknowledged.map_err(|err| {
             if commit_sent {
                 invalid(&format!(
-                    "Git publication unconfirmed; inspect the target branch with git ls-remote before retrying: {err}"
+                    "Git publication unconfirmed; inspect the exact target ref before retrying: {err}"
                 ))
             } else {
                 err
@@ -457,6 +543,34 @@ mod tests {
     }
 
     #[test]
+    fn tag_create_loses_to_a_name_created_after_preflight() {
+        let target = StagedGit::init().unwrap();
+        let store = &target.store;
+        let older = commit(store, None, "already published");
+        let candidate = commit(store, Some(older), "later candidate");
+        let name = "tags/v1".parse().unwrap();
+        let tag = BareTag::open(&store.git_dir, &name).unwrap();
+        tag.0.require_absent_tag().unwrap();
+        let reference = "refs/tags/v1";
+        store
+            .small(&["update-ref", reference, &older.hex()], &[], 0)
+            .unwrap();
+        assert!(tag.0.update(None, candidate).is_err());
+        assert_eq!(tag.0.tip().unwrap(), Some(older));
+        store
+            .small(&["update-ref", "-d", reference, &older.hex()], &[], 0)
+            .unwrap();
+        store
+            .small(&["symbolic-ref", reference, "refs/heads/missing"], &[], 0)
+            .unwrap();
+        assert!(tag.0.update(None, candidate).is_err());
+        assert_eq!(
+            store.small(&["symbolic-ref", reference], &[], 128).unwrap(),
+            b"refs/heads/missing\n"
+        );
+    }
+
+    #[test]
     fn ref_update_refuses_a_move_after_preflight() {
         let target = StagedGit::init().unwrap();
         let store = &target.store;
@@ -469,13 +583,13 @@ mod tests {
             .unwrap();
         let endpoint = BarePush {
             store: GitStore::open(&store.git_dir).unwrap(),
-            branch: branch.to_owned(),
+            reference: branch.to_owned(),
         };
         endpoint.require_tip(old).unwrap();
         store
             .small(&["update-ref", branch, &other.hex(), &old.hex()], &[], 0)
             .unwrap();
-        let refused = endpoint.update(old, candidate).unwrap_err();
+        let refused = endpoint.update(Some(old), candidate).unwrap_err();
         assert!(
             refused.to_string().contains("transaction refused"),
             "{refused}"
@@ -502,11 +616,11 @@ mod tests {
             .unwrap();
         let endpoint = BarePush {
             store: GitStore::open(&store.git_dir).unwrap(),
-            branch: alias.to_owned(),
+            reference: alias.to_owned(),
         };
         // Exercise the locked check directly, as if the alias appeared after
         // initial preflight and before update-ref acquired the branch lock.
-        let refused = endpoint.update(old, candidate).unwrap_err();
+        let refused = endpoint.update(Some(old), candidate).unwrap_err();
         assert!(refused.to_string().contains("symbolic branch"), "{refused}");
         assert_eq!(
             store.small(&["symbolic-ref", alias], &[], 100).unwrap(),

@@ -322,7 +322,7 @@ avc --experimental ref tag v1.2 --revision REVISION
 avc ref show tags/v1.2
 ```
 
-Tags in the `tags/` namespace cannot be moved or deleted, including by push. Use a new name if you chose the wrong revision. A tag records the revision, not a build, signature, or release announcement. Native tags do not create Git tags.
+Tags in the `tags/` namespace cannot be moved or deleted, including by push. Use a new name if you chose the wrong revision. A tag records the revision, not a build, signature, or release announcement. For an explicit lightweight tag exchange with a local bare Git repository, see [Git tags](git.md#exchange-lightweight-tags).
 
 ### Local named revision references
 

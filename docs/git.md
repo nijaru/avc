@@ -223,7 +223,7 @@ avc --experimental git fetch --remote "$url" --branch "$branch" --commit "$pin" 
 
 `--remote` accepts smart HTTPS (DNS name or IPv4, optional port and plain ASCII repository path) or an absolute path to a **trusted bare Git repository**. Fetch is anonymous by default. For a private repository, use [explicit HTTPS credentials](#authenticated-https-publication) with `git fetch` or `git upstream add`. SSH, plain HTTP, URL credentials, credential helpers and redirects are not supported. Use stock Git and `--git-dir` for repositories outside this subset.
 
-AVC requests a depth-one fetch of just the named branch into a temporary bare store, without tags or submodules. For local bare endpoints, AVC skips the default search for new pack deltas and uses faster compression unless the bare store overrides those settings. This can make the disposable pack larger. HTTPS is unchanged. Both transports still require stock Git's strict fetch checks. The staged ref must match `--commit`; a mismatch reports both exact OIDs and admits nothing. This checks the fetched snapshot, not the branch's current value at the time of the local commit. The existing converter verifies the full current-source closure before the native name CAS. Conversion limits do not bound the amount of temporary disk or network I/O used by Git transport. Successful and failed invocations discard the staging store on normal exit.
+AVC requests a depth-one fetch of just the named branch into a temporary bare store, without implicitly fetching tags or submodules. For local bare endpoints, AVC skips the default search for new pack deltas and uses faster compression unless the bare store overrides those settings. This can make the disposable pack larger. HTTPS is unchanged. Both transports still require stock Git's strict fetch checks. The staged ref must match `--commit`; a mismatch reports both exact OIDs and admits nothing. This checks the fetched snapshot, not the branch's current value at the time of the local commit. The existing converter verifies the full current-source closure before the native name CAS. Conversion limits do not bound the amount of temporary disk or network I/O used by Git transport. Successful and failed invocations discard the staging store on normal exit.
 
 For ad hoc fetch (`--into`), local and remote modes have the same request identity: native name, expected name generation and exact Git commit. Retry returns the original receipt offline. It is not a remote-provenance attestation and does not establish a binding.
 
@@ -274,6 +274,19 @@ avc --experimental git --https-auth push --upstream upstream/main --revision "$r
 Network push requires a smart HTTPS SHA-1 server that implements Git's old-OID ref transaction. It fetches the **complete bound branch history** into a temporary Git store and independently proves the candidate is a distinct fast-forward of the pinned tip. There is no size bound on Git's transfer; this is not the workflow for partial repositories. AVC then sends one exact refspec with an explicit `--force-with-lease=<ref>:<old-oid>`; the lease is an equality check, not permission for non-fast-forward publication. The server owns branch policy and the atomic update. An advertised symbolic branch refuses; unlike local bare publication, the client cannot lock or verify ref type inside the server transaction. Dumb HTTP reads of history and WebDAV push fallback are disabled. SSH, interactive authentication, OAuth flows and non-Unix publication are not implemented.
 
 The same durable intent governs local and network publication. Only a successful Git fast-forward status for the exact refspec is acknowledged; “already up to date” is not evidence that this request wrote anything. Retrying a pending HTTPS intent performs a read-only ref query, using credentials if supplied. A flush or connection failure never authorizes resubmission. Acknowledged retries and `avc receipt KEY` need neither credentials nor network.
+
+## Exchange lightweight tags
+
+AVC can import or create a lightweight tag in an explicit, trusted local bare SHA-1 Git repository. A lightweight tag points directly to a commit. Supply that exact commit OID on import; AVC rejects symbolic refs and annotated tags rather than peeling them or discarding signatures.
+
+```sh
+avc --experimental git import-tag v1.2 --git-dir /path/to/upstream.git --commit SHA1
+avc ref show tags/v1.2
+# Publish that native tag to a different bare repository only if the name is absent.
+avc --experimental git export-tag v1.2 --git-dir /path/to/mirror.git
+```
+
+Import records an exact native anchor and its Git origin, not the preceding Git history as native commits. Export verifies the tagged revision's Git projection, installs checked objects, and checks that the commit is connected in the destination. For a native-authored revision, it uses the same `avc.git.export/v1` projection as `git export`. An existing tag is never replaced, even if its commit is identical. After an uncertain export, inspect the exact destination ref; a matching commit does not identify who wrote it. Export can leave unreferenced objects if ref creation fails. Neither command moves a branch or writes live files. This does not support tag discovery, annotated or signed tags, or tag publication over HTTPS.
 
 ## The fundamental identity incompatibility
 

@@ -790,6 +790,10 @@ enum GitCommand {
     Clone(GitClone),
     /// Import an exact local Git commit into an untouched native store.
     Import(GitImport),
+    /// Import a pinned lightweight tag from a local bare SHA-1 Git repository.
+    ImportTag(GitImportTag),
+    /// Create a lightweight tag in a local bare SHA-1 Git repository; never replace one.
+    ExportTag(GitTag),
     /// Record a Git branch observation without changing your working files.
     Fetch(GitFetch),
     Update(GitUpdate),
@@ -911,6 +915,25 @@ struct AddUpstream {
 #[derive(Args)]
 struct ShowUpstream {
     name: RefName,
+}
+#[derive(Args)]
+struct GitTag {
+    /// Tag name without the refs/tags/ or tags/ prefix.
+    name: String,
+    /// Explicit path to a trusted bare Git repository.
+    #[usage(long)]
+    git_dir: PathBuf,
+}
+#[derive(Args)]
+struct GitImportTag {
+    #[usage(flatten)]
+    tag: GitTag,
+    /// Exact SHA-1 commit directly named by this lightweight tag, not a peeled target.
+    #[usage(long)]
+    commit: avc::git::GitOid,
+    /// Recover the exact import without reading Git again.
+    #[usage(long)]
+    request_key: Option<String>,
 }
 #[derive(Args)]
 struct GitExport {
@@ -1606,6 +1629,9 @@ fn print_ref_receipt(receipt: &RefReceipt) -> Result<()> {
     let details = match &receipt.operation {
         RefOperation::Set { .. } => String::new(),
         RefOperation::CreateTag { .. } => " operation=tag-create".to_owned(),
+        RefOperation::ImportGitTag { commit } => {
+            format!(" operation=import-git-tag foreign={commit} ancestry=foreign")
+        }
         RefOperation::ReceiveHistory { .. } => " operation=receive-history".to_owned(),
         RefOperation::SyncHistory { .. } => " operation=sync-history".to_owned(),
         RefOperation::FetchGit { commit } => format!(" foreign={commit} ancestry=foreign"),
@@ -3139,6 +3165,8 @@ fn run(cli: CommandLine) -> Result<()> {
             | Command::Git(Git {
                 command: GitCommand::Clone(_)
                     | GitCommand::Import(_)
+                    | GitCommand::ImportTag(_)
+                    | GitCommand::ExportTag(_)
                     | GitCommand::Fetch(_)
                     | GitCommand::Update(_)
                     | GitCommand::Upstream(UpstreamCommands {
@@ -3643,6 +3671,24 @@ fn run(cli: CommandLine) -> Result<()> {
                     print_receipt(&receipt)?;
                     errln!(
                         "Native import anchor with retained foreign Git ancestry boundary; no Git refs or files changed."
+                    )?;
+                }
+                GitCommand::ImportTag(args) => {
+                    let name = format!("tags/{}", args.tag.name).parse()?;
+                    let key = args.request_key.map_or_else(new_request_key, Ok)?;
+                    print_ref_receipt(&repo.import_git_tag(
+                        &args.tag.git_dir,
+                        &name,
+                        args.commit,
+                        &key,
+                    )?)?;
+                }
+                GitCommand::ExportTag(args) => {
+                    let name: RefName = format!("tags/{}", args.name).parse()?;
+                    let commit = repo.export_git_tag(&args.git_dir, &name)?;
+                    outln!(
+                        "ref=refs/{} commit={commit} policy=avc.git.export/v1",
+                        name.as_str().escape_debug()
                     )?;
                 }
                 GitCommand::Fetch(args) => print_ref_receipt(&fetch_git(&mut repo, args, &https)?)?,

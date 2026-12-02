@@ -220,14 +220,14 @@ impl Import {
         })
     }
 
-    fn require_pin(&self, header: Header, revision: Id) -> Result<()> {
+    pub(super) fn require_pin(&self, header: &Header, revision: Id) -> Result<()> {
         if header.revision != Some(revision) {
             return Err(invalid(
                 "history bundle does not match the pinned authored revision",
             ));
         }
         if self.authored_root != Some(header.root) {
-            return Err(invalid("history receive requires clean authored source"));
+            return Err(invalid("named history requires clean authored source"));
         }
         Ok(())
     }
@@ -239,7 +239,7 @@ impl Import {
         update: RefUpdate<'_>,
         revision: Id,
     ) -> Result<RefReceipt> {
-        self.require_pin(header, revision)?;
+        self.require_pin(&header, revision)?;
         if let Some(prior) = update.recover_committed(&repo.connection)? {
             return Ok(prior);
         }
@@ -266,7 +266,7 @@ impl Import {
         expected: Option<RefValue>,
         key: &str,
     ) -> Result<RefReceipt> {
-        self.require_pin(header, revision)?;
+        self.require_pin(&header, revision)?;
         let update = RefUpdate {
             name,
             lease: expected.map_or(RefLease::Generation(0), RefLease::Exact),

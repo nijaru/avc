@@ -3,23 +3,61 @@ use super::*;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::io::Seek;
 
-/// A complete verified history can be selected from an exact ref pin. A peer
-/// never exports the receiver's selection, receipts or uncommitted files.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn archive(source: &Repository, revision: Id) -> Result<File> {
-    let selection = Selection {
-        root: source.revision(revision)?.root,
-        revision: Some(revision),
-        generation: 0,
-    };
-    let export = history_stream::Export::prepare(source, selection)?;
+fn spool(write: impl FnOnce(&mut File) -> Result<()>) -> Result<File> {
     let mut file = tempfile::tempfile()?;
-    export.write(source, &mut file)?;
+    write(&mut file)?;
     file.rewind()?;
     Ok(file)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn clone_pinned(
+    project: fresh_project::FreshProject,
+    name: &RefName,
+    pin: RefValue,
+    mut reader: impl Read,
+) -> Result<Selection> {
+    let mut hash = blake3::Hasher::new();
+    let header = Header::read(&mut reader, &mut hash, Format::History)?;
+    let staged = history_stream::Import::read(reader, &header, hash)?;
+    staged.require_pin(&header, pin.revision)?;
+    let branch = name.as_str().parse()?;
+    project.publish(".avc-clone-", |repo| {
+        let imported = staged.publish(repo, header, "clone", None)?.after;
+        Ok(repo
+            .change_branch(
+                BranchAction::New,
+                &branch,
+                imported.generation,
+                "clone-branch",
+            )?
+            .after)
+    })
+}
+
 impl Repository {
+    /// Write only the exact authored history, never the current saved selection.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn write_authored_history(&self, revision: Id, writer: impl Write) -> Result<()> {
+        let selection = Selection {
+            root: self.revision(revision)?.root,
+            revision: Some(revision),
+            generation: 0,
+        };
+        history_stream::Export::prepare(self, selection)?.write(self, writer)
+    }
+
+    /// The generation is checked at admission, including same-revision moves.
+    /// Later ref changes do not affect the immutable graph being written.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn write_named_history(&self, name: &RefName, pin: RefValue, writer: impl Write) -> Result<()> {
+        if self.reference(name)? != Some(pin) {
+            return Err(invalid("peer reference changed after it was pinned"));
+        }
+        self.write_authored_history(pin.revision, writer)
+    }
+
     /// Observe an exact named tip without opening the peer for writes.
     pub fn observe_native_ref(peer: &Path, name: &RefName) -> Result<Option<RefValue>> {
         Self::open_for_inspection(peer)?.reference(name)
@@ -46,20 +84,10 @@ impl Repository {
                 ));
             }
             let source = Self::open_for_inspection(&peer)?;
-            let revision = named_tip(&source, name, expected)?;
-            let history = archive(&source, revision)?;
+            let tip = named_tip(&source, name, expected)?;
+            let history = spool(|file| source.write_named_history(name, tip, file))?;
             drop(source);
-            project.publish(".avc-clone-", |repo| {
-                let imported = repo.import_history(history, "clone")?.after;
-                Ok(repo
-                    .change_branch(
-                        BranchAction::New,
-                        &name.as_str().parse()?,
-                        imported.generation,
-                        "clone-branch",
-                    )?
-                    .after)
-            })
+            clone_pinned(project, name, tip, history)
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
@@ -124,7 +152,7 @@ impl Repository {
         peer: &Path,
         from: &RefName,
         into: &RefName,
-        revision: Id,
+        pin: RefValue,
         expected: Option<RefValue>,
         request_key: &str,
     ) -> Result<RefReceipt> {
@@ -132,17 +160,16 @@ impl Repository {
         {
             let endpoints = Endpoints::resolve(local, peer)?;
             let sender = Self::open_for_inspection(&endpoints.peer)?;
-            let revision = named_tip(&sender, from, Some(revision))?;
-            let history = archive(&sender, revision)?;
+            let history = spool(|file| sender.write_named_history(from, pin, file))?;
             drop(sender);
             endpoints.check()?;
             let mut destination = Self::open(&endpoints.local)?;
             endpoints.check()?;
-            destination.receive_peer_history(history, into, revision, expected, request_key)
+            destination.receive_peer_history(history, into, pin.revision, expected, request_key)
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            let _ = (local, peer, from, into, revision, expected, request_key);
+            let _ = (local, peer, from, into, pin, expected, request_key);
             Err(invalid("local native fetch requires Linux or macOS"))
         }
     }
@@ -161,7 +188,7 @@ impl Repository {
         {
             let endpoints = Endpoints::resolve(local, peer)?;
             let sender = Self::open_for_inspection(&endpoints.local)?;
-            let history = archive(&sender, revision)?;
+            let history = spool(|file| sender.write_authored_history(revision, file))?;
             drop(sender);
             endpoints.check()?;
             let mut destination = Self::open(&endpoints.peer)?;
@@ -177,12 +204,88 @@ impl Repository {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn named_tip(repo: &Repository, name: &RefName, expected: Option<Id>) -> Result<Id> {
+fn named_tip(repo: &Repository, name: &RefName, expected: Option<Id>) -> Result<RefValue> {
     let tip = repo
         .reference(name)?
         .ok_or_else(|| invalid("no such native reference on the peer"))?;
     if expected.is_some_and(|id| id != tip.revision) {
         return Err(invalid("peer reference does not match the pinned revision"));
     }
-    Ok(tip.revision)
+    Ok(tip)
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_export_rejects_a_same_revision_generation_change_before_output() {
+        let source = tempfile::tempdir().unwrap();
+        let mut repo = Repository::init(source.path()).unwrap();
+        let rev = repo
+            .commit("Ada", "empty", 0, "commit")
+            .unwrap()
+            .after
+            .revision
+            .unwrap();
+        let name = "main".parse().unwrap();
+        let before = repo
+            .set_reference(&name, rev, 0, "set-first")
+            .unwrap()
+            .after;
+        let after = repo
+            .set_reference(&name, rev, before.generation, "set-again")
+            .unwrap()
+            .after;
+        assert_ne!(before.generation, after.generation);
+        assert_eq!(before.revision, after.revision);
+        let mut bytes = Vec::new();
+        assert!(repo.write_named_history(&name, before, &mut bytes).is_err());
+        assert!(bytes.is_empty());
+        repo.write_named_history(&name, after, &mut bytes).unwrap();
+        assert!(!bytes.is_empty());
+    }
+
+    #[test]
+    fn clone_requires_the_exact_clean_authored_archive_before_publication() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().canonicalize().unwrap();
+        let mut repo = Repository::init(&path).unwrap();
+        let a = repo.commit("Ada", "empty", 0, "commit").unwrap().after;
+        let name = "main".parse().unwrap();
+        let pin = repo
+            .set_reference(&name, a.revision.unwrap(), 0, "set")
+            .unwrap()
+            .after;
+        fs::write(path.join("draft"), b"saved but not authored").unwrap();
+        let capture = CaptureScope::recursive(&path, vec![vec![b"draft".to_vec()]]).unwrap();
+        let dirty = repo
+            .capture(&capture, a.generation, "capture")
+            .unwrap()
+            .after;
+        let mut bytes = Vec::new();
+        repo.export_history(&mut bytes).unwrap();
+        let destination = path.join("verify-first");
+        let clone = |bytes: &[u8]| {
+            clone_pinned(
+                fresh_project::FreshProject::new(&destination).unwrap(),
+                &name,
+                pin,
+                bytes,
+            )
+        };
+        let error = clone(&bytes).unwrap_err();
+        assert!(error.to_string().contains("clean authored source"));
+        assert!(!destination.exists());
+        let b = repo
+            .commit("Ada", "different tip", dirty.generation, "authored")
+            .unwrap()
+            .after;
+        bytes.clear();
+        repo.write_authored_history(b.revision.unwrap(), &mut bytes)
+            .unwrap();
+        let error = clone(&bytes).unwrap_err();
+        assert!(error.to_string().contains("pinned authored revision"));
+        assert!(!destination.exists());
+    }
 }

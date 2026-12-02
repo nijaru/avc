@@ -1438,18 +1438,17 @@ fn native_fetch(
     into: &RefName,
     pin: &NativeSyncPin,
 ) -> Result<RefReceipt> {
-    let (revision, expected, key) = native_sync_scope(
-        pin,
-        || {
-            Ok(Repository::observe_native_ref(peer, name)?
-                .ok_or("no such native reference on the peer")?
-                .revision)
-        },
-        project,
-        into,
-    )?;
+    let source = Repository::observe_native_ref(peer, name)?
+        .ok_or("no such native reference on the peer")?;
+    if pin
+        .revision
+        .is_some_and(|expected| expected != source.revision)
+    {
+        return Err("peer reference does not match the pinned revision".into());
+    }
+    let (_, expected, key) = native_sync_scope(pin, || Ok(source.revision), project, into)?;
     Ok(Repository::fetch_native(
-        project, peer, name, into, revision, expected, &key,
+        project, peer, name, into, source, expected, &key,
     )?)
 }
 

@@ -328,8 +328,11 @@ pub(super) fn undo_selection(
             actual: current.generation,
         });
     }
-    if matches!(original.operation, Operation::BranchAdvance { .. }) {
-        return Err(invalid("undo cannot reverse a workspace advance"));
+    if matches!(
+        original.operation,
+        Operation::BranchAdvance { .. } | Operation::BranchMerge { .. }
+    ) {
+        return Err(invalid("undo cannot reverse a workspace advance or merge"));
     }
     if matches!(
         original.operation,

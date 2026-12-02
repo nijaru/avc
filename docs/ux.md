@@ -341,6 +341,21 @@ Explicit `checkpoint` records included tracked/nonignored-new scope, unknown/ign
 
 ## 5. Merge and conflicts
 
+### Merge in the current directory
+
+After `pull` reports divergence, get the exact incoming revision from the ref it recorded:
+
+```sh
+avc ref show incoming/main
+avc --experimental merge "$incoming_revision" -m 'Merge incoming work'
+```
+
+Merge finds the unique best common ancestor and composes the two authored snapshots. A clean result is a new revision with ordered parents `[current branch tip, incoming revision]`. It updates the same directory and keeps the branch attached. Saved changes and overlapping edits in the way of file moves cause a refusal. Unrelated edits stay on disk and are not part of the merge. The resulting revision can then be pushed; merge itself changes no shared ref.
+
+If the incoming revision is already in your history, nothing moves. For a fast-forward, use `branch advance`. Unresolved conflicts, unrelated histories, ambiguous ancestry and opaque Git parents stop before changing files or selection. To inspect and resolve a conflict without writing markers into your files, use the explicit source workflow below.
+
+File moves have the same limits and [recovery commands](#switch-branches-in-this-directory) as branch switch. Use `avc status` and `branch resume` after interrupted moves. To recover a lost response from a completed merge, run `avc receipt KEY`, or repeat the same merge with the printed `--request-key KEY` and the original author, message and revision.
+
 ### Compose a native merge from exact revisions
 
 ```sh
@@ -377,15 +392,7 @@ For an edited resolution, save your result in a separate file and pass `--file F
 
 The exact conflict and selection generation must match. AVC verifies the complete before-source, including alternatives you don't take. For scripted retries, add `--expected-generation N --request-key KEY` together. A retry uses the receipt's original before-root; a file-based retry must still supply the same bytes and mode. Use `receipt KEY` to recover the recorded outcome without rereading the resolution.
 
-### Future combined workflow
-
-```sh
-avc merge feature
-avc rebase --onto main
-avc resolve
-avc show REV:path
-avc diff REV1 REV2
-```
+### Merge limits and future conflict workflow
 
 Only a complete, verified merge-base context permits a completed merge. With multiple maximal common ancestors, **v1 returns `AmbiguousMergeBase`** and requires an explicit verified `--base REV` selection with preview; it does not invent a recursive virtual base. See [format](format.md). An unavailable promised/foreign ancestor leads to `NeedObjects`/`Pending`, **not a fabricated root**. Different resolutions of an unresolved comparison base return `UnresolvedBase` with no new source; choose an explicit resolved base or explicit replacement rather than accepting algebraic deletion/resurrection. Recorded relocation candidates that interact with another candidate currently retain whole-source alternatives; resolving such a root is an explicit whole-source choice, not independent rename/delete path rows. Trivial equal/base cases and safe disjoint text/mode/directory edits combine; ambiguous binary/type/delete/overlap cases retain *normalized signed source conflict terms*. A future presentation may attach side/base provenance for inspection; marker text in the ordinary filesystem is a view, not the canonical conflict value. Resolution explicitly binds a selected result to the original conflict version. Git push refuses unresolved native conflicts unless deliberate conversion semantics are selected.
 

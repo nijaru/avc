@@ -121,18 +121,24 @@ fn switch_child() {
             &crate::git::GitHttpsOptions::default(),
         )
         .unwrap()
-    } else if point == "native-exchanged" {
+    } else if matches!(point.as_str(), "native-exchanged" | "merge-exchanged") {
         let tip = ctx
             .repo
             .frozen_branch_tip(&"topic".parse().unwrap())
             .unwrap();
-        prepare_native(&mut ctx, tip, KEY, None).unwrap().unwrap()
+        if point == "merge-exchanged" {
+            prepare_merge(&mut ctx, tip, "Ada", "merge topic", KEY)
+                .unwrap()
+                .unwrap()
+        } else {
+            prepare_native(&mut ctx, tip, KEY, None).unwrap().unwrap()
+        }
     } else {
         prepare_test(&mut ctx)
     };
     match point.as_str() {
         "prepared" => {}
-        "exchanged" | "git-exchanged" | "native-exchanged" => {
+        "exchanged" | "git-exchanged" | "native-exchanged" | "merge-exchanged" => {
             let dest = ctx
                 .workspace
                 .destination(&prepared.changes[0].path)
@@ -437,6 +443,63 @@ fn interrupted_native_advance_recovers_without_reattaching_the_branch() {
     assert_eq!(fs::read(seed.project.join("b")).unwrap(), b"after b");
     assert_eq!(
         Repository::advance_branch_here(&seed.project, tip, KEY).unwrap(),
+        Some(receipt)
+    );
+}
+
+#[test]
+fn interrupted_merge_resumes_exact_candidate_without_advancing_either_parent_early() {
+    let seed = Seed::new();
+    let tip = seed.to.revision.unwrap();
+    fs::write(seed.project.join("local"), b"editor addition").unwrap();
+    let mut repo = Repository::open(&seed.project).unwrap();
+    let local = repo
+        .commit_worktree(
+            &CaptureScope::new(&seed.project, vec![vec![b"local".to_vec()]]).unwrap(),
+            "Ada",
+            "local",
+            seed.from.generation,
+            "local addition",
+        )
+        .unwrap()
+        .after;
+    seed.simulate_exit("merge-exchanged");
+    assert_eq!(repo.status().unwrap(), local);
+    assert!(repo.receipt(KEY).unwrap().is_none());
+    assert_eq!(fs::read(seed.project.join("a")).unwrap(), b"after a");
+    assert_eq!(fs::read(seed.project.join("b")).unwrap(), b"before b");
+
+    let (plan, state) = Plan::read(&repo.connection, KEY).unwrap();
+    let candidate = plan.to.revision.unwrap();
+    assert_eq!(state, 0);
+    assert_eq!(
+        repo.revision(candidate).unwrap().parents,
+        [local.revision.unwrap(), tip]
+    );
+    assert_eq!(
+        repo.frozen_branch_tip(&"topic".parse().unwrap()).unwrap(),
+        tip
+    );
+    let receipt = Repository::resume_switch(&seed.project).unwrap();
+    assert_eq!(receipt.after, plan.to);
+    assert_eq!(
+        receipt.operation,
+        Operation::BranchMerge {
+            name: "main".parse().unwrap(),
+            parent: tip
+        }
+    );
+    assert_eq!(
+        repo.branch_context().unwrap(),
+        (plan.to, Some("main".parse().unwrap()))
+    );
+    assert_eq!(fs::read(seed.project.join("b")).unwrap(), b"after b");
+    assert_eq!(
+        fs::read(seed.project.join("local")).unwrap(),
+        b"editor addition"
+    );
+    assert_eq!(
+        Repository::merge_branch_here(&seed.project, tip, "Ada", "merge topic", KEY).unwrap(),
         Some(receipt)
     );
 }

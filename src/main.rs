@@ -66,6 +66,7 @@ enum Command {
     Capture(Capture),
     /// Rewrite the selected tip using selected source, preserving ChangeId and parents.
     Amend(Amend),
+    Merge(NativeMerge),
     Rebase(Rebase),
     Restack(Restack),
     Git(Git),
@@ -487,6 +488,20 @@ struct Capture {
     /// Relative scopes; missing tracked paths need --remove-missing and an existing parent.
     #[usage(required_unless("--tracked"), conflicts("--tracked"))]
     paths: Vec<PathBuf>,
+}
+/// Merge a divergent native revision into the branch and editor folder you're using.
+#[derive(Args)]
+struct NativeMerge {
+    revision: Id,
+    /// Describe the merge revision.
+    #[usage(short, long)]
+    message: String,
+    /// Author identity, supplied explicitly or through AVC_AUTHOR.
+    #[usage(long, env = "AVC_AUTHOR")]
+    author: String,
+    /// Retry a completed merge using its printed request key and original arguments.
+    #[usage(long)]
+    request_key: Option<String>,
 }
 /// Replay one selected change onto an exact native revision without changing files.
 #[derive(Args)]
@@ -1633,6 +1648,10 @@ fn print_workspace_move(receipt: &SelectionReceipt) -> Result<()> {
             "Fast-forwarded {} in this directory.",
             name.as_str().escape_debug()
         )?,
+        Operation::BranchMerge { name, parent } => outln!(
+            "Merged {parent} into {} in this directory.",
+            name.as_str().escape_debug()
+        )?,
         Operation::GitAdvanceHere {
             branch, upstream, ..
         } => outln!(
@@ -1689,6 +1708,10 @@ fn print_receipt(receipt: &SelectionReceipt) -> Result<()> {
                 name.as_str().escape_debug()
             )
         }
+        avc::repository::Operation::BranchMerge { name, parent } => format!(
+            " operation=branch-merge branch={} merge-parent={parent}",
+            name.as_str().escape_debug()
+        ),
         avc::repository::Operation::Branch { name, .. } => {
             format!(" branch={}", name.as_str().escape_debug())
         }
@@ -2198,6 +2221,7 @@ fn run(cli: CommandLine) -> Result<()> {
             | Command::Commit(_)
             | Command::Capture(_)
             | Command::Amend(_)
+            | Command::Merge(_)
             | Command::Rebase(_)
             | Command::Restack(_)
             | Command::History(History {
@@ -2301,6 +2325,27 @@ fn run(cli: CommandLine) -> Result<()> {
             return print_ref_receipt(&received);
         }
         Command::Pull(args) => return native_pull(project, args),
+        Command::Merge(args) => {
+            let key = match &args.request_key {
+                Some(key) => key.clone(),
+                None => new_request_key()?,
+            };
+            errln!("Merge request: {key}")?;
+            let merged = Repository::merge_branch_here(
+                project,
+                args.revision,
+                &args.author,
+                &args.message,
+                &key,
+            )?;
+            return match merged {
+                Some(receipt) => print_workspace_move(&receipt),
+                None => {
+                    outln!("The current branch already contains {}.", args.revision)?;
+                    Ok(())
+                }
+            };
+        }
         Command::Push(args) => {
             let (revision, expected, key) = native_sync_scope(
                 &args.pin,
@@ -2507,6 +2552,7 @@ fn run(cli: CommandLine) -> Result<()> {
         | Command::Clone(_)
         | Command::Fetch(_)
         | Command::Pull(_)
+        | Command::Merge(_)
         | Command::Push(_)
         | Command::Backup(_)
         | Command::Status(_)

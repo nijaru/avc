@@ -39,7 +39,11 @@ fn refuse(path: &Path, args: &[&str], detail: &str) {
 }
 
 fn commit(path: &Path, content: &str) -> Id {
-    fs::write(path.join("a"), content).unwrap();
+    commit_file(path, "a", content)
+}
+
+fn commit_file(path: &Path, file: &str, content: &str) -> Id {
+    fs::write(path.join(file), content).unwrap();
     ok(
         path,
         &[
@@ -49,7 +53,7 @@ fn commit(path: &Path, content: &str) -> Id {
             "Ada",
             "-m",
             content,
-            "a",
+            file,
         ],
     );
     Repository::open(path)
@@ -215,6 +219,36 @@ fn independent_native_clone_push_fetch_and_advance_use_no_git() {
     );
     let incoming = "incoming/main".parse().unwrap();
     assert_eq!(peer_repo.reference(&incoming).unwrap().unwrap().revision, d);
+    let unchanged = peer_repo.status().unwrap();
+    let merge_key = "local-00000000000000000000000000000023";
+    refuse(
+        &colleague,
+        &[
+            "--experimental",
+            "merge",
+            &d_id,
+            "--author",
+            "Ada",
+            "-m",
+            "Conflict",
+            "--request-key",
+            merge_key,
+        ],
+        "merge has unresolved conflicts",
+    );
+    assert_eq!(peer_repo.status().unwrap(), unchanged);
+    assert_eq!(
+        fs::read(colleague.join("a")).unwrap(),
+        b"independent version"
+    );
+    assert!(peer_repo.receipt(merge_key).unwrap().is_none());
+    assert!(Repository::pending_switch(&colleague).unwrap().is_none());
+    assert!(
+        !colleague
+            .join(".avc")
+            .join(format!("switch-{merge_key}"))
+            .exists()
+    );
 
     let e = commit(&editor, "fourth version");
     ok(&editor, &["--experimental", "push", "../holder"]);
@@ -256,4 +290,102 @@ fn independent_native_clone_push_fetch_and_advance_use_no_git() {
         "does not match",
     );
     assert!(!root.join("wrong-tip").exists());
+}
+
+#[test]
+fn merge_divergent_native_history_in_the_editor_and_push_both_parents() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let holder = root.join("holder");
+    let editor = root.join("editor");
+    let colleague = root.join("colleague");
+    for path in [&holder, &editor] {
+        fs::create_dir(path).unwrap();
+        ok(path, &["--experimental", "init"]);
+    }
+    commit(&editor, "base a");
+    let base = commit_file(&editor, "b", "base b");
+    ok(&editor, &["--experimental", "branch", "new", "main"]);
+    ok(&editor, &["--experimental", "push", "../holder"]);
+    ok(&root, &["--experimental", "clone", "holder", "colleague"]);
+    let local = commit_file(&colleague, "b", "colleague b");
+    let incoming = commit(&editor, "incoming a");
+    ok(&editor, &["--experimental", "push", "../holder"]);
+    refuse(
+        &colleague,
+        &["--experimental", "pull", "../holder"],
+        "not a fast-forward",
+    );
+
+    let requested = incoming.to_string();
+    let key = "local-00000000000000000000000000000024";
+    let merge = [
+        "--experimental",
+        "merge",
+        &requested,
+        "--author",
+        "Ada",
+        "-m",
+        "Integrate both",
+        "--request-key",
+        key,
+    ];
+    let repo = Repository::open(&colleague).unwrap();
+    let before = repo.branch_context().unwrap();
+    fs::write(colleague.join("a"), b"unsaved-to-AVC a").unwrap();
+    refuse(&colleague, &merge, "file size differs");
+    assert_eq!(repo.branch_context().unwrap(), before);
+    assert_eq!(fs::read(colleague.join("a")).unwrap(), b"unsaved-to-AVC a");
+    assert!(repo.receipt(key).unwrap().is_none());
+    assert!(Repository::pending_switch(&colleague).unwrap().is_none());
+    fs::write(colleague.join("a"), b"base a").unwrap();
+    fs::write(colleague.join("b"), b"new live edit to b").unwrap();
+
+    let output = ok(&colleague, &merge);
+    assert!(output.contains("operation=branch-merge"));
+    let (after, branch) = repo.branch_context().unwrap();
+    assert_eq!(branch, before.1);
+    let merged = after.revision.unwrap();
+    assert_eq!(repo.revision(merged).unwrap().parents, [local, incoming]);
+    assert_eq!(fs::read(colleague.join("a")).unwrap(), b"incoming a");
+    assert_eq!(
+        fs::read(colleague.join("b")).unwrap(),
+        b"new live edit to b"
+    );
+    assert!(ok(&colleague, &merge).contains(&merged.to_string()));
+    assert_eq!(repo.status().unwrap(), after);
+
+    let mut wrong_message = merge;
+    wrong_message[6] = "different";
+    refuse(&colleague, &wrong_message, "request key");
+    assert!(
+        ok(
+            &colleague,
+            &[
+                "--experimental",
+                "merge",
+                &base.to_string(),
+                "--author",
+                "Ada",
+                "-m",
+                "No change"
+            ]
+        )
+        .contains("already contains")
+    );
+    assert_eq!(repo.status().unwrap(), after);
+
+    ok(&colleague, &["--experimental", "push", "../holder"]);
+    let shared = Repository::open(&holder).unwrap();
+    assert_eq!(
+        shared
+            .reference(&"main".parse().unwrap())
+            .unwrap()
+            .unwrap()
+            .revision,
+        merged
+    );
+    ok(&editor, &["--experimental", "pull", "../holder"]);
+    assert_eq!(fs::read(editor.join("a")).unwrap(), b"incoming a");
+    assert_eq!(fs::read(editor.join("b")).unwrap(), b"colleague b");
 }

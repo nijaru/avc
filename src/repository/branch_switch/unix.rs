@@ -226,7 +226,122 @@ fn prepare_native(
             target,
             upstream: None,
         },
-        None,
+        Admission::Retained,
+    )
+    .map(Some)
+}
+
+pub(super) fn merge_native(
+    project: &Path,
+    parent: Id,
+    author: &str,
+    message: &str,
+    key: &str,
+) -> Result<Option<SelectionReceipt>> {
+    check_key(key)?;
+    history::validate_authoring(author, message)?;
+    let mut ctx = Context::open(project)?;
+    if let Some(prior) = ctx.repo.selection_receipt(key)? {
+        if matches!(prior.operation, Operation::BranchMerge { parent: observed, .. } if observed == parent)
+            && history::authoring_matches(
+                &ctx.repo.connection,
+                &prior,
+                author,
+                message,
+                Authoring::Merge { parent },
+            )?
+        {
+            return Ok(Some(prior));
+        }
+        return Err(Error::RequestKeyReuse(key.to_owned()));
+    }
+    prepare_merge(&mut ctx, parent, author, message, key)?
+        .map(|prepared| prepared.apply(&mut ctx))
+        .transpose()
+}
+
+fn prepare_merge(
+    ctx: &mut Context,
+    parent: Id,
+    author: &str,
+    message: &str,
+    key: &str,
+) -> Result<Option<Prepared>> {
+    require_no_pending(&ctx.repo.connection, Some(ctx.repo.worktree))?;
+    let (from, branch) = ctx.repo.branch_context()?;
+    let target = branch.ok_or_else(|| invalid("attach a branch before merging"))?;
+    let head = switch_revision(from)?;
+    history::require_clean_selection(&ctx.repo.connection, from)?;
+    let base = ctx.repo.merge_base(head, parent)?;
+    let history_limits = Limits {
+        bytes: usize::MAX,
+        ..limits()
+    };
+    if base.revision == parent {
+        ctx.repo
+            .verify_graph([head], history_limits, |_| Ok(None))?;
+        return Ok(None);
+    }
+    if base.revision == head {
+        return Err(invalid(
+            "the requested revision is a fast-forward; use branch advance",
+        ));
+    }
+    let mut engine = ctx
+        .repo
+        .load_roots([base.root, from.root, base.right_root])?;
+    let merged = engine.merge(
+        base.root,
+        from.root,
+        base.right_root,
+        crate::engine::MergeBudget::default(),
+    )?;
+    if merged.unresolved {
+        return Err(invalid(
+            "merge has unresolved conflicts; no files or selection changed. Use history merge-base and source merge to inspect and resolve the candidate",
+        ));
+    }
+    let (tip, raw) = history::prepare(
+        &ctx.repo.connection,
+        Selection {
+            root: merged.root,
+            ..from
+        },
+        author,
+        message,
+        Authoring::Merge { parent },
+    )?;
+    // The proposed revision owns both complete input histories. Validate it
+    // in that context without loading unrelated historical source into RAM.
+    let revision = Object::decode(tip, &raw)?;
+    ctx.repo.verify_graph([tip], history_limits, |id| {
+        if id == tip {
+            return Ok(Some(Cow::Borrowed(&revision)));
+        }
+        match engine.object(id) {
+            Ok(object) => Ok(Some(Cow::Borrowed(object))),
+            Err(crate::Error::NeedObjects(_)) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    })?;
+    let mut records = collect_closure([merged.root], |id| encode_bounded(engine.object(id)?))?;
+    records.insert(tip, raw);
+    let records = ctx.repo.prepare_objects(records)?;
+    prepare_move(
+        ctx,
+        key,
+        MoveSpec {
+            from,
+            to: next(from, tip, merged.root)?,
+            previous: Some(target.clone()),
+            target,
+            upstream: None,
+        },
+        Admission::Merge {
+            parent,
+            engine,
+            records,
+        },
     )
     .map(Some)
 }
@@ -266,7 +381,7 @@ fn prepare_git(
         target,
         upstream: Some((upstream.clone(), observed.tip)),
     };
-    prepare_move(ctx, key, spec, Some(continuation))
+    prepare_move(ctx, key, spec, Admission::Git(continuation))
 }
 
 struct MoveSpec {
@@ -275,6 +390,16 @@ struct MoveSpec {
     previous: Option<BranchName>,
     target: BranchName,
     upstream: Option<(RefName, RefValue)>,
+}
+
+enum Admission {
+    Retained,
+    Git(git_update::AdvanceHere),
+    Merge {
+        parent: Id,
+        engine: Engine,
+        records: Vec<(Id, Vec<u8>)>,
+    },
 }
 
 struct Prepared {
@@ -319,7 +444,7 @@ fn prepare(
             target: target.clone(),
             upstream: None,
         },
-        None,
+        Admission::Retained,
     )
 }
 
@@ -338,7 +463,7 @@ fn prepare_move(
     ctx: &mut Context,
     key: &str,
     spec: MoveSpec,
-    continuation: Option<git_update::AdvanceHere>,
+    admission: Admission,
 ) -> Result<Prepared> {
     let MoveSpec {
         from,
@@ -347,7 +472,25 @@ fn prepare_move(
         target,
         upstream,
     } = spec;
-    let engine = ctx.repo.load_roots([from.root, to.root])?;
+    let (engine, merge_parent, records, continuation) = match admission {
+        Admission::Merge {
+            parent,
+            engine,
+            records,
+        } => (engine, Some(parent), records, None),
+        Admission::Git(continuation) => (
+            ctx.repo.load_roots([from.root, to.root])?,
+            None,
+            Vec::new(),
+            Some(continuation),
+        ),
+        Admission::Retained => (
+            ctx.repo.load_roots([from.root, to.root])?,
+            None,
+            Vec::new(),
+            None,
+        ),
+    };
     let changes = changes(&engine, from, to)?;
     // Verify every affected path before creating the lease or doing any live
     // effects. The later post-rename checks remain essential, not redundant.
@@ -429,11 +572,17 @@ fn prepare_move(
         from,
         to,
         upstream,
+        merge_parent,
         physical: ctx.physical(&stage),
         files: files.iter().flat_map(Witness::encode).collect(),
     };
     ctx.guard(&ctx.repo.connection)?;
-    plan.acquire(&mut ctx.repo, continuation)?;
+    plan.acquire(&mut ctx.repo, |tx| {
+        if let Some(continuation) = continuation {
+            continuation.install(tx)?;
+        }
+        insert_objects(tx, records)
+    })?;
     Ok(Prepared {
         plan,
         stage,
@@ -486,7 +635,7 @@ impl Plan {
     fn acquire(
         &self,
         repo: &mut Repository,
-        continuation: Option<git_update::AdvanceHere>,
+        install: impl FnOnce(&Connection) -> Result<()>,
     ) -> Result<()> {
         let tx = repo
             .connection
@@ -502,17 +651,16 @@ impl Plan {
         if used {
             return Err(Error::RequestKeyReuse(self.key.clone()));
         }
-        if let Some(continuation) = continuation {
-            continuation.install(&tx)?;
-        }
+        install(&tx)?;
         let pin = self
             .upstream
             .as_ref()
             .map(|(_, pin)| pin.revision.to_bytes())
             .transpose()?;
+        let merge_parent = self.merge_parent.map(Id::to_bytes).transpose()?;
         tx.execute(
-            "INSERT INTO branch_switches (request_key, worktree, target, previous, generation, before_revision, after_revision, physical, files, checksum, state, upstream, upstream_generation, upstream_revision)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12, ?13)",
+            "INSERT INTO branch_switches (request_key, worktree, target, previous, generation, before_revision, after_revision, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12, ?13, ?14)",
             params![
                 self.key,
                 self.worktree,
@@ -527,6 +675,7 @@ impl Plan {
                 self.upstream.as_ref().map(|(name, _)| name.as_str()),
                 self.upstream.as_ref().map(|(_, pin)| pin.generation as i64),
                 pin.as_ref().map(|id| id.as_slice()),
+                merge_parent.as_ref().map(|id| id.as_slice()),
             ],
         )?;
         tx.commit()?;

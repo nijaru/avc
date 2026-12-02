@@ -124,6 +124,25 @@ impl Repository {
         }
     }
 
+    /// Merge divergent native history into the attached branch and this directory.
+    /// An ancestor already included by the branch has no effects. Conflicts,
+    /// incomplete ancestry and obstructing local edits refuse before file moves.
+    pub fn merge_branch_here(
+        project: &Path,
+        parent: Id,
+        author: &str,
+        message: &str,
+        key: &str,
+    ) -> Result<Option<SelectionReceipt>> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::merge_native(project, parent, author, message, key);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (project, parent, author, message, key);
+            Err(invalid("same-directory merge requires Linux or macOS"))
+        }
+    }
+
     /// Advance the attached branch to the exact verified upstream snapshot in
     /// this physical directory, retaining every displaced entry in escrow.
     pub fn advance_git_here(
@@ -186,6 +205,7 @@ struct Plan {
     from: Selection,
     to: Selection,
     upstream: Option<(RefName, RefValue)>,
+    merge_parent: Option<Id>,
     // Worktree root, .avc, physical database, private stage. None of these
     // authorize effects in a restored database or a copied working directory.
     physical: [u8; 64],
@@ -195,7 +215,7 @@ struct Plan {
 impl Plan {
     fn checksum(&self) -> Result<blake3::Hash> {
         let mut h = blake3::Hasher::new();
-        h.update(b"AVCSWITCH04");
+        h.update(b"AVCSWITCH05");
         h.update(self.key.as_bytes());
         h.update(&self.worktree.to_le_bytes());
         for name in [Some(&self.target), self.previous.as_ref()] {
@@ -217,6 +237,12 @@ impl Plan {
         } else {
             h.update(&[0]);
         }
+        if let Some(parent) = self.merge_parent {
+            h.update(&[1]);
+            h.update(&parent.to_bytes()?);
+        } else {
+            h.update(&[0]);
+        }
         h.update(&self.physical);
         h.update(&self.files);
         Ok(h.finalize())
@@ -224,9 +250,9 @@ impl Plan {
 
     fn read(connection: &Connection, key: &str) -> Result<(Self, i64)> {
         check_key(key)?;
-        let (worktree, target, previous, generation, before, after, physical, files, checksum, state, upstream, upstream_generation, upstream_revision) = connection.query_row(
-            "SELECT worktree, target, previous, generation, before_revision, after_revision, physical, files, checksum, state, upstream, upstream_generation, upstream_revision FROM branch_switches WHERE request_key = ?1",
-            [key], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, i64>(3)?, row.get::<_, [u8; 33]>(4)?, row.get::<_, [u8; 33]>(5)?, row.get::<_, [u8; 64]>(6)?, row.get::<_, Vec<u8>>(7)?, row.get::<_, [u8; 32]>(8)?, row.get::<_, i64>(9)?, row.get::<_, Option<String>>(10)?, row.get::<_, Option<i64>>(11)?, row.get::<_, Option<[u8; 33]>>(12)?)),
+        let (worktree, target, previous, generation, before, after, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent) = connection.query_row(
+            "SELECT worktree, target, previous, generation, before_revision, after_revision, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent FROM branch_switches WHERE request_key = ?1",
+            [key], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, i64>(3)?, row.get::<_, [u8; 33]>(4)?, row.get::<_, [u8; 33]>(5)?, row.get::<_, [u8; 64]>(6)?, row.get::<_, Vec<u8>>(7)?, row.get::<_, [u8; 32]>(8)?, row.get::<_, i64>(9)?, row.get::<_, Option<String>>(10)?, row.get::<_, Option<i64>>(11)?, row.get::<_, Option<[u8; 33]>>(12)?, row.get::<_, Option<[u8; 33]>>(13)?)),
         )?;
         let upstream = match (upstream, upstream_generation, upstream_revision) {
             (None, None, None) if previous.as_ref() != Some(&target) || before != after => None,
@@ -258,6 +284,23 @@ impl Plan {
             u64::try_from(generation).map_err(|_| invalid("negative branch switch generation"))?;
         let before = Id::from_bytes(&before)?;
         let after = Id::from_bytes(&after)?;
+        let merge_parent = merge_parent
+            .as_ref()
+            .map(|raw| Id::from_bytes(raw))
+            .transpose()?;
+        let after_revision = history::read_revision(connection, after)?;
+        if let Some(parent) = merge_parent
+            && (upstream.is_some()
+                || previous.as_ref() != Some(&target)
+                || before == parent
+                || before == after
+                || after_revision.parents != [before, parent]
+                || after_revision.git_origin.is_some())
+        {
+            return Err(invalid(
+                "workspace merge does not match its ordered parents",
+            ));
+        }
         let plan = Self {
             key: key.to_owned(),
             worktree,
@@ -273,9 +316,10 @@ impl Plan {
                     .checked_add(1)
                     .ok_or(Error::Limit("generation"))?,
                 revision: Some(after),
-                root: history::read_revision(connection, after)?.root,
+                root: after_revision.root,
             },
             upstream,
+            merge_parent,
             physical,
             files,
         };
@@ -298,6 +342,10 @@ impl Plan {
             },
             None if self.switches_attachment() => Operation::BranchSwitch {
                 name: self.target.clone(),
+            },
+            None if let Some(parent) = self.merge_parent => Operation::BranchMerge {
+                name: self.target.clone(),
+                parent,
             },
             None => Operation::BranchAdvance {
                 name: self.target.clone(),

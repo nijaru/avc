@@ -158,6 +158,8 @@ pub(super) fn verify_replay_lineage(
         let after = history::read_revision(connection, pair.after)?;
         if before.parents != [previous]
             || after.parents != [rewritten]
+            || before.git_origin.is_some()
+            || after.git_origin.is_some()
             || before.change != after.change
             || before.author != after.author
             || before.message != after.message
@@ -176,6 +178,68 @@ pub(super) fn verify_replay_lineage(
         return Err(invalid("Git update replay root does not match its receipt"));
     }
     Ok(())
+}
+
+/// Check the retained linear Git corridor against the exact pinned snapshot.
+/// Preparation already checked every tree and the exact base projection; the
+/// immutable plan binds that projection without needing Git during recovery.
+pub(super) fn verify_replay_observation(
+    connection: &Connection,
+    scope: &RestackScope,
+    pinned: Id,
+    projected_base: Option<crate::git::GitOid>,
+) -> Result<()> {
+    let mismatch = || invalid("workspace replay does not match its Git observation");
+    let Some(base_oid) = projected_base else {
+        return if scope.onto() == pinned {
+            Ok(())
+        } else {
+            Err(mismatch())
+        };
+    };
+    if scope.onto() == pinned {
+        return Err(mismatch());
+    }
+    let claims = OriginScope::load(connection)?;
+    let read = |id| -> Result<_> {
+        let revision = history::read_revision(connection, id)?;
+        let origin = git_bridge::read_origin(connection, id, &revision, claims.as_ref())?
+            .ok_or_else(mismatch)?;
+        let original = crate::git::GitCommit::decode(origin.commit, origin.raw_commit)?;
+        if original.tree != origin.tree || original.parents != origin.parents {
+            return Err(mismatch());
+        }
+        git_bridge::verify_imported_revision(id, &revision, &original)?;
+        Ok((revision, original))
+    };
+    let (observed, original) = read(pinned)?;
+    if !observed.parents.is_empty() {
+        return Err(mismatch());
+    }
+    let mut expected = original.oid;
+    let mut cursor = scope.onto();
+    for index in 0..MAX_REPLAY {
+        let (revision, commit) = read(cursor)?;
+        if expected != commit.oid
+            || (index == 0 && (original != commit || observed.root != revision.root))
+        {
+            return Err(mismatch());
+        }
+        let ([parent], [parent_oid]) = (revision.parents.as_slice(), commit.parents.as_slice())
+        else {
+            return Err(mismatch());
+        };
+        if *parent == scope.base() {
+            return if *parent_oid == base_oid {
+                Ok(())
+            } else {
+                Err(mismatch())
+            };
+        }
+        cursor = *parent;
+        expected = *parent_oid;
+    }
+    Err(mismatch())
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -265,7 +329,8 @@ impl<'a> PreparedUpdate<'a> {
                 )
             }
             GitUpdateMode::Rebase => {
-                let prepared = prepare_rebase(repo, previous, &observed, https)?;
+                let (onto, _, base) = prepare_advance(repo, previous, &observed, https, true)?;
+                let prepared = repo.prepare_restack(previous, base, onto, true, None)?;
                 (
                     prepared.tip,
                     prepared.root,
@@ -449,16 +514,7 @@ pub(super) struct AdvanceHere {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl AdvanceHere {
     pub(super) fn install(mut self, tx: &Connection) -> Result<()> {
-        let missing = self
-            .origins
-            .as_mut()
-            .map(|origins| origins.missing(tx))
-            .transpose()?;
-        self.objects.install(tx)?;
-        if let (Some(origins), Some(missing)) = (&mut self.origins, missing) {
-            origins.install(tx, missing)?;
-        }
-        Ok(())
+        install_continuation(tx, &mut self.objects, &mut self.origins)
     }
 }
 
@@ -480,6 +536,19 @@ pub(super) fn prepare_advance_here(
             origins: None,
         });
     }
+    let (root, original) = checked_observation(repo, observed)?;
+    crate::git::with_upstream_store(&observed.upstream, observed.commit, https, |store| {
+        // Never infer the projection from a trailer, cache, or branch mapping.
+        let base = repo.prepare_git_export(store, previous)?.commit;
+        stage_continuation(repo, store, previous, base, original, root)
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn checked_observation(
+    repo: &Repository,
+    observed: &TrackedGit,
+) -> Result<(Id, crate::git::GitCommit)> {
     let pinned = observed.tip.revision;
     let tip = repo.revision(pinned)?;
     let origin = repo
@@ -501,21 +570,29 @@ pub(super) fn prepare_advance_here(
         ));
     }
 
+    Ok((tip.root, original))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn stage_continuation(
+    repo: &Repository,
+    store: &crate::git::GitStore,
+    parent: Id,
+    base: crate::git::GitOid,
+    original: crate::git::GitCommit,
+    root: Id,
+) -> Result<AdvanceHere> {
     let mut staging = Continuation {
         repo,
-        parent: previous,
+        parent,
         objects: StagedObjects::default(),
         origins: git_bridge::OriginSpool::default(),
         seen: BTreeSet::new(),
     };
-    crate::git::with_upstream_store(&observed.upstream, observed.commit, https, |store| {
-        // Never infer the projection from a trailer, cache, or branch mapping.
-        let base = repo.prepare_git_export(store, previous)?.commit;
-        store.import_linear(base, &original, tip.root, MAX_REPLAY, &mut staging)
-    })?;
+    store.import_linear(base, &original, root, MAX_REPLAY, &mut staging)?;
     Ok(AdvanceHere {
         revision: staging.parent,
-        root: tip.root,
+        root,
         objects: staging.objects,
         origins: staging.origins.finish()?,
     })
@@ -576,14 +653,116 @@ impl crate::git::LinearSink for Continuation<'_> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(super) fn prepare_rebase(
+pub(super) fn install_continuation(
+    tx: &Connection,
+    objects: &mut StagedObjects,
+    origins: &mut Option<git_bridge::StagedOrigins>,
+) -> Result<()> {
+    let missing = origins
+        .as_mut()
+        .map(|origins| origins.missing(tx))
+        .transpose()?;
+    objects.install(tx)?;
+    if let (Some(origins), Some(missing)) = (origins, missing) {
+        origins.install(tx, missing)?;
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) struct PreparedReplayHere {
+    pub replay: restack::PreparedRestack,
+    pub origins: Option<git_bridge::StagedOrigins>,
+    pub projected_base: Option<crate::git::GitOid>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn prepare_rebase_here(
     repo: &Repository,
     previous: Id,
     observed: &TrackedGit,
     https: &crate::git::GitHttpsOptions,
-) -> Result<restack::PreparedRestack> {
-    let (onto, _, base) = prepare_advance(repo, previous, observed, https, true)?;
-    repo.prepare_restack(previous, base, onto, true, None)
+) -> Result<PreparedReplayHere> {
+    let (root, original) = checked_observation(repo, observed)?;
+    crate::git::with_upstream_store(&observed.upstream, observed.commit, https, |store| {
+        let exported = repo.prepare_git_export(store, previous)?;
+        let ancestry = store.verified_ancestry(observed.commit)?;
+        let (base, projected, anchor) =
+            shared_replay_base(repo, previous, &exported.translations, &ancestry)?;
+        drop(exported);
+        if base == previous {
+            return Err(invalid(
+                "upstream already contains the branch head; omit --rebase",
+            ));
+        }
+        if projected == observed.commit {
+            return Err(invalid(
+                "upstream already matches the shared base; push or fetch a newer tip",
+            ));
+        }
+        store.connected(observed.commit)?;
+        let (onto, objects, mut origins, projected_base) = if anchor {
+            // Preserve the original snapshot-only rebase mode above a
+            // parentless Git anchor. This also permits upstream Git merges.
+            (observed.tip.revision, StagedObjects::default(), None, None)
+        } else {
+            let continuation = stage_continuation(repo, store, base, projected, original, root)?;
+            (
+                continuation.revision,
+                continuation.objects,
+                continuation.origins,
+                Some(projected),
+            )
+        };
+        let mut replay = repo.prepare_restack_with(previous, base, onto, true, objects)?;
+        repo.plan_git_replay(store, replay.tip, &mut replay.objects, &mut origins)?;
+        Ok(PreparedReplayHere {
+            replay,
+            origins,
+            projected_base,
+        })
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn shared_replay_base(
+    repo: &Repository,
+    mut id: Id,
+    translations: &BTreeMap<Id, crate::git::GitOid>,
+    ancestry: &BTreeSet<crate::git::GitOid>,
+) -> Result<(Id, crate::git::GitOid, bool)> {
+    for _ in 0..=MAX_REPLAY {
+        let revision = repo.revision(id)?;
+        let projection = if revision.git_origin.is_some() {
+            repo.git_origin(id)?
+                .ok_or_else(|| invalid("missing required Git origin"))?
+                .commit
+        } else {
+            translations
+                .get(&id)
+                .copied()
+                .ok_or_else(|| invalid("missing verified Git projection"))?
+        };
+        if ancestry.contains(&projection) {
+            return Ok((
+                id,
+                projection,
+                revision.git_origin.is_some() && revision.parents.is_empty(),
+            ));
+        }
+        let [parent] = revision.parents.as_slice() else {
+            return Err(invalid(
+                "observed tip is not a proven fast-forward of a shared Git base",
+            ));
+        };
+        if revision.git_origin.is_some() {
+            return Err(invalid(
+                "observed Git history does not retain the branch's imported continuation",
+            ));
+        }
+        id = *parent;
+    }
+    Err(Error::Limit("git update unpublished commits (64)"))
 }
 
 pub(super) const MAX_REPLAY_SCOPE: usize = 110 + 66 * MAX_REPLAY;

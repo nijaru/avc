@@ -617,15 +617,20 @@ fn interrupted_merge_resumes_exact_candidate_without_advancing_either_parent_ear
 
 #[test]
 fn interrupted_git_advance_resumes_the_reserved_observation_without_contacting_git() {
-    interrupted_git_move(false);
+    interrupted_git_move(false, true);
 }
 
 #[test]
 fn interrupted_git_replay_resumes_and_preserves_the_original_native_tip() {
-    interrupted_git_move(true);
+    interrupted_git_move(true, false);
 }
 
-fn interrupted_git_move(rebase: bool) {
+#[test]
+fn interrupted_shared_prefix_replay_resumes_with_exact_continuation_origins() {
+    interrupted_git_move(true, true);
+}
+
+fn interrupted_git_move(rebase: bool, publish_prefix: bool) {
     use crate::git::{GitHttpsOptions, GitOid, GitUpstream};
     fn git(path: &Path, args: &[&str]) -> String {
         let out = Command::new("git")
@@ -695,14 +700,30 @@ fn interrupted_git_move(rebase: bool) {
         .after
         .revision
         .unwrap();
-    if !rebase {
+    let local = if publish_prefix {
         assert!(matches!(
             repo.push_git(&name, 1, first, authored, "push-a").unwrap(),
             GitPushResult::Acknowledged(_)
         ));
         git(&peer, &["fetch", remote_path, "main"]);
         git(&peer, &["reset", "--hard", "FETCH_HEAD"]);
-    }
+        if rebase {
+            repo.commit(
+                "Native <native@example.test>",
+                "Unpublished B",
+                repo.status().unwrap().generation,
+                "author-b",
+            )
+            .unwrap()
+            .after
+            .revision
+            .unwrap()
+        } else {
+            authored
+        }
+    } else {
+        authored
+    };
     let second = commit(b"second");
     let pinned = repo.refresh_git(&name, 1, second, "fetch-second").unwrap();
     let departure = repo.branch_context().unwrap();
@@ -738,18 +759,28 @@ fn interrupted_git_move(rebase: bool) {
         else {
             panic!("wrong resume receipt: {:?}", completed.operation);
         };
-        assert_eq!(replay.onto, pinned.after.revision);
+        if publish_prefix {
+            assert_ne!(replay.onto, pinned.after.revision);
+            assert_eq!(replay.base, authored);
+            assert_eq!(repo.revision(replay.onto).unwrap().parents, [authored]);
+            assert_eq!(
+                repo.git_origin(replay.onto).unwrap().unwrap().commit,
+                second
+            );
+        } else {
+            assert_eq!(replay.onto, pinned.after.revision);
+        }
         assert_eq!(
             replay.rewrites,
             [RevisionRewrite {
-                before: authored,
+                before: local,
                 after: continued
             }]
         );
-        assert_eq!(continued_revision.parents, [pinned.after.revision]);
+        assert_eq!(continued_revision.parents, [replay.onto]);
         assert_eq!(
             continued_revision.change,
-            repo.revision(authored).unwrap().change
+            repo.revision(local).unwrap().change
         );
         assert!(repo.git_origin(continued).unwrap().is_none());
     } else {
@@ -775,6 +806,49 @@ fn interrupted_git_move(rebase: bool) {
     assert_eq!(repo.git_upstream(&name).unwrap().unwrap().commit, third);
     assert_eq!(fs::read(editor.join("a")).unwrap(), b"second");
     if rebase {
+        if publish_prefix {
+            let Operation::GitRebaseHere { replay, .. } = completed.operation else {
+                unreachable!()
+            };
+            let current_base = replay.onto;
+            fs::write(editor.join("untracked"), b"note").unwrap();
+            let replayed_again = Repository::rebase_git_here(
+                &editor,
+                &name,
+                "local-00000000000000000000000000000004",
+                &options,
+            )
+            .unwrap();
+            let Operation::GitRebaseHere {
+                replay,
+                generation: 3,
+                ..
+            } = &replayed_again.operation
+            else {
+                panic!("wrong recovery")
+            };
+            assert_eq!(replay.base, current_base);
+            assert_eq!(replay.rewrites[0].before, continued);
+            assert_eq!(repo.revision(replay.onto).unwrap().parents, [current_base]);
+            assert_eq!(repo.git_origin(replay.onto).unwrap().unwrap().commit, third);
+            let tip = replayed_again.after.revision.unwrap();
+            assert_eq!(
+                repo.revision(tip).unwrap().change,
+                continued_revision.change
+            );
+            assert_eq!(fs::read(editor.join("untracked")).unwrap(), b"note");
+            assert_eq!(fs::read(editor.join("a")).unwrap(), b"third");
+            assert!(matches!(
+                repo.push_git(&name, 3, third, tip, "publish-replay")
+                    .unwrap(),
+                GitPushResult::Acknowledged(_)
+            ));
+            assert_eq!(
+                git(&remote, &["rev-parse", "refs/heads/main^1"]),
+                third.to_string()[5..]
+            );
+            git(&remote, &["fsck", "--strict"]);
+        }
         return;
     }
     let third_move = Repository::advance_git_here(

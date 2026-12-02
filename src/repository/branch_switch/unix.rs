@@ -560,8 +560,12 @@ fn prepare_git(
     let (from, target, observed) = git_update::read_basis(&ctx.repo, upstream)?;
     let previous = switch_revision(from)?;
     let (revision, root, admission) = if rebase {
-        let replay = git_update::prepare_rebase(&ctx.repo, previous, &observed, https)?;
-        (replay.tip, replay.root, Admission::GitRebase(replay))
+        let replay = git_update::prepare_rebase_here(&ctx.repo, previous, &observed, https)?;
+        (
+            replay.replay.tip,
+            replay.replay.root,
+            Admission::GitRebase(replay),
+        )
     } else {
         let continuation = git_update::prepare_advance_here(&ctx.repo, previous, &observed, https)?;
         (
@@ -593,7 +597,7 @@ struct MoveSpec {
 enum Admission {
     Retained,
     Git(git_update::AdvanceHere),
-    GitRebase(restack::PreparedRestack),
+    GitRebase(git_update::PreparedReplayHere),
     Shelf {
         engine: Engine,
         plan: ShelfPlan,
@@ -610,7 +614,7 @@ enum Install {
     None,
     Records(Vec<(Id, Vec<u8>)>),
     Git(git_update::AdvanceHere),
-    Replay(StagedObjects),
+    Replay(StagedObjects, Option<git_bridge::StagedOrigins>),
 }
 
 impl Install {
@@ -619,7 +623,9 @@ impl Install {
             Self::None => Ok(()),
             Self::Records(records) => insert_objects(tx, records),
             Self::Git(continuation) => continuation.install(tx),
-            Self::Replay(mut objects) => objects.install(tx),
+            Self::Replay(mut objects, mut origins) => {
+                git_update::install_continuation(tx, &mut objects, &mut origins)
+            }
         }
     }
 }
@@ -700,34 +706,55 @@ fn prepare_move(
     if preparation.is_none() && from.root != live_basis {
         return Err(invalid("workspace move requires the authored selection"));
     }
-    let (engine, merge_parent, replay, shelf, install) = match admission {
+    let (engine, merge_parent, replay, replay_git_base, shelf, install) = match admission {
         Admission::Merge {
             parent,
             engine,
             records,
-        } => (engine, Some(parent), None, None, Install::Records(records)),
+        } => (
+            engine,
+            Some(parent),
+            None,
+            None,
+            None,
+            Install::Records(records),
+        ),
         Admission::Shelf {
             engine,
             plan,
             records,
-        } => (engine, None, None, Some(plan), Install::Records(records)),
+        } => (
+            engine,
+            None,
+            None,
+            None,
+            Some(plan),
+            Install::Records(records),
+        ),
         Admission::Git(continuation) => (
             ctx.repo.load_roots([from.root, to.root])?,
             None,
             None,
             None,
+            None,
             Install::Git(continuation),
         ),
-        Admission::GitRebase(mut replay) => (
+        Admission::GitRebase(git_update::PreparedReplayHere {
+            mut replay,
+            origins,
+            projected_base,
+        }) => (
             ctx.repo
                 .load_roots_with([from.root, to.root], |id| replay.objects.read(id))?,
             None,
             Some(replay.scope),
+            projected_base,
             None,
-            Install::Replay(replay.objects),
+            Install::Replay(replay.objects, origins),
         ),
         Admission::Retained => (
             ctx.repo.load_roots([from.root, to.root])?,
+            None,
             None,
             None,
             None,
@@ -807,6 +834,7 @@ fn prepare_move(
         to,
         upstream,
         replay,
+        replay_git_base,
         shelf,
         merge_parent,
         preparation,
@@ -900,8 +928,8 @@ impl Plan {
             .map(|shelf| shelf.root().to_bytes())
             .transpose()?;
         tx.execute(
-            "INSERT INTO branch_switches (request_key, worktree, target, previous, generation, before_revision, after_revision, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation, replay_scope, shelf_root, shelf_source, shelf_scope)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+            "INSERT INTO branch_switches (request_key, worktree, target, previous, generation, before_revision, after_revision, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation, replay_scope, shelf_root, shelf_source, shelf_scope, replay_git_base)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
             params![
                 self.key,
                 self.worktree,
@@ -923,6 +951,7 @@ impl Plan {
                 shelf_root.as_ref().map(|id| id.as_slice()),
                 self.shelf.as_ref().and_then(ShelfPlan::source),
                 self.shelf.as_ref().and_then(ShelfPlan::scope).map(|hash| hash.as_slice()),
+                self.replay_git_base.map(|oid| oid.to_bytes()),
             ],
         )?;
         tx.commit()?;

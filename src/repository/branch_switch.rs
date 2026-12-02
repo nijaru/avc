@@ -467,6 +467,9 @@ struct Plan {
     to: Selection,
     upstream: Option<(RefName, RefValue)>,
     replay: Option<RestackScope>,
+    // A verified shared native boundary may project to an earlier Git commit
+    // than the observation. Pin that exact projection for offline replay.
+    replay_git_base: Option<crate::git::GitOid>,
     shelf: Option<ShelfPlan>,
     merge_parent: Option<Id>,
     preparation: Option<String>,
@@ -482,7 +485,7 @@ struct Plan {
 impl Plan {
     fn checksum(&self) -> Result<blake3::Hash> {
         let mut h = blake3::Hasher::new();
-        h.update(b"AVCSWITCH10");
+        h.update(b"AVCSWITCH11");
         h.update(self.key.as_bytes());
         h.update(&self.worktree.to_le_bytes());
         for name in [Some(&self.target), self.previous.as_ref()] {
@@ -507,6 +510,12 @@ impl Plan {
         let replay = self.replay.as_ref().map_or(&[][..], RestackScope::bytes);
         h.update(&(replay.len() as u64).to_le_bytes());
         h.update(replay);
+        if let Some(base) = self.replay_git_base {
+            h.update(&[1]);
+            h.update(&base.to_bytes());
+        } else {
+            h.update(&[0]);
+        }
         if let Some(shelf) = &self.shelf {
             h.update(&[1]);
             h.update(&shelf.root().to_bytes()?);
@@ -536,9 +545,9 @@ impl Plan {
 
     fn read(connection: &Connection, key: &str) -> Result<(Self, i64)> {
         check_key(key)?;
-        let (worktree, target, previous, generation, before, after, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation, replay, shelf_root, shelf_source, shelf_scope) = connection.query_row(
-            "SELECT worktree, target, previous, generation, before_revision, after_revision, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation, replay_scope, shelf_root, shelf_source, shelf_scope FROM branch_switches WHERE request_key = ?1",
-            [key], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, i64>(3)?, row.get::<_, [u8; 33]>(4)?, row.get::<_, [u8; 33]>(5)?, row.get::<_, [u8; 64]>(6)?, row.get::<_, Vec<u8>>(7)?, row.get::<_, [u8; 32]>(8)?, row.get::<_, i64>(9)?, row.get::<_, Option<String>>(10)?, row.get::<_, Option<i64>>(11)?, row.get::<_, Option<[u8; 33]>>(12)?, row.get::<_, Option<[u8; 33]>>(13)?, row.get::<_, [u8; 33]>(14)?, row.get::<_, Option<String>>(15)?, row.get::<_, Option<Vec<u8>>>(16)?, row.get::<_, Option<[u8; 33]>>(17)?, row.get::<_, Option<String>>(18)?, row.get::<_, Option<[u8; 32]>>(19)?)),
+        let (worktree, target, previous, generation, before, after, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation, replay, shelf_root, shelf_source, shelf_scope, replay_git_base) = connection.query_row(
+            "SELECT worktree, target, previous, generation, before_revision, after_revision, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation, replay_scope, shelf_root, shelf_source, shelf_scope, replay_git_base FROM branch_switches WHERE request_key = ?1",
+            [key], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, i64>(3)?, row.get::<_, [u8; 33]>(4)?, row.get::<_, [u8; 33]>(5)?, row.get::<_, [u8; 64]>(6)?, row.get::<_, Vec<u8>>(7)?, row.get::<_, [u8; 32]>(8)?, row.get::<_, i64>(9)?, row.get::<_, Option<String>>(10)?, row.get::<_, Option<i64>>(11)?, row.get::<_, Option<[u8; 33]>>(12)?, row.get::<_, Option<[u8; 33]>>(13)?, row.get::<_, [u8; 33]>(14)?, row.get::<_, Option<String>>(15)?, row.get::<_, Option<Vec<u8>>>(16)?, row.get::<_, Option<[u8; 33]>>(17)?, row.get::<_, Option<String>>(18)?, row.get::<_, Option<[u8; 32]>>(19)?, row.get::<_, Option<[u8; 21]>>(20)?)),
         )?;
         let shelf = ShelfPlan::decode(shelf_root, shelf_source, shelf_scope)?;
         let upstream = match (upstream, upstream_generation, upstream_revision) {
@@ -637,6 +646,10 @@ impl Plan {
             },
             upstream,
             replay,
+            replay_git_base: replay_git_base
+                .as_ref()
+                .map(|oid| crate::git::GitOid::from_bytes(oid))
+                .transpose()?,
             shelf,
             merge_parent,
             preparation,
@@ -654,10 +667,16 @@ impl Plan {
 
     fn verify_replay(&self, connection: &Connection) -> Result<()> {
         let Some(scope) = &self.replay else {
+            if self.replay_git_base.is_some() {
+                return Err(invalid("Git replay base without a replay"));
+            }
             return Ok(());
         };
-        if self.upstream.as_ref().map(|(_, pin)| pin.revision) != Some(scope.onto())
-            || scope.base() == scope.onto()
+        let (_, pin) = self
+            .upstream
+            .as_ref()
+            .ok_or_else(|| invalid("workspace replay has no Git observation"))?;
+        if scope.base() == scope.onto()
             || scope.bytes().len() > git_update::MAX_REPLAY_SCOPE
             || scope
                 .rewrites()
@@ -669,6 +688,12 @@ impl Plan {
             ));
         }
         scope.check_endpoints(self.from, self.to)?;
+        git_update::verify_replay_observation(
+            connection,
+            scope,
+            pin.revision,
+            self.replay_git_base,
+        )?;
         git_update::verify_replay_lineage(connection, scope, self.to.root)
     }
 

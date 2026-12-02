@@ -64,18 +64,11 @@ impl Repository {
         require_resolved: bool,
         pending_base: Option<&(Id, Vec<u8>)>,
     ) -> Result<PreparedRestack> {
-        if base.kind != crate::REVISION_KIND || onto.kind != crate::REVISION_KIND {
-            return Err(invalid("restack base and target must be revision IDs"));
-        }
         if pending_base.is_some_and(|(id, _)| *id != onto) {
             return Err(invalid(
                 "provisional replay base does not match the selected target",
             ));
         }
-        let history_limits = Limits {
-            bytes: usize::MAX,
-            ..limits()
-        };
         // A mixed Git update may replay onto an integration revision that must
         // not enter the repository until the new worktree is registered.
         let mut objects = StagedObjects::default();
@@ -83,19 +76,36 @@ impl Repository {
             Object::decode(*id, payload)?;
             objects.stage(&self.connection, *id, payload)?;
         }
-        let decode_staged = |objects: &mut StagedObjects, id| {
+        self.prepare_restack_with(head, base, onto, require_resolved, objects)
+    }
+
+    pub(super) fn prepare_restack_with(
+        &self,
+        head: Id,
+        base: Id,
+        onto: Id,
+        require_resolved: bool,
+        mut objects: StagedObjects,
+    ) -> Result<PreparedRestack> {
+        if base.kind != crate::REVISION_KIND || onto.kind != crate::REVISION_KIND {
+            return Err(invalid("restack base and target must be revision IDs"));
+        }
+        let history_limits = Limits {
+            bytes: usize::MAX,
+            ..limits()
+        };
+        let decode_staged = |objects: &mut StagedObjects, id| -> Result<_> {
             objects
                 .read(id)?
-                .map(|payload| Object::decode(id, &payload).map(Cow::Owned))
+                .map(|payload| Ok(Object::decode(id, &payload)?))
                 .transpose()
-                .map_err(Error::from)
         };
         self.verify_graph([head, onto], history_limits, |id| {
-            decode_staged(&mut objects, id)
+            Ok(decode_staged(&mut objects, id)?.map(Cow::Owned))
         })?;
-        let target_revision = |id| {
-            if let Some((_, payload)) = pending_base.filter(|(pending, _)| *pending == id) {
-                let Object::Revision(revision) = Object::decode(id, payload)? else {
+        let target_revision = |objects: &mut StagedObjects, id| {
+            if let Some(decoded) = decode_staged(objects, id)? {
+                let Object::Revision(revision) = decoded else {
                     return Err(invalid("restack target must be a revision"));
                 };
                 Ok(revision)
@@ -131,7 +141,7 @@ impl Repository {
             if !seen.insert(id) {
                 continue;
             }
-            let target = target_revision(id)?;
+            let target = target_revision(&mut objects, id)?;
             if changes.contains(&target.change) {
                 return Err(invalid(
                     "restack target native ancestry already contains a range ChangeId",
@@ -139,7 +149,7 @@ impl Repository {
             }
             pending.extend(target.parents);
         }
-        let mut root = target_revision(onto)?.root;
+        let mut root = target_revision(&mut objects, onto)?.root;
         let mut tip = onto;
         let mut rewrites = Vec::with_capacity(range.len());
         for (before, comparison) in range {
@@ -167,8 +177,9 @@ impl Repository {
             tip = after;
         }
         let scope = RestackScope::new(base, onto, rewrites)?;
-        let reached =
-            self.verify_graph([tip], history_limits, |id| decode_staged(&mut objects, id))?;
+        let reached = self.verify_graph([tip], history_limits, |id| {
+            Ok(decode_staged(&mut objects, id)?.map(Cow::Owned))
+        })?;
         if objects.ids().any(|id| !reached.contains(id)) {
             return Err(invalid("unreachable replay object"));
         }

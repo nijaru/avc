@@ -414,6 +414,7 @@ impl Repository {
                 query_payload(&mut row, id, |raw| Ok(Object::decode(id, raw)?))?
                     .ok_or(Error::MissingObject(id))
             },
+            |_| Ok(None),
             |_| Ok(()),
         )
     }
@@ -430,7 +431,31 @@ impl Repository {
             git,
             revision,
             |id| Ok(Object::decode(id, &read(id)?)?),
+            |_| Ok(None),
             check_tip_parents,
+        )
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn plan_git_replay(
+        &self,
+        git: &GitStore,
+        revision: Id,
+        objects: &mut StagedObjects,
+        origins: &mut Option<StagedOrigins>,
+    ) -> Result<PreparedExport> {
+        self.project_git_history(
+            git,
+            revision,
+            |id| match objects.read(id)? {
+                Some(bytes) => Ok(Object::decode(id, &bytes)?),
+                None => Ok(Object::decode(id, &self.read_object(id)?)?),
+            },
+            |id| match origins.as_mut() {
+                Some(origins) => origins.optional_commit(id),
+                None => Ok(None),
+            },
+            |_| Ok(()),
         )
     }
 
@@ -439,6 +464,7 @@ impl Repository {
         git: &GitStore,
         revision: Id,
         mut load: impl FnMut(Id) -> Result<Object>,
+        mut staged_origin: impl FnMut(Id) -> Result<Option<GitCommit>>,
         check_tip_parents: impl Fn(&[GitOid]) -> Result<()>,
     ) -> Result<PreparedExport> {
         if revision.kind != crate::REVISION_KIND {
@@ -480,7 +506,9 @@ impl Repository {
                 if id == revision {
                     check_tip_parents(&parents)?;
                 }
-                let oid = if let Some(origin) =
+                let original = if let Some(original) = staged_origin(id)? {
+                    Some(original)
+                } else if let Some(origin) =
                     read_origin(&self.connection, id, &value, scope.as_ref())?
                 {
                     let original = GitCommit::decode(origin.commit, origin.raw_commit)?;
@@ -489,6 +517,11 @@ impl Repository {
                             "retained Git origin fields do not match original commit",
                         ));
                     }
+                    Some(original)
+                } else {
+                    None
+                };
+                let oid = if let Some(original) = original {
                     verify_imported_revision(id, &value, &original)?;
                     verify_projected_parents(&value, &original.parents, &parents)?;
                     plan.plan_original_loaded(&mut load, value.root, &original)?

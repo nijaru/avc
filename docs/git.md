@@ -141,7 +141,7 @@ When AVC has published A and a Git peer adds X and B, the same-folder update kee
 
 An imported snapshot anchor and a continuation can both project to B while representing different native histories. AVC keeps them distinct. A portable archive verifies exact commit and source identities, then checks each continuation's Git parent against the deterministic projection of its owning native parent. Missing evidence fails closed. Restoring and exporting the archive reconstructs the represented Git commits, even in an empty object store. It does not fill older opaque Git ancestry at a zero-parent anchor. Publication still requires Git connectivity at the receiver, and distinct native parents cannot silently collapse into one Git parent.
 
-A compressed history, nonlinear continuation, and automatic replay of a suffix above a shared prefix are not included. Gitlinks in skipped snapshots cannot be ignored: accepting a span of raw commit headers would neither own those snapshots nor make a fresh Git receiver connected.
+Compressed history and nonlinear continuations are not included. Gitlinks in skipped snapshots cannot be ignored: accepting a span of raw commit headers would neither own those snapshots nor make a fresh Git receiver connected.
 
 ### Replay a local change when the upstream moved
 
@@ -152,9 +152,11 @@ avc --experimental git fetch --upstream origin/main
 avc --experimental git update --rebase --upstream origin/main
 ```
 
-The same-folder command replays up to 64 linear native commits above a retained Git snapshot anchor. It keeps the branch attached, preserves unrelated edits, and leaves the remote unchanged. The range must be [exportable to Git](#available-local-round-trip). AVC refuses if the fetched Git history contains any exact projection of the range, not just its tip. This checks commit identity, not equivalent or cherry-picked patches. Direct replay from an imported continuation with native parents is not supported.
+The same-folder command replays up to 64 unpublished linear native commits. It finds the latest first-parent revision whose exact Git projection is already upstream. When that revision has native history to preserve, AVC imports up to 64 representable single-parent Git successors above it as continuations, then replays only the unpublished suffix. This works both after publishing native commits and after an earlier continuation; it does not add a Git merge commit. An original Git snapshot anchor with no native parents can still use snapshot-only replay onto a descendant Git tip. AVC won't guess a match from equivalent or cherry-picked patches, rewrite an imported continuation, or skip an unsupported Git successor to get to the tip.
 
-The receipt lists both revision IDs for each rewritten commit. ChangeIds and authoring metadata are preserved, and original revisions remain readable. Replay conflicts and obstructing live changes stop before working files change. An interruption after file changes start uses `branch resume` or `branch abort`, just like the [same-folder fast-forward](#fast-forward-in-your-current-working-directory). Resume and exact receipt retries do not contact Git. Add `--to ../project-updated` instead if you want all live files to stay in the old, then-detached directory. If the upstream already contains your exact head, try a same-folder fast-forward; choose an explicit `--merge` only when you intend to publish a merge commit. If only the earlier part of your branch is shared, [combine the two flags](#keep-the-shared-prefix-and-replay-unpublished-commits).
+The command keeps the branch attached, preserves unrelated edits, and leaves the remote unchanged. The original and replayed ranges must be [exportable to Git](#available-local-round-trip).
+
+The receipt lists both revision IDs for each rewritten commit. ChangeIds and authoring metadata are preserved, and original revisions remain readable. Replay conflicts and obstructing live changes stop before working files change. An interruption after file changes start uses `branch resume` or `branch abort`, just like the [same-folder fast-forward](#fast-forward-in-your-current-working-directory). Resume and exact receipt retries do not contact Git. For replay above an original snapshot anchor, add `--to ../project-updated` if you want all live files to stay in the old, then-detached directory. If the upstream already contains your exact head, omit `--rebase` for a same-folder fast-forward. If a shared-prefix advance is not linear and your branch permits a new merge commit, see [the linked-directory integration workflow](#keep-the-shared-prefix-and-replay-unpublished-commits).
 
 To handle conflicts explicitly, fetch and inspect the new anchor:
 
@@ -186,7 +188,7 @@ A later `git push --upstream origin/main` publishes the extra merge commit as a 
 
 ### Keep the shared prefix and replay unpublished commits
 
-If a teammate advanced Git after you pushed but you have since made more local commits, use both flags after fetching:
+For a linear upstream advance, prefer `git update --rebase` in the same folder. To integrate an upstream advance with an explicit merge in a new directory instead, use both flags after fetching:
 
 ```sh
 avc --experimental git update --merge --rebase --upstream origin/main --to ../project-updated

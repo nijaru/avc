@@ -72,6 +72,14 @@ impl StagedOrigins {
         Ok(())
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(in crate::repository) fn optional_commit(&mut self, id: Id) -> Result<Option<GitCommit>> {
+        self.slots
+            .contains_key(&id)
+            .then(|| self.commit(id))
+            .transpose()
+    }
+
     pub(in crate::repository) fn commit(&mut self, id: Id) -> Result<GitCommit> {
         let slot = self
             .slots

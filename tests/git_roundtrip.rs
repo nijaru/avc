@@ -12,6 +12,7 @@ use std::{
     collections::BTreeSet,
     fs,
     io::Write,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -4800,6 +4801,89 @@ fn git_update_merges_the_shared_prefix_and_replays_only_unpublished_commits() {
         .git_upstream(&upstream.parse().unwrap())
         .unwrap()
         .unwrap();
+
+    // The same shared prefix can be kept without a Git merge when every
+    // upstream successor is a representable linear commit. Exercise CLI
+    // admission, rollback and the usable editor directory on another branch.
+    let here = dir.join("here");
+    Repository::add_worktree(&native, Some(old_tip), &here).unwrap();
+    success(cli(&here, &["--experimental", "branch", "new", "here"]));
+    fs::create_dir(here.join("editor")).unwrap();
+    fs::write(here.join("editor/note"), b"keep me").unwrap();
+    let linked = Repository::open(&here).unwrap();
+    let before = linked.branch_context().unwrap();
+    let inode = fs::metadata(&here).unwrap().ino();
+    let key = "local-00000000000000000000000000000041";
+    let db = rusqlite::Connection::open(native.join(".avc/store.sqlite")).unwrap();
+    let counts_before = counts(&native);
+    let origins = || {
+        db.query_row("SELECT COUNT(*) FROM git_origins", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    let origins_before = origins();
+    let update_here = |key| {
+        Command::new(env!("CARGO_BIN_EXE_avc"))
+            .current_dir(here.join("editor"))
+            .args([
+                "--experimental",
+                "git",
+                "update",
+                "--rebase",
+                "--upstream",
+                upstream,
+                "--request-key",
+                key,
+            ])
+            .output()
+            .unwrap()
+    };
+    db.execute_batch("CREATE TRIGGER deny_replay_plan BEFORE INSERT ON branch_switches BEGIN SELECT RAISE(ABORT, 'deny replay plan'); END").unwrap();
+    refuses(
+        update_here("local-00000000000000000000000000000042"),
+        "deny replay plan",
+    );
+    assert_eq!(counts(&native), counts_before);
+    assert_eq!(origins(), origins_before);
+    assert_eq!(linked.branch_context().unwrap(), before);
+    assert!(!here.join("peer").exists());
+    db.execute_batch("DROP TRIGGER deny_replay_plan").unwrap();
+    success(update_here(key));
+    let Some(Receipt::Selection(receipt)) = linked.receipt(key).unwrap() else {
+        panic!("missing replay receipt")
+    };
+    let Operation::GitRebaseHere { replay, .. } = receipt.operation else {
+        panic!("wrong replay receipt")
+    };
+    assert_eq!(replay.base, shared);
+    assert_ne!(replay.onto, pinned.tip.revision);
+    assert_eq!(
+        replay
+            .rewrites
+            .iter()
+            .map(|pair| pair.before)
+            .collect::<Vec<_>>(),
+        [first_local, old_tip]
+    );
+    let upstream_revision = linked.revision(replay.onto).unwrap();
+    let middle = upstream_revision.parents[0];
+    assert_eq!(linked.revision(middle).unwrap().parents, [shared]);
+    assert_eq!(
+        linked
+            .git_origin(replay.onto)
+            .unwrap()
+            .unwrap()
+            .commit
+            .to_string()[5..],
+        advanced
+    );
+    assert_eq!(fs::read(here.join("peer")).unwrap(), b"colleague\n");
+    assert_eq!(fs::read(here.join("local")).unwrap(), b"unpublished\n");
+    assert_eq!(fs::read(here.join("editor/note")).unwrap(), b"keep me");
+    assert_eq!(fs::metadata(&here).unwrap().ino(), inode);
+    assert_eq!(head(), old_tip);
+
     fs::write(native.join("local"), b"uncommitted after capture\n").unwrap();
     let receipt = success(update(&both, "integrate"));
     let repo = Repository::open(&next).unwrap();

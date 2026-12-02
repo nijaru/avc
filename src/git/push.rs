@@ -339,7 +339,10 @@ impl GitStore {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn verified_ancestry(&self, tip: GitOid) -> Result<std::collections::BTreeSet<GitOid>> {
+    pub(crate) fn verified_ancestry(
+        &self,
+        tip: GitOid,
+    ) -> Result<std::collections::BTreeSet<GitOid>> {
         use super::{
             Budget, Kind, MAX_CLOSURE_BYTES, MAX_OBJECTS, hash_object, header_oid,
             read_object_frame, require_batch_eof,
@@ -400,7 +403,7 @@ impl GitStore {
         Ok(ancestry)
     }
 
-    fn connected(&self, candidate: GitOid) -> Result<()> {
+    pub(crate) fn connected(&self, candidate: GitOid) -> Result<()> {
         self.small(
             &[
                 "rev-list",

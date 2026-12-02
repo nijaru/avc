@@ -42,7 +42,7 @@ pub const MAX_OBJECTS: usize = 100_000;
 const MAX_REQUEST_BYTES: usize = 1024;
 const APPLICATION_ID: i64 = 0x41564331;
 // Native peer receipts do not change the portable history framing.
-const SCHEMA_VERSION: i64 = 47;
+const SCHEMA_VERSION: i64 = 48;
 const PRIMARY_WORKTREE: i64 = 1;
 
 mod backup;
@@ -1357,6 +1357,7 @@ CREATE TABLE branch_switches (
     upstream_generation INTEGER CHECK(upstream_generation > 0),
     upstream_revision BLOB REFERENCES objects(id),
     replay_scope BLOB CHECK(replay_scope IS NULL OR (upstream IS NOT NULL AND length(replay_scope) BETWEEN 176 AND 4334)),
+    replay_git_base BLOB CHECK(replay_git_base IS NULL OR (replay_scope IS NOT NULL AND length(replay_git_base) = 21 AND substr(replay_git_base, 1, 1) = X'01')),
     shelf_root BLOB REFERENCES objects(id) CHECK(shelf_root IS NULL OR (shelf_root != before_root AND length(shelf_root) = 33 AND substr(shelf_root, 1, 1) IN (X'02', X'03') AND previous IS target AND before_revision = after_revision AND upstream IS NULL AND merge_parent IS NULL AND length(files) > 0)),
     shelf_source TEXT REFERENCES branch_switches(request_key) CHECK(shelf_source IS NULL OR shelf_root IS NOT NULL),
     shelf_scope BLOB CHECK((shelf_scope IS NOT NULL) = (shelf_root IS NOT NULL AND shelf_source IS NULL) AND (shelf_scope IS NULL OR length(shelf_scope) = 32)),
@@ -1395,7 +1396,7 @@ WHEN OLD.state != 0 OR NEW.state NOT IN (1, 2) OR NEW.request_key != OLD.request
     OR NEW.files != OLD.files OR NEW.checksum != OLD.checksum
     OR NEW.upstream IS NOT OLD.upstream OR NEW.upstream_generation IS NOT OLD.upstream_generation
     OR NEW.upstream_revision IS NOT OLD.upstream_revision OR NEW.merge_parent IS NOT OLD.merge_parent
-    OR NEW.replay_scope IS NOT OLD.replay_scope
+    OR NEW.replay_scope IS NOT OLD.replay_scope OR NEW.replay_git_base IS NOT OLD.replay_git_base
     OR NEW.shelf_root IS NOT OLD.shelf_root OR NEW.shelf_source IS NOT OLD.shelf_source OR NEW.shelf_scope IS NOT OLD.shelf_scope
 BEGIN SELECT RAISE(ABORT, 'immutable switch plan'); END;
 CREATE TRIGGER switch_plan_no_delete BEFORE DELETE ON branch_switches

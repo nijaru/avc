@@ -6,6 +6,7 @@ use crate::{
 use std::fmt::Write as _;
 
 pub(super) mod restore;
+pub(super) mod shelf;
 
 #[cfg(test)]
 mod tests;
@@ -593,6 +594,11 @@ enum Admission {
     Retained,
     Git(git_update::AdvanceHere),
     GitRebase(restack::PreparedRestack),
+    Shelf {
+        engine: Engine,
+        plan: ShelfPlan,
+        records: Vec<(Id, Vec<u8>)>,
+    },
     Merge {
         parent: Id,
         engine: Engine,
@@ -602,7 +608,7 @@ enum Admission {
 
 enum Install {
     None,
-    Merge(Vec<(Id, Vec<u8>)>),
+    Records(Vec<(Id, Vec<u8>)>),
     Git(git_update::AdvanceHere),
     Replay(StagedObjects),
 }
@@ -611,7 +617,7 @@ impl Install {
     fn install(self, tx: &Connection) -> Result<()> {
         match self {
             Self::None => Ok(()),
-            Self::Merge(records) => insert_objects(tx, records),
+            Self::Records(records) => insert_objects(tx, records),
             Self::Git(continuation) => continuation.install(tx),
             Self::Replay(mut objects) => objects.install(tx),
         }
@@ -694,14 +700,20 @@ fn prepare_move(
     if preparation.is_none() && from.root != live_basis {
         return Err(invalid("workspace move requires the authored selection"));
     }
-    let (engine, merge_parent, replay, install) = match admission {
+    let (engine, merge_parent, replay, shelf, install) = match admission {
         Admission::Merge {
             parent,
             engine,
             records,
-        } => (engine, Some(parent), None, Install::Merge(records)),
+        } => (engine, Some(parent), None, None, Install::Records(records)),
+        Admission::Shelf {
+            engine,
+            plan,
+            records,
+        } => (engine, None, None, Some(plan), Install::Records(records)),
         Admission::Git(continuation) => (
             ctx.repo.load_roots([from.root, to.root])?,
+            None,
             None,
             None,
             Install::Git(continuation),
@@ -711,16 +723,21 @@ fn prepare_move(
                 .load_roots_with([from.root, to.root], |id| replay.objects.read(id))?,
             None,
             Some(replay.scope),
+            None,
             Install::Replay(replay.objects),
         ),
         Admission::Retained => (
             ctx.repo.load_roots([from.root, to.root])?,
             None,
             None,
+            None,
             Install::None,
         ),
     };
-    let changes = changes(&engine, live_basis, to.root)?;
+    let [before_root, after_root] = shelf
+        .as_ref()
+        .map_or([live_basis, to.root], |plan| plan.file_roots(live_basis));
+    let changes = changes(&engine, before_root, after_root)?;
     // Verify every affected path before creating the lease or doing any live
     // effects. The later post-rename checks remain essential, not redundant.
     let mut files = Vec::with_capacity(changes.len());
@@ -790,6 +807,7 @@ fn prepare_move(
         to,
         upstream,
         replay,
+        shelf,
         merge_parent,
         preparation,
         live_basis,
@@ -814,8 +832,9 @@ pub(super) fn resume(project: &Path) -> Result<SelectionReceipt> {
     if plan.physical != ctx.physical(&stage) {
         return Err(invalid("pending switch escrow was replaced"));
     }
-    let engine = ctx.repo.load_roots([plan.live_basis, plan.to.root])?;
-    let changes = changes(&engine, plan.live_basis, plan.to.root)?;
+    let [before, after] = plan.live_roots();
+    let engine = ctx.repo.load_roots([before, after])?;
+    let changes = changes(&engine, before, after)?;
     let files = plan
         .files
         .as_chunks::<FILE_WITNESS>()
@@ -868,15 +887,21 @@ impl Plan {
         }
         install(&tx)?;
         self.verify_replay(&tx)?;
+        self.verify_shelf(&tx)?;
         let pin = self
             .upstream
             .as_ref()
             .map(|(_, pin)| pin.revision.to_bytes())
             .transpose()?;
         let merge_parent = self.merge_parent.map(Id::to_bytes).transpose()?;
+        let shelf_root = self
+            .shelf
+            .as_ref()
+            .map(|shelf| shelf.root().to_bytes())
+            .transpose()?;
         tx.execute(
-            "INSERT INTO branch_switches (request_key, worktree, target, previous, generation, before_revision, after_revision, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation, replay_scope)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            "INSERT INTO branch_switches (request_key, worktree, target, previous, generation, before_revision, after_revision, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation, replay_scope, shelf_root, shelf_source)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
             params![
                 self.key,
                 self.worktree,
@@ -895,6 +920,8 @@ impl Plan {
                 self.from.root.to_bytes()?.as_slice(),
                 self.preparation,
                 self.replay.as_ref().map(RestackScope::bytes),
+                shelf_root.as_ref().map(|id| id.as_slice()),
+                self.shelf.as_ref().and_then(ShelfPlan::source),
             ],
         )?;
         tx.commit()?;

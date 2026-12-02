@@ -3,6 +3,10 @@
 //! the branch; abort stops the operation without overwriting anything.
 use super::*;
 
+mod shelf;
+use shelf::ShelfPlan;
+pub use shelf::{ShelfEntry, ShelfState};
+
 const FILE_WITNESS: usize = 56;
 const MAX_FILES: usize = 512;
 
@@ -463,6 +467,7 @@ struct Plan {
     to: Selection,
     upstream: Option<(RefName, RefValue)>,
     replay: Option<RestackScope>,
+    shelf: Option<ShelfPlan>,
     merge_parent: Option<Id>,
     preparation: Option<String>,
     // The on-disk comparison basis is the original authored root, not the
@@ -477,7 +482,7 @@ struct Plan {
 impl Plan {
     fn checksum(&self) -> Result<blake3::Hash> {
         let mut h = blake3::Hasher::new();
-        h.update(b"AVCSWITCH07");
+        h.update(b"AVCSWITCH08");
         h.update(self.key.as_bytes());
         h.update(&self.worktree.to_le_bytes());
         for name in [Some(&self.target), self.previous.as_ref()] {
@@ -502,6 +507,15 @@ impl Plan {
         let replay = self.replay.as_ref().map_or(&[][..], RestackScope::bytes);
         h.update(&(replay.len() as u64).to_le_bytes());
         h.update(replay);
+        if let Some(shelf) = &self.shelf {
+            h.update(&[1]);
+            h.update(&shelf.root().to_bytes()?);
+            let source = shelf.source().unwrap_or_default().as_bytes();
+            h.update(&(source.len() as u64).to_le_bytes());
+            h.update(source);
+        } else {
+            h.update(&[0]);
+        }
         if let Some(parent) = self.merge_parent {
             h.update(&[1]);
             h.update(&parent.to_bytes()?);
@@ -519,12 +533,17 @@ impl Plan {
 
     fn read(connection: &Connection, key: &str) -> Result<(Self, i64)> {
         check_key(key)?;
-        let (worktree, target, previous, generation, before, after, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation, replay) = connection.query_row(
-            "SELECT worktree, target, previous, generation, before_revision, after_revision, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation, replay_scope FROM branch_switches WHERE request_key = ?1",
-            [key], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, i64>(3)?, row.get::<_, [u8; 33]>(4)?, row.get::<_, [u8; 33]>(5)?, row.get::<_, [u8; 64]>(6)?, row.get::<_, Vec<u8>>(7)?, row.get::<_, [u8; 32]>(8)?, row.get::<_, i64>(9)?, row.get::<_, Option<String>>(10)?, row.get::<_, Option<i64>>(11)?, row.get::<_, Option<[u8; 33]>>(12)?, row.get::<_, Option<[u8; 33]>>(13)?, row.get::<_, [u8; 33]>(14)?, row.get::<_, Option<String>>(15)?, row.get::<_, Option<Vec<u8>>>(16)?)),
+        let (worktree, target, previous, generation, before, after, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation, replay, shelf_root, shelf_source) = connection.query_row(
+            "SELECT worktree, target, previous, generation, before_revision, after_revision, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation, replay_scope, shelf_root, shelf_source FROM branch_switches WHERE request_key = ?1",
+            [key], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, i64>(3)?, row.get::<_, [u8; 33]>(4)?, row.get::<_, [u8; 33]>(5)?, row.get::<_, [u8; 64]>(6)?, row.get::<_, Vec<u8>>(7)?, row.get::<_, [u8; 32]>(8)?, row.get::<_, i64>(9)?, row.get::<_, Option<String>>(10)?, row.get::<_, Option<i64>>(11)?, row.get::<_, Option<[u8; 33]>>(12)?, row.get::<_, Option<[u8; 33]>>(13)?, row.get::<_, [u8; 33]>(14)?, row.get::<_, Option<String>>(15)?, row.get::<_, Option<Vec<u8>>>(16)?, row.get::<_, Option<[u8; 33]>>(17)?, row.get::<_, Option<String>>(18)?)),
         )?;
+        let shelf = ShelfPlan::decode(shelf_root, shelf_source)?;
         let upstream = match (upstream, upstream_generation, upstream_revision) {
-            (None, None, None) if previous.as_ref() != Some(&target) || before != after => None,
+            (None, None, None)
+                if previous.as_ref() != Some(&target) || before != after || shelf.is_some() =>
+            {
+                None
+            }
             (Some(name), Some(n), Some(pin))
                 if n > 0 && previous.as_ref() == Some(&target) && before != after =>
             {
@@ -615,6 +634,7 @@ impl Plan {
             },
             upstream,
             replay,
+            shelf,
             merge_parent,
             preparation,
             live_basis,
@@ -625,6 +645,7 @@ impl Plan {
             return Err(invalid("branch switch plan checksum mismatch"));
         }
         plan.verify_replay(connection)?;
+        plan.verify_shelf(connection)?;
         Ok((plan, state))
     }
 
@@ -648,11 +669,67 @@ impl Plan {
         git_update::verify_replay_lineage(connection, scope, self.to.root)
     }
 
+    fn verify_shelf(&self, connection: &Connection) -> Result<()> {
+        let Some(plan) = &self.shelf else {
+            return Ok(());
+        };
+        if self.switches_attachment()
+            || self.from.revision != self.to.revision
+            || self.from.root != self.to.root
+            || self.from.root != self.live_basis
+            || self.preparation.is_some()
+            || self.merge_parent.is_some()
+            || self.upstream.is_some()
+            || self.replay.is_some()
+            || plan.root() == self.from.root
+            || !matches!(
+                plan.root().kind,
+                crate::MAP_LEAF_KIND | crate::MAP_BRANCH_KIND
+            )
+            || self.files.is_empty()
+        {
+            return Err(invalid("invalid shelf workspace plan"));
+        }
+        if let Some(key) = plan.source() {
+            let (source, base_root) = shelf::read_shelf(connection, key)?;
+            if source.state == ShelfState::Pending
+                || Some(source.base) != self.from.revision
+                || base_root != self.from.root
+                || source.root != plan.root()
+            {
+                return Err(invalid(
+                    "shelf plan does not match its original base and snapshot",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn live_roots(&self) -> [Id; 2] {
+        self.shelf
+            .as_ref()
+            .map_or([self.live_basis, self.to.root], |shelf| {
+                shelf.file_roots(self.live_basis)
+            })
+    }
+
     fn switches_attachment(&self) -> bool {
         self.previous.as_ref() != Some(&self.target)
     }
 
     fn operation(&self) -> Operation {
+        if let Some(shelf) = &self.shelf {
+            return match shelf {
+                ShelfPlan::Save(root) => Operation::ShelfSave {
+                    branch: self.target.clone(),
+                    root: *root,
+                },
+                ShelfPlan::Apply { source, .. } => Operation::ShelfApply {
+                    branch: self.target.clone(),
+                    source: source.clone(),
+                },
+            };
+        }
         match &self.upstream {
             Some((name, pin)) if let Some(scope) = &self.replay => Operation::GitRebaseHere {
                 branch: self.target.clone(),

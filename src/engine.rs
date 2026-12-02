@@ -279,11 +279,22 @@ impl Engine {
         limits: Limits,
         max_object_bytes: usize,
     ) -> Result<BTreeSet<Id>> {
+        self.verify_bounded_roots([root], limits, max_object_bytes)
+    }
+
+    pub(crate) fn verify_bounded_roots<const N: usize>(
+        &self,
+        roots: [Id; N],
+        limits: Limits,
+        max_object_bytes: usize,
+    ) -> Result<BTreeSet<Id>> {
         let mut verifier = Verifier {
             max_object_bytes,
             ..Verifier::new(|id| self.object(id), limits)
         };
-        verifier.verify(root)?;
+        for root in roots {
+            verifier.verify(root)?;
+        }
         Ok(verifier.visited)
     }
 

@@ -338,6 +338,14 @@ pub(super) fn undo_selection(
     }
     if matches!(
         original.operation,
+        Operation::ShelfSave { .. } | Operation::ShelfApply { .. }
+    ) {
+        return Err(invalid(
+            "undo does not change shelved files; use shelf list or shelf apply",
+        ));
+    }
+    if matches!(
+        original.operation,
         Operation::BranchAdvance { .. } | Operation::BranchMerge { .. }
     ) {
         return Err(invalid("undo cannot reverse a workspace advance or merge"));

@@ -42,7 +42,7 @@ pub const MAX_OBJECTS: usize = 100_000;
 const MAX_REQUEST_BYTES: usize = 1024;
 const APPLICATION_ID: i64 = 0x41564331;
 // Native peer receipts do not change the portable history framing.
-const SCHEMA_VERSION: i64 = 44;
+const SCHEMA_VERSION: i64 = 45;
 const PRIMARY_WORKTREE: i64 = 1;
 
 mod backup;
@@ -51,7 +51,7 @@ pub use branch::{
     BranchAction, BranchInfo, BranchLocation, BranchName, BranchNameChange, BranchNameReceipt,
 };
 mod branch_switch;
-pub use branch_switch::BranchAdvanceBasis;
+pub use branch_switch::{BranchAdvanceBasis, ShelfEntry, ShelfState};
 mod capture;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod fresh_project;
@@ -371,6 +371,14 @@ pub enum Operation {
         replay: Box<GitUpdateReplay>,
     },
     GitBranchUpdate(GitBranchUpdate),
+    ShelfSave {
+        branch: BranchName,
+        root: Id,
+    },
+    ShelfApply {
+        branch: BranchName,
+        source: String,
+    },
     ImportHistory,
     ImportGit {
         commit: crate::git::GitOid,
@@ -401,6 +409,8 @@ impl Operation {
             Self::MergeCancel { .. } => "merge-cancel",
             Self::GitAdvanceHere { .. } => "git-advance-here",
             Self::GitRebaseHere { .. } => "git-rebase-here",
+            Self::ShelfSave { .. } => "shelf-save",
+            Self::ShelfApply { .. } => "shelf-apply",
             Self::GitBranchUpdate(update) => {
                 if update.arrival {
                     "git-update-arrive"
@@ -1346,9 +1356,11 @@ CREATE TABLE branch_switches (
     upstream_generation INTEGER CHECK(upstream_generation > 0),
     upstream_revision BLOB REFERENCES objects(id),
     replay_scope BLOB CHECK(replay_scope IS NULL OR (upstream IS NOT NULL AND length(replay_scope) BETWEEN 176 AND 4334)),
+    shelf_root BLOB REFERENCES objects(id) CHECK(shelf_root IS NULL OR (shelf_root != before_root AND length(shelf_root) = 33 AND substr(shelf_root, 1, 1) IN (X'02', X'03') AND previous IS target AND before_revision = after_revision AND upstream IS NULL AND merge_parent IS NULL AND length(files) > 0)),
+    shelf_source TEXT REFERENCES branch_switches(request_key) CHECK(shelf_source IS NULL OR shelf_root IS NOT NULL),
     merge_parent BLOB REFERENCES objects(id) CHECK(merge_parent IS NULL OR (upstream IS NULL AND previous IS target AND before_revision != merge_parent AND before_revision != after_revision AND length(merge_parent) = 33 AND substr(merge_parent, 1, 1) = X'05')),
     FOREIGN KEY(upstream, upstream_generation) REFERENCES operations(ref_name, after_ref_generation),
-    CHECK((upstream IS NULL AND upstream_generation IS NULL AND upstream_revision IS NULL AND (previous IS NOT target OR before_revision != after_revision)) OR
+    CHECK((upstream IS NULL AND upstream_generation IS NULL AND upstream_revision IS NULL AND (previous IS NOT target OR before_revision != after_revision OR shelf_root IS NOT NULL)) OR
           (upstream IS NOT NULL AND upstream_generation IS NOT NULL AND upstream_revision IS NOT NULL AND previous IS target AND before_revision != after_revision))
 ) STRICT;
 CREATE INDEX switch_pending_upstream ON branch_switches(upstream) WHERE state = 0 AND upstream IS NOT NULL;
@@ -1365,6 +1377,13 @@ WHEN NEW.upstream IS NOT NULL AND NOT EXISTS (
         AND r.after_ref_revision = NEW.upstream_revision AND r.kind IN ('track-git', 'refresh-git')
 )
 BEGIN SELECT RAISE(ABORT, 'workspace update requires its exact Git observation'); END;
+CREATE TRIGGER switch_shelf_source BEFORE INSERT ON branch_switches
+WHEN NEW.shelf_source IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM branch_switches WHERE request_key = NEW.shelf_source AND shelf_source IS NULL
+       AND state IN (1, 2) AND shelf_root = NEW.shelf_root AND before_root = NEW.before_root
+       AND before_revision = NEW.before_revision
+)
+BEGIN SELECT RAISE(ABORT, 'shelf application requires its exact retained save'); END;
 CREATE TRIGGER switch_plan_state BEFORE UPDATE ON branch_switches
 WHEN OLD.state != 0 OR NEW.state NOT IN (1, 2) OR NEW.request_key != OLD.request_key
     OR NEW.worktree != OLD.worktree OR NEW.target != OLD.target OR NEW.previous IS NOT OLD.previous
@@ -1375,6 +1394,7 @@ WHEN OLD.state != 0 OR NEW.state NOT IN (1, 2) OR NEW.request_key != OLD.request
     OR NEW.upstream IS NOT OLD.upstream OR NEW.upstream_generation IS NOT OLD.upstream_generation
     OR NEW.upstream_revision IS NOT OLD.upstream_revision OR NEW.merge_parent IS NOT OLD.merge_parent
     OR NEW.replay_scope IS NOT OLD.replay_scope
+    OR NEW.shelf_root IS NOT OLD.shelf_root OR NEW.shelf_source IS NOT OLD.shelf_source
 BEGIN SELECT RAISE(ABORT, 'immutable switch plan'); END;
 CREATE TRIGGER switch_plan_no_delete BEFORE DELETE ON branch_switches
 BEGIN SELECT RAISE(ABORT, 'retained switch plan'); END;
@@ -1433,7 +1453,7 @@ CREATE TABLE git_exports (
 ) STRICT;
 CREATE TABLE operations (
     request_key TEXT PRIMARY KEY CHECK(length(CAST(request_key AS BLOB)) BETWEEN 1 AND 1024),
-    kind TEXT NOT NULL CHECK(kind IN ('source', 'capture', 'commit', 'commit-worktree', 'commit-hunks', 'merge-commit', 'amend', 'rebase', 'revert-source', 'restack', 'import-history', 'import-git', 'undo', 'select', 'branch-new', 'branch-attach', 'branch-detach', 'branch-switch', 'branch-advance', 'branch-merge', 'merge-prepare', 'merge-cancel', 'git-advance-here', 'git-rebase-here', 'git-update-arrive', 'git-update-depart', 'ref-set', 'receive-history', 'sync-history', 'fetch-git', 'track-git', 'refresh-git', 'push-git')),
+    kind TEXT NOT NULL CHECK(kind IN ('source', 'capture', 'commit', 'commit-worktree', 'commit-hunks', 'merge-commit', 'amend', 'rebase', 'revert-source', 'restack', 'import-history', 'import-git', 'undo', 'select', 'branch-new', 'branch-attach', 'branch-detach', 'branch-switch', 'branch-advance', 'branch-merge', 'merge-prepare', 'merge-cancel', 'git-advance-here', 'git-rebase-here', 'shelf-save', 'shelf-apply', 'git-update-arrive', 'git-update-depart', 'ref-set', 'receive-history', 'sync-history', 'fetch-git', 'track-git', 'refresh-git', 'push-git')),
     before_root BLOB REFERENCES objects(id),
     before_generation INTEGER CHECK(before_generation >= 0),
     before_revision BLOB REFERENCES objects(id),
@@ -1459,7 +1479,7 @@ CREATE TABLE operations (
     push_oid BLOB CHECK(length(push_oid) = 21 AND substr(push_oid, 1, 1) = X'01'),
     worktree INTEGER REFERENCES worktrees(worktree),
     branch_name TEXT COLLATE BINARY CHECK(length(CAST(branch_name AS BLOB)) BETWEEN 1 AND 1024),
-    CHECK((kind IN ('branch-new', 'branch-attach', 'branch-detach', 'branch-switch', 'branch-advance', 'branch-merge', 'merge-prepare', 'git-advance-here', 'git-rebase-here', 'git-update-arrive', 'git-update-depart')) = (branch_name IS NOT NULL)),
+    CHECK((kind IN ('branch-new', 'branch-attach', 'branch-detach', 'branch-switch', 'branch-advance', 'branch-merge', 'merge-prepare', 'git-advance-here', 'git-rebase-here', 'shelf-save', 'shelf-apply', 'git-update-arrive', 'git-update-depart')) = (branch_name IS NOT NULL)),
     UNIQUE(worktree, request_key),
     FOREIGN KEY(worktree, undo_target) REFERENCES operations(worktree, request_key),
     CHECK((worktree IS NOT NULL) = (after_generation IS NOT NULL)),
@@ -1493,8 +1513,9 @@ CREATE TABLE operations (
           (kind = 'revert-source' AND before_root != after_root AND before_revision IS NOT NULL AND before_revision IS after_revision) OR
           (kind = 'select' AND after_revision IS NOT NULL) OR
           (kind IN ('branch-switch', 'branch-advance', 'branch-merge', 'git-advance-here', 'git-rebase-here') AND before_revision IS NOT NULL AND after_revision IS NOT NULL) OR
+          (kind IN ('shelf-save', 'shelf-apply') AND before_revision IS NOT NULL AND before_revision IS after_revision AND before_root = after_root) OR
           (kind IN ('merge-prepare', 'merge-cancel') AND before_revision IS NOT NULL AND before_revision IS after_revision) OR
-          (branch_name IS NOT NULL AND kind NOT IN ('branch-switch', 'branch-advance', 'branch-merge', 'merge-prepare', 'git-advance-here', 'git-rebase-here') AND before_root = after_root AND before_revision IS NOT NULL AND before_revision IS after_revision) OR
+          (branch_name IS NOT NULL AND kind NOT IN ('branch-switch', 'branch-advance', 'branch-merge', 'merge-prepare', 'git-advance-here', 'git-rebase-here', 'shelf-save', 'shelf-apply') AND before_root = after_root AND before_revision IS NOT NULL AND before_revision IS after_revision) OR
           kind IN ('undo', 'ref-set', 'receive-history', 'sync-history', 'fetch-git', 'track-git', 'refresh-git', 'push-git'))
 ) STRICT;
 CREATE TRIGGER merge_prepare_scope BEFORE INSERT ON operations
@@ -1503,14 +1524,16 @@ WHEN NEW.kind = 'merge-prepare' AND NOT EXISTS (
     WHERE m.worktree = NEW.worktree AND m.preparation = NEW.request_key AND b.name = NEW.branch_name
 ) BEGIN SELECT RAISE(ABORT, 'merge preparation requires its active worktree'); END;
 CREATE TRIGGER switch_request_scope BEFORE INSERT ON operations
-WHEN (NEW.kind IN ('branch-switch', 'branch-advance', 'branch-merge', 'git-advance-here', 'git-rebase-here')) != EXISTS(
+WHEN (NEW.kind IN ('branch-switch', 'branch-advance', 'branch-merge', 'git-advance-here', 'git-rebase-here', 'shelf-save', 'shelf-apply')) != EXISTS(
     SELECT 1 FROM branch_switches WHERE request_key = NEW.request_key
 )
-OR (NEW.kind IN ('branch-switch', 'branch-advance', 'branch-merge', 'git-advance-here', 'git-rebase-here') AND NOT EXISTS (
+OR (NEW.kind IN ('branch-switch', 'branch-advance', 'branch-merge', 'git-advance-here', 'git-rebase-here', 'shelf-save', 'shelf-apply') AND NOT EXISTS (
     SELECT 1 FROM branch_switches WHERE request_key = NEW.request_key AND state = 1
         AND worktree = NEW.worktree AND generation = NEW.before_generation AND target = NEW.branch_name
         AND before_root = NEW.before_root AND before_revision = NEW.before_revision AND after_revision = NEW.after_revision
-        AND NEW.kind = CASE WHEN replay_scope IS NOT NULL THEN 'git-rebase-here'
+        AND NEW.kind = CASE WHEN shelf_source IS NOT NULL THEN 'shelf-apply'
+                            WHEN shelf_root IS NOT NULL THEN 'shelf-save'
+                            WHEN replay_scope IS NOT NULL THEN 'git-rebase-here'
                             WHEN upstream IS NOT NULL THEN 'git-advance-here'
                             WHEN merge_parent IS NOT NULL THEN 'branch-merge'
                             WHEN previous IS target THEN 'branch-advance'
@@ -1844,6 +1867,8 @@ fn receipt(connection: &Connection, key: &str, worktree: Option<i64>) -> Result<
             | "branch-merge"
             | "git-advance-here"
             | "git-rebase-here"
+            | "shelf-save"
+            | "shelf-apply"
     );
     if (branch_action.is_some() || git_update || workspace_move || kind == "merge-prepare")
         != branch_name.is_some()

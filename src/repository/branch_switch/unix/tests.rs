@@ -123,6 +123,8 @@ fn switch_child() {
             point == "git-replay-exchanged",
         )
         .unwrap()
+    } else if matches!(point.as_str(), "shelf-prepared" | "shelf-exchanged") {
+        shelf::prepare_shelf(&mut ctx, KEY, None).unwrap()
     } else if point == "resolution-exchanged" {
         prepare_resolution(&mut ctx, DRAFT, "Ada", "finish merge", KEY).unwrap()
     } else if matches!(point.as_str(), "native-exchanged" | "merge-exchanged") {
@@ -141,10 +143,11 @@ fn switch_child() {
         prepare_test(&mut ctx)
     };
     match point.as_str() {
-        "prepared" => {}
+        "prepared" | "shelf-prepared" => {}
         "exchanged"
         | "git-exchanged"
         | "git-replay-exchanged"
+        | "shelf-exchanged"
         | "native-exchanged"
         | "merge-exchanged"
         | "resolution-exchanged" => {
@@ -772,6 +775,59 @@ fn interrupted_git_move(rebase: bool) {
         third
     );
     assert_eq!(fs::read(editor.join("a")).unwrap(), b"third");
+}
+
+#[test]
+fn shelved_bytes_survive_process_exit_before_and_after_a_reset() {
+    for point in ["shelf-prepared", "shelf-exchanged"] {
+        let seed = Seed::new();
+        fs::write(seed.project.join("a"), b"shelved a").unwrap();
+        fs::write(seed.project.join("b"), b"shelved b").unwrap();
+        let repo = Repository::open(&seed.project).unwrap();
+        seed.simulate_exit(point);
+        assert_eq!(repo.status().unwrap(), seed.from);
+        assert!(repo.receipt(KEY).unwrap().is_none());
+        let [shelf] = Repository::list_shelves(&seed.project)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(
+            (shelf.key.as_str(), shelf.state),
+            (KEY, ShelfState::Pending)
+        );
+        assert_eq!(fs::read(seed.project.join("b")).unwrap(), b"shelved b");
+        match point {
+            "shelf-prepared" => {
+                assert_eq!(fs::read(seed.project.join("a")).unwrap(), b"shelved a");
+                let finished = Repository::resume_switch(&seed.project).unwrap();
+                assert!(
+                    matches!(finished.operation, Operation::ShelfSave { root, .. } if root == shelf.root)
+                );
+                assert_eq!(fs::read(seed.project.join("b")).unwrap(), b"before b");
+            }
+            "shelf-exchanged" => {
+                assert_eq!(fs::read(seed.project.join("a")).unwrap(), b"before a");
+                assert_eq!(Repository::abort_switch(&seed.project).unwrap(), KEY);
+                assert_eq!(repo.status().unwrap(), seed.from);
+                assert_eq!(fs::read(seed.project.join("a")).unwrap(), b"before a");
+                assert_eq!(fs::read(seed.project.join("b")).unwrap(), b"shelved b");
+                assert_eq!(
+                    Repository::list_shelves(&seed.project).unwrap()[0].state,
+                    ShelfState::Aborted
+                );
+                // The aborted save retained the exact snapshot. Applying it
+                // still won't overwrite live paths that do not match the base.
+                assert!(Repository::apply_shelf(&seed.project, KEY, DRAFT).is_err());
+                fs::write(seed.project.join("b"), b"before b").unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let applied = Repository::apply_shelf(&seed.project, KEY, DRAFT).unwrap();
+        assert!(matches!(applied.operation, Operation::ShelfApply { source, .. } if source == KEY));
+        assert_eq!(fs::read(seed.project.join("a")).unwrap(), b"shelved a");
+        assert_eq!(fs::read(seed.project.join("b")).unwrap(), b"shelved b");
+        assert_eq!(repo.status().unwrap().revision, seed.from.revision);
+    }
 }
 
 #[test]

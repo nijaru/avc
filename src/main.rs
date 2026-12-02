@@ -64,6 +64,7 @@ enum Command {
     Import(Import),
     Backup(Backups),
     Restore(Restore),
+    Shelf(Shelves),
     Recover(Recover),
     Receipt(ReceiptArgs),
     Ref(References),
@@ -435,6 +436,38 @@ struct Restore {
     #[usage(long, requires("--here"))]
     request_key: Option<String>,
 }
+/// Put unfinished tracked work aside without authoring a revision.
+#[derive(Args)]
+struct Shelves {
+    #[usage(subcommand)]
+    command: ShelfCommand,
+}
+#[derive(Subcommands)]
+enum ShelfCommand {
+    /// Save tracked changes and restore those paths to the current authored bytes.
+    Save(ShelfSave),
+    /// Reapply a saved shelf at its original authored revision. The shelf is retained.
+    Apply(ShelfApply),
+    /// List recoverable shelves and their original authored revisions.
+    List(ShelfList),
+}
+#[derive(Args)]
+struct ShelfSave {
+    /// Recover a completed save without writing any files.
+    #[usage(long)]
+    request_key: Option<String>,
+}
+#[derive(Args)]
+struct ShelfApply {
+    /// Shelf key printed by save or list.
+    source: String,
+    /// Recover a completed application without writing any files.
+    #[usage(long)]
+    request_key: Option<String>,
+}
+#[derive(Args)]
+struct ShelfList;
+
 /// Discover and recover retained work, without switching workspaces.
 #[derive(Args)]
 struct Recover {
@@ -2197,6 +2230,13 @@ fn print_workspace_move(receipt: &SelectionReceipt) -> Result<()> {
             upstream.as_str().escape_debug(),
             branch.as_str().escape_debug()
         )?,
+        Operation::ShelfSave { .. } => outln!(
+            "Saved unfinished tracked work to shelf {}. Authored revision unchanged.",
+            receipt.request_key
+        )?,
+        Operation::ShelfApply { source, .. } => {
+            outln!("Applied shelf {source}. The changes are live, and the shelf is retained.")?
+        }
         _ => return Err("workspace move returned an unrelated receipt".into()),
     }
     print_receipt(receipt)?;
@@ -2285,6 +2325,14 @@ fn print_receipt(receipt: &SelectionReceipt) -> Result<()> {
             " operation=git-rebase-here branch={} upstream={} upstream-generation={generation}",
             branch.as_str().escape_debug(),
             upstream.as_str().escape_debug(),
+        ),
+        avc::repository::Operation::ShelfSave { branch, root } => format!(
+            " operation=shelf-save branch={} shelf-root={root}",
+            branch.as_str().escape_debug()
+        ),
+        avc::repository::Operation::ShelfApply { branch, source } => format!(
+            " operation=shelf-apply branch={} shelf={source}",
+            branch.as_str().escape_debug()
         ),
         avc::repository::Operation::GitBranchUpdate(update) => format!(
             " operation={} branch={} upstream={} upstream-generation={} previous={} target={} git-tip={} to={}",
@@ -2788,6 +2836,9 @@ fn run(cli: CommandLine) -> Result<()> {
             })
             | Command::Source(_)
             | Command::Restore(_)
+            | Command::Shelf(Shelves {
+                command: ShelfCommand::Save(_) | ShelfCommand::Apply(_)
+            })
             | Command::Recover(Recover {
                 command: RecoverCommand::Capture(_)
             })
@@ -2976,6 +3027,44 @@ fn run(cli: CommandLine) -> Result<()> {
             return Ok(());
         }
         _ => {}
+    }
+    if let Command::Shelf(args) = &cli.command {
+        use avc::repository::ShelfState;
+        let (source, key) = match &args.command {
+            ShelfCommand::List(_) => {
+                for entry in Repository::list_shelves(project)? {
+                    let state = match entry.state {
+                        ShelfState::Pending => "pending",
+                        ShelfState::Saved => "saved",
+                        ShelfState::Aborted => "aborted",
+                    };
+                    outln!(
+                        "shelf={} state={state} base={} root={} branch={}",
+                        entry.key,
+                        entry.base,
+                        entry.root,
+                        entry.branch.as_str().escape_debug()
+                    )?;
+                }
+                return Ok(());
+            }
+            ShelfCommand::Save(args) => (None, args.request_key.clone()),
+            ShelfCommand::Apply(args) => (Some(args.source.as_str()), args.request_key.clone()),
+        };
+        let key = key.map_or_else(new_request_key, Ok)?;
+        errln!("Shelf request: --request-key {}", key.escape_debug())?;
+        let receipt = match source {
+            None => Repository::save_shelf(project, &key),
+            Some(source) => Repository::apply_shelf(project, source, &key),
+        }
+        .inspect_err(|_| {
+            if matches!(Repository::pending_switch(project), Ok(Some(_))) {
+                let _ = errln!(
+                    "A workspace operation is pending. Run `avc status` for recovery steps."
+                );
+            }
+        })?;
+        return print_workspace_move(&receipt);
     }
     if let Command::Worktree(Worktrees {
         command: WorktreeCommand::Add(args),
@@ -3170,6 +3259,7 @@ fn run(cli: CommandLine) -> Result<()> {
         | Command::PushStatus(_)
         | Command::Peer(_)
         | Command::Serve(_)
+        | Command::Shelf(_)
         | Command::Backup(_)
         | Command::Status(_)
         | Command::Diff(_)

@@ -62,6 +62,8 @@ avc --experimental branch switch main
 
 AVC checks the files that differ between the branches before changing them. Unrelated edits stay where they are. On Linux and macOS, the switch also handles new or removed directories and symlinks. See the [switch and recovery guide](docs/ux.md#switch-branches-in-this-directory) for limits and what to do after an interruption.
 
+To put unfinished tracked edits aside, run `avc --experimental shelf save`. Use `avc shelf list` and [apply the shelf](docs/ux.md#put-unfinished-tracked-edits-aside) when you're back at the same authored revision. Untracked files stay where they are.
+
 To work on two branches side by side, open another directory:
 
 ```sh

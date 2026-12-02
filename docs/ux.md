@@ -38,6 +38,23 @@ Switches move one file, symlink, or subtree at a time. After an interruption, `a
 
 Use another switch to return to the previous branch after a successful switch. `history undo` cannot reverse a file switch.
 
+### Put unfinished tracked edits aside
+
+Save your editor buffers first. On an attached branch with no saved draft:
+
+```sh
+avc --experimental shelf save
+avc --experimental branch switch another-branch
+# Later, return to the original branch at the same commit.
+avc --experimental branch switch main
+avc shelf list
+avc --experimental shelf apply SHELF_KEY
+```
+
+A shelf saves modified tracked paths and tracked deletions, then resets just those paths to their authored state. It does not include or remove untracked files. It leaves the authored revision, saved source and branch attachment unchanged. Applying requires the exact original authored revision and checks the affected live paths against it before writing. It can refuse even if the current revision has identical source. It doesn't consume the shelf, commit the edits, or change the saved source. Review the restored live edits with `avc diff`.
+
+If a save or application is interrupted, use `avc status`, then `avc --experimental branch resume` or `avc --experimental branch abort`. Abort does not roll back file effects. A save that reached its lease appears in `shelf list` even if interrupted or aborted. To inspect or recover the exact tracked snapshot in another folder, use `avc --experimental restore --root ROOT_FROM_LIST --to UNUSED_DIR`. Use the printed request key with `avc receipt KEY` to check a lost reply. Exact retries do not touch files again. Same-schema database backups retain the snapshot but not later writes to displaced inodes in escrow.
+
 ### Open a linked working directory
 
 After the first commit, run `avc --experimental worktree add ../task` on Linux or macOS. The destination must be unused, with an existing parent outside any AVC project. It starts at the current authored revision, or the one specified by `--revision ID`. Saved changes and live edits in the original stay there.

@@ -1587,6 +1587,37 @@ fn explicit_shelf_resumes_a_removed_new_file_without_clobbering_a_recreation() {
 }
 
 #[test]
+fn applying_a_shelf_at_its_exact_base_materializes_only_the_move() {
+    let seed = Seed::new();
+    fs::write(seed.project.join("a"), b"shelved a").unwrap();
+    Repository::save_shelf(&seed.project, DRAFT).unwrap();
+    fs::write(seed.project.join("b"), b"later editor write").unwrap();
+    let mut ctx = Context::open(&seed.project).unwrap();
+    let from = ctx.repo.status().unwrap();
+    let prepared = shelf::prepare_shelf(&mut ctx, KEY, shelf::Request::Apply(DRAFT)).unwrap();
+    assert_eq!(prepared.changes.len(), 1);
+    assert_eq!(prepared.engine.object_count(), 2);
+    assert_eq!(fs::read(seed.project.join("a")).unwrap(), b"before a");
+    let receipt = prepared.apply(&mut ctx).unwrap();
+    assert!(
+        matches!(receipt.operation, Operation::ShelfApply { ref source, preparation: None, .. } if source == DRAFT)
+    );
+    assert_eq!(receipt.before, from);
+    assert_eq!(receipt.after.root, from.root);
+    assert_eq!(receipt.after.revision, from.revision);
+    assert_eq!(fs::read(seed.project.join("a")).unwrap(), b"shelved a");
+    assert_eq!(
+        fs::read(seed.project.join("b")).unwrap(),
+        b"later editor write"
+    );
+    drop(ctx);
+    assert_eq!(
+        Repository::apply_shelf(&seed.project, DRAFT, KEY).unwrap(),
+        receipt
+    );
+}
+
+#[test]
 fn applying_a_shelf_after_advancing_resumes_the_checked_candidate() {
     let seed = Seed::new();
     fs::write(seed.project.join("a"), b"shelved a").unwrap();

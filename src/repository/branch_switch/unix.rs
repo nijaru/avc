@@ -1554,6 +1554,10 @@ struct MoveSpec {
 
 enum Admission {
     Retained,
+    RetainedShelfApply {
+        source: String,
+        root: Id,
+    },
     Git(git_update::AdvanceHere),
     GitRebase(git_update::PreparedReplayHere),
     NativeReplay(restack::PreparedRestack),
@@ -1725,6 +1729,14 @@ fn prepare_move(
             Install::Replay(replay.objects, None),
         ),
         Admission::Retained => (None, None, None, None, None, Install::None),
+        Admission::RetainedShelfApply { source, root } => (
+            None,
+            None,
+            None,
+            None,
+            Some(ShelfPlan::Apply { source, root }),
+            Install::None,
+        ),
     };
     let [before_root, after_root] = shelf
         .as_ref()

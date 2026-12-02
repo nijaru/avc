@@ -58,15 +58,17 @@ pub(super) fn prepare_shelf(
     let target = branch.ok_or_else(|| invalid("attach a branch before shelving"))?;
     let base = switch_revision(from)?;
     history::require_clean_selection(&ctx.repo.connection, from)?;
-    let (engine, plan, records) = match request {
+    let admission = match request {
         Request::Apply(source) => {
             let (saved, base_root) = super::super::shelf::read_shelf(&ctx.repo.connection, source)?;
             if saved.state == ShelfState::Pending {
                 return Err(invalid("finish or abort the pending shelf save first"));
             }
-            let (engine, root, records) = if saved.base == base {
-                let engine = ctx.repo.load_roots([from.root, saved.root])?;
-                (engine, saved.root, Vec::new())
+            if saved.base == base {
+                Admission::RetainedShelfApply {
+                    source: saved.key,
+                    root: saved.root,
+                }
             } else {
                 if !history::owns_revision(&ctx.repo.connection, base, saved.base)? {
                     return Err(invalid(
@@ -90,16 +92,15 @@ pub(super) fn prepare_shelf(
                     MAX_OBJECT_BYTES,
                 )?;
                 let records = prepare_shelf_objects(&ctx.repo, &engine, &retained, owning)?;
-                (engine, merged.root, records)
-            };
-            (
-                engine,
-                ShelfPlan::Apply {
-                    source: saved.key,
-                    root,
-                },
-                records,
-            )
+                Admission::Shelf {
+                    engine,
+                    plan: ShelfPlan::Apply {
+                        source: saved.key,
+                        root: merged.root,
+                    },
+                    records,
+                }
+            }
         }
         Request::Finish(_) => unreachable!("handled before requiring an authored selection"),
         Request::Save(scope) => {
@@ -123,14 +124,14 @@ pub(super) fn prepare_shelf(
                 }));
             }
             let records = prepare_shelf_objects(&ctx.repo, &engine, &retained, owning)?;
-            (
+            Admission::Shelf {
                 engine,
-                ShelfPlan::Save {
+                plan: ShelfPlan::Save {
                     root: observed.root,
                     scope: scope.shelf_scope(),
                 },
                 records,
-            )
+            }
         }
     };
     prepare_move(
@@ -144,11 +145,7 @@ pub(super) fn prepare_shelf(
             upstream: None,
             preparation: None,
         },
-        Admission::Shelf {
-            engine,
-            plan,
-            records,
-        },
+        admission,
     )
 }
 

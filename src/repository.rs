@@ -24,6 +24,7 @@ use crate::{
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fmt,
     fs::{self, File},
@@ -718,14 +719,28 @@ impl Repository {
             // limit. Object and graph-work bounds, including row size, remain.
             limits.bytes = usize::MAX;
         }
+        self.verify_graph([root], limits, |_| Ok(None)).map(drop)
+    }
+
+    /// Check a graph of immutable stored objects and optional planned objects.
+    /// The caller decides whether the graph is subject to the buffered byte cap.
+    fn verify_graph<'a>(
+        &self,
+        roots: impl IntoIterator<Item = Id>,
+        limits: Limits,
+        mut staged: impl FnMut(Id) -> Result<Option<&'a Object>>,
+    ) -> Result<BTreeSet<Id>> {
         let mut statement = self
             .connection
             .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
-        crate::engine::verify_loaded([root], limits, MAX_OBJECT_BYTES, |id| -> Result<_> {
+        crate::engine::verify_loaded(roots, limits, MAX_OBJECT_BYTES, |id| -> Result<_> {
+            if let Some(object) = staged(id)? {
+                return Ok(Cow::Borrowed(object));
+            }
             query_payload(&mut statement, id, |raw| Ok(Object::decode(id, raw)?))?
+                .map(Cow::Owned)
                 .ok_or(Error::MissingObject(id))
         })
-        .map(drop)
     }
 
     fn load_roots<const N: usize>(&self, roots: [Id; N]) -> Result<Engine> {

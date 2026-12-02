@@ -1066,11 +1066,11 @@ pub(crate) fn visit_bindings<O: Borrow<Object>, E: From<Error>>(
 /// Verify an exact graph without materializing it. The caller loads decoded
 /// records on demand and supplies storage errors; the same verifier owns
 /// both in-memory and stored graph checks.
-pub(crate) fn verify_loaded<E: From<Error>>(
+pub(crate) fn verify_loaded<O: Borrow<Object>, E: From<Error>>(
     roots: impl IntoIterator<Item = Id>,
     limits: Limits,
     max_object_bytes: usize,
-    load: impl FnMut(Id) -> std::result::Result<Object, E>,
+    load: impl FnMut(Id) -> std::result::Result<O, E>,
 ) -> std::result::Result<BTreeSet<Id>, E> {
     let mut verifier = Verifier {
         max_object_bytes,

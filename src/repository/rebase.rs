@@ -72,43 +72,51 @@ impl Repository {
                 "single-change rebase requires at most one original parent",
             ));
         }
-        // Initial rebase verifies both complete owning graphs within one shared
-        // budget. This is deliberately not an incremental-history performance claim.
-        let records = collect_closure([head, onto], |id| self.read_object(id))?;
-        let mut engine = Engine::new();
-        engine.import_roots(records, [head, onto], limits())?;
+        let history_limits = Limits {
+            bytes: usize::MAX,
+            ..limits()
+        };
+        self.verify_graph([head, onto], history_limits, |_| Ok(None))?;
         let mut pending = vec![onto];
         let mut seen = BTreeSet::new();
         while let Some(id) = pending.pop() {
             if !seen.insert(id) {
                 continue;
             }
-            let Object::Revision(parent) = engine.object(id)? else {
-                return Err(invalid("rebase ancestry requires revisions"));
-            };
+            let parent = self.revision(id)?;
             if parent.change == revision.change {
                 return Err(invalid(
                     "rebase target ancestry already contains this ChangeId",
                 ));
             }
-            pending.extend(parent.parents.iter().copied());
+            pending.extend(parent.parents);
         }
-        let base = match revision.parents.first() {
-            Some(id) => match engine.object(*id)? {
-                Object::Revision(parent) => parent.root,
-                _ => return Err(invalid("rebase comparison parent must be a revision")),
-            },
+        let comparison = revision
+            .parents
+            .first()
+            .map(|id| self.revision(*id))
+            .transpose()?;
+        let target_root = self.revision(onto)?.root;
+        let mut engine = match &comparison {
+            Some(parent) => self.load_roots([parent.root, target_root, revision.root])?,
+            None => self.load_roots([target_root, revision.root])?,
+        };
+        let base = match comparison {
+            Some(parent) => parent.root,
             None => engine.empty()?,
         };
-        let Object::Revision(target) = engine.object(onto)? else {
-            return Err(invalid("rebase target must be a revision"));
-        };
-        let target_root = target.root;
         let (revision, _) = replay(&mut engine, revision, base, onto, target_root)?;
         let root = revision.root;
         let id = engine.store(Object::Revision(revision))?;
-        let records = collect_closure([id], |id| encode_bounded(engine.object(id)?))?;
-        engine.verify(id, limits())?;
+        // The new revision owns the entire target ancestry. Verify its exact
+        // output graph, but admit only its source and the new revision record.
+        let mut records = collect_closure([root], |id| encode_bounded(engine.object(id)?))?;
+        self.verify_graph([id], history_limits, |id| match engine.object(id) {
+            Ok(object) => Ok(Some(object)),
+            Err(crate::Error::NeedObjects(_)) => Ok(None),
+            Err(err) => Err(err.into()),
+        })?;
+        records.insert(id, encode_bounded(engine.object(id)?)?);
         let prepared = self.prepare_objects(records)?;
         self.publish(
             expected_generation,

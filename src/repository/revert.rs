@@ -35,25 +35,27 @@ impl Repository {
             .revision
             .ok_or_else(|| invalid("source revert requires an authored head"))?;
         history::require_clean_selection(&self.connection, current)?;
-        let records = collect_closure([head], |id| self.read_object(id))?;
-        if !records.contains_key(&target) {
+        let reached = self.verify_graph(
+            [head],
+            Limits {
+                bytes: usize::MAX,
+                ..limits()
+            },
+            |_| Ok(None),
+        )?;
+        if !reached.contains(&target) {
             return Err(invalid(
                 "revert target is not in the selected head's native ancestry",
             ));
         }
-        let mut engine = Engine::new();
-        engine.import_roots(records, [head], limits())?;
-        let Object::Revision(changed) = engine.object(target)? else {
-            return Err(invalid("revert target must be an authored revision"));
-        };
+        let changed = self.revision(target)?;
         let [parent] = changed.parents.as_slice() else {
             return Err(invalid(
                 "source revert requires one native parent; roots and merges are not supported",
             ));
         };
-        let Object::Revision(original) = engine.object(*parent)? else {
-            return Err(invalid("revert comparison parent must be a revision"));
-        };
+        let original = self.revision(*parent)?;
+        let mut engine = self.load_roots([changed.root, current.root, original.root])?;
         // Swap the authored change's before/after roles, not the current
         // snapshot's role. Current changes since target remain on the left.
         let result = engine.merge(
@@ -68,7 +70,7 @@ impl Repository {
             ));
         }
         let records = collect_closure([result.root], |id| encode_bounded(engine.object(id)?))?;
-        engine.verify(result.root, limits())?;
+        engine.verify_bounded_closure(result.root, limits(), MAX_OBJECT_BYTES)?;
         let prepared = self.prepare_objects(records)?;
         self.publish(
             expected_generation,

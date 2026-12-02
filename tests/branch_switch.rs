@@ -124,6 +124,68 @@ fn restore_one_file_from_saved_source_keeps_the_editor_and_a_before_image() {
 }
 
 #[test]
+fn author_explicit_directory_replacements_and_switch_back_in_the_same_folder() {
+    let temp = tempfile::tempdir().unwrap();
+    let editor = temp.path().canonicalize().unwrap();
+    let ino = fs::metadata(&editor).unwrap().ino();
+    ok(&editor, &["--experimental", "init"]);
+    for name in ["tree", "link"] {
+        fs::create_dir(editor.join(name)).unwrap();
+        write(&editor, &format!("{name}/child"), name);
+    }
+    write(&editor, "notes", "original sibling");
+    commit(&editor, "base", &["tree", "link", "notes"]);
+    ok(&editor, &["--experimental", "branch", "new", "before"]);
+    ok(&editor, &["--experimental", "branch", "new", "after"]);
+    let repo = Repository::open(&editor).unwrap();
+    let before = repo.status().unwrap();
+    fs::remove_dir_all(editor.join("tree")).unwrap();
+    fs::remove_dir_all(editor.join("link")).unwrap();
+    write(&editor, "tree", "new regular file");
+    std::os::unix::fs::symlink("missing-target", editor.join("link")).unwrap();
+    write(&editor, "notes", "unsaved to history");
+    refuse(
+        &editor,
+        &[
+            "--experimental",
+            "commit",
+            "--author",
+            "Ada",
+            "-m",
+            "implicit",
+        ],
+        "name this path explicitly",
+    );
+    refuse(
+        &editor,
+        &["--experimental", "capture", "--recursive", "tree"],
+        "name this path explicitly",
+    );
+    assert_eq!(repo.status().unwrap(), before);
+
+    commit(&editor, "replace directories", &["tree", "link"]);
+    let after = repo.status().unwrap();
+    assert_ne!(after.revision, before.revision);
+    let engine = repo.load_root(after.root).unwrap();
+    let old = repo.load_root(before.root).unwrap();
+    assert_eq!(
+        engine.read(after.root, &[b"notes".to_vec()]).unwrap(),
+        old.read(before.root, &[b"notes".to_vec()]).unwrap()
+    );
+    ok(&editor, &["--experimental", "branch", "switch", "before"]);
+    assert_eq!(read(&editor, "tree/child"), "tree");
+    assert_eq!(read(&editor, "link/child"), "link");
+    ok(&editor, &["--experimental", "branch", "switch", "after"]);
+    assert_eq!(read(&editor, "tree"), "new regular file");
+    assert_eq!(
+        fs::read_link(editor.join("link")).unwrap(),
+        Path::new("missing-target")
+    );
+    assert_eq!(read(&editor, "notes"), "unsaved to history");
+    assert_eq!(fs::metadata(&editor).unwrap().ino(), ino);
+}
+
+#[test]
 fn restore_a_deleted_tracked_file_without_creating_its_parents_or_changing_history() {
     const KEY: &str = "local-00000000000000000000000000002003";
     let temp = tempfile::tempdir().unwrap();

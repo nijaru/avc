@@ -580,7 +580,8 @@ struct Commit {
     /// Pick a numbered hunk from diff --hunks. Repeat for the one specified captured file.
     #[usage(long, requires("--capture"), conflicts("--merge-parent"))]
     hunk: Vec<u32>,
-    /// Commit these live paths, or specify one captured file with --hunk.
+    /// Commit these live paths. Name directory-to-file or directory-to-link replacements directly.
+    /// With --hunk, specify one captured file instead.
     paths: Vec<PathBuf>,
 }
 #[derive(Args)]
@@ -615,7 +616,7 @@ struct Capture {
     /// Include complete directory descendants ('.' selects the root). No ignore rules.
     #[usage(long)]
     recursive: bool,
-    /// Remove absent raw-name bindings only within fully scanned existing directories.
+    /// Remove proven missing bindings and allow a directly named directory to become a file or link.
     #[usage(long, requires("--recursive"))]
     remove_missing: bool,
     /// Capture all selected bindings, including proven deletions; do not read new paths.

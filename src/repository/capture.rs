@@ -28,8 +28,10 @@ impl CaptureScope {
     }
     /// Also remove selected missing raw-name bindings using complete successful
     /// parent enumeration, including directly requested tracked paths. Missing
-    /// filesystem parents, untracked typos and directory-to-leaf replacements
-    /// still refuse; unselected sibling payloads are not captured.
+    /// filesystem parents and untracked typos still refuse. A directly named
+    /// directory can be replaced by a file or link only at the exact raw name
+    /// and only if its old descendants are safe to remove. Unselected sibling
+    /// payloads are not captured.
     pub fn recursive_removing_missing(directory: &Path, paths: Vec<Vec<Vec<u8>>>) -> Result<Self> {
         Self::with_mode(directory, paths, CaptureMode::RecursiveRemovingMissing)
     }

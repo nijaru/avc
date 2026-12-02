@@ -10,8 +10,9 @@
 //! scans the selected root without opening or descending into new names. Explicit missing
 //! scopes may prune tracked bindings using membership-only parent enumeration:
 //! unselected siblings contribute names, never payload observations. Missing
-//! parents/root and directory-to-leaf changes refuse. Non-directory Source
-//! ancestors refuse partial selection.
+//! parents/root refuse. Replacing a selected directory with a file or link
+//! requires naming that exact binding in RecursiveRemovingMissing and proving
+//! its raw name is present. Non-directory Source ancestors refuse partial selection.
 //!
 //! Requests: 1..=1024 disjoint paths, 64 KiB total component lengths plus one per
 //! component, canonical paths <=256 components/4096 bytes, names <=255 bytes.
@@ -1201,7 +1202,7 @@ mod unix {
             if matches!(prior, Entry::Directory(_)) {
                 return Err(refused(
                     &context,
-                    "selected source is a directory; implicit deletion refused",
+                    "selected source is a directory; name this path explicitly with recursive removal to replace it",
                 ));
             }
             if self.mode != CaptureMode::Leaves && matches!(prior, Entry::Conflict(_)) {
@@ -1333,14 +1334,7 @@ mod unix {
             let (name, parent) = path.split_last().expect("missing scope is nonempty");
             guard(chain, &context)?;
             self.require_prunable(prior)?;
-            if !self.membership.contains_key(parent) {
-                // The outer loop charged the absent scope. This additional slot
-                // is the scanned parent; no Native child map is needed.
-                self.entry_budget()?;
-                let coverage = self.enumerate(chain, parent, Enumeration::MembershipOnly)?;
-                self.membership.insert(parent.to_vec(), coverage);
-            }
-            let coverage = &self.membership[parent];
+            let coverage = self.parent_membership(chain, parent)?;
             guard_enumerated(chain, &coverage.before, &context)?;
             if coverage.names.binary_search(name).is_ok() {
                 return Err(refused(
@@ -1349,7 +1343,42 @@ mod unix {
                 ));
             }
             self.evidence.record(path, 5, None, 0)?;
-            guard_enumerated(chain, &coverage.before, &context)
+            guard_enumerated(chain, &self.membership[parent].before, &context)
+        }
+        fn replace_directory(
+            &mut self,
+            chain: &[Directory],
+            path: &[Vec<u8>],
+            prior: &Entry,
+        ) -> Result<Entry> {
+            let context = format!("{path:?}");
+            let (name, parent) = path.split_last().expect("replacement scope is nonempty");
+            self.require_prunable(prior)?;
+            let coverage = self.parent_membership(chain, parent)?;
+            guard_enumerated(chain, &coverage.before, &context)?;
+            if coverage.names.binary_search(name).is_err() {
+                return Err(refused(
+                    &context,
+                    "replacement basename absent from raw parent names",
+                ));
+            }
+            let value = self.read_leaf(chain, path, &Entry::Absent)?;
+            guard_enumerated(chain, &self.membership[parent].before, &context)?;
+            Ok(value)
+        }
+        fn parent_membership(
+            &mut self,
+            chain: &[Directory],
+            parent: &[Vec<u8>],
+        ) -> Result<&Coverage> {
+            if !self.membership.contains_key(parent) {
+                // The caller charged the selected path. This slot covers the
+                // scanned parent without observing an unselected payload.
+                self.entry_budget()?;
+                let coverage = self.enumerate(chain, parent, Enumeration::MembershipOnly)?;
+                self.membership.insert(parent.to_vec(), coverage);
+            }
+            Ok(&self.membership[parent])
         }
         fn require_prunable(&mut self, entry: &Entry) -> Result<()> {
             let mut pending = Vec::new();
@@ -1689,6 +1718,10 @@ mod unix {
                     chain.pop();
                 }
                 value
+            } else if mode == CaptureMode::RecursiveRemovingMissing
+                && matches!(prior, Entry::Directory(_))
+            {
+                scanner.replace_directory(&chain, path, &prior)?
             } else {
                 scanner.read_leaf(&chain, path, &prior)?
             };

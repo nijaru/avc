@@ -1598,8 +1598,7 @@ fn removing_missing_refuses_missing_conflicts_and_directories_containing_conflic
 }
 
 #[test]
-fn missing_scopes_still_refuse_without_consent_tracking_or_existing_parents_and_directory_to_leaf()
-{
+fn missing_scopes_and_directory_replacements_require_exact_consent() {
     let (_temp, root) = temp();
     let mut engine = Engine::new();
     let empty = engine.empty().unwrap();
@@ -1656,22 +1655,35 @@ fn missing_scopes_still_refuse_without_consent_tracking_or_existing_parents_and_
                 fs::write(&live, b"replacement").unwrap();
             }
         }
-        let top_base = put(&mut engine, empty, path(&[b"top"]), Entry::Directory(child));
-        for (base, scope) in [
-            (nested_base, path(&[b"selected"])),
-            (top_base, path(&[b"top"])),
-        ] {
-            assert!(
-                observe(
-                    &mut engine,
-                    base,
-                    &root,
-                    &[scope],
-                    CaptureMode::RecursiveRemovingMissing
-                )
-                .is_err()
-            );
-        }
+        assert!(
+            observe(
+                &mut engine,
+                nested_base,
+                &root,
+                &[path(&[b"selected"])],
+                CaptureMode::RecursiveRemovingMissing,
+            )
+            .is_err()
+        );
+        let top = path(&[b"top"]);
+        let top_base = put(&mut engine, empty, top.clone(), Entry::Directory(child));
+        let observed = observe(
+            &mut engine,
+            top_base,
+            &root,
+            std::slice::from_ref(&top),
+            CaptureMode::RecursiveRemovingMissing,
+        )
+        .unwrap();
+        let observation = avc::capture::report(&observed.witnesses).unwrap();
+        assert_eq!(observation.files, u64::from(!is_link));
+        assert_eq!(observation.symlinks, u64::from(is_link));
+        assert_eq!(observation.directories, 1); // parent names only
+        assert!(observation.removed.is_empty());
+        assert_eq!(
+            engine.read(top_base, &top).unwrap(),
+            Entry::Directory(child)
+        );
         fs::remove_file(root.join("selected/child")).unwrap();
         fs::remove_file(root.join("top")).unwrap();
     }

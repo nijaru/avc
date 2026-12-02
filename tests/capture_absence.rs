@@ -2,7 +2,7 @@
 use avc::{
     Entry, Id, Object,
     capture::{CaptureMode, report},
-    engine::Edit,
+    engine::{Edit, MergeBudget},
     repository::{CaptureScope, Error, Operation, Repository},
 };
 use std::{
@@ -306,7 +306,23 @@ fn failed_live_reads_and_protected_subtree_pruning_publish_no_partial_candidate(
     assert_eq!(counts(), original_counts);
     assert!(repo.receipt("protected").unwrap().is_none());
     assert!(repo.capture_observation("protected").unwrap().is_none());
-    fs::create_dir(input.path().join("src/branch")).unwrap();
+    let branch = input.path().join("src/branch");
+    fs::write(&branch, b"cannot replace a protected subtree").unwrap();
+    let replace =
+        CaptureScope::recursive_removing_missing(input.path(), vec![path("src/branch")]).unwrap();
+    let error = repo
+        .capture(&replace, 2, "protected-replacement")
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("protected administrative binding")
+    );
+    assert_eq!(repo.status().unwrap(), before);
+    assert_eq!(counts(), original_counts);
+    assert!(repo.receipt("protected-replacement").unwrap().is_none());
+    fs::remove_file(&branch).unwrap();
+    fs::create_dir(&branch).unwrap();
     fs::write(input.path().join("src/branch/a"), b"a").unwrap();
     fs::remove_file(input.path().join("src/z")).unwrap();
     assert!(
@@ -324,7 +340,87 @@ fn failed_live_reads_and_protected_subtree_pruning_publish_no_partial_candidate(
 }
 
 #[test]
-fn removal_requires_recursive_consent_and_refuses_missing_parents_untracked_scopes_and_type_replacement()
+fn directory_replacement_refuses_hidden_source_conflicts_and_case_aliases() {
+    let project = tempfile::tempdir().unwrap();
+    let input = tempfile::tempdir().unwrap();
+    fs::create_dir(input.path().join("Tree")).unwrap();
+    fs::write(input.path().join("Tree/child"), b"base\0").unwrap();
+    let mut repo = Repository::init(project.path()).unwrap();
+    let initial = repo
+        .capture(
+            &CaptureScope::recursive(input.path(), vec![path("Tree")]).unwrap(),
+            0,
+            "initial",
+        )
+        .unwrap()
+        .after;
+    let scope = CaptureScope::recursive_removing_missing(input.path(), vec![path("Tree")]).unwrap();
+    fs::remove_dir_all(input.path().join("Tree")).unwrap();
+    fs::write(input.path().join("tree"), b"new spelling").unwrap();
+    // On case-insensitive filesystems lstat can find that file through the old
+    // spelling. Its raw basename is still absent, so it is not a replacement.
+    if input.path().join("Tree").is_file() {
+        let error = repo
+            .capture(&scope, initial.generation, "alias")
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("replacement basename absent"),
+            "{error}"
+        );
+        assert!(repo.receipt("alias").unwrap().is_none());
+        assert_eq!(repo.status().unwrap(), initial);
+    }
+    fs::remove_file(input.path().join("tree")).unwrap();
+    fs::write(input.path().join("Tree"), b"new file at the exact name").unwrap();
+
+    let mut engine = repo.load_root(initial.root).unwrap();
+    let selected = path("Tree/child");
+    let expected = engine.read(initial.root, &selected).unwrap();
+    let mut edit = |contents: &[u8]| {
+        let blob = engine.blob(contents.to_vec()).unwrap();
+        engine
+            .edit(
+                initial.root,
+                &[Edit {
+                    path: selected.clone(),
+                    expected: expected.clone(),
+                    value: Entry::File {
+                        blob,
+                        executable: false,
+                    },
+                }],
+            )
+            .unwrap()
+    };
+    let left = edit(b"left\0");
+    let right = edit(b"right\0");
+    let conflict = engine
+        .merge(initial.root, left, right, MergeBudget::default())
+        .unwrap();
+    assert!(conflict.unresolved);
+    let saved = repo
+        .commit_source(&engine, conflict.root, initial.generation, "conflict")
+        .unwrap()
+        .after;
+    let error = repo
+        .capture(&scope, saved.generation, "drop-conflict")
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("conflict alternatives are protected"),
+        "{error}"
+    );
+    assert_eq!(repo.status().unwrap(), saved);
+    assert!(repo.receipt("drop-conflict").unwrap().is_none());
+    assert_eq!(
+        fs::read(input.path().join("Tree")).unwrap(),
+        b"new file at the exact name"
+    );
+}
+
+#[test]
+fn removal_requires_recursive_consent_and_refuses_missing_parents_untracked_scopes_and_implicit_replacement()
  {
     let project = tempfile::tempdir().unwrap();
     let input = tempfile::tempdir().unwrap();

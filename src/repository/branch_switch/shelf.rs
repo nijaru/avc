@@ -147,6 +147,12 @@ impl Repository {
         Self::save_shelf_scope(CaptureScope::tracked(project)?, key)
     }
 
+    /// Save tracked changes and non-ignored new paths from the whole project.
+    /// A move that would also displace excluded files is refused.
+    pub fn save_shelf_including_untracked(project: &Path, key: &str) -> Result<SelectionReceipt> {
+        Self::save_shelf_scope(CaptureScope::including_untracked(project)?, key)
+    }
+
     /// Shelve only the named project-relative paths, including new files and
     /// descendants of explicitly selected directories. The root is not a path
     /// selection. Omitted paths remain live and are not in the shelf.

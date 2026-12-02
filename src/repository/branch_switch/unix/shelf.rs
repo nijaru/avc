@@ -113,13 +113,14 @@ pub(super) fn prepare_shelf(
                 scope.mode(),
             )?;
             if observed.root == from.root {
-                return Err(invalid(
-                    if scope.mode() == crate::capture::CaptureMode::Tracked {
-                        "no modified tracked paths to shelve"
-                    } else {
-                        "no changes to shelve in the selected paths"
-                    },
-                ));
+                use crate::capture::CaptureMode;
+                return Err(invalid(match scope.mode() {
+                    CaptureMode::Tracked => "no modified tracked paths to shelve",
+                    CaptureMode::IncludeUntracked => {
+                        "no tracked or non-ignored new changes to shelve"
+                    }
+                    _ => "no changes to shelve in the selected paths",
+                }));
             }
             let records = prepare_shelf_objects(&ctx.repo, &engine, &retained, owning)?;
             (

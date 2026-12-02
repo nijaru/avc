@@ -40,6 +40,158 @@ fn refused(cwd: &Path, args: &[&str], reason: &str) {
 }
 
 #[test]
+fn including_untracked_frees_the_editor_for_a_branch_that_tracks_the_same_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let editor = root.join("editor");
+    let other = root.join("other");
+    fs::create_dir_all(editor.join("src")).unwrap();
+    ok(&editor, &["--experimental", "init"]);
+    fs::write(editor.join(".gitignore"), b"*.tmp\n/build/\n").unwrap();
+    fs::write(editor.join("src/base"), b"base").unwrap();
+    fs::write(editor.join("src/gone"), b"restore me").unwrap();
+    ok(
+        &editor,
+        &[
+            "--experimental",
+            "commit",
+            "--author",
+            "Ada",
+            "-m",
+            "base",
+            ".gitignore",
+            "src",
+        ],
+    );
+    ok(&editor, &["--experimental", "branch", "new", "main"]);
+    let repo = Repository::open(&editor).unwrap();
+    let base = repo.status().unwrap();
+    let inode = fs::metadata(&editor).unwrap().ino();
+    Repository::add_worktree(&editor, base.revision, &other).unwrap();
+    ok(&other, &["--experimental", "branch", "new", "other"]);
+    fs::write(other.join("src/new"), b"new on other branch").unwrap();
+    ok(
+        &other,
+        &[
+            "--experimental",
+            "commit",
+            "--author",
+            "Ada",
+            "-m",
+            "other's file",
+            "src/new",
+        ],
+    );
+    ok(&other, &["--experimental", "branch", "detach"]);
+    fs::write(editor.join("src/base"), b"unsaved to history").unwrap();
+    fs::remove_file(editor.join("src/gone")).unwrap();
+    fs::write(editor.join("src/new"), b"new local bytes").unwrap();
+    fs::write(editor.join("src/local.tmp"), b"ignored output").unwrap();
+    fs::create_dir(editor.join("build")).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(editor.join("build/ignored-pipe"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::create_dir(editor.join("samples")).unwrap();
+    fs::write(editor.join("samples/new"), b"a whole new directory").unwrap();
+    fs::write(
+        editor.join("samples/blocking.tmp"),
+        b"must not move ignored children",
+    )
+    .unwrap();
+
+    let shelf = [
+        "--experimental",
+        "shelf",
+        "save",
+        "--include-untracked",
+        "--request-key",
+        SAVE,
+    ];
+    refused(
+        &editor,
+        &[&shelf[..], &["src/new"]].concat(),
+        "cannot be combined with paths",
+    );
+    refused(
+        &editor,
+        &["--experimental", "branch", "switch", "other"],
+        "occupied path src/new",
+    );
+    refused(&editor, &shelf, "unexpected entry blocking.tmp");
+    assert_eq!(repo.status().unwrap(), base);
+    assert!(repo.receipt(SAVE).unwrap().is_none());
+    assert!(Repository::list_shelves(&editor).unwrap().is_empty());
+    assert!(Repository::pending_switch(&editor).unwrap().is_none());
+    assert_eq!(
+        fs::read(editor.join("samples/blocking.tmp")).unwrap(),
+        b"must not move ignored children"
+    );
+    assert_eq!(
+        fs::read(editor.join("src/base")).unwrap(),
+        b"unsaved to history"
+    );
+    assert!(!editor.join("src/gone").exists());
+    fs::rename(
+        editor.join("samples/blocking.tmp"),
+        editor.join("build/blocking.tmp"),
+    )
+    .unwrap();
+
+    let saved = ok(&editor.join("src"), &shelf);
+    assert_eq!(fs::read(editor.join("src/base")).unwrap(), b"base");
+    assert_eq!(fs::read(editor.join("src/gone")).unwrap(), b"restore me");
+    assert!(!editor.join("src/new").exists());
+    assert!(!editor.join("samples").exists());
+    assert_eq!(repo.status().unwrap().revision, base.revision);
+    ok(&editor, &["--experimental", "branch", "switch", "other"]);
+    assert_eq!(
+        fs::read(editor.join("src/new")).unwrap(),
+        b"new on other branch"
+    );
+    ok(&editor, &["--experimental", "branch", "switch", "main"]);
+    ok(
+        &editor,
+        &[
+            "--experimental",
+            "shelf",
+            "apply",
+            SAVE,
+            "--request-key",
+            APPLY,
+        ],
+    );
+    assert_eq!(ok(&editor, &shelf), saved);
+    refused(
+        &editor,
+        &["--experimental", "shelf", "save", "--request-key", SAVE],
+        "reuse",
+    );
+    assert_eq!(repo.status().unwrap().revision, base.revision);
+    assert_eq!(repo.status().unwrap().root, base.root);
+    assert_eq!(fs::metadata(&editor).unwrap().ino(), inode);
+    assert!(!editor.join("src/gone").exists());
+    for (path, bytes) in [
+        ("src/new", b"new local bytes".as_slice()),
+        ("src/base", b"unsaved to history"),
+        ("samples/new", b"a whole new directory"),
+        ("src/local.tmp", b"ignored output"),
+        ("build/blocking.tmp", b"must not move ignored children"),
+    ] {
+        assert_eq!(fs::read(editor.join(path)).unwrap(), bytes);
+    }
+    assert!(editor.join("build/ignored-pipe").exists());
+    let listed = ok(&editor, &["shelf", "list"]);
+    assert!(
+        listed.contains(&format!("shelf={SAVE} state=saved")),
+        "{listed}"
+    );
+}
+
+#[test]
 fn explicit_shelf_saves_new_paths_and_binds_normalized_scope_on_retry() {
     let temp = tempfile::tempdir().unwrap();
     let editor = temp.path().canonicalize().unwrap();

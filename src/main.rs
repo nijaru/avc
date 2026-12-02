@@ -486,7 +486,7 @@ struct Restore {
     #[usage(long, requires("--here"))]
     request_key: Option<String>,
 }
-/// Put unfinished tracked work aside without authoring a revision.
+/// Put unfinished work aside without authoring a revision.
 #[derive(Args)]
 struct Shelves {
     #[usage(subcommand)]
@@ -510,6 +510,9 @@ struct ShelfSave {
     /// Recover a completed save with the same scope without writing any files.
     #[usage(long)]
     request_key: Option<String>,
+    /// Also save non-ignored new paths throughout the project.
+    #[usage(long)]
+    include_untracked: bool,
     /// Save only these paths, including new entries under named directories.
     paths: Vec<PathBuf>,
 }
@@ -2978,7 +2981,7 @@ fn print_workspace_move(receipt: &SelectionReceipt) -> Result<()> {
             branch.as_str().escape_debug()
         )?,
         Operation::ShelfSave { .. } => outln!(
-            "Saved unfinished tracked work to shelf {}. Authored revision unchanged.",
+            "Saved unfinished work to shelf {}. Authored revision unchanged.",
             receipt.request_key
         )?,
         Operation::ShelfApply { source, .. } => {
@@ -4060,13 +4063,23 @@ fn run(cli: CommandLine) -> Result<()> {
                 }
                 return Ok(());
             }
-            ShelfCommand::Save(args) => args.request_key.clone(),
+            ShelfCommand::Save(args) => {
+                if args.include_untracked && !args.paths.is_empty() {
+                    return Err(
+                        "shelf save --include-untracked cannot be combined with paths".into(),
+                    );
+                }
+                args.request_key.clone()
+            }
             ShelfCommand::Apply(args) => args.request_key.clone(),
             ShelfCommand::Finish(args) | ShelfCommand::Cancel(args) => args.request_key.clone(),
         };
         let key = key.map_or_else(new_request_key, Ok)?;
         errln!("Shelf request: --request-key {}", key.escape_debug())?;
         let receipt = match command {
+            ShelfCommand::Save(args) if args.include_untracked => {
+                Repository::save_shelf_including_untracked(project, &key)
+            }
             ShelfCommand::Save(args) if args.paths.is_empty() => {
                 Repository::save_shelf(project, &key)
             }

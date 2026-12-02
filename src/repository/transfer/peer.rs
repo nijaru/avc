@@ -6,7 +6,7 @@ use std::io::Seek;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod tls;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use tls::{NativeFetchTarget, NativePublication, TlsPeer, serve_native};
+pub use tls::{NativeFetchTarget, NativePublication, PullHistory, TlsPeer, serve_native};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn spool(write: impl FnOnce(&mut File) -> Result<()>) -> Result<File> {
@@ -45,22 +45,26 @@ impl Repository {
     /// Write only the exact authored history, never the current saved selection.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn write_authored_history(&self, revision: Id, writer: impl Write) -> Result<()> {
-        let selection = Selection {
-            root: self.revision(revision)?.root,
-            revision: Some(revision),
-            generation: 0,
-        };
-        history_stream::Export::prepare(self, selection)?.write(self, writer)
+        history_stream::Export::authored(self, revision)?.write(self, writer)
     }
 
     /// The generation is checked at admission, including same-revision moves.
     /// Later ref changes do not affect the immutable graph being written.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn write_named_history(&self, name: &RefName, pin: RefValue, writer: impl Write) -> Result<()> {
+        self.prepare_named_history(name, pin)?.write(self, writer)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn prepare_named_history(
+        &self,
+        name: &RefName,
+        pin: RefValue,
+    ) -> Result<history_stream::Export> {
         if self.reference(name)? != Some(pin) {
             return Err(invalid("peer reference changed after it was pinned"));
         }
-        self.write_authored_history(pin.revision, writer)
+        history_stream::Export::authored(self, pin.revision)
     }
 
     /// Observe an exact named tip without opening the peer for writes.

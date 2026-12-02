@@ -101,6 +101,15 @@ impl TryFrom<LeaseWire> for RefValue {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+struct VerifiedTip {
+    store: String,
+    name: String,
+    tip: LeaseWire,
+    custody_v1: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct RefReply {
     store: String,
     tip: Option<LeaseWire>,
@@ -388,7 +397,7 @@ impl ProjectPin {
 mod client;
 mod server;
 
-pub use client::{NativeFetchTarget, TlsPeer};
+pub use client::{NativeFetchTarget, PullHistory, TlsPeer};
 pub use server::serve_native;
 
 async fn receive_file(mut stream: h2::RecvStream, length: u64) -> Result<File> {

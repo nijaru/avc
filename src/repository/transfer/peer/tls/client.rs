@@ -48,6 +48,24 @@ impl TlsPeer {
     }
 
     pub fn download(&self, name: &RefName, revision: Option<Id>) -> Result<(RefValue, File)> {
+        let history = self.download_history(name, revision, None)?;
+        match history.body {
+            HistoryBody::Archive(file) => Ok((history.pin, file)),
+            HistoryBody::Verified(_) => Err(invalid("unsolicited verified history response")),
+        }
+    }
+
+    /// Offer an exact locally held revision, not proof that its bytes are intact.
+    pub fn download_for_pull(&self, name: &RefName, have: Id) -> Result<PullHistory> {
+        self.download_history(name, None, Some(have))
+    }
+
+    fn download_history(
+        &self,
+        name: &RefName,
+        revision: Option<Id>,
+        have: Option<Id>,
+    ) -> Result<PullHistory> {
         let query = HistoryQuery {
             name: name.as_str().into(),
             revision: revision.map(|id| id.to_string()),
@@ -55,8 +73,8 @@ impl TlsPeer {
         let body = encode(&query)?;
         runtime()?.block_on(async {
             timeout(SESSION, async {
-                let response = self.exchange(ROUTE, body, None).await?;
-                read_history(response, revision).await
+                let response = self.exchange(ROUTE, body, None, have).await?;
+                read_history(response, name, revision, have).await
             })
             .await?
         })
@@ -118,7 +136,9 @@ impl TlsPeer {
         let length = file.metadata()?.len();
         let result: ResultWire = runtime()?.block_on(async {
             timeout(SESSION, async {
-                let response = self.exchange(PUSH, query, Some((file, length))).await?;
+                let response = self
+                    .exchange(PUSH, query, Some((file, length)), None)
+                    .await?;
                 read_json_response(response).await
             })
             .await?
@@ -148,7 +168,7 @@ impl TlsPeer {
         let body = encode(value)?;
         runtime()?.block_on(async {
             timeout(SESSION, async {
-                let response = self.exchange(route, body, None).await?;
+                let response = self.exchange(route, body, None, None).await?;
                 read_json_response(response).await
             })
             .await?
@@ -160,6 +180,7 @@ impl TlsPeer {
         route: &str,
         body: Vec<u8>,
         archive: Option<(File, u64)>,
+        have: Option<Id>,
     ) -> Result<Response<h2::RecvStream>> {
         let tcp = timeout(IO_WAIT, TcpStream::connect(self.address.as_str())).await??;
         let tls = timeout(
@@ -188,6 +209,9 @@ impl TlsPeer {
             .build()
             .map_err(|_| invalid("invalid native peer HTTP authority"))?;
         let mut request = Request::builder().method(Method::POST).uri(uri);
+        if let Some(have) = have {
+            request = request.header("avc-have", have.to_string());
+        }
         if let Some((_, length)) = &archive {
             let meta = URL_SAFE_NO_PAD.encode(&body);
             if meta.len() > MAX_CONTROL {
@@ -268,29 +292,67 @@ async fn read_json_response<T: serde::de::DeserializeOwned>(
     read_json(&parts.headers, stream).await
 }
 
+/// The staged answer to an authenticated history request. Nothing has been admitted.
+pub struct PullHistory {
+    pin: RefValue,
+    offered: Option<Id>,
+    body: HistoryBody,
+}
+
+impl PullHistory {
+    pub fn pin(&self) -> RefValue {
+        self.pin
+    }
+}
+
+enum HistoryBody {
+    Archive(File),
+    Verified(blake3::Hash),
+}
+
 async fn read_history(
     response: Response<h2::RecvStream>,
+    name: &RefName,
     revision: Option<Id>,
-) -> Result<(RefValue, File)> {
+    offered: Option<Id>,
+) -> Result<PullHistory> {
     check_response(&response, "peer reference does not match the requested pin")?;
-    let headers = response.headers();
-    let pin = RefValue {
-        revision: header_str(headers, "avc-revision")?.parse::<Id>()?,
-        generation: header_str(headers, "avc-generation")?
-            .parse::<u64>()
-            .map_err(|_| invalid("invalid native peer generation"))?,
+    let (parts, stream) = response.into_parts();
+    let headers = &parts.headers;
+    let (pin, body) = match header_str(headers, "content-type")? {
+        HISTORY => {
+            let pin = RefValue::try_from(LeaseWire {
+                revision: header_str(headers, "avc-revision")?.into(),
+                generation: header_str(headers, "avc-generation")?
+                    .parse()
+                    .map_err(|_| invalid("invalid native peer generation"))?,
+            })?;
+            let length = content_length(headers, MAX_HISTORY)?;
+            if revision.is_some_and(|id| id != pin.revision) {
+                return Err(invalid("native peer responded with the wrong history pin"));
+            }
+            (
+                pin,
+                HistoryBody::Archive(receive_file(stream, length).await?),
+            )
+        }
+        CONTROL if offered.is_some() => {
+            let tip: VerifiedTip = read_json(headers, stream).await?;
+            let pin = RefValue::try_from(tip.tip)?;
+            check_store(&tip.store)?;
+            if tip.name != name.as_str()
+                || offered != Some(pin.revision)
+                || revision.is_some_and(|id| id != pin.revision)
+            {
+                return Err(invalid("peer verified a different reference or revision"));
+            }
+            let digest = blake3::Hash::from_hex(tip.custody_v1)
+                .map_err(|_| invalid("invalid native history custody digest"))?;
+            (pin, HistoryBody::Verified(digest))
+        }
+        _ => return Err(invalid("invalid native peer response type")),
     };
-    if pin.generation == 0
-        || pin.revision.kind != crate::REVISION_KIND
-        || revision.is_some_and(|id| id != pin.revision)
-    {
-        return Err(invalid("native peer responded with the wrong history pin"));
-    }
-    if header_str(headers, "content-type")? != HISTORY {
-        return Err(invalid("invalid native peer response type"));
-    }
-    let length = content_length(headers, MAX_HISTORY)?;
-    Ok((pin, receive_file(response.into_body(), length).await?))
+    Ok(PullHistory { pin, offered, body })
 }
 
 /// Keep the local receiver bound to the same store across a remote download.
@@ -305,6 +367,47 @@ impl NativeFetchTarget {
 
     pub fn reference(&self, name: &RefName) -> Result<Option<RefValue>> {
         self.0.open(false)?.reference(name)
+    }
+
+    /// An equal tip skips archive transfer, not the incoming lease or local custody verification.
+    pub fn receive_pull(
+        self,
+        history: PullHistory,
+        name: &RefName,
+        expected: Option<RefValue>,
+        key: &str,
+    ) -> Result<RefReceipt> {
+        let revision = history.pin.revision;
+        let mut repo = self.0.open(true)?;
+        match history.body {
+            HistoryBody::Archive(file) => {
+                if expected.is_none()
+                    && let Some(base) = history.offered
+                {
+                    // An initial branch offer has no incoming ref for the full importer to check.
+                    history_stream::Export::authored(&repo, base)?;
+                }
+                repo.receive_peer_history(file, name, revision, expected, key)
+            }
+            HistoryBody::Verified(digest) => {
+                check_request_key(key)?;
+                if expected.is_some_and(|tip| tip.revision != revision) {
+                    return Err(invalid("verified peer history does not own the leased tip"));
+                }
+                let update = RefUpdate {
+                    name,
+                    lease: expected.map_or(RefLease::Generation(0), RefLease::Exact),
+                    operation: RefOperation::SyncHistory { revision },
+                    key,
+                };
+                let local = history_stream::Export::authored(&repo, revision)?.descriptor()?;
+                if local != digest {
+                    return Err(invalid("peer history custody differs from local custody"));
+                }
+                self.0.check()?;
+                repo.publish_reference(update, |_| Ok(revision))
+            }
+        }
     }
 
     pub fn receive(

@@ -4,6 +4,7 @@ use avc::git::{
     ForeignChange, ForeignCommitMetadata, ForeignView, GitBinding, GitHttpsOptions, GitUpstream,
     push_foreign,
 };
+use avc::repository::BranchAdvanceBasis;
 use avc::repository::{
     BranchAction, BranchLocation, BranchName, CaptureScope, GitPushObservation, GitPushReceipt,
     GitPushResult, GitUpdateMode, HunkSelection, RefName, RefOperation, RefReceipt, RefValue,
@@ -1485,6 +1486,7 @@ fn native_fetch(
     into: &RefName,
     pin: &NativeSyncPin,
     tls: Option<&Path>,
+    pull: Option<&BranchAdvanceBasis>,
 ) -> Result<RefReceipt> {
     check_tls_peer(peer, tls)?;
     if let Some(tls) = tls {
@@ -1493,6 +1495,21 @@ fn native_fetch(
             let target = NativeFetchTarget::pin(project)?;
             let lease = target.reference(into)?;
             let remote = TlsPeer::new(peer.to_str().ok_or("native endpoint must be UTF-8")?, tls)?;
+            if let Some(base) = pull.and_then(|basis| {
+                lease
+                    .map(|tip| tip.revision)
+                    .or_else(|| basis.authored_revision())
+            }) {
+                let history = remote.download_for_pull(name, base)?;
+                let (_, expected, key) = native_sync_scope(
+                    pin,
+                    || Ok(history.pin().revision),
+                    || Ok(lease),
+                    project,
+                    into,
+                )?;
+                return Ok(target.receive_pull(history, into, expected, &key)?);
+            }
             let (source, body) = remote.download(name, pin.revision)?;
             let (_, expected, key) =
                 native_sync_scope(pin, || Ok(source.revision), || Ok(lease), project, into)?;
@@ -1500,7 +1517,7 @@ fn native_fetch(
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            let _ = tls;
+            let _ = (tls, pull);
             return Err("native TLS exchange requires Linux or macOS".into());
         }
     }
@@ -1639,6 +1656,7 @@ fn native_pull(project: &Path, args: &NativePull) -> Result<()> {
             request_key: None,
         },
         args.tls_config.as_deref(),
+        Some(&basis),
     )?;
     print_ref_receipt(&fetched)?;
 
@@ -2638,6 +2656,7 @@ fn run(cli: CommandLine) -> Result<()> {
                 &args.into,
                 &args.pin,
                 args.tls_config.as_deref(),
+                None,
             )?;
             return print_ref_receipt(&received);
         }

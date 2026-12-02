@@ -129,6 +129,14 @@ pub struct BranchAdvanceBasis {
     branch: BranchName,
 }
 
+impl BranchAdvanceBasis {
+    /// Authored revision in the exact checkout pinned for this pull.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn authored_revision(&self) -> Option<Id> {
+        self.from.revision
+    }
+}
+
 impl Repository {
     /// Inspect the pending operation without accessing source files or escrow.
     pub fn pending_switch(project: &Path) -> Result<Option<(BranchName, String)>> {

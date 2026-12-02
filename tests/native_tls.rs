@@ -2,7 +2,7 @@
 
 use avc::{
     Id,
-    repository::{NativePublication, Repository, TlsPeer},
+    repository::{NativeFetchTarget, NativePublication, Repository, TlsPeer},
 };
 use std::{
     fs,
@@ -262,11 +262,42 @@ fn real_mtls_clone_fetch_pull_and_publish_without_git() {
             .unwrap(),
     );
     assert_eq!(fs::read(colleague.join("tracked")).unwrap(), first);
+    let tls = root.join("reader.json");
+    let incoming = "incoming/main".parse().unwrap();
+    let pull = || {
+        cli(&colleague)
+            .args(["pull", &endpoint, "--tls-config"])
+            .arg(&tls)
+            .output()
+            .unwrap()
+    };
+    let mut clone = Repository::open(&colleague).unwrap();
+    assert!(clone.reference(&incoming).unwrap().is_none());
+    let unchanged = clone.status().unwrap();
+    assert!(success(pull()).contains("already contains"));
+    assert_eq!(clone.status().unwrap(), unchanged);
+    let first_incoming = clone.reference(&incoming).unwrap().unwrap();
+    assert_eq!((first_incoming.revision, first_incoming.generation), (a, 1));
+    // An already-staged answer cannot publish over a same-tip generation race.
+    let reader = TlsPeer::new(&endpoint, &tls).unwrap();
+    let target = NativeFetchTarget::pin(&colleague).unwrap();
+    let same = reader.download_for_pull(&main, a).unwrap();
+    assert_eq!(same.pin(), tip);
+    let advanced = clone
+        .set_reference(&incoming, a, first_incoming.generation, "same-tip-race")
+        .unwrap()
+        .after;
+    assert!(
+        target
+            .receive_pull(same, &incoming, Some(first_incoming), "stale-pull")
+            .is_err()
+    );
+    assert_eq!(clone.reference(&incoming).unwrap(), Some(advanced));
+    assert!(clone.receipt("stale-pull").unwrap().is_none());
     let b = commit(&holder, b"small immediate follow-up", "second");
     store
         .set_reference(&main, b, tip.generation, "publish-b")
         .unwrap();
-    let tls = root.join("reader.json");
     success(
         cli(&colleague)
             .args([
@@ -280,17 +311,33 @@ fn real_mtls_clone_fetch_pull_and_publish_without_git() {
             .output()
             .unwrap(),
     );
-    let clone = Repository::open(&colleague).unwrap();
     assert_eq!(clone.status().unwrap().revision, Some(a));
     assert_eq!(fs::read(colleague.join("tracked")).unwrap(), first);
     fs::write(colleague.join("notes"), b"not in the repo").unwrap();
-    success(
-        cli(&colleague)
-            .args(["pull", &endpoint, "--tls-config"])
-            .arg(&tls)
-            .output()
-            .unwrap(),
+    fs::write(
+        colleague.join("tracked"),
+        b"unrelated edit at the affected path",
+    )
+    .unwrap();
+    let observed = clone.reference(&incoming).unwrap().unwrap();
+    let obstructed = pull();
+    assert!(!obstructed.status.success(), "{obstructed:?}");
+    assert!(
+        String::from_utf8_lossy(&obstructed.stderr).contains("Fetch is recorded"),
+        "{obstructed:?}"
     );
+    let retained = clone.reference(&incoming).unwrap().unwrap();
+    assert_eq!(
+        (retained.revision, retained.generation),
+        (b, observed.generation + 1)
+    );
+    assert_eq!(clone.status().unwrap(), unchanged);
+    assert_eq!(
+        fs::read(colleague.join("tracked")).unwrap(),
+        b"unrelated edit at the affected path"
+    );
+    fs::write(colleague.join("tracked"), &first).unwrap();
+    success(pull());
     assert_eq!(clone.status().unwrap().revision, Some(b));
     assert_eq!(
         fs::read(colleague.join("tracked")).unwrap(),
@@ -469,4 +516,32 @@ fn real_mtls_clone_fetch_pull_and_publish_without_git() {
     );
     let now = store.reference(&main).unwrap().unwrap();
     assert_eq!((now.generation, now.revision), (current.generation + 1, d));
+
+    // Neither a matching revision ID nor intact live bytes establish custody.
+    // Delete a retained historical blob from the disposable receiver only.
+    let reader = TlsPeer::new(&endpoint, &tls).unwrap();
+    let target = NativeFetchTarget::pin(&colleague).unwrap();
+    let same = reader.download_for_pull(&main, d).unwrap();
+    let missing = Id::hash(avc::BLOB_KIND, &first).unwrap();
+    let db = rusqlite::Connection::open_with_flags(
+        colleague.join(".avc/store.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )
+    .unwrap();
+    db.execute_batch("DROP TRIGGER objects_no_delete").unwrap();
+    assert_eq!(
+        db.execute(
+            "DELETE FROM objects WHERE id = ?1",
+            [missing.to_bytes().unwrap().as_slice()]
+        )
+        .unwrap(),
+        1
+    );
+    drop(db);
+    let put = "retained-check".parse().unwrap();
+    assert!(
+        matches!(target.receive_pull(same, &put, None, "bad-custody"), Err(avc::repository::Error::MissingObject(id)) if id == missing)
+    );
+    assert!(clone.reference(&put).unwrap().is_none());
+    assert!(clone.receipt("bad-custody").unwrap().is_none());
 }

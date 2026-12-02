@@ -28,6 +28,39 @@ pub(super) struct Export {
 }
 
 impl Export {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn authored(repo: &Repository, revision: Id) -> Result<Self> {
+        Self::prepare(
+            repo,
+            Selection {
+                root: repo.revision(revision)?.root,
+                revision: Some(revision),
+                generation: 0,
+            },
+        )
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn descriptor(&self) -> Result<blake3::Hash> {
+        let revision = self
+            .revision
+            .ok_or_else(|| invalid("expected authored history"))?;
+        let mut hash = blake3::Hasher::new_derive_key("avc verified authored history v1");
+        hash.update(&self.root.to_bytes()?);
+        hash.update(&revision.to_bytes()?);
+        hash.update(&(self.ids.len() as u64).to_le_bytes());
+        for id in &self.ids {
+            hash.update(&id.to_bytes()?);
+        }
+        hash.update(&(self.claims.len() as u64).to_le_bytes());
+        for (id, (oid, bytes)) in &self.claims {
+            hash.update(&id.to_bytes()?);
+            hash.update(&oid.to_bytes());
+            hash.update(bytes);
+        }
+        Ok(hash.finalize())
+    }
+
     // Rows are immutable and never deleted by AVC. Re-read the exact IDs in
     // sorted order for output, without holding a SQLite snapshot across I/O.
     pub(super) fn prepare(repo: &Repository, selection: Selection) -> Result<Self> {

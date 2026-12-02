@@ -283,6 +283,14 @@ impl Service {
         mut respond: Responder,
         slot: Arc<OwnedSemaphorePermit>,
     ) -> Result<()> {
+        let have = if request.headers().contains_key("avc-have") {
+            match header_str(request.headers(), "avc-have").and_then(|s| Ok(s.parse::<Id>()?)) {
+                Ok(id) if id.kind == crate::REVISION_KIND => Some(id),
+                _ => return send_error(&mut respond, StatusCode::BAD_REQUEST),
+            }
+        } else {
+            None
+        };
         let (name, revision) = match read_query(request).await {
             Ok(query) => query,
             Err(_) => return send_error(&mut respond, StatusCode::BAD_REQUEST),
@@ -299,13 +307,24 @@ impl Service {
             if revision.is_some_and(|id| id != pin.revision) {
                 return Err(StatusCode::CONFLICT);
             }
+            let history = repo.prepare_named_history(&name, pin).map_err(failed)?;
+            if have == Some(pin.revision) {
+                let custody = history.descriptor().map_err(failed)?;
+                project.check().map_err(failed)?;
+                return Ok(HistoryResponse::Verified(VerifiedTip {
+                    store: project.store,
+                    name: name.as_str().into(),
+                    tip: pin.into(),
+                    custody_v1: custody.to_string(),
+                }));
+            }
             let mut file = tempfile::tempfile().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             let mut limited = LimitedWriter {
                 file: &mut file,
                 left: MAX_HISTORY,
                 exceeded: false,
             };
-            if repo.write_named_history(&name, pin, &mut limited).is_err() {
+            if history.write(&repo, &mut limited).is_err() {
                 return Err(if limited.exceeded {
                     StatusCode::PAYLOAD_TOO_LARGE
                 } else {
@@ -316,11 +335,12 @@ impl Service {
             let length = MAX_HISTORY - limited.left;
             file.rewind()
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            Ok((pin, file, length))
+            Ok(HistoryResponse::Archive(pin, file, length))
         })
         .await;
         let (pin, file, length) = match result {
-            Ok(Ok(history)) => history,
+            Ok(Ok(HistoryResponse::Verified(tip))) => return send_json(&mut respond, &tip),
+            Ok(Ok(HistoryResponse::Archive(pin, file, length))) => (pin, file, length),
             Ok(Err(status)) => return send_error(&mut respond, status),
             Err(_) => return send_error(&mut respond, StatusCode::INTERNAL_SERVER_ERROR),
         };
@@ -334,6 +354,11 @@ impl Service {
         let stream = respond.send_response(response, false).map_err(h2_error)?;
         send_file(stream, file, length).await
     }
+}
+
+enum HistoryResponse {
+    Verified(VerifiedTip),
+    Archive(RefValue, File, u64),
 }
 
 type Responder = h2::server::SendResponse<Bytes>;

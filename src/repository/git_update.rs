@@ -278,8 +278,8 @@ impl<'a> PreparedUpdate<'a> {
             .ok_or_else(|| invalid("git update requires an authored revision"))?;
         let (revision, root, scope, objects) = match mode {
             GitUpdateMode::Merge { author, message } => {
-                let (object, root) =
-                    prepare_merge(repo, from, previous, &observed, https, author, message)?;
+                let PreparedIntegration { object, root } =
+                    prepare_merge(repo, from, &observed, https, author, message)?;
                 let mut objects = StagedObjects::default();
                 objects.stage(&repo.connection, object.0, &object.1)?;
                 (object.0, root, None, objects)
@@ -672,6 +672,7 @@ pub(super) fn prepare_rebase_here(
 pub(super) enum GitPullUpdate {
     Advance(AdvanceHere),
     Replay(PreparedReplayHere),
+    Merge(PreparedIntegration),
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -960,25 +961,80 @@ fn prepare_advance(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) struct PreparedIntegration {
+    pub object: (Id, Vec<u8>),
+    pub root: Id,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn prepare_merge(
     repo: &Repository,
     from: Selection,
-    previous: Id,
     observed: &TrackedGit,
     https: &crate::git::GitHttpsOptions,
     author: &str,
     message: &str,
-) -> Result<((Id, Vec<u8>), Id)> {
-    let before = repo.revision(previous)?;
-    if before.git_origin.is_some() && before.parents.is_empty() {
+) -> Result<PreparedIntegration> {
+    let previous = merge_head(from)?;
+    if is_snapshot_anchor(repo, previous)? {
         return Err(invalid("head is an imported Git snapshot; omit --merge"));
     }
+    plan_integration(repo, from, observed, https, author, message, false)?.ok_or_else(|| {
+        invalid("upstream already matches the branch head; fetch first to see newer commits")
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn prepare_pull_merge(
+    repo: &Repository,
+    from: Selection,
+    observed: &TrackedGit,
+    https: &crate::git::GitHttpsOptions,
+    author: &str,
+    message: &str,
+) -> Result<Option<GitPullUpdate>> {
+    history::validate_authoring(author, message)?;
+    crate::git::validate_commit_metadata(author, message)?;
+    let previous = merge_head(from)?;
+    if is_snapshot_anchor(repo, previous)? {
+        return Ok(
+            prepare_advance_here(repo, previous, observed, https)?.map(GitPullUpdate::Advance)
+        );
+    }
+    Ok(
+        plan_integration(repo, from, observed, https, author, message, true)?
+            .map(GitPullUpdate::Merge),
+    )
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn merge_head(from: Selection) -> Result<Id> {
+    from.revision
+        .ok_or_else(|| invalid("git update requires an authored revision"))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn is_snapshot_anchor(repo: &Repository, previous: Id) -> Result<bool> {
+    let before = repo.revision(previous)?;
+    Ok(before.git_origin.is_some() && before.parents.is_empty())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn plan_integration(
+    repo: &Repository,
+    from: Selection,
+    observed: &TrackedGit,
+    https: &crate::git::GitHttpsOptions,
+    author: &str,
+    message: &str,
+    allow_contained: bool,
+) -> Result<Option<PreparedIntegration>> {
     let ((revision, bytes), root) = prepare_integration(repo, from, observed, author, message)?;
     // Preflight the actual merge, including both histories and the new
     // metadata, without writing Git objects or updating export mappings.
     let scratch = crate::git::StagedGit::init()?;
     let mut previous_projection = None;
-    repo.plan_git_export(
+    let projected = repo.plan_git_export(
         &scratch.store,
         revision,
         |id| {
@@ -997,18 +1053,47 @@ pub(super) fn prepare_merge(
                     "Git integration projection does not match the observed tip",
                 ));
             }
-            if old == incoming {
-                return Err(invalid(
-                    "upstream already matches the branch head; fetch first to see newer commits",
-                ));
-            }
             previous_projection = Some(*old);
-            Ok(())
+            Ok(old != incoming)
         },
     )?;
+    if projected.is_none() {
+        return Ok(None);
+    }
+    drop(projected);
     let old = previous_projection.ok_or_else(|| invalid("missing Git integration projection"))?;
-    crate::git::verify_upstream_advance(&observed.upstream, old, observed.commit, &[], https)?;
-    Ok(((revision, bytes), root))
+    let contains_head = crate::git::inspect_upstream_ancestry(
+        &observed.upstream,
+        observed.commit,
+        https,
+        |ancestry| Ok(ancestry.contains(&old)),
+    )?;
+    if !contains_head {
+        // Check only exact owning reachability, never tree equality or a
+        // presumed relationship to opaque parents. Both closures and Git
+        // origins have already passed the candidate projection checks.
+        if allow_contained
+            && repo
+                .verify_graph(
+                    [merge_head(from)?],
+                    Limits {
+                        bytes: usize::MAX,
+                        ..limits()
+                    },
+                    |_| Ok(None),
+                )?
+                .contains(&observed.tip.revision)
+        {
+            return Ok(None);
+        }
+        return Err(invalid(
+            "observed tip is not a proven fast-forward of the branch's Git base",
+        ));
+    }
+    Ok(Some(PreparedIntegration {
+        object: (revision, bytes),
+        root,
+    }))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1075,8 +1160,9 @@ fn prepare_mixed_update(
             Some(bytes) => Ok(bytes),
             None => repo.read_object(id),
         },
-        |_| Ok(()),
-    )?;
+        |_| Ok(true),
+    )?
+    .ok_or_else(|| invalid("Git projection stopped before the replay tip"))?;
     Ok(output)
 }
 

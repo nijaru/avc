@@ -995,8 +995,17 @@ struct GitPull {
     #[usage(long)]
     upstream: RefName,
     /// Replay unpublished linear commits if the upstream and local branch diverged.
-    #[usage(long)]
+    #[usage(long, conflicts("--merge"))]
     rebase: bool,
+    /// Integrate a Git advance that already contains your exact published head.
+    #[usage(long)]
+    merge: bool,
+    /// Merge author (Name <email>); defaults to AVC_AUTHOR.
+    #[usage(long, requires("--merge"))]
+    author: Option<String>,
+    /// Merge commit message; defaults to "Merge UPSTREAM".
+    #[usage(long, short = 'm', requires("--merge"))]
+    message: Option<String>,
 }
 
 /// Update the attached branch here, or into a new linked worktree with --to.
@@ -3431,20 +3440,35 @@ fn fetch_git(repo: &mut Repository, args: GitFetch, https: &GitHttpsOptions) -> 
 
 fn git_pull(project: &Path, args: GitPull, https: &GitHttpsOptions) -> Result<()> {
     let upstream = &args.upstream;
+    let merge = if args.merge {
+        let author = args
+            .author
+            .or_else(|| std::env::var("AVC_AUTHOR").ok())
+            .ok_or("git pull --merge needs --author or AVC_AUTHOR")?;
+        let message = args
+            .message
+            .unwrap_or_else(|| format!("Merge {}", upstream.as_str()));
+        avc::git::validate_commit_metadata(&author, &message)?;
+        Some((author, message))
+    } else {
+        None
+    };
     let fetch_key = new_request_key()?;
     let update_key = new_request_key()?;
     errln!("Git fetch request: {fetch_key}")?;
     let fetched = Repository::fetch_git_for_pull(project, upstream, &fetch_key, https)?;
     print_ref_receipt(fetched.receipt())?;
     errln!("Git update request: {update_key}")?;
-    let moved = if args.rebase {
+    let moved = if let Some((author, message)) = merge {
+        Repository::merge_git_pull(project, fetched, &update_key, https, &author, &message)
+    } else if args.rebase {
         Repository::replay_git_pull(project, fetched, &update_key, https)
     } else {
         Repository::advance_git_pull(project, fetched, &update_key, https)
     };
     match moved {
         Ok(Some(receipt)) => print_workspace_move(&receipt),
-        Ok(None) if args.rebase => {
+        Ok(None) if args.rebase || args.merge => {
             outln!("The branch you're working on already contains the fetched Git tip.")?;
             Ok(())
         }

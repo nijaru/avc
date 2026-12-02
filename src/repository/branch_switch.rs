@@ -614,7 +614,7 @@ impl Repository {
         https: &crate::git::GitHttpsOptions,
     ) -> Result<Option<SelectionReceipt>> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        return unix::apply_git_pull(project, observation, key, https, false);
+        return unix::apply_git_pull(project, observation, key, https, unix::GitHere::Advance);
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (project, observation, key, https);
@@ -631,11 +631,37 @@ impl Repository {
         https: &crate::git::GitHttpsOptions,
     ) -> Result<Option<SelectionReceipt>> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        return unix::apply_git_pull(project, observation, key, https, true);
+        return unix::apply_git_pull(project, observation, key, https, unix::GitHere::PullReplay);
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (project, observation, key, https);
             Err(invalid("git pull --rebase requires Linux or macOS"))
+        }
+    }
+
+    /// Integrate the pinned Git observation without rewriting shared native
+    /// history. A snapshot anchor can advance directly; otherwise the fetched
+    /// Git ancestry must contain the exact native head projection.
+    pub fn merge_git_pull(
+        project: &Path,
+        observation: GitPullObservation,
+        key: &str,
+        https: &crate::git::GitHttpsOptions,
+        author: &str,
+        message: &str,
+    ) -> Result<Option<SelectionReceipt>> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::apply_git_pull(
+            project,
+            observation,
+            key,
+            https,
+            unix::GitHere::PullMerge { author, message },
+        );
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (project, observation, key, https, author, message);
+            Err(invalid("git pull --merge requires Linux or macOS"))
         }
     }
 

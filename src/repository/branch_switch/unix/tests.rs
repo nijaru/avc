@@ -124,14 +124,20 @@ fn switch_child() {
         )
         .unwrap()
     } else if point == "git-merge-exchanged" {
-        prepare_git_merge(
+        let name = "origin/main".parse().unwrap();
+        let basis = git_update::read_basis(&ctx.repo, &name).unwrap();
+        prepare_git_for_basis(
             &mut ctx,
-            &"origin/main".parse().unwrap(),
-            "Native <native@example.test>",
-            "Keep both histories",
+            &name,
             DRAFT,
             &crate::git::GitHttpsOptions::default(),
+            GitHere::Merge {
+                author: "Native <native@example.test>",
+                message: "Keep both histories",
+            },
+            basis,
         )
+        .unwrap()
         .unwrap()
     } else if point == "git-replay-resolution-exchanged" {
         let from = ctx.repo.status().unwrap();

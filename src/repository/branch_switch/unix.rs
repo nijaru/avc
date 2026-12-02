@@ -1006,7 +1006,7 @@ pub(super) fn apply_git_pull(
     observation: GitPullObservation,
     key: &str,
     https: &crate::git::GitHttpsOptions,
-    rebase: bool,
+    mode: GitHere<'_>,
 ) -> Result<Option<SelectionReceipt>> {
     check_key(key)?;
     let mut ctx = Context::open(project)?;
@@ -1028,11 +1028,6 @@ pub(super) fn apply_git_pull(
         Ok((from, target, observed))
     };
     let pinned = read(&ctx)?;
-    let mode = if rebase {
-        GitHere::PullReplay
-    } else {
-        GitHere::Advance
-    };
     match prepare_git_for_basis(&mut ctx, &receipt.name, key, https, mode, pinned)? {
         Some(prepared) => prepared.apply(&mut ctx).map(Some),
         None => {
@@ -1108,47 +1103,18 @@ pub(super) fn merge_git(
         }
         return Err(Error::RequestKeyReuse(key.to_owned()));
     }
-    prepare_git_merge(&mut ctx, upstream, author, message, key, https)?.apply(&mut ctx)
-}
-
-fn prepare_git_merge(
-    ctx: &mut Context,
-    upstream: &RefName,
-    author: &str,
-    message: &str,
-    key: &str,
-    https: &crate::git::GitHttpsOptions,
-) -> Result<Prepared> {
     require_no_pending(&ctx.repo.connection, Some(ctx.repo.worktree))?;
-    let (from, target, observed) = git_update::read_basis(&ctx.repo, upstream)?;
-    let ((tip, raw), root) = git_update::prepare_merge(
-        &ctx.repo,
-        from,
-        switch_revision(from)?,
-        &observed,
-        https,
-        author,
-        message,
-    )?;
-    let engine = ctx.repo.load_roots([from.root, root])?;
-    let records = ctx.repo.prepare_objects(BTreeMap::from([(tip, raw)]))?;
-    prepare_move(
-        ctx,
+    let basis = git_update::read_basis(&ctx.repo, upstream)?;
+    prepare_git_for_basis(
+        &mut ctx,
+        upstream,
         key,
-        MoveSpec {
-            from,
-            to: next(from, tip, root)?,
-            previous: Some(target.clone()),
-            target,
-            upstream: Some((upstream.clone(), observed.tip)),
-            preparation: None,
-        },
-        Admission::Authored {
-            history: MoveHistory::Merge(observed.tip.revision),
-            engine,
-            records,
-        },
-    )
+        https,
+        GitHere::Merge { author, message },
+        basis,
+    )?
+    .ok_or_else(|| invalid("explicit Git integration did not produce a merge"))?
+    .apply(&mut ctx)
 }
 
 pub(super) fn draft_git_rebase(
@@ -1389,10 +1355,12 @@ fn prepare_git(
     ))
 }
 
-enum GitHere {
+pub(super) enum GitHere<'a> {
     Advance,
     Replay,
     PullReplay,
+    Merge { author: &'a str, message: &'a str },
+    PullMerge { author: &'a str, message: &'a str },
 }
 
 fn prepare_git_for_basis(
@@ -1400,10 +1368,10 @@ fn prepare_git_for_basis(
     upstream: &RefName,
     key: &str,
     https: &crate::git::GitHttpsOptions,
-    mode: GitHere,
+    mode: GitHere<'_>,
     (from, target, observed): (Selection, BranchName, TrackedGit),
 ) -> Result<Option<Prepared>> {
-    use git_update::GitPullUpdate::{Advance, Replay};
+    use git_update::GitPullUpdate::{Advance, Merge, Replay};
     let previous = switch_revision(from)?;
     let update = match mode {
         GitHere::Advance => {
@@ -1414,6 +1382,12 @@ fn prepare_git_for_basis(
         )?)),
         GitHere::PullReplay => {
             git_update::prepare_pull_replay_here(&ctx.repo, previous, &observed, https)?
+        }
+        GitHere::Merge { author, message } => Some(Merge(git_update::prepare_merge(
+            &ctx.repo, from, &observed, https, author, message,
+        )?)),
+        GitHere::PullMerge { author, message } => {
+            git_update::prepare_pull_merge(&ctx.repo, from, &observed, https, author, message)?
         }
     };
     let (revision, root, admission) = match update {
@@ -1427,6 +1401,22 @@ fn prepare_git_for_basis(
             candidate.replay.root,
             Admission::GitRebase(candidate),
         ),
+        Some(Merge(git_update::PreparedIntegration {
+            object: (tip, raw),
+            root,
+        })) => {
+            let engine = ctx.repo.load_roots([from.root, root])?;
+            let records = ctx.repo.prepare_objects(BTreeMap::from([(tip, raw)]))?;
+            (
+                tip,
+                root,
+                Admission::Authored {
+                    history: MoveHistory::Merge(observed.tip.revision),
+                    engine,
+                    records,
+                },
+            )
+        }
         None => return Ok(None),
     };
     let spec = MoveSpec {

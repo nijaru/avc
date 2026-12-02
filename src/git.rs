@@ -1413,8 +1413,7 @@ fn native_commit_payload(
     if Object::Revision(revision.clone()).id()? != id {
         return Err(invalid("native revision ID mismatch"));
     }
-    validate_identity(&revision.author)?;
-    validate_message(&revision.message)?;
+    validate_commit_metadata(&revision.author, &revision.message)?;
     if revision.time_ns < 0 {
         return Err(invalid("negative Git export timestamps are unsupported"));
     }
@@ -1600,6 +1599,12 @@ fn header_oid(raw: &[u8]) -> Result<GitOid> {
         .map_err(|_| invalid("invalid Git header OID"))?
         .parse()
 }
+/// Check authored metadata against the Git commit grammar before an update.
+pub fn validate_commit_metadata(author: &str, message: &str) -> Result<()> {
+    validate_identity(author)?;
+    validate_message(message)
+}
+
 fn validate_message(message: &str) -> Result<()> {
     if message.len() > MAX_MESSAGE {
         return Err(Error::Limit("Git message"));

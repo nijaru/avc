@@ -453,8 +453,9 @@ impl Repository {
                     .ok_or(Error::MissingObject(id))
             },
             |_| Ok(None),
-            |_| Ok(()),
-        )
+            |_| Ok(true),
+        )?
+        .ok_or_else(|| invalid("Git export unexpectedly stopped before projecting the tip"))
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -463,14 +464,14 @@ impl Repository {
         git: &GitStore,
         revision: Id,
         mut read: impl FnMut(Id) -> Result<Vec<u8>>,
-        check_tip_parents: impl FnMut(&[GitOid]) -> Result<()>,
-    ) -> Result<PreparedExport> {
+        project_tip: impl FnMut(&[GitOid]) -> Result<bool>,
+    ) -> Result<Option<PreparedExport>> {
         self.project_git_history(
             git,
             revision,
             |id| Ok(DecodedObject::decode(id, &read(id)?)?),
             |_| Ok(None),
-            check_tip_parents,
+            project_tip,
         )
     }
 
@@ -503,8 +504,9 @@ impl Repository {
                 Some(origins) => origins.optional_commit(id),
                 None => Ok(None),
             },
-            |_| Ok(()),
-        )
+            |_| Ok(true),
+        )?
+        .ok_or_else(|| invalid("Git replay unexpectedly stopped before projecting the tip"))
     }
 
     fn project_git_history(
@@ -513,8 +515,8 @@ impl Repository {
         revision: Id,
         mut load: impl FnMut(Id) -> Result<DecodedObject>,
         mut staged_origin: impl FnMut(Id) -> Result<Option<GitCommit>>,
-        mut check_tip_parents: impl FnMut(&[GitOid]) -> Result<()>,
-    ) -> Result<PreparedExport> {
+        mut project_tip: impl FnMut(&[GitOid]) -> Result<bool>,
+    ) -> Result<Option<PreparedExport>> {
         if revision.kind != crate::REVISION_KIND {
             return Err(invalid("Git export requires a revision"));
         }
@@ -552,8 +554,12 @@ impl Repository {
                             .ok_or_else(|| invalid("unmapped Git parent"))
                     })
                     .collect::<Result<Vec<_>>>()?;
-                if id == revision {
-                    check_tip_parents(&parents)?;
+                if id == revision && !project_tip(&parents)? {
+                    // Both parents are already projected. Qualify the plan
+                    // even if their projections coincide and there is no tip
+                    // to author (Git cannot encode duplicate parents).
+                    plan.verify_syntax(git)?;
+                    return Ok(None);
                 }
                 let original = if let Some(original) = staged_origin(id)? {
                     Some(original)
@@ -595,11 +601,11 @@ impl Repository {
             .copied()
             .ok_or_else(|| invalid("missing Git candidate"))?;
         plan.verify_syntax(git)?;
-        Ok(PreparedExport {
+        Ok(Some(PreparedExport {
             plan,
             commit,
             translations,
-        })
+        }))
     }
 }
 

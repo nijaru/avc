@@ -201,13 +201,12 @@ A follow-up compared the two-command fetch/update workflow (`c998d2c`), one-comm
 Use plain `git update` for a linear advance. If a teammate lands a Git merge and its history already contains the branch you're working on, integrate the fetched snapshot in the same editor folder:
 
 ```sh
-avc --experimental git fetch --upstream origin/main
-avc --experimental git update --merge --upstream origin/main
+avc --experimental git pull --upstream origin/main --merge
 ```
 
-Set `AVC_AUTHOR` or pass `--author 'Name <email>'`. The message defaults to `Merge origin/main`; use `-m` to set it explicitly.
+Set `AVC_AUTHOR` or pass `--author 'Name <email>'`. The message defaults to `Merge origin/main`; use `-m` to set it explicitly. Pull pins the branch and editor folder before fetching and uses only the exact recorded observation. A snapshot-only checkout can fast-forward directly, and an exact tip already represented in the branch is a no-op. If application refuses, the fetch stays recorded. To inspect it before applying, use `git fetch --upstream origin/main` followed by `git update --merge --upstream origin/main`.
 
-AVC proves that the exact Git projection of your head is an ancestor of the fetched tip. It records a new merge commit with your unchanged native head as first parent, the fetched anchor as second parent, and exactly the fetched tree. It does not reconstruct the Git merge's foreign history as native revisions. The update keeps unrelated working files and refuses an overlapping edit or occupied destination. If interrupted, use `avc status` and `avc --experimental branch resume` in the same folder; resume does not contact Git. To leave all existing working files untouched, add `--to ../project-updated` and open that linked worktree instead.
+AVC proves that the exact Git projection of your head is an ancestor of the fetched tip. It records a new merge commit with your unchanged native head as first parent, the fetched anchor as second parent, and exactly the fetched tree. It does not reconstruct the Git merge's foreign history as native revisions. The update keeps unrelated working files and refuses an overlapping edit or occupied destination. If interrupted, use `avc status` and `avc --experimental branch resume` in the same folder; resume does not contact Git. To leave all existing working files untouched, use `git update --merge --to ../project-updated` after fetching and open that linked worktree instead.
 
 The Git remote is unchanged by this update. If some of your current commits aren't upstream, this mode refuses rather than discard them.
 

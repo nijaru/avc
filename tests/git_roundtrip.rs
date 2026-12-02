@@ -2160,6 +2160,226 @@ fn git_pull_applies_only_its_exact_observation_to_the_pinned_editor() {
     );
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn git_pull_merge_keeps_the_exact_published_head_through_a_peers_second_parent() {
+    let f = Fixture::with_raw_name(false);
+    let root = f._temp.path().canonicalize().unwrap();
+    let native = root.join("merge-editor");
+    let upstream: RefName = "origin/main".parse().unwrap();
+    let https = avc::git::GitHttpsOptions::default();
+    let who = "Ada <ada@example.test>";
+    success(
+        Command::new(env!("CARGO_BIN_EXE_avc"))
+            .current_dir(&root)
+            .args(["--experimental", "git", "clone"])
+            .arg(f.git.canonicalize().unwrap())
+            .arg(&native)
+            .args(["--branch", "main"])
+            .output()
+            .unwrap(),
+    );
+    let pull = |extra: &[&str]| {
+        cli_command(
+            &native,
+            &[
+                "--experimental",
+                "git",
+                "pull",
+                "--upstream",
+                "origin/main",
+                "--merge",
+            ],
+        )
+        .env("AVC_AUTHOR", who)
+        .args(extra)
+        .output()
+        .unwrap()
+    };
+    let push = || {
+        success(cli(
+            &native,
+            &["--experimental", "git", "push", "--upstream", "origin/main"],
+        ))
+    };
+    let mut repo = Repository::open(&native).unwrap();
+    let original = repo.status().unwrap();
+    assert!(success(pull(&[])).contains("already contains"));
+    assert_eq!(repo.status().unwrap(), original);
+    f.advance();
+    assert!(success(pull(&[])).contains("operation=git-advance-here"));
+    assert_ne!(repo.status().unwrap(), original);
+
+    let inode = fs::metadata(&native).unwrap().ino();
+    fs::write(native.join("README"), b"shared native bytes\n").unwrap();
+    success(cli(
+        &native,
+        &[
+            "--experimental",
+            "commit",
+            "--author",
+            who,
+            "-m",
+            "Native contribution",
+        ],
+    ));
+    let authored = repo.status().unwrap();
+    let head = authored.revision.unwrap();
+    push();
+    assert!(success(pull(&[])).contains("already contains"));
+    assert_eq!(repo.status().unwrap(), authored);
+    let published = text(git(&f.git, &["rev-parse", "refs/heads/main"], b""));
+    let result = hash(&f.git, "blob", b"peer contribution\n");
+    let added = format!("100644 blob {result}\tpeer-file\0");
+    let mut listing = f.listing.clone();
+    listing.extend_from_slice(added.as_bytes());
+    let side_tree = text(git(&f.git, &["mktree", "-z"], &listing));
+    let take_commit = |tree: &str, parents: &[&str], message: &str| {
+        let mut args = vec![
+            "-c",
+            "user.name=Peer",
+            "-c",
+            "user.email=peer@example.test",
+            "commit-tree",
+            tree,
+            "-m",
+            message,
+        ];
+        for parent in parents {
+            args.extend(["-p", parent]);
+        }
+        text(git(&f.git, &args, b""))
+    };
+    let first = f.commit.to_string().replace("sha1:", "");
+    let side = take_commit(&side_tree, &[&first], "Peer branch");
+    let mut listing = git(&f.git, &["ls-tree", "-z", &published], b"");
+    listing.extend_from_slice(added.as_bytes());
+    let tree = text(git(&f.git, &["mktree", "-z"], &listing));
+    let merged = take_commit(&tree, &[&side, &published], "Peer merge");
+    git(
+        &f.git,
+        &["update-ref", "refs/heads/main", &merged, &published],
+        b"",
+    );
+
+    let prior = repo.git_upstream(&upstream).unwrap().unwrap().tip;
+    for (args, expected) in [
+        (&["--rebase"][..], "cannot be used with"),
+        (&["--author", "not a Git identity"][..], "Git identity"),
+    ] {
+        let result = pull(args);
+        assert!(!result.status.success(), "{result:?}");
+        assert!(text(result.stderr).contains(expected));
+        assert_eq!(repo.git_upstream(&upstream).unwrap().unwrap().tip, prior);
+    }
+
+    let observed =
+        Repository::fetch_git_for_pull(&native, &upstream, "pull-merge-pin", &https).unwrap();
+    let anchor = observed.receipt().after.revision;
+    let repeat = repo
+        .observe_git_upstream(&upstream, "pull-merge-same-tip", &https)
+        .unwrap();
+    assert_eq!(repeat.after.revision, anchor);
+    let key = "local-000000000000000000000000000000ab";
+    let stale =
+        Repository::merge_git_pull(&native, observed, key, &https, who, "stale").unwrap_err();
+    assert!(stale.to_string().contains("upstream changed after fetch"));
+    assert_eq!(repo.status().unwrap(), authored);
+    assert!(repo.receipt(key).unwrap().is_none());
+    assert!(!native.join("peer-file").exists());
+
+    let unpublished = root.join("unpublished-editor");
+    Repository::add_worktree(&native, Some(head), &unpublished).unwrap();
+    success(cli(
+        &unpublished,
+        &["--experimental", "branch", "new", "unpublished"],
+    ));
+    fs::write(unpublished.join("README"), b"not published\n").unwrap();
+    success(cli(
+        &unpublished,
+        &[
+            "--experimental",
+            "commit",
+            "--author",
+            who,
+            "-m",
+            "Local only",
+        ],
+    ));
+    let local = Repository::open(&unpublished).unwrap();
+    let local_pin = local.branch_context().unwrap();
+    let diverged = cli(
+        &unpublished,
+        &[
+            "--experimental",
+            "git",
+            "pull",
+            "--upstream",
+            "origin/main",
+            "--merge",
+            "--author",
+            who,
+        ],
+    );
+    assert!(!diverged.status.success(), "{diverged:?}");
+    let error = text(diverged.stderr);
+    assert!(
+        error.contains("not a proven fast-forward") && error.contains("Fetch is recorded"),
+        "{error}"
+    );
+    assert_eq!(local.branch_context().unwrap(), local_pin);
+    assert_eq!(
+        fs::read(unpublished.join("README")).unwrap(),
+        b"not published\n"
+    );
+    assert!(!unpublished.join("peer-file").exists());
+
+    // An overlapping live addition blocks application but not the fetch.
+    fs::write(native.join("README"), b"unrelated live edit").unwrap();
+    fs::write(native.join("peer-file"), b"obstruction").unwrap();
+    let blocked = pull(&[]);
+    assert!(!blocked.status.success(), "{blocked:?}");
+    assert!(text(blocked.stderr).contains("Fetch is recorded"));
+    assert_eq!(fs::read(native.join("peer-file")).unwrap(), b"obstruction");
+    assert_eq!(repo.status().unwrap(), authored);
+    assert_eq!(
+        repo.git_upstream(&upstream).unwrap().unwrap().tip.revision,
+        anchor
+    );
+    fs::rename(native.join("peer-file"), native.join("draft")).unwrap();
+
+    let output = success(pull(&["-m", "Integrate peer merge"]));
+    assert!(output.contains("operation=git-merge-here"), "{output}");
+    let integrated = repo.status().unwrap();
+    let revision = repo.revision(integrated.revision.unwrap()).unwrap();
+    assert_eq!(revision.parents, [head, anchor]);
+    assert_eq!(revision.root, repo.revision(anchor).unwrap().root);
+    assert_eq!(revision.author, who);
+    assert_eq!(revision.message, "Integrate peer merge");
+    assert!(success(pull(&[])).contains("already contains"));
+    assert_eq!(repo.status().unwrap(), integrated);
+    assert_eq!(fs::metadata(&native).unwrap().ino(), inode);
+    assert_eq!(
+        fs::read(native.join("README")).unwrap(),
+        b"unrelated live edit"
+    );
+    assert_eq!(fs::read(native.join("draft")).unwrap(), b"obstruction");
+    assert_eq!(
+        fs::read(native.join("peer-file")).unwrap(),
+        b"peer contribution\n"
+    );
+    push();
+    assert_eq!(
+        text(git(&f.git, &["rev-parse", "refs/heads/main^1"], b"")),
+        published
+    );
+    assert_eq!(
+        text(git(&f.git, &["rev-parse", "refs/heads/main^2"], b"")),
+        merged
+    );
+    git(&f.git, &["fsck", "--strict"], b"");
+}
+
 #[test]
 fn git_update_moves_the_branch_only_after_a_verified_worktree_is_visible() {
     let f = Fixture::with_raw_name(false);

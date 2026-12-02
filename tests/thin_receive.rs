@@ -2,7 +2,8 @@ use avc::{
     BLOB_KIND, Entry, Id, Object, Revision,
     engine::{Edit, Engine},
     repository::{
-        Error, FileReplacement, RefFileProof, RefName, RefOperation, RefValue, Repository,
+        Error, FileReplacement, MAX_CLOSURE_BYTES, MAX_OBJECT_BYTES, RefFileProof, RefName,
+        RefOperation, RefValue, Repository,
     },
 };
 use rusqlite::Connection;
@@ -17,8 +18,41 @@ struct Holder {
 
 impl Holder {
     fn new() -> Self {
+        Self::with_old_payloads(0, 0)
+    }
+
+    fn with_old_payloads(versions: u8, len: usize) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut repo = Repository::init(dir.path()).unwrap();
+        for version in 0..versions {
+            let mut engine = Engine::new();
+            let empty = engine.empty().unwrap();
+            let blob = engine.blob(vec![version; len]).unwrap();
+            let root = engine
+                .edit(
+                    empty,
+                    &[Edit {
+                        path: vec![b"old-asset".to_vec()],
+                        expected: Entry::Absent,
+                        value: Entry::File {
+                            blob,
+                            executable: false,
+                        },
+                    }],
+                )
+                .unwrap();
+            let generation = repo.status().unwrap().generation;
+            repo.commit_source(&engine, root, generation, &format!("save-old-{version}"))
+                .unwrap();
+            repo.commit(
+                "Author",
+                "Old asset",
+                generation + 1,
+                &format!("commit-old-{version}"),
+            )
+            .unwrap();
+        }
+        let generation = repo.status().unwrap().generation;
         let mut engine = Engine::new();
         let empty = engine.empty().unwrap();
         let mut edits = Vec::new();
@@ -34,9 +68,10 @@ impl Holder {
             });
         }
         let root = engine.edit(empty, &edits).unwrap();
-        repo.commit_source(&engine, root, 0, "seed").unwrap();
+        repo.commit_source(&engine, root, generation, "seed")
+            .unwrap();
         let original = repo
-            .commit("Author", "Base", 1, "base")
+            .commit("Author", "Base", generation + 1, "base")
             .unwrap()
             .after
             .revision
@@ -53,10 +88,10 @@ impl Holder {
                 }],
             )
             .unwrap();
-        repo.commit_source(&engine, root, 2, "without-old-file")
+        repo.commit_source(&engine, root, generation + 2, "without-old-file")
             .unwrap();
         let tip = repo
-            .commit("Author", "Tip", 3, "tip")
+            .commit("Author", "Tip", generation + 3, "tip")
             .unwrap()
             .after
             .revision
@@ -66,7 +101,8 @@ impl Holder {
         let spare = "spare".parse().unwrap();
         repo.set_reference(&spare, original, 0, "other-ref")
             .unwrap();
-        repo.commit_source(&engine, empty, 4, "dirty").unwrap();
+        repo.commit_source(&engine, empty, generation + 4, "dirty")
+            .unwrap();
         fs::write(dir.path().join("live"), b"live unselected bytes").unwrap();
         Self {
             dir,
@@ -152,6 +188,100 @@ fn read_proposal(
 
 fn path(file: u8) -> Vec<Vec<u8>> {
     vec![format!("asset-{file:02}").into_bytes()]
+}
+
+#[test]
+fn named_file_proofs_and_replacement_work_over_a_long_retained_history() {
+    let versions = u8::try_from(MAX_CLOSURE_BYTES / MAX_OBJECT_BYTES + 1).unwrap();
+    let len = if cfg!(debug_assertions) {
+        2 * 1024
+    } else {
+        MAX_OBJECT_BYTES - 1024
+    };
+    let mut holder = Holder::with_old_payloads(versions, len);
+    let Holder {
+        dir,
+        repo,
+        name,
+        lease,
+    } = &mut holder;
+    let before = repo.status().unwrap();
+    let spare: RefName = "spare".parse().unwrap();
+    let untouched = repo.reference(&spare).unwrap();
+    let proposal = read_proposal(repo, name, *lease, 7, 9);
+    repo.prove_ref_absence(name, *lease, &path(95))
+        .unwrap()
+        .verify(lease.revision, &path(95))
+        .unwrap();
+    let accepted = proposal.apply(repo, name, *lease, "long-receive").unwrap();
+    assert_eq!(accepted.before, Some(*lease));
+    assert_eq!(
+        accepted.after,
+        RefValue {
+            generation: 2,
+            revision: proposal.id()
+        }
+    );
+    assert_eq!(repo.revision(proposal.id()).unwrap(), proposal.child);
+    assert_eq!(repo.reference(name).unwrap(), Some(accepted.after));
+    repo.verify(accepted.after.revision).unwrap();
+    let source = repo.load_root(proposal.child.root).unwrap();
+    assert_eq!(
+        source.read(proposal.child.root, &proposal.path).unwrap(),
+        Entry::File {
+            blob: Id::hash(BLOB_KIND, &proposal.bytes).unwrap(),
+            executable: true,
+        }
+    );
+    assert_eq!(
+        proposal.apply(repo, name, *lease, "long-receive").unwrap(),
+        accepted
+    );
+
+    // An exact key does not bypass reconstruction from the original base.
+    let db = Connection::open(dir.path().join(".avc/store.sqlite")).unwrap();
+    let rows = || {
+        db.query_row("SELECT count(*) FROM objects", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    let count = rows();
+    let old = Id::hash(BLOB_KIND, &vec![1; len]).unwrap();
+    db.execute_batch("DROP TRIGGER objects_no_update").unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE objects SET payload = zeroblob(length) WHERE id = ?1",
+            [old.to_bytes().unwrap().as_slice()]
+        )
+        .unwrap(),
+        1
+    );
+    let error = proposal
+        .apply(repo, name, *lease, "long-receive")
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("object hash mismatch"),
+        "{error}"
+    );
+    let error = repo
+        .prove_ref_file(name, accepted.after, &path(7))
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("object hash mismatch"),
+        "{error}"
+    );
+    assert_eq!(
+        repo.receipt("long-receive").unwrap(),
+        Some(avc::repository::Receipt::Ref(accepted.clone()))
+    );
+    assert_eq!(repo.reference(name).unwrap(), Some(accepted.after));
+    assert_eq!(repo.reference(&spare).unwrap(), untouched);
+    assert_eq!(repo.status().unwrap(), before);
+    assert_eq!(rows(), count);
+    assert_eq!(
+        fs::read(dir.path().join("live")).unwrap(),
+        b"live unselected bytes"
+    );
 }
 
 #[test]
@@ -443,9 +573,56 @@ fn thin_receive_refuses_wrong_preconditions_and_rolls_back_a_denied_receipt() {
 }
 
 #[test]
+fn thin_receive_retry_reconstructs_without_repairing_stored_child() {
+    let mut holder = Holder::new();
+    let proposal = read_proposal(&holder.repo, &holder.name, holder.lease, 7, 1);
+    let write =
+        |repo: &mut Repository| proposal.apply(repo, &holder.name, holder.lease, "file-change");
+    let accepted = write(&mut holder.repo).unwrap();
+    let db = holder.database();
+    let blob = Id::hash(BLOB_KIND, &proposal.bytes).unwrap();
+    db.execute_batch("DROP TRIGGER objects_no_update").unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE objects SET payload = zeroblob(length) WHERE id = ?1",
+            [blob.to_bytes().unwrap().as_slice()]
+        )
+        .unwrap(),
+        1
+    );
+    holder.repo.verify(holder.lease.revision).unwrap();
+    assert_eq!(write(&mut holder.repo).unwrap(), accepted);
+    assert!(
+        holder
+            .repo
+            .verify(proposal.id())
+            .unwrap_err()
+            .to_string()
+            .contains("object hash mismatch")
+    );
+    assert_eq!(
+        holder.repo.reference(&holder.name).unwrap(),
+        Some(accepted.after)
+    );
+}
+
+#[test]
 fn thin_receive_does_not_skip_a_damaged_ancestor_outside_the_current_source() {
     let mut holder = Holder::new();
     let proposal = read_proposal(&holder.repo, &holder.name, holder.lease, 7, 1);
+    let mut recreates_missing = read_proposal(&holder.repo, &holder.name, holder.lease, 7, 2);
+    let packet = holder
+        .repo
+        .prove_ref_file(&holder.name, holder.lease, &recreates_missing.path)
+        .unwrap();
+    let (proven, _) = packet
+        .verify(holder.lease.revision, &recreates_missing.path)
+        .unwrap();
+    recreates_missing.bytes = vec![95; 1024];
+    recreates_missing.child.root = proven
+        .replace(&recreates_missing.expected, &recreates_missing.bytes, true)
+        .unwrap()
+        .root();
     let base = holder.repo.revision(holder.lease.revision).unwrap().root;
     let db = holder.database();
     db.execute_batch("DROP TRIGGER objects_no_update").unwrap();
@@ -492,4 +669,13 @@ fn thin_receive_does_not_skip_a_damaged_ancestor_outside_the_current_source() {
         holder.repo.prove_ref_absence(&holder.name, holder.lease, &path(95)),
         Err(Error::MissingObject(id)) if id == old_blob
     ));
+    assert!(matches!(
+        recreates_missing.apply(&mut holder.repo, &holder.name, holder.lease, "recreate"),
+        Err(Error::MissingObject(id)) if id == old_blob
+    ));
+    assert!(holder.repo.receipt("recreate").unwrap().is_none());
+    assert_eq!(
+        holder.repo.reference(&holder.name).unwrap(),
+        Some(holder.lease)
+    );
 }

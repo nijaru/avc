@@ -334,14 +334,12 @@ impl Repository {
             return Err(error);
         }
 
-        // The client supplies neither reusable objects nor proof nodes. Read
-        // the complete retained base, including historical/off-path bytes, and
-        // recover the exact candidate independently from the witnessed intent.
-        let mut engine = self.load_root(base.revision)?;
-        let Object::Revision(parent) = engine.object(base.revision)? else {
-            return Err(invalid("file receive requires a Revision lease"));
-        };
-        let base_root = parent.root;
+        // Check the original retained closure without an overlay: the new
+        // file might reproduce a missing historical object, which must still
+        // cause refusal. The client supplies no reusable objects or proofs.
+        let base_root = self.revision(base.revision)?.root;
+        self.verify(base.revision)?;
+        let mut engine = self.load_root(base_root)?;
         let blob = engine.blob(file.bytes.to_vec())?;
         let root = engine.edit(
             base_root,
@@ -359,49 +357,48 @@ impl Repository {
                 "file replacement does not match a changed authored root",
             ));
         }
+        let ids = engine.verify_bounded_closure(root, limits(), MAX_OBJECT_BYTES)?;
         engine.store(child)?;
-        let records = engine
-            .verify_bounded_closure(revision, limits(), MAX_OBJECT_BYTES)?
-            .into_iter()
-            .map(|id| Ok((id, encode_bounded(engine.object(id)?)?)))
-            .collect::<Result<_>>()?;
-        self.admit_verified_native_history(update, revision, records)
-    }
-
-    // Both receive forms commit the same effect: the exact pinned native graph
-    // and one scoped ref receipt. Call only after verifying the whole input.
-    fn admit_verified_native_history(
-        &mut self,
-        update: RefUpdate<'_>,
-        revision: Id,
-        records: BTreeMap<Id, Vec<u8>>,
-    ) -> Result<RefReceipt> {
+        let mut roots = BTreeSet::new();
+        self.verify_graph_visiting(
+            [revision],
+            Limits {
+                bytes: usize::MAX,
+                ..limits()
+            },
+            |id| match engine.object(id) {
+                Ok(object) => Ok(Some(Cow::Borrowed(object))),
+                Err(crate::Error::NeedObjects(_)) => Ok(None),
+                Err(error) => Err(error.into()),
+            },
+            |id, object| {
+                if matches!(object, Object::Revision(value) if value.parents.is_empty()) {
+                    roots.insert(id);
+                }
+            },
+        )?;
         if let Some(prior) = update.recover_committed(&self.connection)? {
             return Ok(prior);
         }
         let prepared = (|| -> Result<_> {
             update.check_before(&self.connection)?;
-            let mut roots = Vec::new();
-            for &id in records.keys().filter(|id| id.kind == crate::REVISION_KIND) {
-                if bundle_revision(&records, id)?.parents.is_empty() {
-                    roots.push(id);
-                }
+            let mut objects = StagedObjects::default();
+            for id in ids.into_iter().chain([revision]) {
+                objects.stage(&self.connection, id, &encode_bounded(engine.object(id)?)?)?;
             }
-            Ok((self.prepare_objects(records)?, roots))
+            Ok(objects)
         })();
-        let (objects, roots) = match prepared {
-            Ok(value) => value,
+        let mut objects = match prepared {
+            Ok(objects) => objects,
             Err(error) => {
                 // Preflight may race an identical request that commits first.
                 return update.recover_committed(&self.connection)?.ok_or(error);
             }
         };
         self.publish_reference(update, |tx| {
-            // Check against the receiver under the same lock as publication,
-            // before installing anything. Concurrent Git admission can add an
-            // origin claim even for a revision whose bytes were already here.
-            require_shared_native_roots(tx, &roots)?;
-            insert_objects(tx, objects)?;
+            // Admission and the native ancestry fence share the name lease.
+            require_shared_native_roots(tx, roots)?;
+            objects.install(tx)?;
             Ok(revision)
         })
     }
@@ -441,17 +438,12 @@ impl Repository {
     }
 }
 
-fn bundle_revision(records: &BTreeMap<Id, Vec<u8>>, id: Id) -> Result<crate::Revision> {
-    let payload = records.get(&id).ok_or(Error::MissingObject(id))?;
-    let Object::Revision(revision) = Object::decode(id, payload)? else {
-        return Err(invalid("history ancestry requires revisions"));
-    };
-    Ok(revision)
-}
-
-fn require_shared_native_roots(connection: &Connection, roots: &[Id]) -> Result<()> {
+fn require_shared_native_roots(
+    connection: &Connection,
+    roots: impl IntoIterator<Item = Id>,
+) -> Result<()> {
     let scope = OriginScope::load(connection)?;
-    for &id in roots {
+    for id in roots {
         // Existing object slots have already been verified. A missing root
         // in the store is a new ancestry boundary, not shared history.
         let present: bool = connection.query_row(

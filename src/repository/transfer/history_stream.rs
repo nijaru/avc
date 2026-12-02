@@ -254,7 +254,7 @@ impl Import {
             Err(error) => return update.recover_committed(&repo.connection)?.ok_or(error),
         };
         repo.publish_reference(update, |tx| {
-            require_shared_native_roots(tx, &roots)?;
+            require_shared_native_roots(tx, roots)?;
             prepared.install(tx)?;
             Ok(revision)
         })

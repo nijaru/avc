@@ -300,11 +300,9 @@ impl Repository {
         }
         crate::validate_path(path)?;
         RefLease::Exact(expected).check(name, self.reference(name)?)?;
-        let engine = self.load_root(expected.revision)?;
-        let Object::Revision(revision) = engine.object(expected.revision)? else {
-            return Err(invalid("path proof requires a Revision lease"));
-        };
-        let revision = revision.clone();
+        let revision = self.revision(expected.revision)?;
+        self.verify(expected.revision)?;
+        let engine = self.load_root(revision.root)?;
         Ok((engine, revision))
     }
 

@@ -730,18 +730,32 @@ impl Repository {
         &self,
         roots: impl IntoIterator<Item = Id>,
         limits: Limits,
+        staged: impl FnMut(Id) -> Result<Option<Cow<'a, Object>>>,
+    ) -> Result<BTreeSet<Id>> {
+        self.verify_graph_visiting(roots, limits, staged, |_, _| ())
+    }
+
+    // `visit` observes decoded records during traversal, possibly more than
+    // once. Its observations are usable only if the whole graph verifies.
+    fn verify_graph_visiting<'a>(
+        &self,
+        roots: impl IntoIterator<Item = Id>,
+        limits: Limits,
         mut staged: impl FnMut(Id) -> Result<Option<Cow<'a, Object>>>,
+        mut visit: impl FnMut(Id, &Object),
     ) -> Result<BTreeSet<Id>> {
         let mut statement = self
             .connection
             .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
         crate::engine::verify_loaded(roots, limits, MAX_OBJECT_BYTES, |id| -> Result<_> {
-            if let Some(object) = staged(id)? {
-                return Ok(object);
-            }
-            query_payload(&mut statement, id, |raw| Ok(Object::decode(id, raw)?))?
-                .map(Cow::Owned)
-                .ok_or(Error::MissingObject(id))
+            let object = match staged(id)? {
+                Some(object) => object,
+                None => query_payload(&mut statement, id, |raw| Ok(Object::decode(id, raw)?))?
+                    .map(Cow::Owned)
+                    .ok_or(Error::MissingObject(id))?,
+            };
+            visit(id, &object);
+            Ok(object)
         })
     }
 

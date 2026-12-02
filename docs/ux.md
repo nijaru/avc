@@ -70,6 +70,10 @@ If a save or application is interrupted, use `avc status`, then `avc --experimen
 
 #### Local editor round-trip measurement
 
+A separate round trip used a modified file, a deletion, and a non-ignored new file whose name also existed on the other branch. AVC (`38341de`) used `shelf save --include-untracked` and `shelf apply`; Git 2.56.1 used `stash push -u` and `stash apply`. Both switched branches twice. Jujutsu 0.47.1 used `jj edit` twice with independent working-copy changes above the two bookmarked commits. Each run verified the restored draft, original branch commits, unchanged assets and ignored editor file. AVC ran without Git in its path.
+
+On the same M3 Max, five rotated warm runs with 64 MiB of unchanged assets took 421 ms (412–514) for AVC, 81 ms (78–83) for Git, and 124 ms (110–132) for Jujutsu. At 64 KiB the medians were 223, 82, and 116 ms respectively. Setup and final checks were excluded. Jujutsu retains a working-copy change, not a separately applied shelf; these are comparable editor outcomes, not identical recovery or retention guarantees.
+
 A release CLI benchmark timed four commands in one directory: save tracked edits, switch to another branch, switch back, then apply without dropping the shelf. Git 2.56.1 used `stash push`, two `switch` commands, and `stash apply`. The fixture changed a small file and deleted another. Only a third small file changed between branches. Each run verified the restored edits, the retained shelf, the unchanged authored tip and directory, and the unrelated files, including an untracked note.
 
 Median elapsed time in milliseconds, with min–max in parentheses. Nine warm trials per implementation in rotated order, on an Apple M3 Max, with independently initialized local projects and no Git in AVC's `PATH`. Setup and final verification were untimed.

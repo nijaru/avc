@@ -207,14 +207,17 @@ pub(super) enum Integration<'a> {
         message: &'a str,
         save_conflicts: bool,
     },
-    Replay(&'a BranchAdvanceBasis),
+    Replay {
+        basis: &'a BranchAdvanceBasis,
+        save_conflicts: bool,
+    },
 }
 
 impl<'a> Integration<'a> {
     fn basis(self) -> Option<&'a BranchAdvanceBasis> {
         match self {
             Self::FastForward(basis) => basis,
-            Self::Merge { basis, .. } | Self::Replay(basis) => Some(basis),
+            Self::Merge { basis, .. } | Self::Replay { basis, .. } => Some(basis),
         }
     }
 }
@@ -257,22 +260,10 @@ pub(super) fn advance_native(
                         if *parent == revision && *name == pin.branch && prior.before == pin.from))
                     || matches_merge_receipt(&ctx, &prior, revision, author, message, basis)?
             }
-            Integration::Replay(pin) => match &prior.operation {
-                Operation::RestackHere {
-                    branch,
-                    base,
-                    onto,
-                    preparation: None,
-                    ..
-                } if pin.branch == *branch && pin.from == prior.before && *onto == revision => {
-                    *base
-                        == ctx
-                            .repo
-                            .merge_base(switch_revision(pin.from)?, revision)?
-                            .revision
-                }
-                _ => false,
-            },
+            Integration::Replay {
+                basis: pin,
+                save_conflicts,
+            } => matches_pull_replay_receipt(&ctx.repo, &prior, revision, pin, save_conflicts)?,
         };
         if matches {
             return Ok(Some(prior));
@@ -300,27 +291,94 @@ pub(super) fn advance_native(
                 &mut ctx, candidate, key, author, message,
             )?)
         }
-        (Err(Error::NotFastForward), Integration::Replay(pin)) => {
-            Some(prepare_pull_replay(&mut ctx, revision, key, pin)?)
-        }
+        (
+            Err(Error::NotFastForward),
+            Integration::Replay {
+                basis: pin,
+                save_conflicts,
+            },
+        ) => return pull_replay(&mut ctx, revision, key, pin, save_conflicts).map(Some),
         (result, _) => result?,
     };
     prepared.map(|move_| move_.apply(&mut ctx)).transpose()
 }
 
-fn prepare_pull_replay(
-    ctx: &mut Context,
+fn matches_pull_replay_receipt(
+    repo: &Repository,
+    prior: &SelectionReceipt,
     revision: Id,
-    key: &str,
     pin: &BranchAdvanceBasis,
-) -> Result<Prepared> {
+    save_conflicts: bool,
+) -> Result<bool> {
+    if pin.from != prior.before {
+        return Ok(false);
+    }
+    let base = match &prior.operation {
+        Operation::RestackHere {
+            branch,
+            base,
+            onto,
+            preparation: None,
+            ..
+        } if pin.branch == *branch && *onto == revision => *base,
+        Operation::ReplayPrepare { name, draft }
+            if save_conflicts
+                && pin.branch == *name
+                && draft.git.is_none()
+                && draft.previous.is_none()
+                && draft.checkpoint.onto == revision =>
+        {
+            draft.checkpoint.base
+        }
+        _ => return Ok(false),
+    };
+    Ok(base
+        == repo
+            .merge_base(switch_revision(pin.from)?, revision)?
+            .revision)
+}
+
+fn pull_replay_basis(
+    ctx: &Context,
+    revision: Id,
+    pin: &BranchAdvanceBasis,
+) -> Result<(Selection, BranchName, Id)> {
     let (from, target) = restack_basis(&ctx.repo, None)?;
     require_pull_basis(ctx, pin, from, Some(&target))?;
     let base = ctx
         .repo
         .merge_base(switch_revision(from)?, revision)?
         .revision;
-    restack_at(ctx, from, target, base, revision, key)
+    Ok((from, target, base))
+}
+
+fn pull_replay(
+    ctx: &mut Context,
+    revision: Id,
+    key: &str,
+    pin: &BranchAdvanceBasis,
+    save_conflicts: bool,
+) -> Result<SelectionReceipt> {
+    let (from, target, base) = pull_replay_basis(ctx, revision, pin)?;
+    if !save_conflicts {
+        return restack_at(ctx, from, target, base, revision, key)?.apply(ctx);
+    }
+    match ctx.repo.prepare_replay_until_conflict(
+        switch_revision(from)?,
+        base,
+        revision,
+        StagedObjects::default(),
+        None,
+    )? {
+        restack::ReplayProgress::Complete(replay) => {
+            prepare_replay_move(ctx, key, None, from, target, None, replay)?.apply(ctx)
+        }
+        restack::ReplayProgress::Blocked {
+            checkpoint,
+            candidate,
+            objects,
+        } => save_native_replay_checkpoint(ctx, from, &target, key, checkpoint, candidate, objects),
+    }
 }
 
 fn prepare_native(
@@ -478,15 +536,27 @@ pub(super) fn draft_restack(
     else {
         return Err(invalid("restack is conflict-free; omit --prepare"));
     };
+    save_native_replay_checkpoint(&mut ctx, from, &target, key, checkpoint, candidate, objects)
+}
+
+fn save_native_replay_checkpoint(
+    ctx: &mut Context,
+    from: Selection,
+    target: &BranchName,
+    key: &str,
+    checkpoint: restack::ReplayCheckpoint,
+    candidate: Id,
+    objects: StagedObjects,
+) -> Result<SelectionReceipt> {
     let draft = ReplayDraft {
         git: None,
         checkpoint,
         previous: None,
     };
     publish_replay_checkpoint(
-        &mut ctx,
+        ctx,
         from,
-        &target,
+        target,
         key,
         &draft,
         candidate,

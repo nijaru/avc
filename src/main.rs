@@ -141,8 +141,8 @@ struct NativePull {
     /// Merge divergent history instead of stopping after fetch.
     #[usage(long, requires("--message"))]
     merge: bool,
-    /// Save a conflicting merge without changing live files or the branch tip.
-    #[usage(long, requires("--merge"))]
+    /// With --merge or --rebase, save conflicts without changing live files or the branch tip.
+    #[usage(long)]
     prepare: bool,
     /// Replay your unpublished linear commits on the fetched tip if histories diverged.
     #[usage(long, conflicts("--merge"))]
@@ -2452,6 +2452,9 @@ fn native_push_status(args: &NativePushStatus) -> Result<()> {
 }
 
 fn native_pull(project: &Path, args: &NativePull) -> Result<()> {
+    if args.prepare && !args.merge && !args.rebase {
+        return Err("pull --prepare requires --merge or --rebase".into());
+    }
     let merge = if args.merge {
         let message = args
             .message
@@ -2504,7 +2507,11 @@ fn native_pull(project: &Path, args: &NativePull) -> Result<()> {
             Repository::merge_pinned_branch(project, revision, author, message, &key, &basis)
         }
     } else if args.rebase {
-        Repository::replay_pinned_branch(project, revision, &key, &basis)
+        if args.prepare {
+            Repository::replay_or_prepare_pinned_branch(project, revision, &key, &basis)
+        } else {
+            Repository::replay_pinned_branch(project, revision, &key, &basis)
+        }
     } else {
         Repository::advance_pinned_branch(project, revision, &key, &basis)
     };
@@ -2517,7 +2524,7 @@ fn native_pull(project: &Path, args: &NativePull) -> Result<()> {
         {
             print_merge_preparation(&receipt)
         }
-        Ok(Some(receipt)) => print_workspace_move(&receipt),
+        Ok(Some(receipt)) => print_replay_progress(&receipt),
         Ok(None) => {
             outln!(
                 "The current branch already contains {}.",

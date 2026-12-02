@@ -864,7 +864,13 @@ fn explicit_pull_rebase_replays_the_pinned_linear_suffix_in_place() {
     );
     assert!(repo.reference(&incoming).unwrap().is_none());
     let basis = Repository::pin_branch_advance(&editor).unwrap();
-    let flags = ["--experimental", "pull", "../holder", "--rebase"];
+    let flags = [
+        "--experimental",
+        "pull",
+        "../holder",
+        "--rebase",
+        "--prepare",
+    ];
     fs::write(editor.join("a"), b"overlapping edit").unwrap();
     refuse(&editor, &flags, "differs");
     assert_eq!(repo.reference(&incoming).unwrap().unwrap().revision, right);
@@ -876,7 +882,7 @@ fn explicit_pull_rebase_replays_the_pinned_linear_suffix_in_place() {
     ok(&editor, &["--experimental", "branch", "new", "other"]);
     let wrong_key = "local-00000000000000000000000000000027";
     assert!(
-        Repository::replay_pinned_branch(&editor, right, wrong_key, &basis)
+        Repository::replay_or_prepare_pinned_branch(&editor, right, wrong_key, &basis)
             .unwrap_err()
             .to_string()
             .contains("changed during fetch")
@@ -944,6 +950,185 @@ fn explicit_pull_rebase_replays_the_pinned_linear_suffix_in_place() {
         Repository::open(&peer).unwrap().status().unwrap().revision,
         Some(parent)
     );
+}
+
+#[test]
+fn pull_rebase_checkpoints_a_clean_prefix_and_the_exact_fetched_parent() {
+    use avc::repository::{Error, Operation, Receipt};
+    use std::os::unix::fs::MetadataExt as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let holder = root.join("holder");
+    let peer = root.join("peer");
+    let editor = root.join("editor");
+    for path in [&holder, &peer] {
+        fs::create_dir(path).unwrap();
+        ok(path, &["--experimental", "init"]);
+    }
+    let base = commit(&peer, "base\n");
+    ok(&peer, &["--experimental", "branch", "new", "main"]);
+    ok(&peer, &["--experimental", "push", "../holder"]);
+    ok(&root, &["--experimental", "clone", "holder", "editor"]);
+    let inode = fs::metadata(&editor).unwrap().ino();
+    let first = commit_file(&editor, "b", "first edit\n");
+    let last = commit(&editor, "editor\n");
+    let right = commit(&peer, "peer\n");
+    ok(&peer, &["--experimental", "push", "../holder"]);
+    fs::write(editor.join("notes"), b"private").unwrap();
+    let repo = Repository::open(&editor).unwrap();
+    let before = repo.branch_context().unwrap();
+    refuse(
+        &editor,
+        &["--experimental", "pull", "../holder", "--rebase"],
+        &format!("would conflict when replaying {last}"),
+    );
+    assert_eq!(repo.branch_context().unwrap(), before);
+    let pin = Repository::pin_branch_advance(&editor).unwrap();
+    let output = ok(
+        &editor,
+        &[
+            "--experimental",
+            "pull",
+            "../holder",
+            "--rebase",
+            "--prepare",
+        ],
+    );
+    let key = output
+        .lines()
+        .find(|line| line.contains("operation=restack-prepare"))
+        .unwrap()
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("request="))
+        .unwrap();
+    assert!(output.contains(&format!("restack --here --continue {key}")));
+    let Receipt::Selection(receipt) = repo.receipt(key).unwrap().unwrap() else {
+        panic!("missing selection receipt")
+    };
+    let Operation::ReplayPrepare { name, draft } = &receipt.operation else {
+        panic!("expected replay preparation")
+    };
+    assert_eq!(name.as_str(), "main");
+    assert!(draft.git.is_none() && draft.previous.is_none());
+    let checkpoint = &draft.checkpoint;
+    assert_eq!(
+        (checkpoint.base, checkpoint.onto, checkpoint.blocked),
+        (base, right, last)
+    );
+    let [prefix] = checkpoint.prefix.as_slice() else {
+        panic!("expected clean first commit")
+    };
+    assert_eq!(prefix.before, first);
+    assert_eq!(repo.revision(prefix.after).unwrap().parents, [right]);
+    assert_eq!(receipt.before, before.0);
+    assert_eq!(receipt.after.revision, Some(last));
+    assert_ne!(receipt.after.root, receipt.before.root);
+    assert!(Repository::pending_switch(&editor).unwrap().is_none());
+    assert_eq!(fs::read(editor.join("a")).unwrap(), b"editor\n");
+    assert_eq!(fs::read(editor.join("b")).unwrap(), b"first edit\n");
+
+    // A fresher observation cannot change the saved replacement parent.
+    let newer = commit_file(&peer, "c", "next peer change\n");
+    ok(&peer, &["--experimental", "push", "../holder"]);
+    ok(
+        &editor,
+        &[
+            "--experimental",
+            "fetch",
+            "../holder",
+            "--into",
+            "incoming/main",
+        ],
+    );
+    let incoming = "incoming/main".parse().unwrap();
+    assert_eq!(repo.reference(&incoming).unwrap().unwrap().revision, newer);
+    assert_eq!(
+        Repository::replay_or_prepare_pinned_branch(&editor, right, key, &pin)
+            .unwrap()
+            .as_ref(),
+        Some(&receipt),
+    );
+    assert!(matches!(
+        Repository::replay_or_prepare_pinned_branch(&editor, newer, key, &pin),
+        Err(Error::RequestKeyReuse(_))
+    ));
+    assert!(matches!(
+        Repository::replay_pinned_branch(&editor, right, key, &pin),
+        Err(Error::RequestKeyReuse(_))
+    ));
+    let preview = ok(&editor, &["show", "a"]);
+    let conflict = preview
+        .lines()
+        .next()
+        .unwrap()
+        .strip_prefix("Conflict ")
+        .unwrap();
+    let edited = root.join("resolution");
+    fs::write(&edited, b"combined\n").unwrap();
+    ok(
+        &editor,
+        &[
+            "--experimental",
+            "source",
+            "resolve",
+            "a",
+            "--expect",
+            conflict,
+            "--file",
+            edited.to_str().unwrap(),
+        ],
+    );
+    let finish = "local-00000000000000000000000000000076";
+    ok(
+        &editor,
+        &[
+            "--experimental",
+            "restack",
+            "--here",
+            "--continue",
+            key,
+            "--request-key",
+            finish,
+        ],
+    );
+    let Receipt::Selection(finished) = repo.receipt(finish).unwrap().unwrap() else {
+        panic!("missing continuation receipt")
+    };
+    let Operation::RestackHere {
+        rewrites,
+        preparation,
+        ..
+    } = finished.operation
+    else {
+        panic!("expected completed replay")
+    };
+    assert_eq!(preparation.as_deref(), Some(key));
+    let [replayed, resolved] = rewrites.as_slice() else {
+        panic!("expected two rewritten commits")
+    };
+    assert_eq!(replayed, prefix);
+    assert_eq!(resolved.before, last);
+    let mut parent = right;
+    for pair in &rewrites {
+        let old = repo.revision(pair.before).unwrap();
+        let new = repo.revision(pair.after).unwrap();
+        assert_eq!(
+            new,
+            avc::Revision {
+                root: new.root,
+                parents: vec![parent],
+                ..old
+            }
+        );
+        parent = pair.after;
+    }
+    assert_eq!(repo.status().unwrap().revision, Some(parent));
+    assert_eq!(fs::metadata(&editor).unwrap().ino(), inode);
+    assert_eq!(fs::read(editor.join("a")).unwrap(), b"combined\n");
+    assert_eq!(fs::read(editor.join("b")).unwrap(), b"first edit\n");
+    assert_eq!(fs::read(editor.join("notes")).unwrap(), b"private");
+    assert!(!editor.join("c").exists());
 }
 
 #[test]

@@ -293,7 +293,8 @@ fn switch_child() {
             .frozen_branch_tip(&"topic".parse().unwrap())
             .unwrap();
         let pin = pin_pull(&ctx).unwrap();
-        prepare_pull_replay(&mut ctx, onto, KEY, &pin).unwrap()
+        let (from, target, base) = pull_replay_basis(&ctx, onto, &pin).unwrap();
+        restack_at(&mut ctx, from, target, base, onto, KEY).unwrap()
     } else if point == "replacement-exchanged" {
         let tip = ctx
             .repo

@@ -617,11 +617,40 @@ impl Repository {
         key: &str,
         basis: &BranchAdvanceBasis,
     ) -> Result<Option<SelectionReceipt>> {
+        Self::integrate_pinned_replay(project, revision, key, basis, false)
+    }
+
+    /// Like `replay_pinned_branch`, but save a typed checkpoint on conflict.
+    /// The draft retains the exact fetched parent and any clean replay prefix.
+    pub fn replay_or_prepare_pinned_branch(
+        project: &Path,
+        revision: Id,
+        key: &str,
+        basis: &BranchAdvanceBasis,
+    ) -> Result<Option<SelectionReceipt>> {
+        Self::integrate_pinned_replay(project, revision, key, basis, true)
+    }
+
+    fn integrate_pinned_replay(
+        project: &Path,
+        revision: Id,
+        key: &str,
+        basis: &BranchAdvanceBasis,
+        save_conflicts: bool,
+    ) -> Result<Option<SelectionReceipt>> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        return unix::advance_native(project, revision, key, unix::Integration::Replay(basis));
+        return unix::advance_native(
+            project,
+            revision,
+            key,
+            unix::Integration::Replay {
+                basis,
+                save_conflicts,
+            },
+        );
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            let _ = (project, revision, key, basis);
+            let _ = (project, revision, key, basis, save_conflicts);
             Err(invalid("pull with rebase requires Linux or macOS"))
         }
     }

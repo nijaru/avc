@@ -392,7 +392,24 @@ impl Repository {
         https: &crate::git::GitHttpsOptions,
     ) -> Result<SelectionReceipt> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        return unix::advance(project, upstream, key, https);
+        return unix::update_git(project, upstream, key, https, false);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (project, upstream, key, https);
+            Err(invalid("same-directory Git update requires Linux or macOS"))
+        }
+    }
+
+    /// Replay unpublished linear commits onto a verified Git observation in
+    /// this physical directory. The previous history and displaced files remain retained.
+    pub fn rebase_git_here(
+        project: &Path,
+        upstream: &RefName,
+        key: &str,
+        https: &crate::git::GitHttpsOptions,
+    ) -> Result<SelectionReceipt> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::update_git(project, upstream, key, https, true);
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (project, upstream, key, https);
@@ -445,6 +462,7 @@ struct Plan {
     from: Selection,
     to: Selection,
     upstream: Option<(RefName, RefValue)>,
+    replay: Option<RestackScope>,
     merge_parent: Option<Id>,
     preparation: Option<String>,
     // The on-disk comparison basis is the original authored root, not the
@@ -459,7 +477,7 @@ struct Plan {
 impl Plan {
     fn checksum(&self) -> Result<blake3::Hash> {
         let mut h = blake3::Hasher::new();
-        h.update(b"AVCSWITCH06");
+        h.update(b"AVCSWITCH07");
         h.update(self.key.as_bytes());
         h.update(&self.worktree.to_le_bytes());
         for name in [Some(&self.target), self.previous.as_ref()] {
@@ -481,6 +499,9 @@ impl Plan {
         } else {
             h.update(&[0]);
         }
+        let replay = self.replay.as_ref().map_or(&[][..], RestackScope::bytes);
+        h.update(&(replay.len() as u64).to_le_bytes());
+        h.update(replay);
         if let Some(parent) = self.merge_parent {
             h.update(&[1]);
             h.update(&parent.to_bytes()?);
@@ -498,9 +519,9 @@ impl Plan {
 
     fn read(connection: &Connection, key: &str) -> Result<(Self, i64)> {
         check_key(key)?;
-        let (worktree, target, previous, generation, before, after, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation) = connection.query_row(
-            "SELECT worktree, target, previous, generation, before_revision, after_revision, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation FROM branch_switches WHERE request_key = ?1",
-            [key], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, i64>(3)?, row.get::<_, [u8; 33]>(4)?, row.get::<_, [u8; 33]>(5)?, row.get::<_, [u8; 64]>(6)?, row.get::<_, Vec<u8>>(7)?, row.get::<_, [u8; 32]>(8)?, row.get::<_, i64>(9)?, row.get::<_, Option<String>>(10)?, row.get::<_, Option<i64>>(11)?, row.get::<_, Option<[u8; 33]>>(12)?, row.get::<_, Option<[u8; 33]>>(13)?, row.get::<_, [u8; 33]>(14)?, row.get::<_, Option<String>>(15)?)),
+        let (worktree, target, previous, generation, before, after, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation, replay) = connection.query_row(
+            "SELECT worktree, target, previous, generation, before_revision, after_revision, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation, replay_scope FROM branch_switches WHERE request_key = ?1",
+            [key], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, i64>(3)?, row.get::<_, [u8; 33]>(4)?, row.get::<_, [u8; 33]>(5)?, row.get::<_, [u8; 64]>(6)?, row.get::<_, Vec<u8>>(7)?, row.get::<_, [u8; 32]>(8)?, row.get::<_, i64>(9)?, row.get::<_, Option<String>>(10)?, row.get::<_, Option<i64>>(11)?, row.get::<_, Option<[u8; 33]>>(12)?, row.get::<_, Option<[u8; 33]>>(13)?, row.get::<_, [u8; 33]>(14)?, row.get::<_, Option<String>>(15)?, row.get::<_, Option<Vec<u8>>>(16)?)),
         )?;
         let upstream = match (upstream, upstream_generation, upstream_revision) {
             (None, None, None) if previous.as_ref() != Some(&target) || before != after => None,
@@ -508,8 +529,8 @@ impl Plan {
                 if n > 0 && previous.as_ref() == Some(&target) && before != after =>
             {
                 let matches_origin: bool = connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM operations WHERE ref_name = ?1 AND after_ref_generation = ?2 AND after_ref_revision = ?3 AND kind IN ('track-git', 'refresh-git'))",
-                    params![name, n, pin.as_slice()],
+                    "SELECT EXISTS(SELECT 1 FROM operations r JOIN git_origins o ON o.revision = ?4 AND o.commit_oid = r.git_commit WHERE r.ref_name = ?1 AND r.after_ref_generation = ?2 AND r.after_ref_revision = ?3 AND r.kind IN ('track-git', 'refresh-git'))",
+                    params![name, n, pin.as_slice(), if replay.is_some() { &pin } else { &after }.as_slice()],
                     |row| row.get(0),
                 )?;
                 if !matches_origin {
@@ -567,6 +588,14 @@ impl Plan {
                 "workspace move has a different saved and authored basis",
             ));
         }
+        let replay = replay
+            .map(|bytes| {
+                if bytes.len() > git_update::MAX_REPLAY_SCOPE {
+                    return Err(invalid("workspace replay scope exceeds its limit"));
+                }
+                RestackScope::decode(bytes)
+            })
+            .transpose()?;
         let plan = Self {
             key: key.to_owned(),
             worktree,
@@ -585,6 +614,7 @@ impl Plan {
                 root: after_revision.root,
             },
             upstream,
+            replay,
             merge_parent,
             preparation,
             live_basis,
@@ -594,7 +624,28 @@ impl Plan {
         if plan.checksum()?.as_bytes() != &checksum {
             return Err(invalid("branch switch plan checksum mismatch"));
         }
+        plan.verify_replay(connection)?;
         Ok((plan, state))
+    }
+
+    fn verify_replay(&self, connection: &Connection) -> Result<()> {
+        let Some(scope) = &self.replay else {
+            return Ok(());
+        };
+        if self.upstream.as_ref().map(|(_, pin)| pin.revision) != Some(scope.onto())
+            || scope.base() == scope.onto()
+            || scope.bytes().len() > git_update::MAX_REPLAY_SCOPE
+            || scope
+                .rewrites()
+                .iter()
+                .any(|pair| pair.before == pair.after)
+        {
+            return Err(invalid(
+                "workspace replay does not match its Git observation",
+            ));
+        }
+        scope.check_endpoints(self.from, self.to)?;
+        git_update::verify_replay_lineage(connection, scope, self.to.root)
     }
 
     fn switches_attachment(&self) -> bool {
@@ -603,6 +654,16 @@ impl Plan {
 
     fn operation(&self) -> Operation {
         match &self.upstream {
+            Some((name, pin)) if let Some(scope) = &self.replay => Operation::GitRebaseHere {
+                branch: self.target.clone(),
+                upstream: name.clone(),
+                generation: pin.generation,
+                replay: Box::new(GitUpdateReplay {
+                    base: scope.base(),
+                    onto: scope.onto(),
+                    rewrites: scope.rewrites().to_vec(),
+                }),
+            },
             Some((name, pin)) => Operation::GitAdvanceHere {
                 branch: self.target.clone(),
                 upstream: name.clone(),

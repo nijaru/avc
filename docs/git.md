@@ -129,7 +129,7 @@ The default leaves your editor in the same folder and uses the same file checks 
 
 ### Fast-forward into a fresh working directory
 
-For a snapshot fast-forward, add `--to ../project-updated` to leave the old files untouched and move the updated branch to an unused directory. Use this form if you need `--rebase` or `--merge`. Linear continuation from a native commit currently runs only in the same folder.
+For a snapshot fast-forward, add `--to ../project-updated` to leave the old files untouched and move the updated branch to an unused directory. Use this form to keep all live files unchanged, or if you need `--merge`. Linear continuation from a native commit currently runs only in the same folder.
 
 AVC first publishes a complete detached worktree at the unused destination. Then it moves the branch there in one database transaction if both selections, attachment, and upstream observation are still current. The old worktree stays at its previous revision, detached, with all live files unchanged. Keep the primary directory: the new worktree shares its store. Older Git history stays foreign, and nothing is sent to the remote.
 
@@ -149,10 +149,12 @@ For local commits you haven't shared, fetch and run:
 
 ```sh
 avc --experimental git fetch --upstream origin/main
-avc --experimental git update --rebase --upstream origin/main --to ../project-updated
+avc --experimental git update --rebase --upstream origin/main
 ```
 
-This replays up to 64 linear native commits from their Git base and moves the branch to the new directory only after staging the result. The original range must be [exportable to Git](#available-local-round-trip) so AVC can check its exact projected commit identities. It preserves each commit's ChangeId and authoring metadata. The receipt lists the original and rewritten revision IDs. The old worktree, including live edits, stays intact. AVC refuses if the fetched Git history already includes any exact Git projection of those native commits, not just the last one. This checks commit identity, not equivalent or cherry-picked patches. It also refuses a conflict in any replayed commit without installing a directory. If the upstream already contains your exact head, try a same-folder fast-forward; choose an explicit `--merge` only when you intend to publish a merge commit. If only the earlier part of your branch is shared, [combine the two flags](#keep-the-shared-prefix-and-replay-unpublished-commits).
+The same-folder command replays up to 64 linear native commits above a retained Git snapshot anchor. It keeps the branch attached, preserves unrelated edits, and leaves the remote unchanged. The range must be [exportable to Git](#available-local-round-trip). AVC refuses if the fetched Git history contains any exact projection of the range, not just its tip. This checks commit identity, not equivalent or cherry-picked patches. Direct replay from an imported continuation with native parents is not supported.
+
+The receipt lists both revision IDs for each rewritten commit. ChangeIds and authoring metadata are preserved, and original revisions remain readable. Replay conflicts and obstructing live changes stop before working files change. An interruption after file changes start uses `branch resume` or `branch abort`, just like the [same-folder fast-forward](#fast-forward-in-your-current-working-directory). Resume and exact receipt retries do not contact Git. Add `--to ../project-updated` instead if you want all live files to stay in the old, then-detached directory. If the upstream already contains your exact head, try a same-folder fast-forward; choose an explicit `--merge` only when you intend to publish a merge commit. If only the earlier part of your branch is shared, [combine the two flags](#keep-the-shared-prefix-and-replay-unpublished-commits).
 
 To handle conflicts explicitly, fetch and inspect the new anchor:
 

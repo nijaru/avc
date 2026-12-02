@@ -514,22 +514,38 @@ fn prepare_merge_move(
     )
 }
 
-pub(super) fn advance(
+pub(super) fn update_git(
     project: &Path,
     upstream: &RefName,
     key: &str,
     https: &crate::git::GitHttpsOptions,
+    rebase: bool,
 ) -> Result<SelectionReceipt> {
     check_key(key)?;
     let mut ctx = Context::open(project)?;
     if let Some(prior) = ctx.repo.selection_receipt(key)? {
-        if matches!(&prior.operation, Operation::GitAdvanceHere { upstream: observed, .. } if observed == upstream)
-        {
-            return Ok(prior);
-        }
-        return Err(Error::RequestKeyReuse(key.to_owned()));
+        let same = match (&prior.operation, rebase) {
+            (
+                Operation::GitAdvanceHere {
+                    upstream: observed, ..
+                },
+                false,
+            )
+            | (
+                Operation::GitRebaseHere {
+                    upstream: observed, ..
+                },
+                true,
+            ) => observed == upstream,
+            _ => false,
+        };
+        return if same {
+            Ok(prior)
+        } else {
+            Err(Error::RequestKeyReuse(key.to_owned()))
+        };
     }
-    prepare_git(&mut ctx, upstream, key, https)?.apply(&mut ctx)
+    prepare_git(&mut ctx, upstream, key, https, rebase)?.apply(&mut ctx)
 }
 
 fn prepare_git(
@@ -537,20 +553,31 @@ fn prepare_git(
     upstream: &RefName,
     key: &str,
     https: &crate::git::GitHttpsOptions,
+    rebase: bool,
 ) -> Result<Prepared> {
     require_no_pending(&ctx.repo.connection, Some(ctx.repo.worktree))?;
     let (from, target, observed) = git_update::read_basis(&ctx.repo, upstream)?;
-    let continuation =
-        git_update::prepare_advance_here(&ctx.repo, switch_revision(from)?, &observed, https)?;
+    let previous = switch_revision(from)?;
+    let (revision, root, admission) = if rebase {
+        let replay = git_update::prepare_rebase(&ctx.repo, previous, &observed, https)?;
+        (replay.tip, replay.root, Admission::GitRebase(replay))
+    } else {
+        let continuation = git_update::prepare_advance_here(&ctx.repo, previous, &observed, https)?;
+        (
+            continuation.revision,
+            continuation.root,
+            Admission::Git(continuation),
+        )
+    };
     let spec = MoveSpec {
         from,
-        to: next(from, continuation.revision, continuation.root)?,
+        to: next(from, revision, root)?,
         previous: Some(target.clone()),
         target,
         upstream: Some((upstream.clone(), observed.tip)),
         preparation: None,
     };
-    prepare_move(ctx, key, spec, Admission::Git(continuation))
+    prepare_move(ctx, key, spec, admission)
 }
 
 struct MoveSpec {
@@ -565,11 +592,30 @@ struct MoveSpec {
 enum Admission {
     Retained,
     Git(git_update::AdvanceHere),
+    GitRebase(restack::PreparedRestack),
     Merge {
         parent: Id,
         engine: Engine,
         records: Vec<(Id, Vec<u8>)>,
     },
+}
+
+enum Install {
+    None,
+    Merge(Vec<(Id, Vec<u8>)>),
+    Git(git_update::AdvanceHere),
+    Replay(StagedObjects),
+}
+
+impl Install {
+    fn install(self, tx: &Connection) -> Result<()> {
+        match self {
+            Self::None => Ok(()),
+            Self::Merge(records) => insert_objects(tx, records),
+            Self::Git(continuation) => continuation.install(tx),
+            Self::Replay(mut objects) => objects.install(tx),
+        }
+    }
 }
 
 struct Prepared {
@@ -648,23 +694,30 @@ fn prepare_move(
     if preparation.is_none() && from.root != live_basis {
         return Err(invalid("workspace move requires the authored selection"));
     }
-    let (engine, merge_parent, records, continuation) = match admission {
+    let (engine, merge_parent, replay, install) = match admission {
         Admission::Merge {
             parent,
             engine,
             records,
-        } => (engine, Some(parent), records, None),
+        } => (engine, Some(parent), None, Install::Merge(records)),
         Admission::Git(continuation) => (
             ctx.repo.load_roots([from.root, to.root])?,
             None,
-            Vec::new(),
-            Some(continuation),
+            None,
+            Install::Git(continuation),
+        ),
+        Admission::GitRebase(mut replay) => (
+            ctx.repo
+                .load_roots_with([from.root, to.root], |id| replay.objects.read(id))?,
+            None,
+            Some(replay.scope),
+            Install::Replay(replay.objects),
         ),
         Admission::Retained => (
             ctx.repo.load_roots([from.root, to.root])?,
             None,
-            Vec::new(),
             None,
+            Install::None,
         ),
     };
     let changes = changes(&engine, live_basis, to.root)?;
@@ -736,6 +789,7 @@ fn prepare_move(
         from,
         to,
         upstream,
+        replay,
         merge_parent,
         preparation,
         live_basis,
@@ -743,12 +797,7 @@ fn prepare_move(
         files: files.iter().flat_map(Witness::encode).collect(),
     };
     ctx.guard(&ctx.repo.connection)?;
-    plan.acquire(&mut ctx.repo, |tx| {
-        if let Some(continuation) = continuation {
-            continuation.install(tx)?;
-        }
-        insert_objects(tx, records)
-    })?;
+    plan.acquire(&mut ctx.repo, |tx| install.install(tx))?;
     Ok(Prepared {
         plan,
         stage,
@@ -818,6 +867,7 @@ impl Plan {
             return Err(Error::RequestKeyReuse(self.key.clone()));
         }
         install(&tx)?;
+        self.verify_replay(&tx)?;
         let pin = self
             .upstream
             .as_ref()
@@ -825,8 +875,8 @@ impl Plan {
             .transpose()?;
         let merge_parent = self.merge_parent.map(Id::to_bytes).transpose()?;
         tx.execute(
-            "INSERT INTO branch_switches (request_key, worktree, target, previous, generation, before_revision, after_revision, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12, ?13, ?14, ?15, ?16)",
+            "INSERT INTO branch_switches (request_key, worktree, target, previous, generation, before_revision, after_revision, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation, replay_scope)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 self.key,
                 self.worktree,
@@ -844,6 +894,7 @@ impl Plan {
                 merge_parent.as_ref().map(|id| id.as_slice()),
                 self.from.root.to_bytes()?.as_slice(),
                 self.preparation,
+                self.replay.as_ref().map(RestackScope::bytes),
             ],
         )?;
         tx.commit()?;

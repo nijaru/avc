@@ -114,12 +114,13 @@ fn switch_child() {
     let project = Path::new(&project);
     let mut ctx = Context::open(project).unwrap();
     let point = std::env::var("AVC_SWITCH_TEST_EXIT").unwrap();
-    let prepared = if point == "git-exchanged" {
+    let prepared = if matches!(point.as_str(), "git-exchanged" | "git-replay-exchanged") {
         prepare_git(
             &mut ctx,
             &"origin/main".parse().unwrap(),
             KEY,
             &crate::git::GitHttpsOptions::default(),
+            point == "git-replay-exchanged",
         )
         .unwrap()
     } else if point == "resolution-exchanged" {
@@ -143,6 +144,7 @@ fn switch_child() {
         "prepared" => {}
         "exchanged"
         | "git-exchanged"
+        | "git-replay-exchanged"
         | "native-exchanged"
         | "merge-exchanged"
         | "resolution-exchanged" => {
@@ -596,6 +598,15 @@ fn interrupted_merge_resumes_exact_candidate_without_advancing_either_parent_ear
 
 #[test]
 fn interrupted_git_advance_resumes_the_reserved_observation_without_contacting_git() {
+    interrupted_git_move(false);
+}
+
+#[test]
+fn interrupted_git_replay_resumes_and_preserves_the_original_native_tip() {
+    interrupted_git_move(true);
+}
+
+fn interrupted_git_move(rebase: bool) {
     use crate::git::{GitHttpsOptions, GitOid, GitUpstream};
     fn git(path: &Path, args: &[&str]) -> String {
         let out = Command::new("git")
@@ -665,16 +676,23 @@ fn interrupted_git_advance_resumes_the_reserved_observation_without_contacting_g
         .after
         .revision
         .unwrap();
-    assert!(matches!(
-        repo.push_git(&name, 1, first, authored, "push-a").unwrap(),
-        GitPushResult::Acknowledged(_)
-    ));
-    git(&peer, &["fetch", remote_path, "main"]);
-    git(&peer, &["reset", "--hard", "FETCH_HEAD"]);
+    if !rebase {
+        assert!(matches!(
+            repo.push_git(&name, 1, first, authored, "push-a").unwrap(),
+            GitPushResult::Acknowledged(_)
+        ));
+        git(&peer, &["fetch", remote_path, "main"]);
+        git(&peer, &["reset", "--hard", "FETCH_HEAD"]);
+    }
     let second = commit(b"second");
     let pinned = repo.refresh_git(&name, 1, second, "fetch-second").unwrap();
     let departure = repo.branch_context().unwrap();
-    simulate_exit(&editor, "git-exchanged");
+    let exit = if rebase {
+        "git-replay-exchanged"
+    } else {
+        "git-exchanged"
+    };
+    simulate_exit(&editor, exit);
     let stage = editor.join(".avc").join(stage_name(KEY));
     assert_eq!(fs::read(editor.join("a")).unwrap(), b"second");
     assert_eq!(fs::read(stage.join("0")).unwrap(), b"first");
@@ -691,24 +709,55 @@ fn interrupted_git_advance_resumes_the_reserved_observation_without_contacting_g
     let completed = Repository::resume_switch(&editor).unwrap();
     let continued = completed.after.revision.unwrap();
     assert_ne!(continued, pinned.after.revision);
-    assert_eq!(repo.revision(continued).unwrap().parents, [authored]);
-    assert_eq!(repo.git_origin(continued).unwrap().unwrap().commit, second);
-    assert!(matches!(
-        completed.operation,
-        Operation::GitAdvanceHere { generation: 2, .. }
-    ));
+    let continued_revision = repo.revision(continued).unwrap();
+    if rebase {
+        let Operation::GitRebaseHere {
+            generation: 2,
+            replay,
+            ..
+        } = &completed.operation
+        else {
+            panic!("wrong resume receipt: {:?}", completed.operation);
+        };
+        assert_eq!(replay.onto, pinned.after.revision);
+        assert_eq!(
+            replay.rewrites,
+            [RevisionRewrite {
+                before: authored,
+                after: continued
+            }]
+        );
+        assert_eq!(continued_revision.parents, [pinned.after.revision]);
+        assert_eq!(
+            continued_revision.change,
+            repo.revision(authored).unwrap().change
+        );
+        assert!(repo.git_origin(continued).unwrap().is_none());
+    } else {
+        assert_eq!(continued_revision.parents, [authored]);
+        assert_eq!(repo.git_origin(continued).unwrap().unwrap().commit, second);
+        assert!(matches!(
+            completed.operation,
+            Operation::GitAdvanceHere { generation: 2, .. }
+        ));
+    }
     assert_eq!(
         repo.branch_context().unwrap(),
         (completed.after, departure.1)
     );
     fs::rename(offline, &remote).unwrap();
     repo.refresh_git(&name, 2, third, "fetch-third").unwrap();
-    assert_eq!(
-        Repository::advance_git_here(&editor, &name, KEY, &options).unwrap(),
-        completed
-    );
+    let update = if rebase {
+        Repository::rebase_git_here
+    } else {
+        Repository::advance_git_here
+    };
+    assert_eq!(update(&editor, &name, KEY, &options).unwrap(), completed);
     assert_eq!(repo.git_upstream(&name).unwrap().unwrap().commit, third);
     assert_eq!(fs::read(editor.join("a")).unwrap(), b"second");
+    if rebase {
+        return;
+    }
     let third_move = Repository::advance_git_here(
         &editor,
         &name,

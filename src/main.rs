@@ -771,8 +771,8 @@ struct GitUpdate {
     /// Put the updated branch in this unused directory, leaving current files alone.
     #[usage(long)]
     to: Option<PathBuf>,
-    /// Replay unpublished linear commits into --to.
-    #[usage(long, requires("--to"))]
+    /// Replay unpublished linear commits here (or in the new worktree with --to).
+    #[usage(long)]
     rebase: bool,
     /// Keep shared native history in a merge commit in --to.
     #[usage(long, requires("--to"))]
@@ -2186,6 +2186,17 @@ fn print_workspace_move(receipt: &SelectionReceipt) -> Result<()> {
             branch.as_str().escape_debug(),
             upstream.as_str().escape_debug()
         )?,
+        Operation::GitRebaseHere {
+            branch,
+            upstream,
+            replay,
+            ..
+        } => outln!(
+            "Replayed {} unpublished commits on {} in this directory ({}). Remote unchanged.",
+            replay.rewrites.len(),
+            upstream.as_str().escape_debug(),
+            branch.as_str().escape_debug()
+        )?,
         _ => return Err("workspace move returned an unrelated receipt".into()),
     }
     print_receipt(receipt)?;
@@ -2265,6 +2276,16 @@ fn print_receipt(receipt: &SelectionReceipt) -> Result<()> {
             branch.as_str().escape_debug(),
             upstream.as_str().escape_debug(),
         ),
+        avc::repository::Operation::GitRebaseHere {
+            branch,
+            upstream,
+            generation,
+            ..
+        } => format!(
+            " operation=git-rebase-here branch={} upstream={} upstream-generation={generation}",
+            branch.as_str().escape_debug(),
+            upstream.as_str().escape_debug(),
+        ),
         avc::repository::Operation::GitBranchUpdate(update) => format!(
             " operation={} branch={} upstream={} upstream-generation={} previous={} target={} git-tip={} to={}",
             if update.arrival {
@@ -2296,6 +2317,12 @@ fn print_receipt(receipt: &SelectionReceipt) -> Result<()> {
     )?;
     if let avc::repository::Operation::Restack { rewrites, .. } = &receipt.operation {
         for pair in rewrites {
+            outln!("Rewrite: {} -> {}", pair.before, pair.after)?;
+        }
+    }
+    if let avc::repository::Operation::GitRebaseHere { replay, .. } = &receipt.operation {
+        outln!("Replayed onto {}:", replay.onto)?;
+        for pair in &replay.rewrites {
             outln!("Rewrite: {} -> {}", pair.before, pair.after)?;
         }
     }
@@ -3265,19 +3292,19 @@ fn run(cli: CommandLine) -> Result<()> {
                             "Update recorded in the new linked worktree. Old working files and remote unchanged."
                         )?;
                     } else {
-                        let receipt = Repository::advance_git_here(
-                            project,
-                            &args.upstream,
-                            &key,
-                            &https,
-                        )
-                        .inspect_err(|_| {
-                            if matches!(Repository::pending_switch(project), Ok(Some(_))) {
-                                let _ = errln!(
-                                    "An update is pending. Run `avc status` for recovery steps."
-                                );
-                            }
-                        })?;
+                        let update = if args.rebase {
+                            Repository::rebase_git_here
+                        } else {
+                            Repository::advance_git_here
+                        };
+                        let receipt =
+                            update(project, &args.upstream, &key, &https).inspect_err(|_| {
+                                if matches!(Repository::pending_switch(project), Ok(Some(_))) {
+                                    let _ = errln!(
+                                        "An update is pending. Run `avc status` for recovery steps."
+                                    );
+                                }
+                            })?;
                         print_workspace_move(&receipt)?;
                     }
                 }

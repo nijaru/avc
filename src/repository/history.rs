@@ -347,6 +347,7 @@ pub(super) fn undo_selection(
         Operation::Branch { .. }
             | Operation::BranchSwitch { .. }
             | Operation::GitAdvanceHere { .. }
+            | Operation::GitRebaseHere { .. }
             | Operation::GitBranchUpdate(_)
     ) {
         return Err(invalid(

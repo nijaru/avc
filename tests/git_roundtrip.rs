@@ -2580,7 +2580,7 @@ fn peer_fast_forward_updates_the_editors_existing_folder_and_replays_offline() {
                 "update",
                 "--upstream",
                 "origin/main",
-                "--rebase",
+                "--merge",
             ],
         ),
         "--to",
@@ -2780,6 +2780,34 @@ fn git_update_replays_local_commits_without_overwriting_work_or_duplicating_upst
     };
     let rejected = root.join("rejected");
     let before = counts(&native);
+    let here_key = "local-00000000000000000000000000000018";
+    refuses(
+        cli(
+            &conflicted,
+            &[
+                "--experimental",
+                "git",
+                "update",
+                "--upstream",
+                "origin/main",
+                "--rebase",
+                "--request-key",
+                here_key,
+            ],
+        ),
+        "would conflict",
+    );
+    assert_eq!(
+        fs::read(conflicted.join("upstream")).unwrap(),
+        b"different local addition"
+    );
+    assert!(Repository::pending_switch(&conflicted).unwrap().is_none());
+    assert!(
+        !conflicted
+            .join(".avc")
+            .join(format!("switch-{here_key}"))
+            .exists()
+    );
     refuses(
         update(&conflicted, &rejected, "conflict", true),
         "would conflict",
@@ -2900,6 +2928,216 @@ fn git_update_replays_local_commits_without_overwriting_work_or_duplicating_upst
     assert_eq!(next_repo.status().unwrap(), selection);
     assert_eq!(counts(&native), before);
     assert!(!rejected.exists());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn git_rebase_here_retains_the_editor_and_qualifies_exact_rewrites() {
+    use std::os::unix::fs::MetadataExt;
+
+    let f = Fixture::with_raw_name(false);
+    let root = f._temp.path().canonicalize().unwrap();
+    let project = root.join("editor");
+    let remote = f.git.canonicalize().unwrap();
+    success(
+        Command::new(env!("CARGO_BIN_EXE_avc"))
+            .current_dir(&root)
+            .args(["--experimental", "git", "clone"])
+            .arg(&remote)
+            .arg(&project)
+            .args(["--branch", "main"])
+            .output()
+            .unwrap(),
+    );
+    let repo = Repository::open(&project).unwrap();
+    let base = repo.status().unwrap().revision.unwrap();
+    let mut original = Vec::new();
+    for (file, bytes) in [("README", "native README\n"), ("guide", "native guide\n")] {
+        fs::write(project.join(file), bytes).unwrap();
+        success(cli(
+            &project,
+            &[
+                "--experimental",
+                "commit",
+                "--author",
+                "Ada <ada@example.test>",
+                "-m",
+                file,
+                file,
+            ],
+        ));
+        original.push(repo.status().unwrap().revision.unwrap());
+    }
+    let editor = project.join("a");
+    let inode = fs::metadata(&editor).unwrap().ino();
+    fs::write(editor.join("nested"), b"uncommitted tracked editor note").unwrap();
+    let observed_git = f.advance();
+    let editor_cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_avc"))
+            .current_dir(&editor)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    success(editor_cli(&[
+        "--experimental",
+        "git",
+        "fetch",
+        "--upstream",
+        "origin/main",
+    ]));
+    let name = "origin/main".parse().unwrap();
+    let pin = repo.git_upstream(&name).unwrap().unwrap();
+    let before = repo.branch_context().unwrap();
+    let before_counts = counts(&project);
+    let update = |key: &str, replay| {
+        let mut args = vec![
+            "--experimental",
+            "git",
+            "update",
+            "--upstream",
+            "origin/main",
+            "--request-key",
+            key,
+        ];
+        if replay {
+            args.push("--rebase");
+        }
+        editor_cli(&args)
+    };
+    let rejects = |out: std::process::Output, reason: &str| {
+        assert!(!out.status.success(), "{out:?}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(stderr.contains(reason), "{stderr}");
+    };
+    let key = "local-00000000000000000000000000000016";
+    fs::write(project.join("upstream"), b"blocking editor file").unwrap();
+    rejects(update(key, true), "occupied path upstream");
+    assert_eq!(
+        fs::read(project.join("upstream")).unwrap(),
+        b"blocking editor file"
+    );
+    assert_eq!(repo.branch_context().unwrap(), before);
+    assert_eq!(counts(&project), before_counts);
+    assert!(Repository::pending_switch(&project).unwrap().is_none());
+    assert!(!project.join(".avc").join(format!("switch-{key}")).exists());
+    fs::remove_file(project.join("upstream")).unwrap();
+
+    let db = rusqlite::Connection::open(project.join(".avc/store.sqlite")).unwrap();
+    db.execute_batch("CREATE TRIGGER test_deny_move BEFORE INSERT ON branch_switches BEGIN SELECT RAISE(ABORT, 'deny move'); END").unwrap();
+    rejects(
+        update("local-00000000000000000000000000000017", true),
+        "deny move",
+    );
+    assert_eq!(repo.branch_context().unwrap(), before);
+    assert_eq!(counts(&project), before_counts);
+    assert!(!project.join("upstream").exists());
+    assert!(Repository::pending_switch(&project).unwrap().is_none());
+    db.execute_batch("DROP TRIGGER test_deny_move").unwrap();
+
+    let remote_objects = objects(&remote);
+    let output = success(update(key, true));
+    assert!(output.contains(
+        "operation=git-rebase-here branch=main upstream=origin/main upstream-generation=2"
+    ));
+    let Some(Receipt::Selection(receipt)) = repo.receipt(key).unwrap() else {
+        panic!("missing in-place replay receipt");
+    };
+    let Operation::GitRebaseHere {
+        replay,
+        generation: 2,
+        ..
+    } = &receipt.operation
+    else {
+        panic!("wrong in-place replay receipt: {:?}", receipt.operation);
+    };
+    assert_eq!((replay.base, replay.onto), (base, pin.tip.revision));
+    assert_eq!(
+        replay.rewrites.iter().map(|p| p.before).collect::<Vec<_>>(),
+        original
+    );
+    let mut previous = replay.onto;
+    for pair in &replay.rewrites {
+        let old = repo.revision(pair.before).unwrap();
+        let new = repo.revision(pair.after).unwrap();
+        assert_eq!(new.parents, [previous]);
+        assert_eq!(
+            (
+                new.change,
+                new.author,
+                new.message,
+                new.time_ns,
+                new.timezone_minutes
+            ),
+            (
+                old.change,
+                old.author,
+                old.message,
+                old.time_ns,
+                old.timezone_minutes
+            )
+        );
+        previous = pair.after;
+    }
+    let (after, attached) = repo.branch_context().unwrap();
+    assert_eq!(attached, before.1);
+    assert_eq!(after.revision, Some(previous));
+    assert_eq!(after.generation, before.0.generation + 1);
+    assert_eq!(fs::metadata(&editor).unwrap().ino(), inode);
+    assert_eq!(
+        fs::read(editor.join("nested")).unwrap(),
+        b"uncommitted tracked editor note"
+    );
+    assert_eq!(
+        fs::read(project.join("README")).unwrap(),
+        b"native README\n"
+    );
+    assert_eq!(fs::read(project.join("guide")).unwrap(), b"native guide\n");
+    assert_eq!(
+        fs::read(project.join("upstream")).unwrap(),
+        b"upstream only\n"
+    );
+    assert_eq!(objects(&remote), remote_objects);
+
+    let offline = root.join("offline.git");
+    fs::rename(&remote, &offline).unwrap();
+    fs::write(project.join("upstream"), b"later editor write").unwrap();
+    assert_eq!(success(update(key, true)), output);
+    rejects(update(key, false), "request key reused");
+    assert_eq!(repo.status().unwrap(), after);
+    assert_eq!(
+        fs::read(project.join("upstream")).unwrap(),
+        b"later editor write"
+    );
+    fs::rename(&offline, &remote).unwrap();
+    success(editor_cli(&[
+        "--experimental",
+        "git",
+        "push",
+        "--upstream",
+        "origin/main",
+    ]));
+    let ancestry = text(git(
+        &remote,
+        &["rev-list", "--parents", "--max-count=2", "refs/heads/main"],
+        b"",
+    ));
+    let parent_pairs: Vec<Vec<_>> = ancestry
+        .lines()
+        .map(|line| line.split_whitespace().collect())
+        .collect();
+    assert_eq!(parent_pairs.len(), 2);
+    assert_eq!((parent_pairs[0].len(), parent_pairs[1].len()), (2, 2));
+    assert_eq!(parent_pairs[0][1], parent_pairs[1][0]);
+    assert_eq!(
+        parent_pairs[1][1],
+        observed_git.to_string().strip_prefix("sha1:").unwrap()
+    );
+    assert_eq!(
+        git(&remote, &["show", "refs/heads/main:upstream"], b""),
+        b"upstream only\n"
+    );
+    git(&remote, &["fsck", "--strict"], b"");
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

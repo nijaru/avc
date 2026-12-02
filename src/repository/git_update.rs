@@ -76,7 +76,7 @@ pub(super) fn read_update(
     let observed = Id::from_bytes(&observed)?;
     let (replay, merge_parent) = match (replay, merged) {
         (Some(bytes), merged) => {
-            if bytes.len() > 110 + 66 * MAX_REPLAY {
+            if bytes.len() > MAX_REPLAY_SCOPE {
                 return Err(invalid("Git update replay scope exceeds its limit"));
             }
             let scope = RestackScope::decode(bytes)?;
@@ -145,7 +145,11 @@ pub(super) fn read_update(
     })
 }
 
-fn verify_replay_lineage(connection: &Connection, scope: &RestackScope, root: Id) -> Result<()> {
+pub(super) fn verify_replay_lineage(
+    connection: &Connection,
+    scope: &RestackScope,
+    root: Id,
+) -> Result<()> {
     let mut previous = scope.base();
     let mut rewritten = scope.onto();
     let mut arrived = None;
@@ -260,21 +264,18 @@ impl<'a> PreparedUpdate<'a> {
                     prepared.objects,
                 )
             }
-            GitUpdateMode::Advance | GitUpdateMode::Rebase => {
-                let rebase = mode == GitUpdateMode::Rebase;
-                let (revision, root, base) =
-                    prepare_advance(repo, previous, &observed, https, rebase)?;
-                if rebase {
-                    let prepared = repo.prepare_restack(previous, base, revision, true, None)?;
-                    (
-                        prepared.tip,
-                        prepared.root,
-                        Some(prepared.scope),
-                        prepared.objects,
-                    )
-                } else {
-                    (revision, root, None, StagedObjects::default())
-                }
+            GitUpdateMode::Rebase => {
+                let prepared = prepare_rebase(repo, previous, &observed, https)?;
+                (
+                    prepared.tip,
+                    prepared.root,
+                    Some(prepared.scope),
+                    prepared.objects,
+                )
+            }
+            GitUpdateMode::Advance => {
+                let (revision, root, _) = prepare_advance(repo, previous, &observed, https, false)?;
+                (revision, root, None, StagedObjects::default())
             }
         };
         Ok(Self {
@@ -573,6 +574,19 @@ impl crate::git::LinearSink for Continuation<'_> {
         }
     }
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn prepare_rebase(
+    repo: &Repository,
+    previous: Id,
+    observed: &TrackedGit,
+    https: &crate::git::GitHttpsOptions,
+) -> Result<restack::PreparedRestack> {
+    let (onto, _, base) = prepare_advance(repo, previous, observed, https, true)?;
+    repo.prepare_restack(previous, base, onto, true, None)
+}
+
+pub(super) const MAX_REPLAY_SCOPE: usize = 110 + 66 * MAX_REPLAY;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn prepare_advance(

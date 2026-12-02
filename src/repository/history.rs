@@ -330,6 +330,14 @@ pub(super) fn undo_selection(
     }
     if matches!(
         original.operation,
+        Operation::MergePrepare { .. } | Operation::MergeCancel { .. }
+    ) {
+        return Err(invalid(
+            "undo cannot change merge preparation state; use merge --cancel",
+        ));
+    }
+    if matches!(
+        original.operation,
         Operation::BranchAdvance { .. } | Operation::BranchMerge { .. }
     ) {
         return Err(invalid("undo cannot reverse a workspace advance or merge"));

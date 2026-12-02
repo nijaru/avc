@@ -149,7 +149,11 @@ impl Repository {
             expected_generation,
             request_key,
             Vec::new(),
-            Mutation::Branch { action, name },
+            Mutation::Branch {
+                action,
+                name,
+                lost: false,
+            },
         )
     }
 }

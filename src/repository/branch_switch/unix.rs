@@ -121,6 +121,7 @@ pub(super) fn start(
         return Err(Error::RequestKeyReuse(key.to_owned()));
     }
     require_no_pending(&ctx.repo.connection, Some(ctx.repo.worktree))?;
+    require_no_merge(&ctx.repo.connection, ctx.repo.worktree)?;
     let (from, previous) = ctx.repo.branch_context()?;
     if previous.as_ref() == Some(target) {
         return Ok(None);
@@ -134,6 +135,7 @@ pub(super) fn pin_native(project: &Path) -> Result<BranchAdvanceBasis> {
     let ctx = Context::open(project)?;
     require_no_pending(&ctx.repo.connection, Some(ctx.repo.worktree))?;
     let (from, branch) = ctx.repo.branch_context()?;
+    require_no_merge(&ctx.repo.connection, ctx.repo.worktree)?;
     let branch = branch.ok_or_else(|| invalid("attach a branch before pulling"))?;
     history::require_clean_selection(&ctx.repo.connection, from)?;
     Ok(BranchAdvanceBasis {
@@ -178,6 +180,7 @@ fn prepare_native(
 ) -> Result<Option<Prepared>> {
     require_no_pending(&ctx.repo.connection, Some(ctx.repo.worktree))?;
     let (from, branch) = ctx.repo.branch_context()?;
+    require_no_merge(&ctx.repo.connection, ctx.repo.worktree)?;
     if let Some(pin) = basis
         && (ctx.physical_scope().as_flattened() != pin.physical
             || ctx.repo.worktree != pin.worktree
@@ -225,6 +228,7 @@ fn prepare_native(
             previous: Some(target.clone()),
             target,
             upstream: None,
+            preparation: None,
         },
         Admission::Retained,
     )
@@ -242,7 +246,7 @@ pub(super) fn merge_native(
     history::validate_authoring(author, message)?;
     let mut ctx = Context::open(project)?;
     if let Some(prior) = ctx.repo.selection_receipt(key)? {
-        if matches!(prior.operation, Operation::BranchMerge { parent: observed, .. } if observed == parent)
+        if matches!(prior.operation, Operation::BranchMerge { parent: observed, preparation: None, .. } if observed == parent)
             && history::authoring_matches(
                 &ctx.repo.connection,
                 &prior,
@@ -267,19 +271,48 @@ fn prepare_merge(
     message: &str,
     key: &str,
 ) -> Result<Option<Prepared>> {
-    require_no_pending(&ctx.repo.connection, Some(ctx.repo.worktree))?;
-    let (from, branch) = ctx.repo.branch_context()?;
-    let target = branch.ok_or_else(|| invalid("attach a branch before merging"))?;
-    let head = switch_revision(from)?;
-    history::require_clean_selection(&ctx.repo.connection, from)?;
-    let base = ctx.repo.merge_base(head, parent)?;
-    let history_limits = Limits {
+    let Some(candidate) = compose_merge(&ctx.repo, parent)? else {
+        return Ok(None);
+    };
+    if candidate.unresolved {
+        return Err(invalid(
+            "merge has unresolved conflicts; no files or selection changed. Use merge --prepare REVISION to save the candidate for resolution",
+        ));
+    }
+    prepare_merge_move(ctx, key, candidate.move_spec, None, author, message).map(Some)
+}
+
+struct MergeCandidate {
+    base: Id,
+    unresolved: bool,
+    move_spec: MergeMove,
+}
+
+struct MergeMove {
+    from: Selection,
+    target: BranchName,
+    parent: Id,
+    root: Id,
+    engine: Engine,
+}
+
+fn history_limits() -> Limits {
+    Limits {
         bytes: usize::MAX,
         ..limits()
-    };
+    }
+}
+
+fn compose_merge(repo: &Repository, parent: Id) -> Result<Option<MergeCandidate>> {
+    require_no_pending(&repo.connection, Some(repo.worktree))?;
+    require_no_merge(&repo.connection, repo.worktree)?;
+    let (from, branch) = repo.branch_context()?;
+    let target = branch.ok_or_else(|| invalid("attach a branch before merging"))?;
+    let head = switch_revision(from)?;
+    history::require_clean_selection(&repo.connection, from)?;
+    let base = repo.merge_base(head, parent)?;
     if base.revision == parent {
-        ctx.repo
-            .verify_graph([head], history_limits, |_| Ok(None))?;
+        repo.verify_graph([head], history_limits(), |_| Ok(None))?;
         return Ok(None);
     }
     if base.revision == head {
@@ -287,26 +320,160 @@ fn prepare_merge(
             "the requested revision is a fast-forward; use branch advance",
         ));
     }
-    let mut engine = ctx
-        .repo
-        .load_roots([base.root, from.root, base.right_root])?;
+    let mut engine = repo.load_roots([base.root, from.root, base.right_root])?;
     let merged = engine.merge(
         base.root,
         from.root,
         base.right_root,
         crate::engine::MergeBudget::default(),
     )?;
-    if merged.unresolved {
+    Ok(Some(MergeCandidate {
+        base: base.revision,
+        unresolved: merged.unresolved,
+        move_spec: MergeMove {
+            from,
+            target,
+            parent,
+            root: merged.root,
+            engine,
+        },
+    }))
+}
+
+pub(super) fn draft_merge(project: &Path, parent: Id, key: &str) -> Result<SelectionReceipt> {
+    check_key(key)?;
+    let mut ctx = Context::open(project)?;
+    if let Some(prior) = ctx.repo.selection_receipt(key)? {
+        return match prior.operation {
+            Operation::MergePrepare {
+                parent: recorded, ..
+            } if recorded == parent => Ok(prior),
+            _ => Err(Error::RequestKeyReuse(key.to_owned())),
+        };
+    }
+    let candidate = compose_merge(&ctx.repo, parent)?
+        .ok_or_else(|| invalid("branch already contains the requested revision"))?;
+    if !candidate.unresolved {
         return Err(invalid(
-            "merge has unresolved conflicts; no files or selection changed. Use history merge-base and source merge to inspect and resolve the candidate",
+            "merge is conflict-free; use merge REVISION -m MESSAGE",
+        ));
+    }
+    let MergeMove {
+        from,
+        target,
+        root,
+        engine,
+        ..
+    } = candidate.move_spec;
+    let records = collect_closure([root], |id| encode_bounded(engine.object(id)?))?;
+    engine.verify(root, limits())?;
+    let records = ctx.repo.prepare_objects(records)?;
+    ctx.guard(&ctx.repo.connection)?;
+    ctx.repo.publish(
+        from.generation,
+        key,
+        records,
+        Mutation::MergePrepare {
+            name: &target,
+            base: candidate.base,
+            parent,
+            root,
+        },
+    )
+}
+
+pub(super) fn finish_merge(
+    project: &Path,
+    preparation: &str,
+    author: &str,
+    message: &str,
+    key: &str,
+) -> Result<SelectionReceipt> {
+    check_key(key)?;
+    check_key(preparation)?;
+    history::validate_authoring(author, message)?;
+    let mut ctx = Context::open(project)?;
+    if let Some(prior) = ctx.repo.selection_receipt(key)? {
+        if let Operation::BranchMerge {
+            parent,
+            preparation: Some(ref prepared),
+            ..
+        } = prior.operation
+            && prepared == preparation
+            && history::authoring_matches(
+                &ctx.repo.connection,
+                &prior,
+                author,
+                message,
+                Authoring::Merge { parent },
+            )?
+        {
+            return Ok(prior);
+        }
+        return Err(Error::RequestKeyReuse(key.to_owned()));
+    }
+    prepare_resolution(&mut ctx, preparation, author, message, key)?.apply(&mut ctx)
+}
+
+fn prepare_resolution(
+    ctx: &mut Context,
+    preparation: &str,
+    author: &str,
+    message: &str,
+    key: &str,
+) -> Result<Prepared> {
+    let from = ctx.repo.status()?;
+    let draft = require_merge(&ctx.repo.connection, ctx.repo.worktree, preparation, from)?;
+    let Operation::MergePrepare {
+        name: target,
+        parent,
+        ..
+    } = draft.operation
+    else {
+        return Err(invalid("invalid merge preparation kind"));
+    };
+    let engine = ctx.repo.load_roots([draft.before.root, from.root])?;
+    let root = from.root;
+    prepare_merge_move(
+        ctx,
+        key,
+        MergeMove {
+            from,
+            target,
+            parent,
+            root,
+            engine,
+        },
+        Some(preparation.to_owned()),
+        author,
+        message,
+    )
+}
+
+fn prepare_merge_move(
+    ctx: &mut Context,
+    key: &str,
+    movement: MergeMove,
+    preparation: Option<String>,
+    author: &str,
+    message: &str,
+) -> Result<Prepared> {
+    let MergeMove {
+        from,
+        target,
+        parent,
+        root,
+        engine,
+    } = movement;
+    let mut records = collect_closure([root], |id| encode_bounded(engine.object(id)?))?;
+    if records.keys().any(|id| id.kind == crate::CONFLICT_KIND) {
+        return Err(invalid(
+            "merge still has unresolved conflicts; inspect with avc show and resolve the saved source",
         ));
     }
     let (tip, raw) = history::prepare(
         &ctx.repo.connection,
-        Selection {
-            root: merged.root,
-            ..from
-        },
+        Selection { root, ..from },
         author,
         message,
         Authoring::Merge { parent },
@@ -314,7 +481,7 @@ fn prepare_merge(
     // The proposed revision owns both complete input histories. Validate it
     // in that context without loading unrelated historical source into RAM.
     let revision = Object::decode(tip, &raw)?;
-    ctx.repo.verify_graph([tip], history_limits, |id| {
+    ctx.repo.verify_graph([tip], history_limits(), |id| {
         if id == tip {
             return Ok(Some(Cow::Borrowed(&revision)));
         }
@@ -324,7 +491,6 @@ fn prepare_merge(
             Err(error) => Err(error.into()),
         }
     })?;
-    let mut records = collect_closure([merged.root], |id| encode_bounded(engine.object(id)?))?;
     records.insert(tip, raw);
     let records = ctx.repo.prepare_objects(records)?;
     prepare_move(
@@ -332,10 +498,11 @@ fn prepare_merge(
         key,
         MoveSpec {
             from,
-            to: next(from, tip, merged.root)?,
+            to: next(from, tip, root)?,
             previous: Some(target.clone()),
             target,
             upstream: None,
+            preparation,
         },
         Admission::Merge {
             parent,
@@ -343,7 +510,6 @@ fn prepare_merge(
             records,
         },
     )
-    .map(Some)
 }
 
 pub(super) fn advance(
@@ -380,6 +546,7 @@ fn prepare_git(
         previous: Some(target.clone()),
         target,
         upstream: Some((upstream.clone(), observed.tip)),
+        preparation: None,
     };
     prepare_move(ctx, key, spec, Admission::Git(continuation))
 }
@@ -390,6 +557,7 @@ struct MoveSpec {
     previous: Option<BranchName>,
     target: BranchName,
     upstream: Option<(RefName, RefValue)>,
+    preparation: Option<String>,
 }
 
 enum Admission {
@@ -443,6 +611,7 @@ fn prepare(
             previous,
             target: target.clone(),
             upstream: None,
+            preparation: None,
         },
         Admission::Retained,
     )
@@ -471,7 +640,12 @@ fn prepare_move(
         previous,
         target,
         upstream,
+        preparation,
     } = spec;
+    let live_basis = history::authored_root(&ctx.repo.connection, from.revision)?;
+    if preparation.is_none() && from.root != live_basis {
+        return Err(invalid("workspace move requires the authored selection"));
+    }
     let (engine, merge_parent, records, continuation) = match admission {
         Admission::Merge {
             parent,
@@ -491,7 +665,7 @@ fn prepare_move(
             None,
         ),
     };
-    let changes = changes(&engine, from, to)?;
+    let changes = changes(&engine, live_basis, to.root)?;
     // Verify every affected path before creating the lease or doing any live
     // effects. The later post-rename checks remain essential, not redundant.
     let mut files = Vec::with_capacity(changes.len());
@@ -573,6 +747,8 @@ fn prepare_move(
         to,
         upstream,
         merge_parent,
+        preparation,
+        live_basis,
         physical: ctx.physical(&stage),
         files: files.iter().flat_map(Witness::encode).collect(),
     };
@@ -599,8 +775,8 @@ pub(super) fn resume(project: &Path) -> Result<SelectionReceipt> {
     if plan.physical != ctx.physical(&stage) {
         return Err(invalid("pending switch escrow was replaced"));
     }
-    let engine = ctx.repo.load_roots([plan.from.root, plan.to.root])?;
-    let changes = changes(&engine, plan.from, plan.to)?;
+    let engine = ctx.repo.load_roots([plan.live_basis, plan.to.root])?;
+    let changes = changes(&engine, plan.live_basis, plan.to.root)?;
     let files = plan
         .files
         .as_chunks::<FILE_WITNESS>()
@@ -659,8 +835,8 @@ impl Plan {
             .transpose()?;
         let merge_parent = self.merge_parent.map(Id::to_bytes).transpose()?;
         tx.execute(
-            "INSERT INTO branch_switches (request_key, worktree, target, previous, generation, before_revision, after_revision, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12, ?13, ?14)",
+            "INSERT INTO branch_switches (request_key, worktree, target, previous, generation, before_revision, after_revision, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 self.key,
                 self.worktree,
@@ -676,6 +852,8 @@ impl Plan {
                 self.upstream.as_ref().map(|(_, pin)| pin.generation as i64),
                 pin.as_ref().map(|id| id.as_slice()),
                 merge_parent.as_ref().map(|id| id.as_slice()),
+                self.from.root.to_bytes()?.as_slice(),
+                self.preparation,
             ],
         )?;
         tx.commit()?;
@@ -689,6 +867,11 @@ impl Plan {
                 expected: self.from.generation,
                 actual: current.generation,
             });
+        }
+        if let Some(preparation) = &self.preparation {
+            require_merge(connection, self.worktree, preparation, current)?;
+        } else {
+            require_no_merge(connection, self.worktree)?;
         }
         if branch::attached(connection, self.worktree)? != self.previous {
             return Err(invalid("branch switch departure attachment changed"));
@@ -724,8 +907,8 @@ impl Plan {
     }
 }
 
-fn changes(engine: &Engine, from: Selection, to: Selection) -> Result<Vec<Difference>> {
-    let mut changes = engine.diff_with_limit(from.root, to.root, MAX_FILES)?;
+fn changes(engine: &Engine, from: Id, to: Id) -> Result<Vec<Difference>> {
+    let mut changes = engine.diff_with_limit(from, to, MAX_FILES)?;
     // Retained witness slots are indexed by sorted raw paths, independent of
     // the engine's traversal order.
     changes.sort_unstable_by(|left, right| left.path.cmp(&right.path));
@@ -921,6 +1104,9 @@ fn finish(ctx: &mut Context, plan: &Plan, stage: &Stage) -> Result<SelectionRece
     // Release the guards, freeze the departure, and advance selection and
     // journal together. No other SQLite writer can see the lease released early.
     plan.set_state(&tx, 1)?;
+    if let Some(preparation) = &plan.preparation {
+        close_merge(&tx, plan.worktree, preparation)?;
+    }
     if plan.switches_attachment() {
         if let Some(previous) = &plan.previous {
             branch::apply(

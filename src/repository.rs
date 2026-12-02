@@ -42,7 +42,7 @@ pub const MAX_OBJECTS: usize = 100_000;
 const MAX_REQUEST_BYTES: usize = 1024;
 const APPLICATION_ID: i64 = 0x41564331;
 // Native peer receipts do not change the portable history framing.
-const SCHEMA_VERSION: i64 = 36;
+const SCHEMA_VERSION: i64 = 37;
 const PRIMARY_WORKTREE: i64 = 1;
 
 mod backup;
@@ -341,6 +341,15 @@ pub enum Operation {
     BranchMerge {
         name: BranchName,
         parent: Id,
+        preparation: Option<String>,
+    },
+    MergePrepare {
+        name: BranchName,
+        base: Id,
+        parent: Id,
+    },
+    MergeCancel {
+        preparation: String,
     },
     GitAdvanceHere {
         branch: BranchName,
@@ -374,6 +383,8 @@ impl Operation {
             Self::BranchSwitch { .. } => "branch-switch",
             Self::BranchAdvance { .. } => "branch-advance",
             Self::BranchMerge { .. } => "branch-merge",
+            Self::MergePrepare { .. } => "merge-prepare",
+            Self::MergeCancel { .. } => "merge-cancel",
             Self::GitAdvanceHere { .. } => "git-advance-here",
             Self::GitBranchUpdate(update) => {
                 if update.arrival {
@@ -403,24 +414,26 @@ impl Operation {
         match self {
             Self::Rebase { onto } => Some(*onto),
             Self::RevertSource { target } => Some(*target),
+            Self::MergePrepare { base, .. } => Some(*base),
             _ => None,
         }
     }
     fn merge_parent(&self) -> Option<Id> {
         match self {
-            Self::MergeCommit { parent } => Some(*parent),
+            Self::MergeCommit { parent } | Self::MergePrepare { parent, .. } => Some(*parent),
             _ => None,
         }
     }
     fn branch_name(&self) -> Option<&str> {
         match self {
-            Self::Branch { name, .. } => Some(name.as_str()),
+            Self::Branch { name, .. } | Self::MergePrepare { name, .. } => Some(name.as_str()),
             _ => None,
         }
     }
     fn undo_target(&self) -> Option<&str> {
         match self {
             Self::Undo { target } => Some(target),
+            Self::MergeCancel { preparation } => Some(preparation),
             _ => None,
         }
     }
@@ -489,6 +502,16 @@ enum Mutation<'a> {
     Branch {
         action: BranchAction,
         name: &'a BranchName,
+        lost: bool,
+    },
+    MergePrepare {
+        name: &'a BranchName,
+        base: Id,
+        parent: Id,
+        root: Id,
+    },
+    MergeCancel {
+        preparation: &'a str,
     },
     Rebase {
         onto: Id,
@@ -527,12 +550,22 @@ impl Mutation<'_> {
             Self::RevertSource { target, .. } => Operation::RevertSource { target },
             Self::Restack { scope, .. } => scope.operation(),
             Self::Select { revision } => Operation::Select { revision },
-            Self::Branch { action, name } => Operation::Branch {
+            Self::Branch { action, name, .. } => Operation::Branch {
                 action,
                 name: name.clone(),
             },
             Self::Undo { target } => Operation::Undo {
                 target: target.to_owned(),
+            },
+            Self::MergePrepare {
+                name, base, parent, ..
+            } => Operation::MergePrepare {
+                name: name.clone(),
+                base,
+                parent,
+            },
+            Self::MergeCancel { preparation } => Operation::MergeCancel {
+                preparation: preparation.to_owned(),
             },
         }
     }
@@ -912,8 +945,46 @@ impl Repository {
         let next = expected
             .checked_add(1)
             .ok_or(Error::Limit("generation exhausted"))?;
+        if !matches!(
+            mutation,
+            Mutation::Source {
+                empty_only: false,
+                ..
+            } | Mutation::MergeCancel { .. }
+                | Mutation::Branch {
+                    action: BranchAction::Detach,
+                    lost: true,
+                    ..
+                }
+        ) {
+            branch_switch::require_no_merge(&tx, self.worktree)?;
+        }
         install(&tx)?;
         let after = match mutation {
+            Mutation::MergePrepare { name, root, .. } => {
+                if branch::attached(&tx, self.worktree)?.as_ref() != Some(name) {
+                    return Err(invalid("merge preparation lost its branch attachment"));
+                }
+                history::require_clean_selection(&tx, before)?;
+                tx.execute(
+                    "INSERT INTO merge_drafts (worktree, preparation) VALUES (?1, ?2)",
+                    params![self.worktree, request_key],
+                )?;
+                Selection {
+                    root,
+                    generation: next as u64,
+                    ..before
+                }
+            }
+            Mutation::MergeCancel { preparation } => {
+                let draft = branch_switch::require_merge(&tx, self.worktree, preparation, before)?;
+                branch_switch::close_merge(&tx, self.worktree, preparation)?;
+                Selection {
+                    root: draft.before.root,
+                    generation: next as u64,
+                    ..before
+                }
+            }
             Mutation::ImportHistory { root, revision, .. } => Selection {
                 root,
                 revision,
@@ -931,7 +1002,15 @@ impl Repository {
                     generation: next as u64,
                 }
             }
-            Mutation::Branch { action, name } => {
+            Mutation::Branch { action, name, lost } => {
+                if lost {
+                    // Explicit release of a lost linked directory retains its
+                    // selected and previous resolutions, but no longer reserves the branch.
+                    tx.execute(
+                        "DELETE FROM merge_drafts WHERE worktree = ?1",
+                        [self.worktree],
+                    )?;
+                }
                 branch::apply(&tx, self.worktree, before, action, name)?;
                 Selection {
                     generation: next as u64,
@@ -1103,6 +1182,14 @@ impl Repository {
             }
             return self.reconcile_hunk_commit(prior, scope, author, message);
         }
+        if let Mutation::MergeCancel { preparation } = mutation {
+            return match &prior.operation {
+                Operation::MergeCancel {
+                    preparation: recorded,
+                } if recorded == preparation => Ok(prior),
+                _ => Err(Error::RequestKeyReuse(prior.request_key)),
+            };
+        }
         if let Mutation::RevertSource { target, .. } = mutation {
             return revert::reconcile(prior, expected, target);
         }
@@ -1141,7 +1228,7 @@ impl Repository {
                         action: old,
                         name: previous,
                     },
-                    Mutation::Branch { action, name },
+                    Mutation::Branch { action, name, .. },
                 ) => *old == action && previous == name,
                 (Operation::Undo { target: previous }, Mutation::Undo { target }) => {
                     previous == target
@@ -1208,6 +1295,8 @@ CREATE TABLE branch_switches (
     generation INTEGER NOT NULL CHECK(generation BETWEEN 0 AND 9223372036854775806),
     before_revision BLOB NOT NULL REFERENCES objects(id),
     after_revision BLOB NOT NULL REFERENCES objects(id),
+    before_root BLOB NOT NULL REFERENCES objects(id),
+    preparation TEXT REFERENCES operations(request_key) CHECK(preparation IS NULL OR merge_parent IS NOT NULL),
     physical BLOB NOT NULL CHECK(length(physical) = 64),
     files BLOB NOT NULL CHECK(length(files) <= 28672 AND length(files) % 56 = 0),
     checksum BLOB NOT NULL CHECK(length(checksum) = 32),
@@ -1234,6 +1323,7 @@ CREATE TRIGGER switch_plan_state BEFORE UPDATE ON branch_switches
 WHEN OLD.state != 0 OR NEW.state NOT IN (1, 2) OR NEW.request_key != OLD.request_key
     OR NEW.worktree != OLD.worktree OR NEW.target != OLD.target OR NEW.previous IS NOT OLD.previous
     OR NEW.generation != OLD.generation OR NEW.before_revision != OLD.before_revision
+    OR NEW.before_root != OLD.before_root OR NEW.preparation IS NOT OLD.preparation
     OR NEW.after_revision != OLD.after_revision OR NEW.physical != OLD.physical
     OR NEW.files != OLD.files OR NEW.checksum != OLD.checksum
     OR NEW.upstream IS NOT OLD.upstream OR NEW.upstream_generation IS NOT OLD.upstream_generation
@@ -1247,6 +1337,18 @@ BEGIN SELECT RAISE(ABORT, 'branch switch pending; resume or abort in the affecte
 CREATE TRIGGER switch_target_lease BEFORE UPDATE ON branches
 WHEN EXISTS(SELECT 1 FROM branch_switches WHERE target = OLD.name AND state = 0)
 BEGIN SELECT RAISE(ABORT, 'branch reserved by a pending switch'); END;
+CREATE TABLE merge_drafts (
+    worktree INTEGER PRIMARY KEY REFERENCES selection(worktree),
+    preparation TEXT NOT NULL UNIQUE REFERENCES operations(request_key) DEFERRABLE INITIALLY DEFERRED
+) STRICT;
+CREATE TRIGGER merge_draft_no_update BEFORE UPDATE ON merge_drafts
+BEGIN SELECT RAISE(ABORT, 'immutable merge preparation'); END;
+CREATE TRIGGER merge_draft_head BEFORE UPDATE OF revision ON selection
+WHEN OLD.revision IS NOT NEW.revision AND EXISTS(SELECT 1 FROM merge_drafts WHERE worktree = OLD.worktree)
+BEGIN SELECT RAISE(ABORT, 'finish or cancel the active merge first'); END;
+CREATE TRIGGER merge_draft_branch BEFORE UPDATE ON branches
+WHEN EXISTS(SELECT 1 FROM merge_drafts WHERE worktree IN (OLD.worktree, NEW.worktree))
+BEGIN SELECT RAISE(ABORT, 'finish or cancel the active merge first'); END;
 CREATE TABLE git_origins (
     revision BLOB PRIMARY KEY REFERENCES objects(id),
     commit_oid BLOB NOT NULL CHECK(length(commit_oid) = 21 AND substr(commit_oid,1,1) = X'01'),
@@ -1264,7 +1366,7 @@ CREATE TABLE git_exports (
 ) STRICT;
 CREATE TABLE operations (
     request_key TEXT PRIMARY KEY CHECK(length(CAST(request_key AS BLOB)) BETWEEN 1 AND 1024),
-    kind TEXT NOT NULL CHECK(kind IN ('source', 'capture', 'commit', 'commit-worktree', 'commit-hunks', 'merge-commit', 'amend', 'rebase', 'revert-source', 'restack', 'import-history', 'import-git', 'undo', 'select', 'branch-new', 'branch-attach', 'branch-detach', 'branch-switch', 'branch-advance', 'branch-merge', 'git-advance-here', 'git-update-arrive', 'git-update-depart', 'ref-set', 'receive-history', 'sync-history', 'fetch-git', 'track-git', 'refresh-git', 'push-git')),
+    kind TEXT NOT NULL CHECK(kind IN ('source', 'capture', 'commit', 'commit-worktree', 'commit-hunks', 'merge-commit', 'amend', 'rebase', 'revert-source', 'restack', 'import-history', 'import-git', 'undo', 'select', 'branch-new', 'branch-attach', 'branch-detach', 'branch-switch', 'branch-advance', 'branch-merge', 'merge-prepare', 'merge-cancel', 'git-advance-here', 'git-update-arrive', 'git-update-depart', 'ref-set', 'receive-history', 'sync-history', 'fetch-git', 'track-git', 'refresh-git', 'push-git')),
     before_root BLOB REFERENCES objects(id),
     before_generation INTEGER CHECK(before_generation >= 0),
     before_revision BLOB REFERENCES objects(id),
@@ -1290,7 +1392,7 @@ CREATE TABLE operations (
     push_oid BLOB CHECK(length(push_oid) = 21 AND substr(push_oid, 1, 1) = X'01'),
     worktree INTEGER REFERENCES worktrees(worktree),
     branch_name TEXT COLLATE BINARY CHECK(length(CAST(branch_name AS BLOB)) BETWEEN 1 AND 1024),
-    CHECK((kind IN ('branch-new', 'branch-attach', 'branch-detach', 'branch-switch', 'branch-advance', 'branch-merge', 'git-advance-here', 'git-update-arrive', 'git-update-depart')) = (branch_name IS NOT NULL)),
+    CHECK((kind IN ('branch-new', 'branch-attach', 'branch-detach', 'branch-switch', 'branch-advance', 'branch-merge', 'merge-prepare', 'git-advance-here', 'git-update-arrive', 'git-update-depart')) = (branch_name IS NOT NULL)),
     UNIQUE(worktree, request_key),
     FOREIGN KEY(worktree, undo_target) REFERENCES operations(worktree, request_key),
     CHECK((worktree IS NOT NULL) = (after_generation IS NOT NULL)),
@@ -1306,12 +1408,12 @@ CREATE TABLE operations (
           (kind != 'track-git' AND git_remote IS NULL AND git_branch IS NULL)),
     CHECK(kind != 'refresh-git' OR before_ref_generation IS NOT NULL),
     CHECK((kind = 'restack' AND restack_scope IS NOT NULL) OR (kind != 'restack' AND restack_scope IS NULL)),
-    CHECK((kind = 'merge-commit' AND merge_parent IS NOT NULL) OR (kind != 'merge-commit' AND merge_parent IS NULL)),
+    CHECK((kind IN ('merge-commit', 'merge-prepare')) = (merge_parent IS NOT NULL)),
     CHECK((kind = 'import-history' AND import_origins IS NOT NULL) OR (kind != 'import-history' AND import_origins IS NULL)),
     CHECK((kind IN ('capture', 'commit-worktree')) = (capture_scope IS NOT NULL)),
     CHECK((kind IN ('import-git', 'fetch-git', 'track-git', 'refresh-git') AND git_commit IS NOT NULL) OR (kind NOT IN ('import-git', 'fetch-git', 'track-git', 'refresh-git') AND git_commit IS NULL)),
-    CHECK((kind IN ('rebase', 'revert-source')) = (target_revision IS NOT NULL)),
-    CHECK((kind = 'undo' AND undo_target IS NOT NULL) OR (kind != 'undo' AND undo_target IS NULL)),
+    CHECK((kind IN ('rebase', 'revert-source', 'merge-prepare')) = (target_revision IS NOT NULL)),
+    CHECK((kind IN ('undo', 'merge-cancel')) = (undo_target IS NOT NULL)),
     CHECK((kind IN ('source', 'capture') AND before_revision IS after_revision) OR
           (kind = 'commit' AND before_root = after_root AND after_revision IS NOT NULL AND before_revision IS NOT after_revision) OR
           (kind = 'commit-worktree' AND before_root != after_root AND after_revision IS NOT NULL AND before_revision IS NOT after_revision) OR
@@ -1324,9 +1426,15 @@ CREATE TABLE operations (
           (kind = 'revert-source' AND before_root != after_root AND before_revision IS NOT NULL AND before_revision IS after_revision) OR
           (kind = 'select' AND after_revision IS NOT NULL) OR
           (kind IN ('branch-switch', 'branch-advance', 'branch-merge', 'git-advance-here') AND before_revision IS NOT NULL AND after_revision IS NOT NULL) OR
-          (branch_name IS NOT NULL AND kind NOT IN ('branch-switch', 'branch-advance', 'branch-merge', 'git-advance-here') AND before_root = after_root AND before_revision IS NOT NULL AND before_revision IS after_revision) OR
+          (kind IN ('merge-prepare', 'merge-cancel') AND before_revision IS NOT NULL AND before_revision IS after_revision) OR
+          (branch_name IS NOT NULL AND kind NOT IN ('branch-switch', 'branch-advance', 'branch-merge', 'merge-prepare', 'git-advance-here') AND before_root = after_root AND before_revision IS NOT NULL AND before_revision IS after_revision) OR
           kind IN ('undo', 'ref-set', 'receive-history', 'sync-history', 'fetch-git', 'track-git', 'refresh-git', 'push-git'))
 ) STRICT;
+CREATE TRIGGER merge_prepare_scope BEFORE INSERT ON operations
+WHEN NEW.kind = 'merge-prepare' AND NOT EXISTS (
+    SELECT 1 FROM merge_drafts m JOIN branches b ON b.worktree = m.worktree
+    WHERE m.worktree = NEW.worktree AND m.preparation = NEW.request_key AND b.name = NEW.branch_name
+) BEGIN SELECT RAISE(ABORT, 'merge preparation requires its active worktree'); END;
 CREATE TRIGGER switch_request_scope BEFORE INSERT ON operations
 WHEN (NEW.kind IN ('branch-switch', 'branch-advance', 'branch-merge', 'git-advance-here')) != EXISTS(
     SELECT 1 FROM branch_switches WHERE request_key = NEW.request_key
@@ -1334,7 +1442,7 @@ WHEN (NEW.kind IN ('branch-switch', 'branch-advance', 'branch-merge', 'git-advan
 OR (NEW.kind IN ('branch-switch', 'branch-advance', 'branch-merge', 'git-advance-here') AND NOT EXISTS (
     SELECT 1 FROM branch_switches WHERE request_key = NEW.request_key AND state = 1
         AND worktree = NEW.worktree AND generation = NEW.before_generation AND target = NEW.branch_name
-        AND before_revision = NEW.before_revision AND after_revision = NEW.after_revision
+        AND before_root = NEW.before_root AND before_revision = NEW.before_revision AND after_revision = NEW.after_revision
         AND NEW.kind = CASE WHEN upstream IS NOT NULL THEN 'git-advance-here'
                             WHEN merge_parent IS NOT NULL THEN 'branch-merge'
                             WHEN previous IS target THEN 'branch-advance'
@@ -1626,7 +1734,9 @@ fn receipt(connection: &Connection, key: &str, worktree: Option<i64>) -> Result<
         kind.as_str(),
         "branch-switch" | "branch-advance" | "branch-merge" | "git-advance-here"
     );
-    if (branch_action.is_some() || git_update || workspace_move) != branch_name.is_some() {
+    if (branch_action.is_some() || git_update || workspace_move || kind == "merge-prepare")
+        != branch_name.is_some()
+    {
         return Err(invalid("receipt branch attachment name"));
     }
     if kind == "push-git" {
@@ -1680,16 +1790,18 @@ fn receipt(connection: &Connection, key: &str, worktree: Option<i64>) -> Result<
     if before.generation.checked_add(1) != Some(after.generation) {
         return Err(invalid("receipt generation step"));
     }
-    if (kind == "undo") != target.is_some() {
-        return Err(invalid("receipt undo target"));
+    if matches!(kind.as_str(), "undo" | "merge-cancel") != target.is_some() {
+        return Err(invalid("receipt selection operation target"));
     }
-    if (kind == "merge-commit") != merge_parent.is_some() {
+    if matches!(kind.as_str(), "merge-commit" | "merge-prepare") != merge_parent.is_some() {
         return Err(invalid("receipt merge parent"));
     }
     if (kind == "restack") != restack_scope.is_some() {
         return Err(invalid("receipt restack scope"));
     }
-    if matches!(kind.as_str(), "rebase" | "revert-source") != revision_target.is_some() {
+    if matches!(kind.as_str(), "rebase" | "revert-source" | "merge-prepare")
+        != revision_target.is_some()
+    {
         return Err(invalid("receipt target revision"));
     }
     if (kind == "import-git") != git_commit.is_some() {
@@ -1715,6 +1827,31 @@ fn receipt(connection: &Connection, key: &str, worktree: Option<i64>) -> Result<
         return Ok(Some(Receipt::Selection(SelectionReceipt {
             request_key: key.to_owned(),
             operation,
+            before,
+            after,
+        })));
+    }
+    if kind == "merge-prepare" {
+        let name = branch_name
+            .ok_or_else(|| invalid("missing merge branch"))?
+            .parse()?;
+        let parent = Id::from_bytes(&merge_parent.ok_or_else(|| invalid("missing merge parent"))?)?;
+        let base = Id::from_bytes(&revision_target.ok_or_else(|| invalid("missing merge base"))?)?;
+        if before.revision.is_none()
+            || before.revision != after.revision
+            || Some(parent) == before.revision
+            || Some(base) == before.revision
+            || base == parent
+            || [base, parent]
+                .iter()
+                .any(|id| id.kind != crate::REVISION_KIND)
+            || before.root != history::authored_root(connection, before.revision)?
+        {
+            return Err(invalid("invalid merge preparation receipt"));
+        }
+        return Ok(Some(Receipt::Selection(SelectionReceipt {
+            request_key: key.to_owned(),
+            operation: Operation::MergePrepare { name, base, parent },
             before,
             after,
         })));
@@ -1847,6 +1984,26 @@ fn receipt(connection: &Connection, key: &str, worktree: Option<i64>) -> Result<
                 .revision
                 .ok_or_else(|| invalid("selection receipt has no target revision"))?;
             Operation::Select { revision }
+        }
+        ("merge-cancel", None)
+            if before.revision.is_some() && before.revision == after.revision =>
+        {
+            let preparation =
+                target.ok_or_else(|| invalid("missing cancelled merge preparation"))?;
+            let draft = branch_switch::read_preparation(
+                connection,
+                owner.expect("selection receipt"),
+                &preparation,
+            )?;
+            if draft.before.root != after.root
+                || draft.before.revision != after.revision
+                || draft.after.generation > before.generation
+            {
+                return Err(invalid(
+                    "merge cancellation receipt mismatches its preparation",
+                ));
+            }
+            Operation::MergeCancel { preparation }
         }
         ("undo", None) => {
             let target = target.ok_or_else(|| invalid("receipt undo target"))?;

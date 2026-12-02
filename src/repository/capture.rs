@@ -171,16 +171,19 @@ pub struct CapturedSource {
 #[derive(Debug)]
 pub struct WorktreeStatus {
     pub selected: Selection,
+    pub basis: Id,
     pub differences: Vec<Difference>,
     pub observed: CaptureReport,
 }
 
-/// Both comparisons use the same pinned source and head. `live` is absent
+/// Both comparisons use one pinned worktree state. During merge preparation,
+/// live files are compared with the pre-merge authored root. `live` is absent
 /// when no filesystem observation was requested.
 #[derive(Debug)]
 pub struct StatusReport {
     pub selected: Selection,
     pub branch: Option<BranchName>,
+    pub merge_preparation: Option<SelectionReceipt>,
     pub saved: Vec<Difference>,
     pub live: Option<LiveStatus>,
 }
@@ -249,8 +252,8 @@ impl Repository {
     }
 
     /// Compare selected source to the authored head (or empty source at init),
-    /// and optionally inspect live paths against that same selection. Fully
-    /// verify the union of both retained roots within one closure budget.
+    /// and optionally inspect live paths against the live basis (saved source
+    /// normally, authored root during merge preparation). Verify both retained roots.
     pub fn inspect_status(project: &Path, live: Option<&CaptureScope>) -> Result<StatusReport> {
         Self::inspect_status_inner(project, live, false)
     }
@@ -267,15 +270,25 @@ impl Repository {
         discover: bool,
     ) -> Result<StatusReport> {
         let repo = Self::open_for_inspection(project)?;
-        let (selected, branch) = repo.branch_context()?;
+        let tx = repo.connection.unchecked_transaction()?;
+        let selected = selection(&tx, repo.worktree)?;
+        let branch = branch::attached(&tx, repo.worktree)?;
+        let merge_preparation = branch_switch::active_merge(&tx, repo.worktree, selected)?;
+        tx.commit()?;
         let ([head, root], mut engine) = repo.load_saved_pair(selected)?;
         let saved = engine.diff(head, root)?;
+        let basis = if merge_preparation.is_some() {
+            head
+        } else {
+            root
+        };
         let live = live
-            .map(|scope| compare_live(&mut engine, root, scope, discover))
+            .map(|scope| compare_live(&mut engine, basis, scope, discover))
             .transpose()?;
         Ok(StatusReport {
             selected,
             branch,
+            merge_preparation,
             saved,
             live,
         })
@@ -288,26 +301,40 @@ impl Repository {
         Ok((engine, roots))
     }
 
-    /// Read selected source and an ephemeral live candidate. The candidate is
-    /// not stored or selected. A later capture observes live files anew.
+    /// Read the comparison basis and an ephemeral live candidate. The candidate
+    /// is not stored or selected. A later capture observes live files anew.
     pub fn preview_worktree(project: &Path, scope: &CaptureScope) -> Result<(Engine, [Id; 2])> {
-        let (selected, mut engine) = Self::open_for_inspection(project)?.load()?;
-        let (observed, _) = observe_scope(&mut engine, selected.root, scope)?;
-        Ok((engine, [selected.root, observed.root]))
+        let repo = Self::open_for_inspection(project)?;
+        let (_, basis) = repo.live_basis()?;
+        let mut engine = repo.load_root(basis)?;
+        let (observed, _) = observe_scope(&mut engine, basis, scope)?;
+        Ok((engine, [basis, observed.root]))
     }
 
-    /// Compare a bounded live scope to the exact selected source using capture's
+    fn live_basis(&self) -> Result<(Selection, Id)> {
+        let tx = self.connection.unchecked_transaction()?;
+        let selected = selection(&tx, self.worktree)?;
+        let basis = branch_switch::active_merge(&tx, self.worktree, selected)?
+            .map_or(selected.root, |draft| draft.before.root);
+        tx.commit()?;
+        Ok((selected, basis))
+    }
+
+    /// Compare a bounded live scope to the live comparison basis using capture's
     /// observation policy. Neither repository state nor live files are updated.
     /// A later capture is a new observation, not confirmation of these bytes.
     pub fn inspect_worktree(project: &Path, scope: &CaptureScope) -> Result<WorktreeStatus> {
-        let (selected, mut engine) = Self::open_for_inspection(project)?.load()?;
+        let repo = Self::open_for_inspection(project)?;
+        let (selected, basis) = repo.live_basis()?;
+        let mut engine = repo.load_root(basis)?;
         let LiveStatus {
             differences,
             observed,
             ..
-        } = compare_live(&mut engine, selected.root, scope, false)?;
+        } = compare_live(&mut engine, basis, scope, false)?;
         Ok(WorktreeStatus {
             selected,
+            basis,
             differences,
             observed,
         })

@@ -352,9 +352,19 @@ avc --experimental merge "$incoming_revision" -m 'Merge incoming work'
 
 Merge finds the unique best common ancestor and composes the two authored snapshots. A clean result is a new revision with ordered parents `[current branch tip, incoming revision]`. It updates the same directory and keeps the branch attached. Saved changes and overlapping edits in the way of file moves cause a refusal. Unrelated edits stay on disk and are not part of the merge. The resulting revision can then be pushed; merge itself changes no shared ref.
 
-If the incoming revision is already in your history, nothing moves. For a fast-forward, use `branch advance`. Unresolved conflicts, unrelated histories, ambiguous ancestry and opaque Git parents stop before changing files or selection. To inspect and resolve a conflict without writing markers into your files, use the explicit source workflow below.
+If the incoming revision is already in your history, nothing moves. For a fast-forward, use `branch advance`. Unrelated histories, ambiguous ancestry and opaque Git parents refuse without changing anything. If a regular merge reports conflicts, save them explicitly:
 
-File moves have the same limits and [recovery commands](#switch-branches-in-this-directory) as branch switch. Use `avc status` and `branch resume` after interrupted moves. To recover a lost response from a completed merge, run `avc receipt KEY`, or repeat the same merge with the printed `--request-key KEY` and the original author, message and revision.
+```sh
+avc --experimental merge --prepare "$incoming_revision"
+avc diff --saved
+avc show "$path"
+avc --experimental source resolve "$path" --expect "$conflict_id" --take "$term"
+avc --experimental merge --finish "$preparation_key" -m 'Merge incoming work'
+```
+
+Use the preparation key printed by `merge --prepare` or `avc status`. Preparation saves typed conflicts, not marker files, and does not move the authored tip. For a hand-edited resolution, save your result in a **separate file** and pass `--file FILE` instead of `--take`. Keep the original tracked file in place until finish; an overlapping edit there blocks the file move. Review the saved result again before finishing. `merge --cancel PREPARATION` ends the preparation and restores the original saved selection, keeping previous choices in the journal and leaving live files alone. Ordinary commits, captures and branch changes wait until you finish or cancel.
+
+File moves have the same limits and [recovery commands](#switch-branches-in-this-directory) as branch switch. After an interruption, `branch resume` completes the exact prepared move, or `branch abort` stops it without undoing any already-applied file effects. After aborting a finish, the saved merge is still active. To recover a lost reply, run `avc receipt KEY` or use the same invocation with its printed `--request-key KEY`.
 
 ### Compose a native merge from exact revisions
 

@@ -426,6 +426,7 @@ pub(super) fn read_basis(
     upstream: &RefName,
 ) -> Result<(Selection, BranchName, TrackedGit)> {
     let tx = repo.connection.unchecked_transaction()?;
+    branch_switch::require_no_merge(&tx, repo.worktree)?;
     let from = selection(&tx, repo.worktree)?;
     let branch = branch::attached(&tx, repo.worktree)?
         .ok_or_else(|| invalid("git update requires an attached local branch"))?;

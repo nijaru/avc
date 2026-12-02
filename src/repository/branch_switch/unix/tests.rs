@@ -2,6 +2,7 @@ use super::*;
 use std::{io::Write, process::Command};
 
 const KEY: &str = "local-00000000000000000000000000000001";
+const DRAFT: &str = "local-00000000000000000000000000000123";
 
 struct Seed {
     _temp: tempfile::TempDir,
@@ -121,6 +122,8 @@ fn switch_child() {
             &crate::git::GitHttpsOptions::default(),
         )
         .unwrap()
+    } else if point == "resolution-exchanged" {
+        prepare_resolution(&mut ctx, DRAFT, "Ada", "finish merge", KEY).unwrap()
     } else if matches!(point.as_str(), "native-exchanged" | "merge-exchanged") {
         let tip = ctx
             .repo
@@ -138,7 +141,11 @@ fn switch_child() {
     };
     match point.as_str() {
         "prepared" => {}
-        "exchanged" | "git-exchanged" | "native-exchanged" | "merge-exchanged" => {
+        "exchanged"
+        | "git-exchanged"
+        | "native-exchanged"
+        | "merge-exchanged"
+        | "resolution-exchanged" => {
             let dest = ctx
                 .workspace
                 .destination(&prepared.changes[0].path)
@@ -448,6 +455,70 @@ fn interrupted_native_advance_recovers_without_reattaching_the_branch() {
 }
 
 #[test]
+fn interrupted_resolution_uses_authored_file_basis_but_fences_the_saved_root() {
+    let seed = Seed::new();
+    let tip = seed.to.revision.unwrap();
+    fs::write(seed.project.join("a"), b"local a").unwrap();
+    let mut repo = Repository::open(&seed.project).unwrap();
+    let local = repo
+        .commit_worktree(
+            &CaptureScope::new(&seed.project, vec![vec![b"a".to_vec()]]).unwrap(),
+            "Ada",
+            "local a",
+            seed.from.generation,
+            "local a",
+        )
+        .unwrap()
+        .after;
+    let prepare = Repository::prepare_branch_merge(&seed.project, tip, DRAFT).unwrap();
+    let engine = repo.load_root(seed.to.root).unwrap();
+    let resolved = repo
+        .commit_source(
+            &engine,
+            seed.to.root,
+            prepare.after.generation,
+            "choose incoming",
+        )
+        .unwrap()
+        .after;
+    seed.simulate_exit("resolution-exchanged");
+    assert_eq!(repo.status().unwrap(), resolved);
+    assert_ne!(resolved.root, local.root);
+    assert_eq!(
+        Repository::pending_merge(&seed.project).unwrap(),
+        Some(prepare)
+    );
+    assert!(
+        Repository::cancel_branch_merge(
+            &seed.project,
+            DRAFT,
+            "local-00000000000000000000000000000124"
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read(seed.project.join("a")).unwrap(), b"after a");
+    assert_eq!(fs::read(seed.project.join("b")).unwrap(), b"before b");
+    let (plan, state) = Plan::read(&repo.connection, KEY).unwrap();
+    assert_eq!(state, 0);
+    assert_eq!(plan.live_basis, local.root);
+    assert_eq!(plan.from, resolved);
+    assert_eq!(plan.preparation.as_deref(), Some(DRAFT));
+    let receipt = Repository::resume_switch(&seed.project).unwrap();
+    assert_eq!(receipt.before, resolved);
+    assert_eq!(receipt.after, plan.to);
+    assert_eq!(
+        repo.revision(plan.to.revision.unwrap()).unwrap().parents,
+        [local.revision.unwrap(), tip]
+    );
+    assert!(Repository::pending_merge(&seed.project).unwrap().is_none());
+    assert_eq!(fs::read(seed.project.join("b")).unwrap(), b"after b");
+    assert_eq!(
+        Repository::finish_branch_merge(&seed.project, DRAFT, "Ada", "finish merge", KEY).unwrap(),
+        receipt
+    );
+}
+
+#[test]
 fn interrupted_merge_resumes_exact_candidate_without_advancing_either_parent_early() {
     let seed = Seed::new();
     let tip = seed.to.revision.unwrap();
@@ -486,7 +557,8 @@ fn interrupted_merge_resumes_exact_candidate_without_advancing_either_parent_ear
         receipt.operation,
         Operation::BranchMerge {
             name: "main".parse().unwrap(),
-            parent: tip
+            parent: tip,
+            preparation: None,
         }
     );
     assert_eq!(

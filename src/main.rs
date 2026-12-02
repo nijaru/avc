@@ -492,14 +492,24 @@ struct Capture {
 /// Merge a divergent native revision into the branch and editor folder you're using.
 #[derive(Args)]
 struct NativeMerge {
-    revision: Id,
-    /// Describe the merge revision.
+    /// Exact native revision to integrate.
+    revision: Option<Id>,
+    /// Save a conflicting merge for explicit resolution without writing working files.
+    #[usage(long, conflicts("--finish", "--cancel", "--message", "--author"))]
+    prepare: bool,
+    /// Author the resolved saved source and update this folder (takes the preparation key).
+    #[usage(long, conflicts("--cancel"), value_name = "PREPARATION")]
+    finish: Option<String>,
+    /// End a preparation and leave live files alone (takes the preparation key).
+    #[usage(long, conflicts("--message", "--author"), value_name = "PREPARATION")]
+    cancel: Option<String>,
+    /// Describe the merge revision (required for a clean merge or --finish).
     #[usage(short, long)]
-    message: String,
+    message: Option<String>,
     /// Author identity, supplied explicitly or through AVC_AUTHOR.
-    #[usage(long, env = "AVC_AUTHOR")]
-    author: String,
-    /// Retry a completed merge using its printed request key and original arguments.
+    #[usage(long)]
+    author: Option<String>,
+    /// Retry an operation using its printed request key and original arguments.
     #[usage(long)]
     request_key: Option<String>,
 }
@@ -1262,6 +1272,22 @@ fn status(location: &Project, args: StatusArgs) -> Result<()> {
     } else {
         Repository::inspect_status(project, scope.as_ref())?
     };
+    if let Some(draft) = &report.merge_preparation {
+        let avc::repository::Operation::MergePrepare { parent, .. } = draft.operation else {
+            return Err("invalid active merge receipt".into());
+        };
+        outln!("Merge of {parent} is prepared ({}).", draft.request_key)?;
+        outln!(
+            "Resolve the saved source, then run `avc --experimental merge --finish {} -m MESSAGE` or `avc --experimental merge --cancel {}`.\n",
+            draft.request_key,
+            draft.request_key
+        )?;
+    }
+    let description = if report.merge_preparation.is_some() && report.live.is_some() {
+        "compared live files with pre-merge source (not an atomic snapshot)"
+    } else {
+        description
+    };
     print_status(report.selected, description)?;
     if let Some(name) = report.branch {
         outln!("Branch: {}", name.as_str().escape_debug())?;
@@ -1273,7 +1299,11 @@ fn status(location: &Project, args: StatusArgs) -> Result<()> {
         print_status_changes(&report.saved, false)?;
     }
     if let Some(live) = report.live {
-        outln!("\nOn disk, not saved:")?;
+        if report.merge_preparation.is_some() {
+            outln!("\nOn disk, relative to the pre-merge source:")?;
+        } else {
+            outln!("\nOn disk, not saved:")?;
+        }
         if args.worktree || args.from.is_some() {
             let scope = scope.as_ref().expect("live report requires a scope");
             outln!(
@@ -1637,6 +1667,68 @@ fn commit(repo: &mut Repository, location: &Project, args: Commit) -> Result<Sel
     }
 }
 
+fn native_merge(project: &Path, args: &NativeMerge) -> Result<()> {
+    let key = args.request_key.clone().map_or_else(new_request_key, Ok)?;
+    if (args.finish.is_some() || args.cancel.is_some()) == args.revision.is_some() {
+        return Err("provide a revision, --finish PREPARATION, or --cancel PREPARATION".into());
+    }
+    if let Some(preparation) = args.cancel.as_deref() {
+        errln!("Merge cancel request: {key}")?;
+        let receipt = Repository::cancel_branch_merge(project, preparation, &key)?;
+        outln!("Merge cancelled. Live files were not changed.")?;
+        return print_receipt(&receipt);
+    }
+    if args.prepare {
+        let revision = args.revision.ok_or("--prepare requires a revision")?;
+        errln!("Merge preparation request: {key}")?;
+        let receipt = Repository::prepare_branch_merge(project, revision, &key)?;
+        outln!("Merge candidate saved. Live files and branch tip were not changed.")?;
+        outln!(
+            "Use `avc diff --saved` and `avc show PATH`, then resolve with `avc --experimental source resolve`. Finish or cancel using preparation key {key}."
+        )?;
+        return print_receipt(&receipt);
+    }
+    let message = args
+        .message
+        .as_deref()
+        .ok_or("a merge revision requires -m MESSAGE")?;
+    let author = args
+        .author
+        .clone()
+        .or_else(|| std::env::var("AVC_AUTHOR").ok())
+        .ok_or("a merge revision requires --author or AVC_AUTHOR")?;
+    errln!("Merge request: {key}")?;
+    let merged = if let Some(preparation) = args.finish.as_deref() {
+        Repository::finish_branch_merge(project, preparation, &author, message, &key).map(Some)
+    } else {
+        Repository::merge_branch_here(
+            project,
+            args.revision.expect("checked revision"),
+            &author,
+            message,
+            &key,
+        )
+    };
+    match merged {
+        Ok(Some(receipt)) => print_workspace_move(&receipt),
+        Ok(None) => {
+            outln!(
+                "The current branch already contains {}.",
+                args.revision.expect("checked revision")
+            )?;
+            Ok(())
+        }
+        Err(error) => {
+            if matches!(Repository::pending_switch(project), Ok(Some(_))) {
+                errln!(
+                    "A workspace operation is pending. Run `avc status` for recovery steps and the file slot map."
+                )?;
+            }
+            Err(error.into())
+        }
+    }
+}
+
 fn print_workspace_move(receipt: &SelectionReceipt) -> Result<()> {
     use avc::repository::Operation;
     match &receipt.operation {
@@ -1648,7 +1740,7 @@ fn print_workspace_move(receipt: &SelectionReceipt) -> Result<()> {
             "Fast-forwarded {} in this directory.",
             name.as_str().escape_debug()
         )?,
-        Operation::BranchMerge { name, parent } => outln!(
+        Operation::BranchMerge { name, parent, .. } => outln!(
             "Merged {parent} into {} in this directory.",
             name.as_str().escape_debug()
         )?,
@@ -1708,10 +1800,24 @@ fn print_receipt(receipt: &SelectionReceipt) -> Result<()> {
                 name.as_str().escape_debug()
             )
         }
-        avc::repository::Operation::BranchMerge { name, parent } => format!(
-            " operation=branch-merge branch={} merge-parent={parent}",
-            name.as_str().escape_debug()
+        avc::repository::Operation::BranchMerge {
+            name,
+            parent,
+            preparation,
+        } => format!(
+            " operation=branch-merge branch={} merge-parent={parent}{}",
+            name.as_str().escape_debug(),
+            preparation
+                .as_ref()
+                .map_or_else(String::new, |key| format!(" preparation={key}"))
         ),
+        avc::repository::Operation::MergePrepare { name, base, parent } => format!(
+            " operation=merge-prepare branch={} base={base} merge-parent={parent}",
+            name.as_str().escape_debug(),
+        ),
+        avc::repository::Operation::MergeCancel { preparation } => {
+            format!(" operation=merge-cancel preparation={preparation}")
+        }
         avc::repository::Operation::Branch { name, .. } => {
             format!(" branch={}", name.as_str().escape_debug())
         }
@@ -2325,27 +2431,7 @@ fn run(cli: CommandLine) -> Result<()> {
             return print_ref_receipt(&received);
         }
         Command::Pull(args) => return native_pull(project, args),
-        Command::Merge(args) => {
-            let key = match &args.request_key {
-                Some(key) => key.clone(),
-                None => new_request_key()?,
-            };
-            errln!("Merge request: {key}")?;
-            let merged = Repository::merge_branch_here(
-                project,
-                args.revision,
-                &args.author,
-                &args.message,
-                &key,
-            )?;
-            return match merged {
-                Some(receipt) => print_workspace_move(&receipt),
-                None => {
-                    outln!("The current branch already contains {}.", args.revision)?;
-                    Ok(())
-                }
-            };
-        }
+        Command::Merge(args) => return native_merge(project, args),
         Command::Push(args) => {
             let (revision, expected, key) = native_sync_scope(
                 &args.pin,

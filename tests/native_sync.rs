@@ -1,7 +1,7 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use avc::{
-    Id,
+    Entry, Id,
     repository::{RefOperation, Repository},
 };
 use std::{
@@ -290,6 +290,166 @@ fn independent_native_clone_push_fetch_and_advance_use_no_git() {
         "does not match",
     );
     assert!(!root.join("wrong-tip").exists());
+}
+
+#[test]
+fn resolve_and_publish_a_conflicted_native_merge_without_git() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let holder = root.join("holder");
+    let editor = root.join("editor");
+    let colleague = root.join("colleague");
+    for path in [&holder, &editor] {
+        fs::create_dir(path).unwrap();
+        ok(path, &["--experimental", "init"]);
+    }
+    let base = commit(&editor, "base");
+    ok(&editor, &["--experimental", "branch", "new", "main"]);
+    ok(&editor, &["--experimental", "push", "../holder"]);
+    ok(&root, &["--experimental", "clone", "holder", "colleague"]);
+    let local = commit(&colleague, "local");
+    let incoming = commit(&editor, "incoming");
+    ok(&editor, &["--experimental", "push", "../holder"]);
+    ok(
+        &colleague,
+        &[
+            "--experimental",
+            "fetch",
+            "../holder",
+            "--into",
+            "incoming/main",
+        ],
+    );
+    let revision = incoming.to_string();
+    let draft = "local-00000000000000000000000000000101";
+    let cancelled = "local-00000000000000000000000000000102";
+    let second = "local-00000000000000000000000000000103";
+    let finished = "local-00000000000000000000000000000104";
+    let actor = &colleague;
+    let repo = Repository::open(actor).unwrap();
+    let start = repo.status().unwrap();
+    let prepare = |key| {
+        ok(
+            actor,
+            &[
+                "--experimental",
+                "merge",
+                "--prepare",
+                &revision,
+                "--request-key",
+                key,
+            ],
+        )
+    };
+    let finish = [
+        "--experimental",
+        "merge",
+        "--finish",
+        second,
+        "--request-key",
+        finished,
+        "--author",
+        "Ada",
+        "-m",
+        "Resolve both",
+    ];
+    assert!(prepare(draft).contains(&format!("base={base}")));
+    let first_saved = repo.status().unwrap();
+    assert_eq!(first_saved.revision, Some(local));
+    assert_ne!(first_saved.root, start.root);
+    prepare(draft);
+    assert_eq!(repo.status().unwrap(), first_saved);
+    assert!(ok(actor, &["status"]).contains(draft));
+    assert_eq!(fs::read(actor.join("a")).unwrap(), b"local");
+    refuse(
+        actor,
+        &[
+            "--experimental",
+            "commit",
+            "--author",
+            "Ada",
+            "-m",
+            "No",
+            "--saved",
+        ],
+        "merge is active",
+    );
+    refuse(
+        actor,
+        &["--experimental", "branch", "detach"],
+        "merge is active",
+    );
+    let cancel = [
+        "--experimental",
+        "merge",
+        "--cancel",
+        draft,
+        "--request-key",
+        cancelled,
+    ];
+    ok(actor, &cancel);
+    ok(actor, &cancel);
+    assert_eq!(repo.status().unwrap().root, start.root);
+    assert!(Repository::pending_merge(actor).unwrap().is_none());
+    assert_eq!(fs::read(actor.join("a")).unwrap(), b"local");
+
+    prepare(second);
+    let (selected, engine) = repo.load().unwrap();
+    refuse(actor, &cancel[..4], "not the active merge preparation");
+    refuse(actor, &finish, "still has unresolved conflicts");
+    assert!(repo.receipt(finished).unwrap().is_none());
+    assert!(Repository::pending_switch(actor).unwrap().is_none());
+    let Entry::Conflict(conflict) = engine.read(selected.root, &[b"a".to_vec()]).unwrap() else {
+        panic!("expected a saved conflict");
+    };
+    fs::write(root.join("resolution"), b"combined resolution").unwrap();
+    ok(
+        actor,
+        &[
+            "--experimental",
+            "source",
+            "resolve",
+            "a",
+            "--expect",
+            &conflict.to_string(),
+            "--file",
+            "../resolution",
+        ],
+    );
+    let resolved = repo.status().unwrap();
+    assert_eq!(fs::read(actor.join("a")).unwrap(), b"local");
+    fs::write(actor.join("a"), b"unrelated live edit on a").unwrap();
+    refuse(actor, &finish, "file size differs");
+    assert_eq!(repo.status().unwrap(), resolved);
+    assert_eq!(
+        fs::read(actor.join("a")).unwrap(),
+        b"unrelated live edit on a"
+    );
+    assert!(Repository::pending_switch(actor).unwrap().is_none());
+    fs::write(actor.join("a"), b"local").unwrap();
+    fs::write(actor.join("notes"), b"keep").unwrap();
+    assert!(ok(actor, &finish).contains(&format!("preparation={second}")));
+    let merged = repo.status().unwrap();
+    assert_eq!(merged.root, resolved.root);
+    assert_eq!(
+        repo.revision(merged.revision.unwrap()).unwrap().parents,
+        [local, incoming]
+    );
+    assert_eq!(fs::read(actor.join("a")).unwrap(), b"combined resolution");
+    assert_eq!(fs::read(actor.join("notes")).unwrap(), b"keep");
+    assert!(Repository::pending_merge(actor).unwrap().is_none());
+    ok(actor, &finish);
+    assert_eq!(repo.status().unwrap(), merged);
+    ok(actor, &["--experimental", "push", "../holder"]);
+    let holder = Repository::open(&holder).unwrap();
+    assert_eq!(
+        holder
+            .reference(&"main".parse().unwrap())
+            .unwrap()
+            .unwrap()
+            .revision,
+        merged.revision.unwrap()
+    );
 }
 
 #[test]

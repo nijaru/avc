@@ -29,6 +29,92 @@ pub(super) fn require_available(connection: &Connection, branch: &BranchName) ->
     Ok(())
 }
 
+fn active_preparation(connection: &Connection, worktree: i64) -> Result<Option<String>> {
+    Ok(connection
+        .query_row(
+            "SELECT preparation FROM merge_drafts WHERE worktree = ?1",
+            [worktree],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+pub(super) fn active_merge(
+    connection: &Connection,
+    worktree: i64,
+    current: Selection,
+) -> Result<Option<SelectionReceipt>> {
+    active_preparation(connection, worktree)?
+        .map(|key| require_merge(connection, worktree, &key, current))
+        .transpose()
+}
+
+pub(super) fn require_no_merge(connection: &Connection, worktree: i64) -> Result<()> {
+    if active_preparation(connection, worktree)?.is_some() {
+        return Err(invalid(
+            "a merge is active; run avc status, then finish or cancel it",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn read_preparation(
+    connection: &Connection,
+    worktree: i64,
+    key: &str,
+) -> Result<SelectionReceipt> {
+    check_key(key)?;
+    // Check the kind before decoding; a malformed cancellation must not
+    // recursively follow arbitrary operation links.
+    let prepared: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM operations WHERE request_key = ?1 AND worktree = ?2 AND kind = 'merge-prepare')",
+        params![key, worktree], |row| row.get(0),
+    )?;
+    if !prepared {
+        return Err(invalid(
+            "merge preparation does not belong to this worktree",
+        ));
+    }
+    selection_receipt(connection, key, worktree)?
+        .ok_or_else(|| invalid("missing merge preparation"))
+}
+
+pub(super) fn require_merge(
+    connection: &Connection,
+    worktree: i64,
+    key: &str,
+    current: Selection,
+) -> Result<SelectionReceipt> {
+    if active_preparation(connection, worktree)?.as_deref() != Some(key) {
+        return Err(invalid("not the active merge preparation in this worktree"));
+    }
+    let draft = read_preparation(connection, worktree, key)?;
+    let Operation::MergePrepare { name, .. } = &draft.operation else {
+        return Err(invalid("invalid merge preparation kind"));
+    };
+    if current.revision != draft.before.revision
+        || current.generation < draft.after.generation
+        || branch::attached(connection, worktree)?.as_ref() != Some(name)
+        || (current.generation == draft.after.generation && current != draft.after)
+    {
+        return Err(invalid(
+            "merge preparation lost its branch or saved selection",
+        ));
+    }
+    Ok(draft)
+}
+
+pub(super) fn close_merge(connection: &Connection, worktree: i64, key: &str) -> Result<()> {
+    if connection.execute(
+        "DELETE FROM merge_drafts WHERE worktree = ?1 AND preparation = ?2",
+        params![worktree, key],
+    )? != 1
+    {
+        return Err(invalid("active merge changed"));
+    }
+    Ok(())
+}
+
 /// The original physical worktree, selection and branch of a pending pull.
 /// A transfer can run without holding the workspace lock; applying its result
 /// then requires this same basis, not whichever branch is attached later.
@@ -143,6 +229,69 @@ impl Repository {
         }
     }
 
+    /// Read the active merge identity without scanning any live files.
+    pub fn pending_merge(project: &Path) -> Result<Option<SelectionReceipt>> {
+        let repo = Self::open_for_inspection(project)?;
+        let tx = repo.connection.unchecked_transaction()?;
+        let draft = active_merge(&tx, repo.worktree, selection(&tx, repo.worktree)?)?;
+        tx.commit()?;
+        Ok(draft)
+    }
+
+    /// Save an unresolved merge against the current attached branch, with no live effects.
+    pub fn prepare_branch_merge(project: &Path, parent: Id, key: &str) -> Result<SelectionReceipt> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::draft_merge(project, parent, key);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (project, parent, key);
+            Err(invalid("same-directory merge requires Linux or macOS"))
+        }
+    }
+
+    /// Apply the resolved saved selection for one exact preparation and author both parents.
+    pub fn finish_branch_merge(
+        project: &Path,
+        preparation: &str,
+        author: &str,
+        message: &str,
+        key: &str,
+    ) -> Result<SelectionReceipt> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::finish_merge(project, preparation, author, message, key);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (project, preparation, author, message, key);
+            Err(invalid("same-directory merge requires Linux or macOS"))
+        }
+    }
+
+    /// Cancel one exact merge preparation. Never write or roll back live files.
+    pub fn cancel_branch_merge(
+        project: &Path,
+        preparation: &str,
+        key: &str,
+    ) -> Result<SelectionReceipt> {
+        check_key(preparation)?;
+        check_key(key)?;
+        let mut repo = Self::open(project)?;
+        if let Some(prior) = repo.selection_receipt(key)? {
+            return match &prior.operation {
+                Operation::MergeCancel {
+                    preparation: prior_key,
+                } if prior_key == preparation => Ok(prior),
+                _ => Err(Error::RequestKeyReuse(key.to_owned())),
+            };
+        }
+        let generation = repo.status()?.generation;
+        repo.publish(
+            generation,
+            key,
+            Vec::new(),
+            Mutation::MergeCancel { preparation },
+        )
+    }
+
     /// Advance the attached branch to the exact verified upstream snapshot in
     /// this physical directory, retaining every displaced entry in escrow.
     pub fn advance_git_here(
@@ -206,6 +355,10 @@ struct Plan {
     to: Selection,
     upstream: Option<(RefName, RefValue)>,
     merge_parent: Option<Id>,
+    preparation: Option<String>,
+    // The on-disk comparison basis is the original authored root, not the
+    // resolved saved source used for the selection CAS and operation receipt.
+    live_basis: Id,
     // Worktree root, .avc, physical database, private stage. None of these
     // authorize effects in a restored database or a copied working directory.
     physical: [u8; 64],
@@ -215,7 +368,7 @@ struct Plan {
 impl Plan {
     fn checksum(&self) -> Result<blake3::Hash> {
         let mut h = blake3::Hasher::new();
-        h.update(b"AVCSWITCH05");
+        h.update(b"AVCSWITCH06");
         h.update(self.key.as_bytes());
         h.update(&self.worktree.to_le_bytes());
         for name in [Some(&self.target), self.previous.as_ref()] {
@@ -243,6 +396,10 @@ impl Plan {
         } else {
             h.update(&[0]);
         }
+        let preparation = self.preparation.as_deref().unwrap_or_default();
+        h.update(&(preparation.len() as u64).to_le_bytes());
+        h.update(preparation.as_bytes());
+        h.update(&self.live_basis.to_bytes()?);
         h.update(&self.physical);
         h.update(&self.files);
         Ok(h.finalize())
@@ -250,9 +407,9 @@ impl Plan {
 
     fn read(connection: &Connection, key: &str) -> Result<(Self, i64)> {
         check_key(key)?;
-        let (worktree, target, previous, generation, before, after, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent) = connection.query_row(
-            "SELECT worktree, target, previous, generation, before_revision, after_revision, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent FROM branch_switches WHERE request_key = ?1",
-            [key], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, i64>(3)?, row.get::<_, [u8; 33]>(4)?, row.get::<_, [u8; 33]>(5)?, row.get::<_, [u8; 64]>(6)?, row.get::<_, Vec<u8>>(7)?, row.get::<_, [u8; 32]>(8)?, row.get::<_, i64>(9)?, row.get::<_, Option<String>>(10)?, row.get::<_, Option<i64>>(11)?, row.get::<_, Option<[u8; 33]>>(12)?, row.get::<_, Option<[u8; 33]>>(13)?)),
+        let (worktree, target, previous, generation, before, after, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation) = connection.query_row(
+            "SELECT worktree, target, previous, generation, before_revision, after_revision, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation FROM branch_switches WHERE request_key = ?1",
+            [key], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, i64>(3)?, row.get::<_, [u8; 33]>(4)?, row.get::<_, [u8; 33]>(5)?, row.get::<_, [u8; 64]>(6)?, row.get::<_, Vec<u8>>(7)?, row.get::<_, [u8; 32]>(8)?, row.get::<_, i64>(9)?, row.get::<_, Option<String>>(10)?, row.get::<_, Option<i64>>(11)?, row.get::<_, Option<[u8; 33]>>(12)?, row.get::<_, Option<[u8; 33]>>(13)?, row.get::<_, [u8; 33]>(14)?, row.get::<_, Option<String>>(15)?)),
         )?;
         let upstream = match (upstream, upstream_generation, upstream_revision) {
             (None, None, None) if previous.as_ref() != Some(&target) || before != after => None,
@@ -301,6 +458,24 @@ impl Plan {
                 "workspace merge does not match its ordered parents",
             ));
         }
+        let live_basis = history::read_revision(connection, before)?.root;
+        let before_root = Id::from_bytes(&before_root)?;
+        if let Some(draft_key) = &preparation {
+            let draft = read_preparation(connection, worktree, draft_key)?;
+            if !matches!(draft.operation, Operation::MergePrepare { name, parent, .. }
+                if name.as_str() == target && Some(parent) == merge_parent)
+                || draft.before.revision != Some(before)
+                || draft.before.root != live_basis
+                || draft.after.generation > generation
+                || before_root != after_revision.root
+            {
+                return Err(invalid("workspace merge does not match its preparation"));
+            }
+        } else if before_root != live_basis {
+            return Err(invalid(
+                "workspace move has a different saved and authored basis",
+            ));
+        }
         let plan = Self {
             key: key.to_owned(),
             worktree,
@@ -309,7 +484,7 @@ impl Plan {
             from: Selection {
                 generation,
                 revision: Some(before),
-                root: history::read_revision(connection, before)?.root,
+                root: before_root,
             },
             to: Selection {
                 generation: generation
@@ -320,6 +495,8 @@ impl Plan {
             },
             upstream,
             merge_parent,
+            preparation,
+            live_basis,
             physical,
             files,
         };
@@ -346,6 +523,7 @@ impl Plan {
             None if let Some(parent) = self.merge_parent => Operation::BranchMerge {
                 name: self.target.clone(),
                 parent,
+                preparation: self.preparation.clone(),
             },
             None => Operation::BranchAdvance {
                 name: self.target.clone(),

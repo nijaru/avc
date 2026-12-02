@@ -322,7 +322,17 @@ fn release_lost(primary: &Path, name: &BranchName, request_key: &str) -> Result<
         connection: repo.connection,
         worktree: owner,
     };
-    owner.change_branch(BranchAction::Detach, name, generation, request_key)
+    check_request_key(request_key)?;
+    owner.publish(
+        generation,
+        request_key,
+        Vec::new(),
+        Mutation::Branch {
+            action: BranchAction::Detach,
+            name,
+            lost: true,
+        },
+    )
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -46,6 +46,9 @@ struct CommandLine {
 #[derive(Subcommands)]
 enum Command {
     Init(InitArgs),
+    Clone(NativeClone),
+    Fetch(NativeFetch),
+    Push(NativePush),
     Status(StatusArgs),
     Show(Show),
     Diff(Diff),
@@ -73,6 +76,52 @@ enum Command {
 /// Initialize without reading or changing existing project files.
 #[derive(Args)]
 struct InitArgs;
+/// Clone one complete native reference from a trusted local project.
+#[derive(Args)]
+struct NativeClone {
+    peer: PathBuf,
+    destination: PathBuf,
+    /// Source reference to clone.
+    #[usage(long, name = "ref", default = "main")]
+    name: RefName,
+    /// Require the source reference to point to this exact revision.
+    #[usage(long)]
+    revision: Option<Id>,
+}
+/// Fetch a native reference from an independent local project, without touching files.
+#[derive(Args)]
+struct NativeFetch {
+    peer: PathBuf,
+    #[usage(long, name = "ref", default = "main")]
+    name: RefName,
+    /// Local reference to create or fast-forward.
+    #[usage(long)]
+    into: RefName,
+    #[usage(flatten)]
+    pin: NativeSyncPin,
+}
+/// Push an authored revision to an independent local project's native reference.
+#[derive(Args)]
+struct NativePush {
+    peer: PathBuf,
+    /// Peer reference to create or fast-forward. The peer's working files are unchanged.
+    #[usage(long, name = "ref", default = "main")]
+    name: RefName,
+    #[usage(flatten)]
+    pin: NativeSyncPin,
+}
+#[derive(Args)]
+struct NativeSyncPin {
+    /// Exact candidate revision. Required with --expect or --request-key.
+    #[usage(long)]
+    revision: Option<Id>,
+    /// Exact destination lease: 'absent' or GENERATION:REVISION. For an explicit request, use all three pin flags.
+    #[usage(long)]
+    expect: Option<String>,
+    /// Retry exactly the same operation on the same store.
+    #[usage(long)]
+    request_key: Option<String>,
+}
 /// Manage working directories that share native storage.
 #[derive(Args)]
 struct Worktrees {
@@ -1261,6 +1310,7 @@ fn print_ref_receipt(receipt: &RefReceipt) -> Result<()> {
     let details = match &receipt.operation {
         RefOperation::Set { .. } => String::new(),
         RefOperation::ReceiveHistory { .. } => " operation=receive-history".to_owned(),
+        RefOperation::SyncHistory { .. } => " operation=sync-history".to_owned(),
         RefOperation::FetchGit { commit } => format!(" foreign={commit} ancestry=foreign"),
         RefOperation::TrackGit { commit, upstream } => format!(
             " foreign={commit} ancestry=foreign remote={:?} branch={:?}",
@@ -1280,6 +1330,51 @@ fn print_ref_receipt(receipt: &RefReceipt) -> Result<()> {
     )?;
     Ok(())
 }
+fn native_sync_scope(
+    pin: &NativeSyncPin,
+    candidate: impl FnOnce() -> Result<Id>,
+    target: &Path,
+    reference: &RefName,
+) -> Result<(Id, Option<RefValue>, String)> {
+    let (revision, expected, key) = match (&pin.revision, &pin.expect, &pin.request_key) {
+        (None, None, None) => (
+            candidate()?,
+            Repository::observe_native_ref(target, reference)?,
+            new_request_key()?,
+        ),
+        (Some(revision), Some(expect), Some(key)) => {
+            let expected = if expect == "absent" {
+                None
+            } else {
+                let (generation, revision) = expect
+                    .split_once(':')
+                    .ok_or("--expect must be 'absent' or GENERATION:REVISION")?;
+                let generation = generation.parse()?;
+                if generation == 0 {
+                    return Err("use --expect absent for creation".into());
+                }
+                Some(RefValue {
+                    generation,
+                    revision: revision.parse()?,
+                })
+            };
+            (*revision, expected, key.clone())
+        }
+        _ => return Err("use --revision, --expect and --request-key together".into()),
+    };
+    let lease = expected.map_or_else(
+        || "absent".to_owned(),
+        |value| format!("{}:{}", value.generation, value.revision),
+    );
+    errln!(
+        "Native exchange to {:?} ref {}: --revision {revision} --expect {lease} --request-key {:?}",
+        target,
+        reference.as_str().escape_debug(),
+        key
+    )?;
+    Ok((revision, expected, key))
+}
+
 fn print_git_push(receipt: &GitPushReceipt) -> Result<()> {
     outln!(
         "upstream={} remote={:?} branch={:?} generation={} expected={} candidate={} revision={} request={} publication={}",
@@ -1999,6 +2094,9 @@ fn run(cli: CommandLine) -> Result<()> {
     let mutating = matches!(
         cli.command,
         Command::Init(_)
+            | Command::Clone(_)
+            | Command::Fetch(_)
+            | Command::Push(_)
             | Command::Worktree(_)
             | Command::Branch(Branches {
                 command: BranchCommand::New(_)
@@ -2059,6 +2157,22 @@ fn run(cli: CommandLine) -> Result<()> {
         )?;
         return Ok(());
     }
+    if let Command::Clone(args) = &cli.command {
+        if cli.repository.is_some() {
+            return Err(
+                "clone creates a fresh project at DESTINATION; do not pass --repository".into(),
+            );
+        }
+        let selected =
+            Repository::clone_native(&args.peer, &args.name, args.revision, &args.destination)?;
+        outln!(
+            "Cloned native reference {} into {:?}.",
+            args.name.as_str().escape_debug(),
+            args.destination
+        )?;
+        print_status(selected, "not scanned")?;
+        return Ok(());
+    }
     if let Command::Backup(backup) = &cli.command {
         let saved = match &backup.command {
             BackupCommand::Create(args) => {
@@ -2103,6 +2217,41 @@ fn run(cli: CommandLine) -> Result<()> {
     }
     let location = Project::locate(cli.repository)?;
     let project = &location.root;
+    match &cli.command {
+        Command::Fetch(args) => {
+            let (revision, expected, key) = native_sync_scope(
+                &args.pin,
+                || {
+                    Ok(Repository::observe_native_ref(&args.peer, &args.name)?
+                        .ok_or("no such native reference on the peer")?
+                        .revision)
+                },
+                project,
+                &args.into,
+            )?;
+            let received = Repository::fetch_native(
+                project, &args.peer, &args.name, &args.into, revision, expected, &key,
+            )?;
+            return print_ref_receipt(&received);
+        }
+        Command::Push(args) => {
+            let (revision, expected, key) = native_sync_scope(
+                &args.pin,
+                || {
+                    Ok(Repository::open(project)?
+                        .status()?
+                        .revision
+                        .ok_or("commit before pushing")?)
+                },
+                &args.peer,
+                &args.name,
+            )?;
+            let received =
+                Repository::push_native(project, &args.peer, &args.name, revision, expected, &key)?;
+            return print_ref_receipt(&received);
+        }
+        _ => {}
+    }
     if let Command::Worktree(Worktrees {
         command: WorktreeCommand::Add(args),
     }) = &cli.command
@@ -2288,6 +2437,9 @@ fn run(cli: CommandLine) -> Result<()> {
     let mut repo = Repository::open(project)?;
     match cli.command {
         Command::Init(_)
+        | Command::Clone(_)
+        | Command::Fetch(_)
+        | Command::Push(_)
         | Command::Backup(_)
         | Command::Status(_)
         | Command::Diff(_)

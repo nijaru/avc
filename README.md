@@ -74,6 +74,10 @@ To bring an exact native commit into the branch you're working on, use [`branch 
 
 A linked worktree starts at the current commit. It shares history and refs, but not saved edits or the undo log. Use `avc branch path NAME` to find where an attached branch is open. Use `branch detach` before retiring the directory, then `worktree add ../resume --branch parser-fix` to resume its authored tip in a new directory. [Worktrees and branches](docs/ux.md#open-a-linked-working-directory) explain attachment, loss recovery, and how to make an independent fork instead.
 
+## Share with another native project
+
+On Linux and macOS, `avc push PEER`, `avc clone PEER DESTINATION`, and `avc fetch PEER --into incoming/main` exchange complete history with a trusted local project. Fetch leaves your files untouched; use `branch advance REVISION` to update the branch you're working on. [See the native collaboration commands and limits.](docs/sync.md#share-between-independent-local-projects)
+
 ## Share with a Git team
 
 ```sh

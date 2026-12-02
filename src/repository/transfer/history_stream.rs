@@ -194,7 +194,7 @@ impl Import {
         key: &str,
         prior: Option<SelectionReceipt>,
     ) -> Result<SelectionReceipt> {
-        let mut evidence = self.origins.take();
+        let evidence = self.origins.take();
         let scope = if let Some(evidence) = &evidence {
             evidence.scope()?
         } else {
@@ -216,16 +216,20 @@ impl Import {
         }
         let (_, prepared) = self.prepare(&repo.connection)?;
         repo.publish_with(0, key, mutation, |tx| {
-            let missing = evidence
-                .as_mut()
-                .map(|origins| origins.missing(tx))
-                .transpose()?;
-            prepared.install(tx)?;
-            if let (Some(evidence), Some(missing)) = (&mut evidence, missing) {
-                evidence.install(tx, missing)?;
-            }
-            Ok(())
+            prepared.install_with_origins(tx, evidence)
         })
+    }
+
+    fn require_pin(&self, header: Header, revision: Id) -> Result<()> {
+        if header.revision != Some(revision) {
+            return Err(invalid(
+                "history bundle does not match the pinned authored revision",
+            ));
+        }
+        if self.authored_root != Some(header.root) {
+            return Err(invalid("history receive requires clean authored source"));
+        }
+        Ok(())
     }
 
     pub(super) fn receive(
@@ -235,14 +239,7 @@ impl Import {
         update: RefUpdate<'_>,
         revision: Id,
     ) -> Result<RefReceipt> {
-        if header.revision != Some(revision) {
-            return Err(invalid(
-                "history bundle does not match the pinned authored revision",
-            ));
-        }
-        if self.authored_root != Some(header.root) {
-            return Err(invalid("history receive requires clean authored source"));
-        }
+        self.require_pin(header, revision)?;
         if let Some(prior) = update.recover_committed(&repo.connection)? {
             return Ok(prior);
         }
@@ -256,6 +253,52 @@ impl Import {
         repo.publish_reference(update, |tx| {
             require_shared_native_roots(tx, roots)?;
             prepared.install(tx)?;
+            Ok(revision)
+        })
+    }
+
+    pub(super) fn receive_peer(
+        mut self,
+        repo: &mut Repository,
+        header: Header,
+        name: &RefName,
+        revision: Id,
+        expected: Option<RefValue>,
+        key: &str,
+    ) -> Result<RefReceipt> {
+        self.require_pin(header, revision)?;
+        let update = RefUpdate {
+            name,
+            lease: expected.map_or(RefLease::Generation(0), RefLease::Exact),
+            operation: RefOperation::SyncHistory { revision },
+            key,
+        };
+        if let Some(prior) = update.recover_committed(&repo.connection)? {
+            return Ok(prior);
+        }
+        let origins = self.origins.take();
+        let prepared = (|| {
+            update.check_before(&repo.connection)?;
+            if let Some(pin) = expected {
+                // The index is the complete verified owning graph. No source
+                // binding can bring an unrelated Revision ID into it.
+                if !self.index.contains_key(&pin.revision) {
+                    return Err(invalid(
+                        "not a fast-forward: peer history does not own the leased tip",
+                    ));
+                }
+                // Incoming copies cannot hide missing retained dependencies.
+                // The receiver's old promise of full custody stands on its own.
+                repo.verify(pin.revision)?;
+            }
+            self.prepare(&repo.connection)
+        })();
+        let (_, prepared) = match prepared {
+            Ok(value) => value,
+            Err(error) => return update.recover_committed(&repo.connection)?.ok_or(error),
+        };
+        repo.publish_reference(update, |tx| {
+            prepared.install_with_origins(tx, origins)?;
             Ok(revision)
         })
     }
@@ -287,6 +330,22 @@ impl Import {
 }
 
 impl Prepared {
+    fn install_with_origins(
+        self,
+        tx: &Connection,
+        mut evidence: Option<git_bridge::StagedOrigins>,
+    ) -> Result<()> {
+        let missing = evidence
+            .as_mut()
+            .map(|origins| origins.missing(tx))
+            .transpose()?;
+        self.install(tx)?;
+        if let (Some(evidence), Some(missing)) = (&mut evidence, missing) {
+            evidence.install(tx, missing)?;
+        }
+        Ok(())
+    }
+
     fn install(self, tx: &Connection) -> Result<()> {
         let Self { mut file, missing } = self;
         // A concurrent publisher may have inserted a slot in the gap.

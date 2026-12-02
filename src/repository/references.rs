@@ -109,6 +109,9 @@ pub enum RefOperation {
     ReceiveHistory {
         revision: Id,
     },
+    SyncHistory {
+        revision: Id,
+    },
     FetchGit {
         commit: GitOid,
     },
@@ -124,7 +127,7 @@ pub enum RefOperation {
 fn tracked_kind(kind: &str) -> Result<bool> {
     match kind {
         "track-git" | "refresh-git" => Ok(true),
-        "ref-set" | "receive-history" | "fetch-git" => Ok(false),
+        "ref-set" | "receive-history" | "sync-history" | "fetch-git" => Ok(false),
         _ => Err(invalid("reference journal kind")),
     }
 }
@@ -216,6 +219,7 @@ impl RefUpdate<'_> {
             }
             RefOperation::Set { .. }
             | RefOperation::ReceiveHistory { .. }
+            | RefOperation::SyncHistory { .. }
             | RefOperation::FetchGit { .. }
                 if tracked =>
             {
@@ -376,6 +380,7 @@ impl Repository {
         let (kind, oid, upstream) = match &update.operation {
             RefOperation::Set { .. } => ("ref-set", None, None),
             RefOperation::ReceiveHistory { .. } => ("receive-history", None, None),
+            RefOperation::SyncHistory { .. } => ("sync-history", None, None),
             RefOperation::FetchGit { commit } => ("fetch-git", Some(commit.to_bytes()), None),
             RefOperation::TrackGit { commit, upstream } => {
                 ("track-git", Some(commit.to_bytes()), Some(upstream))
@@ -463,6 +468,9 @@ pub(super) fn decode_receipt(
             revision: after.revision,
         },
         ("receive-history", None, None) => RefOperation::ReceiveHistory {
+            revision: after.revision,
+        },
+        ("sync-history", None, None) => RefOperation::SyncHistory {
             revision: after.revision,
         },
         ("fetch-git", Some(commit), None) => RefOperation::FetchGit { commit },

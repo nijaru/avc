@@ -41,8 +41,8 @@ pub const MAX_CLOSURE_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_OBJECTS: usize = 100_000;
 const MAX_REQUEST_BYTES: usize = 1024;
 const APPLICATION_ID: i64 = 0x41564331;
-// Schema 31 also pins upstream advances across leased workspace effects.
-const SCHEMA_VERSION: i64 = 34;
+// Native peer receipts do not change the portable history framing.
+const SCHEMA_VERSION: i64 = 35;
 const PRIMARY_WORKTREE: i64 = 1;
 
 mod backup;
@@ -1257,7 +1257,7 @@ CREATE TABLE git_exports (
 ) STRICT;
 CREATE TABLE operations (
     request_key TEXT PRIMARY KEY CHECK(length(CAST(request_key AS BLOB)) BETWEEN 1 AND 1024),
-    kind TEXT NOT NULL CHECK(kind IN ('source', 'capture', 'commit', 'commit-worktree', 'commit-hunks', 'merge-commit', 'amend', 'rebase', 'revert-source', 'restack', 'import-history', 'import-git', 'undo', 'select', 'branch-new', 'branch-attach', 'branch-detach', 'branch-switch', 'branch-advance', 'git-advance-here', 'git-update-arrive', 'git-update-depart', 'ref-set', 'receive-history', 'fetch-git', 'track-git', 'refresh-git', 'push-git')),
+    kind TEXT NOT NULL CHECK(kind IN ('source', 'capture', 'commit', 'commit-worktree', 'commit-hunks', 'merge-commit', 'amend', 'rebase', 'revert-source', 'restack', 'import-history', 'import-git', 'undo', 'select', 'branch-new', 'branch-attach', 'branch-detach', 'branch-switch', 'branch-advance', 'git-advance-here', 'git-update-arrive', 'git-update-depart', 'ref-set', 'receive-history', 'sync-history', 'fetch-git', 'track-git', 'refresh-git', 'push-git')),
     before_root BLOB REFERENCES objects(id),
     before_generation INTEGER CHECK(before_generation >= 0),
     before_revision BLOB REFERENCES objects(id),
@@ -1290,8 +1290,8 @@ CREATE TABLE operations (
     CHECK(kind NOT IN ('import-history', 'import-git') OR worktree = 1),
     FOREIGN KEY(ref_name, before_ref_generation) REFERENCES operations(ref_name, after_ref_generation),
     FOREIGN KEY(push_name, push_generation) REFERENCES operations(ref_name, after_ref_generation),
-    CHECK((kind NOT IN ('ref-set', 'receive-history', 'fetch-git', 'track-git', 'refresh-git', 'push-git') AND before_root IS NOT NULL AND before_generation IS NOT NULL AND after_root IS NOT NULL AND after_generation IS NOT NULL AND ref_name IS NULL AND before_ref_generation IS NULL AND after_ref_generation IS NULL AND after_ref_revision IS NULL) OR
-          (kind IN ('ref-set', 'receive-history', 'fetch-git', 'track-git', 'refresh-git') AND before_root IS NULL AND before_generation IS NULL AND before_revision IS NULL AND after_root IS NULL AND after_generation IS NULL AND after_revision IS NULL AND ref_name IS NOT NULL AND after_ref_generation IS NOT NULL AND after_ref_revision IS NOT NULL) OR
+    CHECK((kind NOT IN ('ref-set', 'receive-history', 'sync-history', 'fetch-git', 'track-git', 'refresh-git', 'push-git') AND before_root IS NOT NULL AND before_generation IS NOT NULL AND after_root IS NOT NULL AND after_generation IS NOT NULL AND ref_name IS NULL AND before_ref_generation IS NULL AND after_ref_generation IS NULL AND after_ref_revision IS NULL) OR
+          (kind IN ('ref-set', 'receive-history', 'sync-history', 'fetch-git', 'track-git', 'refresh-git') AND before_root IS NULL AND before_generation IS NULL AND before_revision IS NULL AND after_root IS NULL AND after_generation IS NULL AND after_revision IS NULL AND ref_name IS NOT NULL AND after_ref_generation IS NOT NULL AND after_ref_revision IS NOT NULL) OR
           (kind = 'push-git' AND before_root IS NULL AND before_generation IS NULL AND before_revision IS NULL AND after_root IS NULL AND after_generation IS NULL AND after_revision IS NULL AND ref_name IS NULL AND before_ref_generation IS NULL AND after_ref_generation IS NULL AND after_ref_revision IS NULL)),
     CHECK((kind = 'push-git' AND push_name IS NOT NULL AND push_generation IS NOT NULL AND push_revision IS NOT NULL AND push_oid IS NOT NULL) OR
           (kind != 'push-git' AND push_name IS NULL AND push_generation IS NULL AND push_revision IS NULL AND push_oid IS NULL)),
@@ -1318,7 +1318,7 @@ CREATE TABLE operations (
           (kind = 'select' AND after_revision IS NOT NULL) OR
           (kind IN ('branch-switch', 'branch-advance', 'git-advance-here') AND before_revision IS NOT NULL AND after_revision IS NOT NULL) OR
           (branch_name IS NOT NULL AND kind NOT IN ('branch-switch', 'branch-advance', 'git-advance-here') AND before_root = after_root AND before_revision IS NOT NULL AND before_revision IS after_revision) OR
-          kind IN ('undo', 'ref-set', 'receive-history', 'fetch-git', 'track-git', 'refresh-git', 'push-git'))
+          kind IN ('undo', 'ref-set', 'receive-history', 'sync-history', 'fetch-git', 'track-git', 'refresh-git', 'push-git'))
 ) STRICT;
 CREATE TRIGGER switch_request_scope BEFORE INSERT ON operations
 WHEN (NEW.kind IN ('branch-switch', 'branch-advance', 'git-advance-here')) != EXISTS(
@@ -1597,7 +1597,13 @@ fn receipt(connection: &Connection, key: &str, worktree: Option<i64>) -> Result<
     let owner: Option<i64> = row.get(20)?;
     let global = matches!(
         kind.as_str(),
-        "ref-set" | "receive-history" | "fetch-git" | "track-git" | "refresh-git" | "push-git"
+        "ref-set"
+            | "receive-history"
+            | "sync-history"
+            | "fetch-git"
+            | "track-git"
+            | "refresh-git"
+            | "push-git"
     );
     if owner.is_none() != global {
         return Err(invalid("receipt worktree ownership"));
@@ -1625,7 +1631,7 @@ fn receipt(connection: &Connection, key: &str, worktree: Option<i64>) -> Result<
     let branch: Option<String> = row.get(19)?;
     if matches!(
         kind.as_str(),
-        "ref-set" | "receive-history" | "fetch-git" | "track-git" | "refresh-git"
+        "ref-set" | "receive-history" | "sync-history" | "fetch-git" | "track-git" | "refresh-git"
     ) {
         for column in [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 16, 17] {
             if !matches!(row.get_ref(column)?, rusqlite::types::ValueRef::Null) {

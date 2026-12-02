@@ -4,13 +4,40 @@
 
 **Available offline:** `history receive` admits a complete, pinned native history bundle into an explicit name under its local generation. It requires shared native ancestry and commits the objects and receipt together without moving selection or writing files. See the [independent return workflow](ux.md#return-a-finished-native-revision). It does not implement remote authentication, promise-aware reads or transfer negotiation; the remote protocol below is still a target.
 
+## Share between independent local projects
+
+On Linux and macOS, a trusted local AVC project can hold a team's published refs. Its working files and authored selection are separate from those refs. Use a path on a local filesystem, not a store shared over a network filesystem.
+
+```sh
+# In a project with an authored commit, create the shared main ref.
+mkdir ../shared
+avc --repository ../shared --experimental init
+avc --experimental push ../shared
+
+# Clone the shared main ref into a new editor folder.
+avc --experimental clone ../shared ../colleague
+
+# In a clone, after someone else pushes:
+avc --experimental fetch ../shared --into incoming/main
+avc ref show incoming/main
+avc --experimental branch advance "$revision"  # exact revision from ref show
+```
+
+The three transfer commands default to `--ref main`. Clone publishes a complete, no-clobber project and attaches the named branch. It does not copy the peer's other refs, private receipts, or working files. Push sends the current authored revision, not saved drafts or on-disk edits. Fetch changes only the chosen local ref; push changes only the chosen peer ref. Both can create a name or fast-forward an existing one, and neither can overwrite a Git-tracked ref. Divergence is not resolved automatically.
+
+The receiver verifies the complete owning graph and any retained Git-origin evidence without running Git. For an existing name it verifies the retained native history independently, checks both the old generation and revision, and requires the incoming history to contain that revision. Objects, origins, and the ref receipt commit in one transaction. A concurrent update fails the lease rather than losing a commit. A same-tip exchange records another generation.
+
+Push and fetch print the exact request before moving a ref. After an uncertain response, inspect `avc receipt KEY` **in the receiving project**. To retry explicitly, use the same receiver, name, and `--revision ID --expect GENERATION:REVISION --request-key KEY` (or `--expect absent` for creation). An exact retry verifies the stream and returns its original receipt without moving the ref again. Fetch requires its source ref to match the revision pin when it starts. If the source has moved, inspect the receipt instead of replaying against the newer revision.
+
+This is complete local transfer, not a network service or a partial clone. It reuses the existing portable history bytes and stores no endpoint or credentials.
+
 ## 1. The four independent axes of a clone
 
 A clone chooses (1) exact requested ref/revision, (2) history horizon, (3) which immutable tree/blob/revision objects are locally present, and (4) which files are materialized in a directory. These must never be conflated.
 
 Native default `avc clone URL`: resolve and pin the remote's advertised default ref (or requested ref) at one exact version; obtain its current logical tree and **full ordinary working directory** for typical repositories. Initially fetch **up to 64 first-parent revision metadata records**, not every old blob or every side-branch history. Ancestors outside the fetched horizon remain *promised*, not fabricated roots. A path-scoped or `--no-checkout` clone may skip unrelated current blobs; `--history=all` deepens the requested ancestry; `--full` hydrates **the complete owning closure of explicitly selected refs** and proves offline reconstructability.
 
-These are target clone semantics, not current repository behavior: today's complete-only reader requires referenced dependency rows. Partial metadata must instead carry explicit promises for unavailable source/ancestry; merely omitting blobs from the current store is corruption, not a thin clone. Reuse the same canonical objects and SQLite authority when adding promise-aware reads.
+These are target network-clone semantics, not the behavior of the complete local clone above. Today's complete-only reader requires referenced dependency rows. Partial metadata must instead carry explicit promises for unavailable source/ancestry; merely omitting blobs from the current store is corruption, not a thin clone. Reuse the same canonical objects and SQLite authority when adding promise-aware reads.
 
 History horizon, per-object size, transfer working memory and total retained history are separate bounds ([storage §4](storage.md#resource-scope-and-repository-incrementality)). Fetching 64 metadata records does not require all of their old source blobs, and a complete history transfer must not inherit a per-source 256 MiB lifetime limit. Declared resource refusal remains valid; silently truncating a complete export or rewriting missing ancestors as roots does not.
 

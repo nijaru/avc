@@ -32,6 +32,7 @@ mod fork;
 pub use fork::ForkPoint;
 mod history_stream;
 mod origins;
+mod peer;
 
 struct Header {
     root: Id,
@@ -284,6 +285,33 @@ impl Repository {
             operation: RefOperation::ReceiveHistory { revision },
         };
         staged.receive(self, header, update, revision)
+    }
+
+    /// Verify the complete peer stream before acknowledging a receipt or
+    /// acquiring a write transaction. New names may start a new lineage;
+    /// existing names require the exact old revision and generation.
+    fn receive_peer_history(
+        &mut self,
+        mut reader: impl Read,
+        name: &RefName,
+        revision: Id,
+        expected: Option<RefValue>,
+        request_key: &str,
+    ) -> Result<RefReceipt> {
+        self.ensure_idle()?;
+        check_request_key(request_key)?;
+        if revision.kind != crate::REVISION_KIND
+            || expected
+                .is_some_and(|tip| tip.generation == 0 || tip.revision.kind != crate::REVISION_KIND)
+        {
+            return Err(invalid(
+                "native exchange requires revision IDs and a valid reference lease",
+            ));
+        }
+        let mut hash = blake3::Hasher::new();
+        let header = Header::read(&mut reader, &mut hash, Format::History)?;
+        let staged = history_stream::Import::read(reader, &header, hash)?;
+        staged.receive_peer(self, header, name, revision, expected, request_key)
     }
 
     /// Reconstruct and receive an exact authored direct child of a named native

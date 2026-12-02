@@ -180,6 +180,88 @@ impl Fixture {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn native_peers_preserve_git_evidence_without_running_git() {
+    let mut f = Fixture::new();
+    let holder = f.temp.path().join("holder");
+    let clone = f.temp.path().join("clone");
+    fs::create_dir(&holder).unwrap();
+    let peer = Repository::init(&holder).unwrap();
+    let main = "main".parse().unwrap();
+    let holder_path = holder.to_str().unwrap();
+    let head = f.head.to_string();
+    let push = [
+        "--experimental",
+        "push",
+        holder_path,
+        "--revision",
+        &head,
+        "--expect",
+        "absent",
+        "--request-key",
+        "send-exact-origin",
+    ];
+    success(cli(&f.native, &push, Some(Path::new(""))));
+    let before = peer.reference(&main).unwrap().unwrap();
+    assert_eq!(before.revision, f.head);
+    assert_eq!(
+        peer.git_origin(f.anchor).unwrap().unwrap().raw_commit,
+        f.raw
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_avc"))
+        .args(["--experimental", "clone"])
+        .arg(&holder)
+        .arg(&clone)
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    success(out);
+    assert_eq!(fs::read(clone.join("native")).unwrap(), b"authored\0child");
+    assert!(!clone.join("live").exists());
+    let copied = Repository::open(&clone).unwrap();
+    assert_eq!(copied.status().unwrap().revision, Some(f.head));
+    assert_eq!(
+        copied.git_origin(f.anchor).unwrap(),
+        f.repo.git_origin(f.anchor).unwrap()
+    );
+
+    // The valid input can reconcile a historical acknowledgement, but a new
+    // publication must not mint a receipt over damaged retained evidence.
+    let db = Connection::open(holder.join(".avc/store.sqlite")).unwrap();
+    db.execute_batch(
+        "DROP TRIGGER git_origins_no_update; UPDATE git_origins SET checksum = zeroblob(32);",
+    )
+    .unwrap();
+    success(cli(&f.native, &push, Some(Path::new(""))));
+    let later = author(&mut f.repo, "later").to_string();
+    let lease = format!("1:{head}");
+    let refused = cli(
+        &f.native,
+        &[
+            "--experimental",
+            "push",
+            holder_path,
+            "--revision",
+            &later,
+            "--expect",
+            &lease,
+            "--request-key",
+            "must-not-publish",
+        ],
+        Some(Path::new("")),
+    );
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("Git origin checksum"),
+        "{refused:?}"
+    );
+    assert_eq!(peer.reference(&main).unwrap(), Some(before));
+    assert!(peer.receipt("must-not-publish").unwrap().is_none());
+    assert!(peer.revision(later.parse().unwrap()).is_err());
+    assert!(peer.status().unwrap().revision.is_none());
+}
+
 #[derive(Clone)]
 struct Claim {
     revision: Id,

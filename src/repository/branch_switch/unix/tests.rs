@@ -133,10 +133,10 @@ fn switch_child() {
             Some(DraftKind::GitRebase),
         )
         .unwrap();
-        let Operation::GitRebasePrepare { name, draft } = retained.operation else {
+        let Operation::ReplayPrepare { name, draft } = retained.operation else {
             panic!("missing Git replay draft")
         };
-        let restack::ReplayProgress::Complete(mut replay) = ctx
+        let restack::ReplayProgress::Complete(replay) = ctx
             .repo
             .prepare_replay_until_conflict(
                 from.revision.unwrap(),
@@ -152,11 +152,7 @@ fn switch_child() {
         else {
             panic!("unexpected second conflict")
         };
-        let git = crate::git::StagedGit::init().unwrap();
-        ctx.repo
-            .plan_git_replay(&git.store, replay.tip, &mut replay.objects, &mut None)
-            .unwrap();
-        prepare_git_rebase_move(&mut ctx, KEY, DRAFT, from, name, *draft, replay).unwrap()
+        prepare_replay_move(&mut ctx, KEY, Some(DRAFT), from, name, draft.git, replay).unwrap()
     } else if matches!(point.as_str(), "shelf-prepared" | "shelf-exchanged") {
         let scope = CaptureScope::tracked(&ctx.directory).unwrap();
         shelf::prepare_shelf(&mut ctx, KEY, shelf::Request::Save(&scope)).unwrap()

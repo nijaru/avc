@@ -637,10 +637,10 @@ pub(super) fn undo_selection(
     }
     if matches!(
         original.operation,
-        Operation::GitRebasePrepare { .. } | Operation::GitRebaseCancel { .. }
+        Operation::ReplayPrepare { .. } | Operation::ReplayCancel { .. }
     ) {
         return Err(invalid(
-            "undo cannot change Git replay preparation state; use git update --cancel",
+            "undo cannot change a replay preparation; use the cancellation command from status",
         ));
     }
     if matches!(original.operation, Operation::RestackHere { .. }) {

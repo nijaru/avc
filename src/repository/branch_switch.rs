@@ -58,6 +58,7 @@ pub(super) enum DraftKind {
     Revert,
     Shelf,
     GitRebase,
+    Restack,
 }
 
 impl DraftKind {
@@ -67,7 +68,7 @@ impl DraftKind {
             Operation::PickPrepare { .. } => Some(Self::Pick),
             Operation::RevertPrepare { .. } => Some(Self::Revert),
             Operation::ShelfPrepare { .. } => Some(Self::Shelf),
-            Operation::GitRebasePrepare { .. } => Some(Self::GitRebase),
+            Operation::ReplayPrepare { draft, .. } => Some(draft.kind()),
             _ => None,
         }
     }
@@ -79,7 +80,10 @@ impl DraftKind {
             Self::Pick => Operation::PickCancel { preparation },
             Self::Revert => Operation::RevertCancel { preparation },
             Self::Shelf => Operation::ShelfCancel { preparation },
-            Self::GitRebase => Operation::GitRebaseCancel { preparation },
+            Self::GitRebase | Self::Restack => Operation::ReplayCancel {
+                preparation,
+                git: self == Self::GitRebase,
+            },
         }
     }
 }
@@ -113,6 +117,9 @@ pub(super) fn require_no_draft(connection: &Connection, worktree: i64) -> Result
                 Some(DraftKind::GitRebase) => {
                     "a Git replay is active; run avc status, then continue or cancel it"
                 }
+                Some(DraftKind::Restack) => {
+                    "a restack is active; run avc status, then continue or cancel it"
+                }
                 None => "an invalid integration preparation reserves this worktree",
             },
         ));
@@ -129,7 +136,7 @@ pub(super) fn read_preparation(
     // Check the kind before decoding; a malformed cancellation must not
     // recursively follow arbitrary operation links.
     let prepared: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM operations WHERE request_key = ?1 AND worktree = ?2 AND kind IN ('merge-prepare', 'pick-prepare', 'revert-prepare', 'shelf-prepare', 'git-rebase-prepare'))",
+        "SELECT EXISTS(SELECT 1 FROM operations WHERE request_key = ?1 AND worktree = ?2 AND kind IN ('merge-prepare', 'pick-prepare', 'revert-prepare', 'shelf-prepare', 'git-rebase-prepare', 'restack-prepare'))",
         params![key, worktree], |row| row.get(0),
     )?;
     if !prepared {
@@ -155,6 +162,7 @@ pub(super) fn require_draft(
             Some(DraftKind::Revert) => "not the active revert preparation in this worktree",
             Some(DraftKind::Shelf) => "not the active shelf preparation in this worktree",
             Some(DraftKind::GitRebase) => "not the active Git replay preparation in this worktree",
+            Some(DraftKind::Restack) => "not the active restack preparation in this worktree",
             None => "not the active integration preparation in this worktree",
         })
     };
@@ -169,7 +177,7 @@ pub(super) fn require_draft(
     | Operation::PickPrepare { name, .. }
     | Operation::RevertPrepare { name, .. }
     | Operation::ShelfPrepare { name, .. }
-    | Operation::GitRebasePrepare { name, .. }) = &draft.operation
+    | Operation::ReplayPrepare { name, .. }) = &draft.operation
     else {
         return Err(invalid("invalid integration preparation kind"));
     };
@@ -187,7 +195,7 @@ pub(super) fn require_draft(
 
 pub(super) fn draft_basis(connection: &Connection, draft: &SelectionReceipt) -> Result<Id> {
     match draft.operation {
-        Operation::GitRebasePrepare { .. } => {
+        Operation::ReplayPrepare { .. } => {
             history::authored_root(connection, draft.before.revision)
         }
         _ => Ok(draft.before.root),
@@ -372,6 +380,47 @@ impl Repository {
             let _ = (project, base, onto, expected_generation, key);
             Err(invalid("same-directory restack requires Linux or macOS"))
         }
+    }
+
+    /// Save one conflict in an exact native replay without applying it to live files.
+    pub fn prepare_restack_draft(
+        project: &Path,
+        base: Id,
+        onto: Id,
+        expected_generation: Option<u64>,
+        key: &str,
+    ) -> Result<SelectionReceipt> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::draft_restack(project, base, onto, expected_generation, key);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (project, base, onto, expected_generation, key);
+            Err(invalid("same-directory restack requires Linux or macOS"))
+        }
+    }
+
+    /// Accept a saved restack resolution and resume replay in the same folder.
+    pub fn continue_restack(
+        project: &Path,
+        preparation: &str,
+        key: &str,
+    ) -> Result<SelectionReceipt> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::continue_replay(project, preparation, key, DraftKind::Restack);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (project, preparation, key);
+            Err(invalid("same-directory restack requires Linux or macOS"))
+        }
+    }
+
+    /// Cancel the saved candidate without touching live files.
+    pub fn cancel_restack(
+        project: &Path,
+        preparation: &str,
+        key: &str,
+    ) -> Result<SelectionReceipt> {
+        Self::cancel_draft(project, preparation, key, DraftKind::Restack)
     }
 
     /// Pin a clean attached worktree before fetching for a pull.
@@ -670,7 +719,7 @@ impl Repository {
         key: &str,
     ) -> Result<SelectionReceipt> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        return unix::continue_git_rebase(project, preparation, key);
+        return unix::continue_replay(project, preparation, key, DraftKind::GitRebase);
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (project, preparation, key);
@@ -948,15 +997,19 @@ impl Plan {
             Operation::RevertPrepare { name, reverted } => {
                 name == &self.target && Some(ChangeEdit::Revert(*reverted)) == self.change
             }
-            Operation::GitRebasePrepare { name, draft } => {
-                resolution = self.from.root;
+            Operation::ReplayPrepare { name, draft } => {
+                resolution = self.from.root; // verify_replay checks the resolved step after its objects are installed.
                 name == &self.target
                     && self.replay.is_some()
-                    && self
-                        .upstream
-                        .as_ref()
-                        .is_some_and(|(name, pin)| name == &draft.upstream && *pin == draft.pin)
-                    && self.replay_git_base == draft.projected_base
+                    && match (&draft.git, &self.upstream) {
+                        (Some(git), Some((name, pin))) => {
+                            *name == git.upstream
+                                && *pin == git.observed
+                                && self.replay_git_base == git.projected_base
+                        }
+                        (None, None) => self.replay_git_base.is_none(),
+                        _ => false,
+                    }
             }
             Operation::ShelfPrepare { name, source } => match &self.shelf {
                 Some(ShelfPlan::Apply {
@@ -1046,10 +1099,8 @@ impl Plan {
         if let Some(key) = &self.preparation {
             let prepared = read_preparation(connection, self.worktree, key)?;
             self.verify_draft(connection, &prepared)?;
-            let Operation::GitRebasePrepare { draft, .. } = prepared.operation else {
-                return Err(invalid(
-                    "workspace replay requires a Git replay preparation",
-                ));
+            let Operation::ReplayPrepare { draft, .. } = prepared.operation else {
+                return Err(invalid("workspace replay requires a replay preparation"));
             };
             draft.checkpoint.verify_continuation(
                 connection,
@@ -1152,6 +1203,7 @@ impl Plan {
                 base: scope.base(),
                 onto: scope.onto(),
                 rewrites: scope.rewrites().to_vec(),
+                preparation: self.preparation.clone(),
             },
             None if self.switches_attachment() => Operation::BranchSwitch {
                 name: self.target.clone(),

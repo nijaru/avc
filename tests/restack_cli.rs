@@ -81,6 +81,181 @@ fn fixture() -> (tempfile::TempDir, Repository, Id, Id, Vec<Id>) {
     (dir, repo, base, onto, vec![first, middle, last])
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn git_free_restack_resolves_each_step_and_can_cancel_the_last_checkpoint() {
+    use avc::repository::BranchAction;
+    use std::{fs, os::unix::fs::MetadataExt};
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path();
+    let mut repo = Repository::init(path).unwrap();
+    source(&mut repo, &[("a", b"base a"), ("b", b"base b")], "seed");
+    let base = author(&mut repo, "base");
+    source(&mut repo, &[("a", b"peer a"), ("b", b"peer b")], "peer");
+    let onto = author(&mut repo, "onto");
+    repo.select_revision(base, 4, "work from base").unwrap();
+    source(&mut repo, &[("a", b"local a"), ("b", b"base b")], "edit-a");
+    let a = author(&mut repo, "first change");
+    source(&mut repo, &[("a", b"local a"), ("b", b"local b")], "edit-b");
+    let b = author(&mut repo, "second change");
+    repo.change_branch(
+        BranchAction::New,
+        &"main".parse().unwrap(),
+        repo.status().unwrap().generation,
+        "main",
+    )
+    .unwrap();
+    fs::write(path.join("a"), b"local a").unwrap();
+    fs::write(path.join("b"), b"local b").unwrap();
+    fs::write(path.join("note"), b"keep this live edit").unwrap();
+    let inode = fs::metadata(path).unwrap().ino();
+    let original = repo.status().unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_avc"))
+            .current_dir(path)
+            .env("PATH", "")
+            .args(["--experimental"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let ok = |args: &[&str]| {
+        let output = run(args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let begin = |key: &str| {
+        ok(&[
+            "restack",
+            "--here",
+            "--base",
+            &base.to_string(),
+            "--onto",
+            &onto.to_string(),
+            "--prepare",
+            "--request-key",
+            key,
+        ])
+    };
+    let proceed = |prep: &str, key: &str| {
+        ok(&[
+            "restack",
+            "--here",
+            "--continue",
+            prep,
+            "--request-key",
+            key,
+        ])
+    };
+    let resolve = |file, bytes: &[u8]| {
+        let text = ok(&["show", file]);
+        let expect = text
+            .lines()
+            .next()
+            .unwrap()
+            .strip_prefix("Conflict ")
+            .unwrap();
+        let input = path.join("resolution");
+        fs::write(&input, bytes).unwrap();
+        ok(&[
+            "source",
+            "resolve",
+            file,
+            "--expect",
+            expect,
+            "--file",
+            input.to_str().unwrap(),
+        ]);
+    };
+    let key = |id| format!("local-{id:032x}");
+    let mut latest = None;
+    for pass in [1, 4] {
+        let first = key(pass);
+        let second = key(pass + 1);
+        let final_key = key(pass + 2);
+        let draft = begin(&first);
+        assert!(draft.contains("operation=restack-prepare") && draft.contains(&a.to_string()));
+        assert!(
+            !run(&["git", "update", "--continue", &first])
+                .status
+                .success()
+        );
+        assert!(
+            !run(&[
+                "restack",
+                "--here",
+                "--continue",
+                &first,
+                "--request-key",
+                &second
+            ])
+            .status
+            .success()
+        );
+        resolve("a", b"resolved a");
+        let next = proceed(&first, &second);
+        assert!(next.contains("rewritten=1") && next.contains(&b.to_string()));
+        assert!(ok(&["status"]).contains(&format!("restack --here --continue {second}")));
+        assert!(ok(&["diff"]).is_empty());
+        assert_eq!(repo.status().unwrap().revision, original.revision);
+        assert_eq!(fs::read(path.join("a")).unwrap(), b"local a");
+        resolve("b", b"resolved b");
+        if pass == 1 {
+            assert!(
+                ok(&["restack", "--here", "--cancel", &second])
+                    .contains("operation=restack-cancel")
+            );
+            assert_eq!(repo.status().unwrap().root, original.root);
+            assert_eq!(repo.status().unwrap().revision, original.revision);
+            assert_eq!(fs::read(path.join("b")).unwrap(), b"local b");
+        } else {
+            let finished = proceed(&second, &final_key);
+            assert_eq!(proceed(&second, &final_key), finished);
+            latest = Some((second, final_key));
+        }
+    }
+    let (prepared, key) = latest.unwrap();
+    let Receipt::Selection(receipt) = repo.receipt(&key).unwrap().unwrap() else {
+        panic!("missing restack receipt")
+    };
+    let Operation::RestackHere {
+        preparation,
+        rewrites,
+        ..
+    } = receipt.operation
+    else {
+        panic!("wrong receipt")
+    };
+    assert_eq!(preparation, Some(prepared));
+    assert_eq!(
+        rewrites
+            .iter()
+            .map(|rewrite| rewrite.before)
+            .collect::<Vec<_>>(),
+        [a, b]
+    );
+    let mut parent = onto;
+    for pair in rewrites {
+        let old = repo.revision(pair.before).unwrap();
+        let new = repo.revision(pair.after).unwrap();
+        assert_eq!(
+            new,
+            avc::Revision {
+                parents: vec![parent],
+                root: new.root,
+                ..old
+            }
+        );
+        parent = pair.after;
+    }
+    assert_eq!(receipt.after.revision, Some(parent));
+    assert_eq!(fs::read(path.join("a")).unwrap(), b"resolved a");
+    assert_eq!(fs::read(path.join("b")).unwrap(), b"resolved b");
+    assert_eq!(fs::read(path.join("note")).unwrap(), b"keep this live edit");
+    assert_eq!(fs::metadata(path).unwrap().ino(), inode);
+    repo.verify(parent).unwrap();
+}
+
 #[test]
 fn cli_restacks_a_range_with_more_than_a_buffer_of_distinct_sources() {
     let dir = tempfile::tempdir().unwrap();

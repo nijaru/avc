@@ -3556,7 +3556,7 @@ fn git_replay_resolves_two_commits_before_moving_the_editor() {
     let selection = repo.status().unwrap();
     let records = counts(&project);
     let db = rusqlite::Connection::open(project.join(".avc/store.sqlite")).unwrap();
-    db.execute_batch("CREATE TRIGGER test_deny_replay_checkpoint BEFORE INSERT ON git_replay_drafts BEGIN SELECT RAISE(ABORT, 'deny checkpoint'); END").unwrap();
+    db.execute_batch("CREATE TRIGGER test_deny_replay_checkpoint BEFORE INSERT ON replay_drafts BEGIN SELECT RAISE(ABORT, 'deny checkpoint'); END").unwrap();
     let denied = advance(first, second);
     assert!(
         !denied.status.success()

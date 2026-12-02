@@ -398,7 +398,7 @@ impl Repository {
                     }
                     ReplayMode::Here => {
                         return Err(invalid(&format!(
-                            "restack --here would conflict when replaying {before}; no live files or branch changed"
+                            "restack --here would conflict when replaying {before}; add --prepare to resolve it without changing live files"
                         )));
                     }
                     ReplayMode::Checkpoint(_) => {

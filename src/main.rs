@@ -726,11 +726,30 @@ struct Restack {
     #[usage(long)]
     here: bool,
     /// Exact revision boundary, excluded from the nonempty linear range.
-    #[usage(long)]
-    base: String,
+    #[usage(long, conflicts("--continue", "--cancel"))]
+    base: Option<String>,
     /// Exact replacement parent for the oldest included revision.
-    #[usage(long)]
-    onto: String,
+    #[usage(long, conflicts("--continue", "--cancel"))]
+    onto: Option<String>,
+    /// Save the first unresolved step without changing the branch or its files.
+    #[usage(long, requires("--here", "--base", "--onto"))]
+    prepare: bool,
+    /// Accept the saved resolution of the exact active restack preparation.
+    #[usage(
+        long,
+        requires("--here"),
+        conflicts("--cancel", "--expected-generation"),
+        value_name = "PREPARATION"
+    )]
+    r#continue: Option<String>,
+    /// End a saved restack preparation without changing live files.
+    #[usage(
+        long,
+        requires("--here"),
+        conflicts("--expected-generation"),
+        value_name = "PREPARATION"
+    )]
+    cancel: Option<String>,
     /// Expected selection generation for a pinned restack.
     #[usage(long)]
     expected_generation: Option<u64>,
@@ -1548,11 +1567,14 @@ fn status(location: &Project, args: StatusArgs) -> Result<()> {
             Operation::ShelfPrepare { source, .. } => {
                 ("Application", "shelf", format!("shelf {source}"))
             }
-            Operation::GitRebasePrepare { draft, .. } => (
-                "Git replay",
-                "Git replay",
-                draft.checkpoint.blocked.to_string(),
-            ),
+            Operation::ReplayPrepare { draft, .. } => {
+                let (title, command) = if draft.git.is_some() {
+                    ("Git replay", "Git replay")
+                } else {
+                    ("Restack", "restack")
+                };
+                (title, command, draft.checkpoint.blocked.to_string())
+            }
             _ => return Err("invalid active integration receipt".into()),
         };
         let key = &draft.request_key;
@@ -1560,6 +1582,10 @@ fn status(location: &Project, args: StatusArgs) -> Result<()> {
         if command == "Git replay" {
             outln!(
                 "Resolve the saved source, then run `avc --experimental git update --continue {key}` or `avc --experimental git update --cancel {key}`.\n"
+            )?;
+        } else if command == "restack" {
+            outln!(
+                "Resolve the saved source, then run `avc --experimental restack --here --continue {key}` or `avc --experimental restack --here --cancel {key}`.\n"
             )?;
         } else if command == "shelf" {
             outln!(
@@ -2455,15 +2481,20 @@ fn report_workspace_move(
     }
 }
 
-fn print_git_rebase_progress(receipt: &SelectionReceipt) -> Result<()> {
-    if let avc::repository::Operation::GitRebasePrepare { draft, .. } = &receipt.operation {
+fn print_replay_progress(receipt: &SelectionReceipt) -> Result<()> {
+    if let avc::repository::Operation::ReplayPrepare { draft, .. } = &receipt.operation {
         print_receipt(receipt)?;
         outln!(
             "Replay stopped at {}. Branch and live files unchanged.",
             draft.checkpoint.blocked
         )?;
+        let command = if draft.git.is_some() {
+            "git update"
+        } else {
+            "restack --here"
+        };
         outln!(
-            "Review `avc diff --saved`, resolve the saved conflicts, then run `avc --experimental git update --continue {}`.",
+            "Review `avc diff --saved`, resolve the saved conflicts, then run `avc --experimental {command} --continue {}`.",
             receipt.request_key
         )?;
         Ok(())
@@ -2656,22 +2687,55 @@ fn print_receipt(receipt: &SelectionReceipt) -> Result<()> {
                 .as_ref()
                 .map_or_else(String::new, |key| format!(" preparation={key}")),
         ),
-        avc::repository::Operation::GitRebasePrepare { name, draft } => format!(
-            " operation=git-rebase-prepare branch={} upstream={} upstream-generation={} blocked={} rewritten={}",
-            name.as_str().escape_debug(),
-            draft.upstream.as_str().escape_debug(),
-            draft.pin.generation,
-            draft.checkpoint.blocked,
-            draft.checkpoint.prefix.len()
-        ),
-        avc::repository::Operation::GitRebaseCancel { preparation } => {
-            format!(" operation=git-rebase-cancel preparation={preparation}")
+        avc::repository::Operation::ReplayPrepare { name, draft } => {
+            let (kind, target) = draft.git.as_ref().map_or_else(
+                || {
+                    (
+                        "restack-prepare",
+                        format!(
+                            "base={} onto={}",
+                            draft.checkpoint.base, draft.checkpoint.onto
+                        ),
+                    )
+                },
+                |git| {
+                    (
+                        "git-rebase-prepare",
+                        format!(
+                            "upstream={} upstream-generation={}",
+                            git.upstream.as_str().escape_debug(),
+                            git.observed.generation
+                        ),
+                    )
+                },
+            );
+            format!(
+                " operation={kind} branch={} {target} blocked={} rewritten={}",
+                name.as_str().escape_debug(),
+                draft.checkpoint.blocked,
+                draft.checkpoint.prefix.len()
+            )
+        }
+        avc::repository::Operation::ReplayCancel { preparation, git } => {
+            let kind = if *git {
+                "git-rebase-cancel"
+            } else {
+                "restack-cancel"
+            };
+            format!(" operation={kind} preparation={preparation}")
         }
         avc::repository::Operation::RestackHere {
-            branch, base, onto, ..
+            branch,
+            base,
+            onto,
+            preparation,
+            ..
         } => format!(
-            " operation=restack-here branch={} base={base} onto={onto}",
+            " operation=restack-here branch={} base={base} onto={onto}{}",
             branch.as_str().escape_debug(),
+            preparation
+                .as_ref()
+                .map_or_else(String::new, |key| format!(" preparation={key}")),
         ),
         avc::repository::Operation::ShelfSave { branch, root, .. } => format!(
             " operation=shelf-save branch={} shelf-root={root}",
@@ -3779,14 +3843,14 @@ fn run(cli: CommandLine) -> Result<()> {
                         }
                         let receipt = Repository::continue_git_rebase(project, &preparation, &key)
                             .inspect_err(pending_hint)?;
-                        return print_git_rebase_progress(&receipt);
+                        return print_replay_progress(&receipt);
                     }
                     let upstream = args
                         .upstream
                         .ok_or("git update needs --upstream, --continue, or --cancel")?;
                     if args.prepare {
                         drop(repo);
-                        return print_git_rebase_progress(&Repository::prepare_git_rebase(
+                        return print_replay_progress(&Repository::prepare_git_rebase(
                             project, &upstream, &key, &https,
                         )?);
                     }
@@ -4168,8 +4232,28 @@ fn run(cli: CommandLine) -> Result<()> {
             }
         }
         Command::Restack(args) => {
-            let base = args.base.parse()?;
-            let onto = args.onto.parse()?;
+            if let Some(preparation) = args.r#continue.or(args.cancel.clone()) {
+                let key = args.request_key.map_or_else(new_request_key, Ok)?;
+                drop(repo);
+                if args.cancel.is_some() {
+                    return print_receipt(&Repository::cancel_restack(
+                        project,
+                        &preparation,
+                        &key,
+                    )?);
+                }
+                errln!("Restack request: {}", key.escape_debug())?;
+                return print_replay_progress(&Repository::continue_restack(
+                    project,
+                    &preparation,
+                    &key,
+                )?);
+            }
+            let base = args
+                .base
+                .ok_or("restack needs --base and --onto, --continue, or --cancel")?
+                .parse()?;
+            let onto = args.onto.ok_or("restack needs --onto")?.parse()?;
             if args.here {
                 let key = match args.request_key {
                     Some(key) => key,
@@ -4179,6 +4263,15 @@ fn run(cli: CommandLine) -> Result<()> {
                     None => new_request_key()?,
                 };
                 drop(repo);
+                if args.prepare {
+                    return print_replay_progress(&Repository::prepare_restack_draft(
+                        project,
+                        base,
+                        onto,
+                        args.expected_generation,
+                        &key,
+                    )?);
+                }
                 let receipt =
                     Repository::restack_here(project, base, onto, args.expected_generation, &key)?;
                 print_workspace_move(&receipt)?;

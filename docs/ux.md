@@ -317,7 +317,21 @@ To put the replayed changes into the folder already open in your editor, add `--
 avc --experimental restack --here --base OLD_REVISION --onto NEW_PARENT
 ```
 
-Use this to replay unpublished work after a divergent pull. Choose the exact common revision to exclude and the exact incoming revision to replay onto. It requires an attached branch and accepts up to 64 native revisions. It stops before writing if any replay conflicts, the new parent equals the old base, or a changed path has an obstructing local edit. Paths outside the resulting file delta stay untouched. The branch moves only when the workspace update completes, and nothing is pushed. If interrupted, use `avc branch resume` or `avc branch abort` in the same folder; abort doesn't undo file effects. The receipt retains the old and new revisions, but `history undo` does not reverse this workspace update.
+Use this to replay unpublished work after a divergent pull. Choose the exact common revision to exclude and the exact incoming revision to replay onto. It requires an attached branch and accepts up to 64 native revisions. It stops before writing if the new parent equals the old base or a changed path has an obstructing live edit. Paths outside the resulting file changes stay untouched. The branch moves only when the workspace update completes, and nothing is pushed.
+
+If the replay reports a conflict, save the first unresolved step without touching live files:
+
+```sh
+avc --experimental restack --here --base OLD_REVISION --onto NEW_PARENT --prepare
+avc diff --saved
+avc show PATH
+avc --experimental source resolve PATH --expect CONFLICT --file SEPARATE_FILE
+avc --experimental restack --here --continue PREPARATION
+```
+
+Use the preparation key printed by the command or shown in `avc status`. Continue takes the saved resolution for this exact commit. If it finds another conflict, use the new preparation key. The authored tip and working files don't change until AVC can apply the complete replay. Cancel with `avc --experimental restack --here --cancel PREPARATION` to restore the saved source without touching working files. None of this requires Git.
+
+If the final workspace update is interrupted, use `avc --experimental branch resume` or `avc --experimental branch abort` in the same folder first. Abort doesn't undo file effects already applied. The receipt retains the old and new revisions, but `history undo` does not reverse this workspace update. Use `avc receipt KEY` or retry with the exact arguments and request key after a lost reply.
 
 ### Pin a release or rollback point
 

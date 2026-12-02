@@ -6,6 +6,61 @@ use crate::git::GitHistorySource;
 // Bounds both the native range walk and the remote ancestry probes.
 use restack::{MAX_WORKSPACE_REPLAY as MAX_REPLAY, MAX_WORKSPACE_SCOPE as MAX_REPLAY_SCOPE};
 
+/// Reachability of an exact native revision's Git projection at one checked
+/// upstream observation. Not proof of native ancestry or a lease on the ref.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GitContainment {
+    pub projected: crate::git::GitOid,
+    pub observed: RefValue,
+    pub tip: crate::git::GitOid,
+    pub contained: bool,
+}
+
+impl Repository {
+    /// Check whether an exact authored revision projects to a commit reachable
+    /// from a named upstream's last recorded Git observation. The endpoint
+    /// must still serve that exact tip. Neither store's refs or files change.
+    pub fn git_contains(
+        project: &Path,
+        revision: Id,
+        upstream: &RefName,
+        https: &crate::git::GitHttpsOptions,
+    ) -> Result<GitContainment> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            if revision.kind != crate::REVISION_KIND {
+                return Err(invalid("git contains requires an exact revision ID"));
+            }
+            let repo = Self::open_for_inspection(project)?;
+            // One snapshot reads the immutable binding and current observation;
+            // all later checks use those exact IDs, not another name lookup.
+            let observed = references::read_upstream(&repo.connection, upstream)?
+                .ok_or_else(|| Error::NotGitUpstream(upstream.clone()))?;
+            checked_observation(&repo, &observed)?;
+            let scratch = crate::git::StagedGit::init()?;
+            let projected = repo.git_projection(&scratch.store, revision)?.commit;
+            drop(scratch);
+            drop(repo);
+            let contained = GitHistorySource::fresh(https).inspect_ancestry(
+                &observed.upstream,
+                observed.commit,
+                |ancestry| Ok(ancestry.contains(&projected)),
+            )?;
+            Ok(GitContainment {
+                projected,
+                observed: observed.tip,
+                tip: observed.commit,
+                contained,
+            })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (project, revision, upstream, https);
+            Err(invalid("git contains requires Linux or macOS"))
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GitUpdateMode<'a> {
     Advance,

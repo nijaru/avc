@@ -2351,6 +2351,147 @@ fn git_pull_applies_only_its_exact_observation_to_the_pinned_editor() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
+fn git_contains_distinguishes_equal_trees_from_a_review_merged_through_its_second_parent() {
+    let f = Fixture::with_raw_name(false);
+    let root = f._temp.path().canonicalize().unwrap();
+    let work = root.join("review");
+    let git_dir = f.git.canonicalize().unwrap();
+    let upstream: RefName = "origin/main".parse().unwrap();
+    let https = avc::git::GitHttpsOptions::default();
+    success(
+        Command::new(env!("CARGO_BIN_EXE_avc"))
+            .current_dir(&root)
+            .args(["--experimental", "git", "clone"])
+            .arg(&git_dir)
+            .arg(&work)
+            .args(["--branch", "main"])
+            .output()
+            .unwrap(),
+    );
+    success(cli(&work, &["--experimental", "branch", "new", "review"]));
+    fs::write(work.join("proposed"), b"review bytes\n").unwrap();
+    success(cli(
+        &work,
+        &[
+            "--experimental",
+            "commit",
+            "--author",
+            "Ada <ada@example.test>",
+            "-m",
+            "Review",
+            "proposed",
+        ],
+    ));
+    let mut repo = Repository::open(&work).unwrap();
+    let revision = repo.status().unwrap().revision.unwrap();
+    success(cli(
+        &work,
+        &[
+            "--experimental",
+            "git",
+            "push",
+            "--upstream",
+            "origin/main",
+            "--create",
+            "refs/heads/review",
+        ],
+    ));
+    let review = text(git(&git_dir, &["rev-parse", "refs/heads/review"], b""));
+    let tree = text(git(
+        &git_dir,
+        &["rev-parse", "refs/heads/review^{tree}"],
+        b"",
+    ));
+    let base = text(git(&git_dir, &["rev-parse", "refs/heads/main"], b""));
+    let squash = hash(
+        &git_dir,
+        "commit",
+        &commit_bytes(&tree, Some(&base), b"Independent same tree\n"),
+    );
+    git(
+        &git_dir,
+        &["update-ref", "refs/heads/main", &squash, &base],
+        b"",
+    );
+    let check = || {
+        cli(
+            &work,
+            &[
+                "git",
+                "contains",
+                &revision.to_string(),
+                "--upstream",
+                "origin/main",
+            ],
+        )
+    };
+    let outdated = check();
+    assert!(!outdated.status.success());
+    assert!(outdated.stdout.is_empty());
+    assert!(text(outdated.stderr).contains("stale Git branch tip"));
+    let pin = repo
+        .observe_git_upstream(&upstream, "squashed", &https)
+        .unwrap()
+        .after;
+    fs::write(work.join("proposed"), b"live unpublished bytes\n").unwrap();
+    let from = repo.branch_context().unwrap();
+    let negative = success(check());
+    assert!(
+        negative.contains(&format!("projected=sha1:{review}")),
+        "{negative}"
+    );
+    assert!(negative.ends_with("contained=false\n"), "{negative}");
+    assert_eq!(repo.git_upstream(&upstream).unwrap().unwrap().tip, pin);
+
+    let merged = text(git(
+        &git_dir,
+        &[
+            "-c",
+            "user.name=Peer",
+            "-c",
+            "user.email=peer@example.test",
+            "commit-tree",
+            &tree,
+            "-p",
+            &squash,
+            "-p",
+            &review,
+            "-m",
+            "Retain exact review history",
+        ],
+        b"",
+    ));
+    git(
+        &git_dir,
+        &["update-ref", "refs/heads/main", &merged, &squash],
+        b"",
+    );
+    let pin = repo
+        .observe_git_upstream(&upstream, "merged", &https)
+        .unwrap()
+        .after;
+    let records = counts(&work);
+    let present = objects(&git_dir);
+    let positive = success(check());
+    assert_eq!(
+        positive,
+        format!(
+            "revision={revision} projected=sha1:{review} upstream=origin/main observed={} generation={} tip=sha1:{merged} contained=true\n",
+            pin.revision, pin.generation,
+        )
+    );
+    assert_eq!(repo.git_upstream(&upstream).unwrap().unwrap().tip, pin);
+    assert_eq!(repo.branch_context().unwrap(), from);
+    assert_eq!(
+        fs::read(work.join("proposed")).unwrap(),
+        b"live unpublished bytes\n"
+    );
+    assert_eq!(counts(&work), records);
+    assert_eq!(objects(&git_dir), present);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
 fn git_pull_merge_keeps_the_exact_published_head_through_a_peers_second_parent() {
     let f = Fixture::with_raw_name(false);
     let root = f._temp.path().canonicalize().unwrap();
@@ -5295,6 +5436,16 @@ fn https_pull_reuses_the_verified_snapshot_and_rejects_a_tip_change_while_deepen
     );
     assert_eq!(fs::metadata(&native).unwrap().ino(), inode);
     assert!(Repository::pending_switch(&native).unwrap().is_none());
+    let contains = run(&[
+        "contains",
+        &after.revision.unwrap().to_string(),
+        "--upstream",
+        "origin/main",
+        "--repository",
+        native.to_str().unwrap(),
+    ]);
+    assert!(contains.contains(&format!("projected=sha1:{latest}")));
+    assert!(contains.ends_with("contained=true\n"));
     assert_eq!(server.receives(), 0);
     assert!(!server.saw_webdav());
 }

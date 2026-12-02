@@ -68,7 +68,9 @@ pub use git_bridge::GitOrigin;
 mod git_push;
 pub use git_push::{GitPushObservation, GitPushReceipt, GitPushRequest, GitPushResult};
 mod git_update;
-pub use git_update::{GitBranchUpdate, GitReplayBase, GitUpdateMode, GitUpdateReplay};
+pub use git_update::{
+    GitBranchUpdate, GitContainment, GitReplayBase, GitUpdateMode, GitUpdateReplay,
+};
 mod history;
 pub use history::{BlameFile, BlameLine, LineOrigin, SelectionOperation};
 mod hunk_commit;

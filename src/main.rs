@@ -924,6 +924,7 @@ impl Git {
                 GitCommand::Clone(_)
                     | GitCommand::Fetch(GitFetch { git_dir: None, .. })
                     | GitCommand::Pull(_)
+                    | GitCommand::Contains(_)
                     | GitCommand::Update(_)
                     | GitCommand::Upstream(UpstreamCommands {
                         command: UpstreamCommand::Add(_)
@@ -932,7 +933,7 @@ impl Git {
             )
         {
             return Err(
-                "HTTPS options require git clone, fetch, pull, update, upstream add, or push over HTTPS"
+                "HTTPS options require git clone, fetch, pull, contains, update, upstream add, or push over HTTPS"
                     .into(),
             );
         }
@@ -963,6 +964,7 @@ enum GitCommand {
     /// Record a Git branch observation without changing your working files.
     Fetch(GitFetch),
     Pull(GitPull),
+    Contains(GitContains),
     Update(GitUpdate),
     /// Bind and inspect named upstream snapshots.
     Upstream(UpstreamCommands),
@@ -1048,6 +1050,16 @@ struct GitPull {
     /// Merge commit message; defaults to "Merge UPSTREAM".
     #[usage(long, short = 'm', requires("--merge"))]
     message: Option<String>,
+}
+
+/// Check if an exact revision's Git commit is reachable from a bound upstream tip.
+#[derive(Args)]
+struct GitContains {
+    /// Exact authored AVC revision, for example from branch list.
+    revision: Id,
+    /// Use this bound upstream's last fetched observation.
+    #[usage(long)]
+    upstream: RefName,
 }
 
 /// Update the attached branch here, or into a new linked worktree with --to.
@@ -4006,6 +4018,24 @@ fn run(cli: CommandLine) -> Result<()> {
         print_status(selected, "not scanned")?;
         return Ok(());
     }
+    if let Command::Git(git) = &cli.command
+        && let GitCommand::Contains(args) = &git.command
+    {
+        let https = git.https_options()?;
+        let project = Project::locate(cli.repository)?;
+        let check = Repository::git_contains(&project.root, args.revision, &args.upstream, &https)?;
+        outln!(
+            "revision={} projected={} upstream={} observed={} generation={} tip={} contained={}",
+            args.revision,
+            check.projected,
+            args.upstream.as_str().escape_debug(),
+            check.observed.revision,
+            check.observed.generation,
+            check.tip,
+            check.contained
+        )?;
+        return Ok(());
+    }
     if let Command::PushStatus(args) = &cli.command {
         return native_push_status(args);
     }
@@ -4667,8 +4697,8 @@ fn run(cli: CommandLine) -> Result<()> {
                     )?;
                 }
                 GitCommand::Push(args) => push_git(&mut repo, args, &https)?,
-                GitCommand::Foreign(_) => {
-                    unreachable!("foreign views bypass native repository open")
+                GitCommand::Foreign(_) | GitCommand::Contains(_) => {
+                    unreachable!("Git inspection handled before writable repository open")
                 }
                 GitCommand::Origins(args) => {
                     let head = args.revision.or(repo.status()?.revision);

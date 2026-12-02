@@ -398,6 +398,8 @@ impl ProjectPin {
 mod client;
 mod server;
 
+mod binding;
+pub use binding::NativePeerBinding;
 pub use client::{NativeFetchTarget, PullHistory, TlsPeer};
 pub use server::serve_native;
 

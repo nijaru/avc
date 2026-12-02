@@ -2,7 +2,7 @@
 
 This document owns native object availability, remote requests and publication. The complete-history workflows and known-base network pulls below are implemented. Partial clones, general object negotiation, and path-restricted services are targets. Canonical source and proof rules live in [format](format.md), durable local ownership in [storage](storage.md), and [foreign Git interoperability](git.md) has its own adapter boundary. Native source control does **not** require a server.
 
-**Available offline:** `history receive` admits a complete, pinned native history bundle into an explicit name under its local generation. It requires shared native ancestry and commits the objects and receipt together without moving selection or writing files. See the [independent return workflow](ux.md#return-a-finished-native-revision). It does not implement remote authentication, promise-aware reads or transfer negotiation; the remote protocol below is still a target.
+**Available offline:** `history receive` admits a complete, pinned native history bundle into an explicit name under its local generation. It requires shared native ancestry and commits the objects and receipt together without moving selection or writing files. See the [independent return workflow](ux.md#return-a-finished-native-revision). This offline command does not use the network service described below.
 
 ## Share between independent local projects
 
@@ -60,11 +60,17 @@ The client config contains its own TLS identity and the CA it trusts for the ser
 avc --repository /path/to/server/project --experimental serve --tls-config service.json
 avc --experimental clone avc+https://127.0.0.1:8742 colleague --tls-config client.json
 cd colleague
-avc --experimental fetch avc+https://127.0.0.1:8742 --into incoming/main --tls-config ../client.json
-avc --experimental pull avc+https://127.0.0.1:8742 --tls-config ../client.json
-# After authoring a commit:
-avc --experimental push avc+https://127.0.0.1:8742 --tls-config ../client.json
+avc --experimental peer add avc+https://127.0.0.1:8742 --tls-config ../client.json
+avc peer show
+avc --experimental fetch   # record the incoming tip without touching files
+avc --experimental pull    # fetch and advance the attached main branch
+# After authoring a commit on main:
+avc --experimental push
 ```
+
+`peer add` authenticates the endpoint and records its exact store ID and ref (`main` unless you specify `--ref`). It records the absolute path to the TLS config, not the credentials themselves. Keep the config and private key outside tracked source and under your control. The default is shared by linked worktrees, but pull and push without arguments only operate from the attached branch of the configured name. `peer show` works offline and prints the incoming ref. `peer remove` forgets the binding without changing history or refs; a later binding to a different store or ref uses a different incoming name. Removing a binding does not cancel an exchange already in progress.
+
+You can still pass an explicit endpoint, ref and TLS config for a one-off exchange or exact replay. For explicit fetch, supply `--into`. A configured exchange never silently follows another store or falls back to an unpinned request. Configured fetch and pull require a server that confirms its store on the history response.
 
 The listener pins its repository when it starts. A history request observes and pins the named revision and generation. Clients require exact clean authored history before clone or ref publication. Failed reads do not create a checkout or change a ref. Pull can retain an incoming ref when workspace advancement fails, as with local pull.
 
@@ -78,9 +84,9 @@ If the response is lost, use the printed store and key with the original endpoin
 avc push-status avc+https://127.0.0.1:8742 --tls-config ../client.json --store STORE --request-key KEY
 ```
 
-A result survives a service restart and subsequent ref updates. No recorded result does not rule out an in-flight push. To replay, use the same store, certificate, ref, and `--store STORE --revision ID --expect LEASE --request-key KEY`. A replay verifies the whole archive, returns the old result, and does not increment the generation again. A changed request needs a new key. Authorization, invalid uploads and internal failures do not become durable CAS outcomes.
+A result survives a service restart and subsequent ref updates. No recorded result does not rule out an in-flight push. To replay, pass the original endpoint, TLS config and ref explicitly, along with the same `--store STORE --revision ID --expect LEASE --request-key KEY`. A replay verifies the whole archive, returns the old result, and does not increment the generation again. A changed request needs a new key. Authorization, invalid uploads and internal failures do not become durable CAS outcomes.
 
-Clone, explicit fetch, and push send complete portable archives. Archives and deltas are limited to 1 GiB each. The listener admits four sessions at once and uses anonymous scratch and flow-controlled transfer. Allow space for the staged archive and separate verification scratch on the receiving side. Publications are serialized within one listener; SQLite arbitrates with other processes. Network handshake and stream I/O have 15-second wait bounds and each network session has a five-minute deadline. A blocking worker keeps its session slot until it stops, even if the response is lost. Edit the certificate grants and restart to change access.
+Clone, fetch, and push send complete portable archives. Archives and deltas are limited to 1 GiB each. The listener admits four sessions at once and uses anonymous scratch and flow-controlled transfer. Allow space for the staged archive and separate verification scratch on the receiving side. Publications are serialized within one listener; SQLite arbitrates with other processes. Network handshake and stream I/O have 15-second wait bounds and each network session has a five-minute deadline. A blocking worker keeps its session slot until it stops, even if the response is lost. Edit the certificate grants and restart to change access.
 
 ## 1. The four independent axes of a clone
 

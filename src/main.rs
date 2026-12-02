@@ -53,6 +53,7 @@ enum Command {
     Fetch(NativeFetch),
     Pull(NativePull),
     Push(NativePush),
+    Peer(NativePeerCommands),
     PushStatus(NativePushStatus),
     Serve(NativeServe),
     Status(StatusArgs),
@@ -101,12 +102,13 @@ struct NativeClone {
 /// Fetch a native reference without touching working files.
 #[derive(Args)]
 struct NativeFetch {
-    peer: PathBuf,
-    #[usage(long, name = "ref", default = "main")]
-    name: RefName,
-    /// Local reference to create or fast-forward.
+    /// Explicit peer path or endpoint. Omit to use the configured peer.
+    peer: Option<PathBuf>,
+    #[usage(long, name = "ref")]
+    name: Option<RefName>,
+    /// Local reference to create or fast-forward (required with an explicit peer).
     #[usage(long)]
-    into: RefName,
+    into: Option<RefName>,
     #[usage(flatten)]
     pin: NativeSyncPin,
     /// Client certificate, key and CA config for an avc+https:// peer.
@@ -116,10 +118,11 @@ struct NativeFetch {
 /// Fetch and fast-forward the branch you're working on.
 #[derive(Args)]
 struct NativePull {
-    peer: PathBuf,
-    #[usage(long, name = "ref", default = "main")]
-    name: RefName,
-    /// Local ref to record the fetched tip (default: incoming/<ref>).
+    /// Explicit peer path or endpoint. Omit to use the configured peer.
+    peer: Option<PathBuf>,
+    #[usage(long, name = "ref")]
+    name: Option<RefName>,
+    /// Local incoming ref for an explicit peer (default: incoming/<ref>).
     #[usage(long)]
     into: Option<RefName>,
     /// Client certificate, key and CA config for an avc+https:// peer.
@@ -136,10 +139,11 @@ struct NativeServe {
 /// Push an authored revision to an independent local project or authenticated peer.
 #[derive(Args)]
 struct NativePush {
-    peer: PathBuf,
+    /// Explicit peer path or endpoint. Omit to use the configured peer.
+    peer: Option<PathBuf>,
     /// Peer reference to create or fast-forward. The peer's working files are unchanged.
-    #[usage(long, name = "ref", default = "main")]
-    name: RefName,
+    #[usage(long, name = "ref")]
+    name: Option<RefName>,
     #[usage(flatten)]
     pin: NativeSyncPin,
     /// Client certificate, key and CA config for an avc+https:// peer.
@@ -148,6 +152,29 @@ struct NativePush {
     /// Exact remote store ID. Required when replaying a TLS publication with --request-key.
     #[usage(long)]
     store: Option<String>,
+}
+/// Configure the repository-wide default native TLS peer.
+#[derive(Args)]
+struct NativePeerCommands {
+    #[usage(subcommand)]
+    command: NativePeerCommand,
+}
+#[derive(Subcommands)]
+enum NativePeerCommand {
+    Add(NativePeerAdd),
+    /// Show the configured peer without contacting it.
+    Show,
+    /// Forget the configured peer, preserving all refs and history.
+    Remove,
+}
+/// Authenticate an endpoint and remember its exact store and ref.
+#[derive(Args)]
+struct NativePeerAdd {
+    endpoint: String,
+    #[usage(long, name = "ref", default = "main")]
+    name: RefName,
+    #[usage(long)]
+    tls_config: PathBuf,
 }
 /// Look up a network push result using the original certificate and request key.
 #[derive(Args)]
@@ -1479,47 +1506,153 @@ fn check_tls_peer(peer: &Path, config: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-fn native_fetch(
-    project: &Path,
-    peer: &Path,
-    name: &RefName,
-    into: &RefName,
-    pin: &NativeSyncPin,
-    tls: Option<&Path>,
-    pull: Option<&BranchAdvanceBasis>,
-) -> Result<RefReceipt> {
-    check_tls_peer(peer, tls)?;
-    if let Some(tls) = tls {
+impl NativeSyncPin {
+    fn is_explicit(&self) -> bool {
+        self.revision.is_some() || self.expect.is_some() || self.request_key.is_some()
+    }
+}
+
+struct NativeRoute {
+    peer: PathBuf,
+    name: RefName,
+    incoming: Option<RefName>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    tls: Option<(NativeFetchTarget, TlsPeer)>,
+}
+
+impl NativeRoute {
+    fn resolve(
+        project: &Path,
+        peer: Option<&Path>,
+        name: Option<&RefName>,
+        config: Option<&Path>,
+        explicit: bool,
+    ) -> Result<Self> {
+        if let Some(peer) = peer {
+            check_tls_peer(peer, config)?;
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            if config.is_some() {
+                return Err("native TLS exchange requires Linux or macOS".into());
+            }
+            return Ok(Self {
+                peer: peer.into(),
+                name: name.cloned().unwrap_or("main".parse()?),
+                incoming: None,
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                tls: if let Some(config) = config {
+                    Some((
+                        NativeFetchTarget::pin(project)?,
+                        TlsPeer::new(
+                            peer.to_str().ok_or("native endpoint must be UTF-8")?,
+                            config,
+                        )?,
+                    ))
+                } else {
+                    None
+                },
+            });
+        }
+        if name.is_some() || config.is_some() || explicit {
+            return Err("peer overrides and pinned requests require an explicit PEER".into());
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let target = NativeFetchTarget::pin(project)?;
-            let lease = target.reference(into)?;
-            let remote = TlsPeer::new(peer.to_str().ok_or("native endpoint must be UTF-8")?, tls)?;
-            if let Some(base) = pull.and_then(|basis| {
-                lease
-                    .map(|tip| tip.revision)
-                    .or_else(|| basis.authored_revision())
-            }) {
-                let history = remote.download_for_pull(name, base)?;
-                let (_, expected, key) = native_sync_scope(
-                    pin,
-                    || Ok(history.pin().revision),
-                    || Ok(lease),
-                    project,
-                    into,
-                )?;
-                return Ok(target.receive_pull(history, into, expected, &key)?);
-            }
-            let (source, body) = remote.download(name, pin.revision)?;
-            let (_, expected, key) =
-                native_sync_scope(pin, || Ok(source.revision), || Ok(lease), project, into)?;
-            return Ok(target.receive(body, into, source, expected, &key)?);
+            let binding = target
+                .peer_binding()?
+                .ok_or("no native peer configured; run `avc peer --help` or pass PEER")?;
+            let remote = binding.connect()?;
+            Ok(Self {
+                incoming: Some(binding.incoming()),
+                peer: binding.endpoint.into(),
+                name: binding.reference,
+                tls: Some((target, remote)),
+            })
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            let _ = (tls, pull);
-            return Err("native TLS exchange requires Linux or macOS".into());
+            let _ = project;
+            Err("configured peers require Linux or macOS".into())
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn require_bound_branch(&self, branch: Option<&BranchName>) -> Result<()> {
+        if self.incoming.is_some() && branch.map(BranchName::as_str) != Some(self.name.as_str()) {
+            return Err(format!("the configured peer is for branch {:?}; switch to that branch or pass an explicit peer and destination ref", self.name.as_str()).into());
+        }
+        Ok(())
+    }
+}
+
+fn native_peer(project: &Path, command: &NativePeerCommand) -> Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let target = NativeFetchTarget::pin(project)?;
+        let binding = match command {
+            NativePeerCommand::Add(args) => {
+                target.add_peer(&args.endpoint, &args.tls_config, &args.name)?
+            }
+            NativePeerCommand::Show => target.peer_binding()?.ok_or("no native peer configured")?,
+            NativePeerCommand::Remove => {
+                if !target.remove_peer()? {
+                    return Err("no native peer configured".into());
+                }
+                outln!(
+                    "Removed the configured native peer. History and references are unchanged."
+                )?;
+                return Ok(());
+            }
+        };
+        outln!(
+            "peer={:?} store={} ref={:?} incoming={:?} tls-config={:?}",
+            binding.endpoint,
+            binding.store,
+            binding.reference.as_str(),
+            binding.incoming().as_str(),
+            binding.config
+        )?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (project, command);
+        Err("configured peers require Linux or macOS".into())
+    }
+}
+
+fn native_fetch(
+    project: &Path,
+    route: NativeRoute,
+    into: &RefName,
+    pin: &NativeSyncPin,
+    pull: Option<&BranchAdvanceBasis>,
+) -> Result<RefReceipt> {
+    let (peer, name) = (&route.peer, &route.name);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = pull;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some((target, remote)) = route.tls {
+        let lease = target.reference(into)?;
+        if let Some(base) = pull.and_then(|basis| {
+            lease
+                .map(|tip| tip.revision)
+                .or_else(|| basis.authored_revision())
+        }) {
+            let history = remote.download_for_pull(name, base)?;
+            let (_, expected, key) = native_sync_scope(
+                pin,
+                || Ok(history.pin().revision),
+                || Ok(lease),
+                project,
+                into,
+            )?;
+            return Ok(target.receive_pull(history, into, expected, &key)?);
+        }
+        let (source, body) = remote.download(name, pin.revision)?;
+        let (_, expected, key) =
+            native_sync_scope(pin, || Ok(source.revision), || Ok(lease), project, into)?;
+        return Ok(target.receive(body, into, source, expected, &key)?);
     }
     let source = Repository::observe_native_ref(peer, name)?
         .ok_or("no such native reference on the peer")?;
@@ -1563,63 +1696,77 @@ fn print_publication(result: NativePublication) -> Result<()> {
 }
 
 fn native_push(project: &Path, args: &NativePush) -> Result<()> {
-    check_tls_peer(&args.peer, args.tls_config.as_deref())?;
-    let authored = || -> Result<Id> {
-        Ok(Repository::open(project)?
-            .status()?
-            .revision
-            .ok_or("commit before pushing")?)
-    };
-    if let Some(config) = args.tls_config.as_deref() {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            let endpoint = args.peer.to_str().ok_or("native endpoint must be UTF-8")?;
-            let peer = TlsPeer::new(endpoint, config)?;
-            let (store, observed) = if args.pin.request_key.is_some() {
-                (
-                    args.store
-                        .clone()
-                        .ok_or("network push replay requires --store from its original request")?,
-                    None,
-                )
-            } else {
-                let (store, observed) = peer.observe(&args.name)?;
-                if args.store.as_ref().is_some_and(|id| *id != store) {
-                    return Err("native peer store does not match --store".into());
-                }
-                (store, observed)
-            };
-            let (revision, expected, key) =
-                native_sync_scope(&args.pin, authored, || Ok(observed), &args.peer, &args.name)?;
-            errln!("Remote store: --store {store}")?;
-            match peer.push_history(project, &store, &args.name, revision, expected, &key) {
-                Ok(outcome) => return print_publication(outcome),
-                Err(error) => {
-                    errln!(
-                        "Push not acknowledged. Check `avc push-status PEER --tls-config CONFIG --store {store} --request-key KEY` using the original certificate and printed request key."
-                    )?;
-                    return Err(error.into());
-                }
+    let route = NativeRoute::resolve(
+        project,
+        args.peer.as_deref(),
+        args.name.as_ref(),
+        args.tls_config.as_deref(),
+        args.store.is_some() || args.pin.is_explicit(),
+    )?;
+    let (destination, name) = (&route.peer, &route.name);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some((ref target, ref peer)) = route.tls {
+        let authored = if args.pin.revision.is_none() {
+            let (selected, branch) = target.branch_context()?;
+            route.require_bound_branch(branch.as_ref())?;
+            selected.revision
+        } else {
+            None
+        };
+        let (store, observed) = if args.pin.request_key.is_some() {
+            (
+                args.store
+                    .clone()
+                    .ok_or("network push replay requires --store from its original request")?,
+                None,
+            )
+        } else {
+            let (store, observed) = peer.observe(name)?;
+            if args.store.as_ref().is_some_and(|id| *id != store) {
+                return Err("native peer store does not match --store".into());
             }
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        {
-            let _ = config;
-            return Err("native TLS exchange requires Linux or macOS".into());
-        }
+            (store, observed)
+        };
+        let (revision, expected, key) = native_sync_scope(
+            &args.pin,
+            || authored.ok_or_else(|| "commit before pushing".into()),
+            || Ok(observed),
+            destination,
+            name,
+        )?;
+        errln!("Remote store: --store {store}")?;
+        return match peer.push_from(target, &store, name, revision, expected, &key) {
+            Ok(outcome) => print_publication(outcome),
+            Err(error) => {
+                errln!(
+                    "Push not acknowledged. Check `avc push-status PEER --tls-config CONFIG --store {store} --request-key KEY` using the original certificate and printed request key."
+                )?;
+                Err(error.into())
+            }
+        };
     }
     if args.store.is_some() {
         return Err("--store requires a native TLS endpoint".into());
     }
     let (revision, expected, key) = native_sync_scope(
         &args.pin,
-        authored,
-        || Ok(Repository::observe_native_ref(&args.peer, &args.name)?),
-        &args.peer,
-        &args.name,
+        || {
+            Ok(Repository::open(project)?
+                .status()?
+                .revision
+                .ok_or("commit before pushing")?)
+        },
+        || Ok(Repository::observe_native_ref(destination, name)?),
+        destination,
+        name,
     )?;
     print_ref_receipt(&Repository::push_native(
-        project, &args.peer, &args.name, revision, expected, &key,
+        project,
+        destination,
+        name,
+        revision,
+        expected,
+        &key,
     )?)
 }
 
@@ -1640,22 +1787,29 @@ fn native_push_status(args: &NativePushStatus) -> Result<()> {
 }
 
 fn native_pull(project: &Path, args: &NativePull) -> Result<()> {
-    let into = match &args.into {
-        Some(name) => name.clone(),
-        None => format!("incoming/{}", args.name.as_str()).parse()?,
-    };
     let basis = Repository::pin_branch_advance(project)?;
+    let route = NativeRoute::resolve(
+        project,
+        args.peer.as_deref(),
+        args.name.as_ref(),
+        args.tls_config.as_deref(),
+        args.into.is_some(),
+    )?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    route.require_bound_branch(Some(basis.branch()))?;
+    let into = match args.into.clone().or_else(|| route.incoming.clone()) {
+        Some(name) => name,
+        None => format!("incoming/{}", route.name.as_str()).parse()?,
+    };
     let fetched = native_fetch(
         project,
-        &args.peer,
-        &args.name,
+        route,
         &into,
         &NativeSyncPin {
             revision: None,
             expect: None,
             request_key: None,
         },
-        args.tls_config.as_deref(),
         Some(&basis),
     )?;
     print_ref_receipt(&fetched)?;
@@ -2492,6 +2646,9 @@ fn run(cli: CommandLine) -> Result<()> {
             | Command::Fetch(_)
             | Command::Pull(_)
             | Command::Push(_)
+            | Command::Peer(NativePeerCommands {
+                command: NativePeerCommand::Add(_) | NativePeerCommand::Remove,
+            })
             | Command::Worktree(_)
             | Command::Branch(Branches {
                 command: BranchCommand::New(_)
@@ -2649,17 +2806,21 @@ fn run(cli: CommandLine) -> Result<()> {
             return Ok(());
         }
         Command::Fetch(args) => {
-            let received = native_fetch(
+            let route = NativeRoute::resolve(
                 project,
-                &args.peer,
-                &args.name,
-                &args.into,
-                &args.pin,
+                args.peer.as_deref(),
+                args.name.as_ref(),
                 args.tls_config.as_deref(),
-                None,
+                args.into.is_some() || args.pin.is_explicit(),
             )?;
-            return print_ref_receipt(&received);
+            let into = args
+                .into
+                .clone()
+                .or_else(|| route.incoming.clone())
+                .ok_or("fetch with an explicit peer requires --into")?;
+            return print_ref_receipt(&native_fetch(project, route, &into, &args.pin, None)?);
         }
+        Command::Peer(args) => return native_peer(project, &args.command),
         Command::Pull(args) => return native_pull(project, args),
         Command::Merge(args) => return native_merge(project, args),
         Command::Push(args) => return native_push(project, args),
@@ -2856,6 +3017,7 @@ fn run(cli: CommandLine) -> Result<()> {
         | Command::Merge(_)
         | Command::Push(_)
         | Command::PushStatus(_)
+        | Command::Peer(_)
         | Command::Serve(_)
         | Command::Backup(_)
         | Command::Status(_)

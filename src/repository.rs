@@ -42,7 +42,7 @@ pub const MAX_OBJECTS: usize = 100_000;
 const MAX_REQUEST_BYTES: usize = 1024;
 const APPLICATION_ID: i64 = 0x41564331;
 // Native peer receipts do not change the portable history framing.
-const SCHEMA_VERSION: i64 = 38;
+const SCHEMA_VERSION: i64 = 39;
 const PRIMARY_WORKTREE: i64 = 1;
 
 mod backup;
@@ -86,7 +86,9 @@ pub use references::{
 mod transfer;
 pub use transfer::{FileReplacement, ForkPoint};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use transfer::{NativeFetchTarget, NativePublication, PullHistory, TlsPeer, serve_native};
+pub use transfer::{
+    NativeFetchTarget, NativePeerBinding, NativePublication, PullHistory, TlsPeer, serve_native,
+};
 
 #[derive(Debug)]
 pub enum Error {
@@ -1535,6 +1537,13 @@ CREATE TRIGGER objects_no_update BEFORE UPDATE ON objects BEGIN SELECT RAISE(ABO
 CREATE TRIGGER objects_no_delete BEFORE DELETE ON objects BEGIN SELECT RAISE(ABORT, 'retained object'); END;
 CREATE TRIGGER operations_no_update BEFORE UPDATE ON operations BEGIN SELECT RAISE(ABORT, 'immutable receipt'); END;
 CREATE TRIGGER operations_no_delete BEFORE DELETE ON operations BEGIN SELECT RAISE(ABORT, 'retained receipt'); END;
+CREATE TABLE native_peer (
+    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+    endpoint TEXT NOT NULL CHECK(length(endpoint) BETWEEN 1 AND 1024),
+    config TEXT NOT NULL CHECK(length(config) BETWEEN 1 AND 4096),
+    store TEXT NOT NULL CHECK(length(store) = 32 AND store NOT GLOB '*[^0123456789abcdef]*'),
+    reference TEXT NOT NULL CHECK(length(CAST(reference AS BLOB)) BETWEEN 1 AND 1024)
+) STRICT;
 CREATE TABLE native_publications (
     principal BLOB NOT NULL CHECK(length(principal) = 32),
     client_key TEXT NOT NULL CHECK(length(CAST(client_key AS BLOB)) BETWEEN 1 AND 1024),

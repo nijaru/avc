@@ -36,7 +36,9 @@ mod peer;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod publication;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use peer::{NativeFetchTarget, NativePublication, PullHistory, TlsPeer, serve_native};
+pub use peer::{
+    NativeFetchTarget, NativePeerBinding, NativePublication, PullHistory, TlsPeer, serve_native,
+};
 
 struct Header {
     root: Id,

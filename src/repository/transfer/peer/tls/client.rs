@@ -5,6 +5,7 @@ pub struct TlsPeer {
     address: http::uri::Authority,
     server: ServerName<'static>,
     tls: Arc<ClientConfig>,
+    store: Option<String>,
 }
 
 impl TlsPeer {
@@ -32,7 +33,23 @@ impl TlsPeer {
             address,
             server,
             tls,
+            store: None,
         })
+    }
+
+    /// Fail closed if a compatible hostname starts serving another repository.
+    pub fn bind_store(mut self, store: &str) -> Result<Self> {
+        check_store(store)?;
+        self.store = Some(store.into());
+        Ok(self)
+    }
+
+    fn require_store(&self, actual: &str) -> Result<()> {
+        check_store(actual)?;
+        if self.store.as_deref().is_some_and(|store| store != actual) {
+            return Err(invalid("native peer store does not match the bound store"));
+        }
+        Ok(())
     }
 
     /// Verify and materialize a pinned named tip before no-clobber publication.
@@ -74,7 +91,7 @@ impl TlsPeer {
         runtime()?.block_on(async {
             timeout(SESSION, async {
                 let response = self.exchange(ROUTE, body, None, have).await?;
-                read_history(response, name, revision, have).await
+                read_history(response, name, revision, have, self.store.as_deref()).await
             })
             .await?
         })
@@ -88,12 +105,12 @@ impl TlsPeer {
                 revision: None,
             },
         )?;
-        check_store(&answer.store)?;
+        self.require_store(&answer.store)?;
         Ok((answer.store, answer.tip.map(TryInto::try_into).transpose()?))
     }
 
     pub fn publication(&self, store: &str, key: &str) -> Result<NativePublication> {
-        check_store(store)?;
+        self.require_store(store)?;
         check_request_key(key)?;
         let result: ResultWire = self.control(
             STATUS,
@@ -114,7 +131,26 @@ impl TlsPeer {
         expected: Option<RefValue>,
         key: &str,
     ) -> Result<NativePublication> {
-        check_store(store)?;
+        self.push_from(
+            &NativeFetchTarget::pin(project)?,
+            store,
+            name,
+            revision,
+            expected,
+            key,
+        )
+    }
+
+    pub fn push_from(
+        &self,
+        project: &NativeFetchTarget,
+        store: &str,
+        name: &RefName,
+        revision: Id,
+        expected: Option<RefValue>,
+        key: &str,
+    ) -> Result<NativePublication> {
+        self.require_store(store)?;
         check_request_key(key)?;
         let query = encode(&PublishQuery {
             store: store.into(),
@@ -123,8 +159,7 @@ impl TlsPeer {
             revision: revision.to_string(),
             expected: expected.map(Into::into),
         })?;
-        let project = ProjectPin::new(project)?;
-        let repo = project.open(false)?;
+        let repo = project.0.open(false)?;
         let file = spool(|file| {
             let mut limited = LimitedWriter {
                 file,
@@ -209,6 +244,11 @@ impl TlsPeer {
             .build()
             .map_err(|_| invalid("invalid native peer HTTP authority"))?;
         let mut request = Request::builder().method(Method::POST).uri(uri);
+        if route == ROUTE
+            && let Some(store) = &self.store
+        {
+            request = request.header("avc-store", store);
+        }
         if let Some(have) = have {
             request = request
                 .header("avc-have", have.to_string())
@@ -318,6 +358,7 @@ async fn read_history(
     name: &RefName,
     revision: Option<Id>,
     offered: Option<Id>,
+    store: Option<&str>,
 ) -> Result<PullHistory> {
     check_response(&response, "peer reference does not match the requested pin")?;
     let (parts, stream) = response.into_parts();
@@ -325,6 +366,11 @@ async fn read_history(
     let content_type = header_str(headers, "content-type")?;
     let (pin, body) = match content_type {
         HISTORY | DELTA => {
+            if let Some(store) = store
+                && header_str(headers, "avc-store").ok() != Some(store)
+            {
+                return Err(invalid("native peer did not confirm the bound store"));
+            }
             let pin = RefValue::try_from(LeaseWire {
                 revision: header_str(headers, "avc-revision")?.into(),
                 generation: header_str(headers, "avc-generation")?
@@ -349,6 +395,9 @@ async fn read_history(
             let tip: VerifiedTip = read_json(headers, stream).await?;
             let pin = RefValue::try_from(tip.tip)?;
             check_store(&tip.store)?;
+            if store.is_some_and(|store| store != tip.store) {
+                return Err(invalid("native peer did not confirm the bound store"));
+            }
             if tip.name != name.as_str()
                 || offered != Some(pin.revision)
                 || revision.is_some_and(|id| id != pin.revision)
@@ -372,6 +421,27 @@ impl NativeFetchTarget {
         let target = ProjectPin::new(project)?;
         target.open(false)?;
         Ok(Self(target))
+    }
+
+    pub fn peer_binding(&self) -> Result<Option<NativePeerBinding>> {
+        self.0.peer_binding()
+    }
+
+    pub fn add_peer(
+        &self,
+        endpoint: &str,
+        config: &Path,
+        name: &RefName,
+    ) -> Result<NativePeerBinding> {
+        self.0.add_peer(endpoint, config, name)
+    }
+
+    pub fn remove_peer(&self) -> Result<bool> {
+        self.0.remove_peer()
+    }
+
+    pub fn branch_context(&self) -> Result<(Selection, Option<BranchName>)> {
+        self.0.open(false)?.branch_context()
     }
 
     pub fn reference(&self, name: &RefName) -> Result<Option<RefValue>> {

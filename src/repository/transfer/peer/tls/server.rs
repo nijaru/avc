@@ -283,6 +283,16 @@ impl Service {
         mut respond: Responder,
         slot: Arc<OwnedSemaphorePermit>,
     ) -> Result<()> {
+        if request.headers().contains_key("avc-store") {
+            match header_str(request.headers(), "avc-store") {
+                Ok(store) if check_store(store).is_ok() => {
+                    if store != self.project.store {
+                        return send_error(&mut respond, StatusCode::PRECONDITION_FAILED);
+                    }
+                }
+                _ => return send_error(&mut respond, StatusCode::BAD_REQUEST),
+            }
+        }
         let have = if request.headers().contains_key("avc-have") {
             match header_str(request.headers(), "avc-have").and_then(|s| Ok(s.parse::<Id>()?)) {
                 Ok(id) if id.kind == crate::REVISION_KIND => Some(id),
@@ -368,6 +378,7 @@ impl Service {
             .header(header::CONTENT_LENGTH, length)
             .header("avc-revision", pin.revision.to_string())
             .header("avc-generation", pin.generation)
+            .header("avc-store", &self.project.store)
             .body(())
             .map_err(|_| invalid("invalid native peer response"))?;
         let stream = respond.send_response(response, false).map_err(h2_error)?;

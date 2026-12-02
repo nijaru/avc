@@ -130,6 +130,12 @@ pub struct BranchAdvanceBasis {
 }
 
 impl BranchAdvanceBasis {
+    /// The branch attached when this pull was pinned.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn branch(&self) -> &BranchName {
+        &self.branch
+    }
+
     /// Authored revision in the exact checkout pinned for this pull.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn authored_revision(&self) -> Option<Id> {

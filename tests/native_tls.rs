@@ -568,3 +568,124 @@ fn real_mtls_clone_fetch_pull_and_publish_without_git() {
     assert!(error.to_string().contains("project changed"), "{error}");
     assert!(replacement.reference(&put).unwrap().is_none());
 }
+
+#[test]
+fn configured_peer_streamlines_daily_sync_and_refuses_a_replacement_store() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let holder = root.join("holder");
+    fs::create_dir(&holder).unwrap();
+    let mut repo = Repository::init(&holder).unwrap();
+    let name = "release".parse().unwrap();
+    let a = commit(&holder, b"first", "first");
+    let tip = repo.set_reference(&name, a, 0, "first").unwrap().after;
+    generate_ca(&root, "ca");
+    generate_leaf(&root, "holder", "serverAuth", "2");
+    generate_leaf(&root, "client", "clientAuth", "3");
+    fs::write(
+        root.join("client.json"),
+        r#"{"ca":"ca.pem","certificate":"client.pem","key":"client.key"}"#,
+    )
+    .unwrap();
+    let config = root.join("service.json");
+    let serving = r#"{"listen":"127.0.0.1:0","tls":{"ca":"ca.pem","certificate":"holder.pem","key":"holder.key"},"readers":["client.pem"],"writers":["client.pem"]}"#;
+    fs::write(&config, serving).unwrap();
+    let (server, endpoint) = Server::start(&holder, &config);
+    success(
+        cli(&root)
+            .args([
+                "clone",
+                &endpoint,
+                "editor",
+                "--ref",
+                "release",
+                "--tls-config",
+                "client.json",
+            ])
+            .output()
+            .unwrap(),
+    );
+    let editor = root.join("editor");
+    let run = |args: &[&str]| cli(&editor).args(args).output().unwrap();
+    let refuse = |args: &[&str], detail: &str| {
+        let result = run(args);
+        assert!(
+            !result.status.success() && String::from_utf8_lossy(&result.stderr).contains(detail),
+            "{args:?}: {result:?}"
+        );
+    };
+    refuse(&["fetch"], "no native peer configured");
+    let add = [
+        "peer",
+        "add",
+        &endpoint,
+        "--ref",
+        "release",
+        "--tls-config",
+        "../client.json",
+    ];
+    let configured = success(run(&add));
+    assert_eq!(success(run(&["peer", "show"])), configured);
+    refuse(&add, "already configured");
+    refuse(&["pull", "--ref", "main"], "explicit PEER");
+    let target = NativeFetchTarget::pin(&editor).unwrap();
+    let binding = target.peer_binding().unwrap().unwrap();
+    let incoming = binding.incoming();
+    assert!(target.reference(&incoming).unwrap().is_none());
+    assert!(success(run(&["pull"])).contains("already contains"));
+    let b = commit(&holder, b"second", "second");
+    repo.set_reference(&name, b, tip.generation, "second")
+        .unwrap();
+    success(run(&["fetch"]));
+    assert_eq!(target.reference(&incoming).unwrap().unwrap().revision, b);
+    assert_eq!(fs::read(editor.join("tracked")).unwrap(), b"first");
+    fs::write(editor.join("notes"), b"open notes").unwrap();
+    success(run(&["pull"]));
+    assert_eq!(fs::read(editor.join("tracked")).unwrap(), b"second");
+    assert_eq!(fs::read(editor.join("notes")).unwrap(), b"open notes");
+    success(run(&["branch", "new", "topic"]));
+    refuse(&["push"], "configured peer is for branch");
+    refuse(&["pull"], "configured peer is for branch");
+    success(run(&["branch", "switch", "release"]));
+    let c = commit(&editor, b"third", "third");
+    fs::write(editor.join("tracked"), b"not authored").unwrap();
+    success(run(&["push"]));
+    assert_eq!(repo.reference(&name).unwrap().unwrap().revision, c);
+    assert_eq!(fs::read(holder.join("tracked")).unwrap(), b"second");
+    assert_eq!(fs::read(editor.join("tracked")).unwrap(), b"not authored");
+    fs::write(editor.join("tracked"), b"third").unwrap();
+
+    // The same TLS identity, socket, ref and revision do not identify a store.
+    // A new store with the same tip must not be accepted by either history route.
+    let replacement = root.join("replacement");
+    let mut other = Repository::clone_native(&holder, &name, Some(c), &replacement)
+        .map(|_| Repository::open(&replacement).unwrap())
+        .unwrap();
+    other.set_reference(&name, c, 0, "replacement").unwrap();
+    drop(server);
+    fs::write(
+        &config,
+        serving.replace(
+            "127.0.0.1:0",
+            endpoint.strip_prefix("avc+https://").unwrap(),
+        ),
+    )
+    .unwrap();
+    let (_server, new_endpoint) = Server::start(&replacement, &config);
+    assert_eq!(endpoint, new_endpoint);
+    let before = target.reference(&incoming).unwrap();
+    for action in ["fetch", "pull", "push"] {
+        refuse(&[action], "store does not match");
+        assert_eq!(target.reference(&incoming).unwrap(), before);
+    }
+    assert_eq!(success(run(&["peer", "show"])), configured);
+    success(run(&["peer", "remove"]));
+    refuse(&["peer", "show"], "no native peer configured");
+    success(run(&add));
+    let rebound = target.peer_binding().unwrap().unwrap();
+    assert_ne!(binding.store, rebound.store);
+    assert_ne!(incoming, rebound.incoming());
+    assert_eq!(target.reference(&incoming).unwrap(), before);
+    assert!(target.reference(&rebound.incoming()).unwrap().is_none());
+    assert!(success(run(&["pull"])).contains("already contains"));
+}

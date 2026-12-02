@@ -124,7 +124,11 @@ avc --experimental git push --upstream origin/main --create refs/heads/parser-fi
 
 `--upstream` names the base observation and endpoint. `--create` names a different, previously absent branch on that endpoint. The current commit's Git history must include the observed base tip; publishing that exact tip is also allowed. Neither the base branch nor any local branch or file moves. AVC checks the base before publication; it does not acquire a lease on two Git refs. The destination is checked for absence in the Git ref transaction and is never overwritten, even if it already points to the same commit.
 
-The same pinned options and lost-reply recovery apply. Creation has no automatic local tracking side effect: to push follow-up changes, [bind a separate upstream name](#keep-a-named-upstream) to the new branch using the published Git OID. With HTTPS, opt in to authentication just as for an ordinary push.
+The same pinned options and lost-reply recovery apply. Creation has no automatic local tracking side effect: to pull or push follow-up changes, [bind a separate upstream name](#keep-a-named-upstream) to the new branch using the published Git OID, then run `avc --experimental git upstream use NAME` on the branch you’re working on. With HTTPS, opt in to authentication just as for an ordinary push.
+
+After a stock Git merge, pulling the base branch can bring in the merged files without linking the local review tip into its native ancestry. `avc branch delete` checks native ancestry, not Git reachability or matching files, and refuses in that case. You can rename the detached local review branch to keep its tip under a different name. This doesn't delete the remote review branch.
+
+A four-round loopback HTTPS drill exercised this workflow with one AVC editor and one stock Git peer on a 157-file AVC source snapshot. Each round advanced the base in Git, published a new review branch from AVC, pulled a Git-authored follow-up on that branch, and merged it into the base with stock Git. Both editor directories stayed in place. A separate Git clone had the exact published files and modes; `git fsck --full --strict` checked the store, and the Git merge's ordered parents matched the expected tips. A database restore retained the unpublished shelf. The local branch deletion refused in all four rounds. This was a disposable review workflow, not a hosted-service or timing comparison.
 
 ### Fast-forward in your current working directory
 

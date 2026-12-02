@@ -39,6 +39,8 @@ Switches move one file, symlink, or subtree at a time. After an interruption, `a
 
 Use another switch to return to the previous branch after a successful switch. `history undo` cannot reverse a file switch.
 
+A retained branch switch checks both complete source roots but keeps payloads only for entries it will move. In seven paired warm release runs on an M3 Max with 64 MiB of unchanged tracked files and one small changed file, median peak RSS for switching out and back fell from about 79 MiB per command on `cd036c8` to 15 MiB. When one 8 MiB file also changed, peak RSS fell from about 87 MiB to 31 MiB in five pairs. Both builds checked the same files and left an unrelated edit and an untracked draft in place. The timing ranges overlapped under concurrent host load; these runs establish a memory reduction, not a latency improvement.
+
 ### Put unfinished tracked edits aside
 
 Save your editor buffers first. On an attached branch with no saved draft:

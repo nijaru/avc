@@ -256,6 +256,7 @@ struct Branches {
 enum BranchCommand {
     /// Create and attach a branch at the current authored revision.
     New(BranchTarget),
+    Create(BranchCreate),
     /// Attach an available branch at this worktree's authored revision.
     Attach(BranchTarget),
     /// Freeze the current branch at its tip without changing files.
@@ -264,7 +265,7 @@ enum BranchCommand {
     Release(BranchTarget),
     Rename(BranchRename),
     Delete(BranchDelete),
-    /// Show the recorded result of a branch rename or deletion.
+    /// Show a recorded branch creation, rename or deletion.
     Receipt(ReceiptArgs),
     /// Switch branches in this directory without discarding local edits.
     Switch(BranchTarget),
@@ -280,6 +281,15 @@ enum BranchCommand {
 #[derive(Args)]
 struct BranchTarget {
     name: BranchName,
+}
+/// Create a detached branch at an exact revision without changing files.
+#[derive(Args)]
+struct BranchCreate {
+    name: BranchName,
+    revision: Id,
+    /// Retry a previous creation using its printed request key.
+    #[usage(long)]
+    request_key: Option<String>,
 }
 /// Rename a detached branch without changing the tip or files.
 #[derive(Args)]
@@ -2320,6 +2330,9 @@ fn publish_branch_name(
 
 fn print_branch_name_receipt(receipt: &BranchNameReceipt) -> Result<()> {
     match &receipt.change {
+        BranchNameChange::Create(_) => {
+            outln!("Created detached branch {:?}.", receipt.name.as_str())?
+        }
         BranchNameChange::Rename(target) => outln!(
             "Renamed branch {:?} to {:?}.",
             receipt.name.as_str(),
@@ -3480,6 +3493,7 @@ fn run(cli: CommandLine) -> Result<()> {
             | Command::Worktree(_)
             | Command::Branch(Branches {
                 command: BranchCommand::New(_)
+                    | BranchCommand::Create(_)
                     | BranchCommand::Attach(_)
                     | BranchCommand::Detach(_)
                     | BranchCommand::Release(_)
@@ -3989,6 +4003,14 @@ fn run(cli: CommandLine) -> Result<()> {
         }
         Command::Branch(args) => {
             let command = match args.command {
+                BranchCommand::Create(args) => {
+                    return publish_branch_name(
+                        &mut repo,
+                        &args.name,
+                        BranchNameChange::Create(args.revision),
+                        args.request_key,
+                    );
+                }
                 BranchCommand::Rename(args) => {
                     return publish_branch_name(
                         &mut repo,
@@ -4026,6 +4048,7 @@ fn run(cli: CommandLine) -> Result<()> {
                 BranchCommand::List(_)
                 | BranchCommand::Path(_)
                 | BranchCommand::Release(_)
+                | BranchCommand::Create(_)
                 | BranchCommand::Rename(_)
                 | BranchCommand::Delete(_)
                 | BranchCommand::Receipt(_)

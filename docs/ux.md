@@ -102,6 +102,17 @@ Run `avc --experimental branch detach` before giving up a worktree. It keeps the
 
 Detach before retiring a linked directory. If the directory is lost, or you restored its database backup, run `avc --experimental branch release NAME` from the primary project. It freezes the lost worktree's authored tip without changing either selection's source or any files. It refuses an intact original worktree. Use `worktree add --branch` to reopen the authored tip; this does not recover live edits or rebind the old directory.
 
+### Start a branch from another revision
+
+After fetching a revision, you can give it a local branch without switching away from your work:
+
+```sh
+avc --experimental branch create feature REVISION
+avc --experimental worktree add ../feature --branch feature
+```
+
+Use the exact revision ID from `avc ref show NAME` or `avc log`. Creation doesn't attach the branch, move any files, or change what you've saved. Open it in a linked directory as above or use `branch switch feature` when you're ready to work on it here. If creation was interrupted, check `avc branch receipt KEY` or retry the same command with its printed `--request-key`.
+
 ### Rename or remove a local branch
 
 Switch away from a branch (or detach it) before renaming it. From a branch that already contains a finished topic, you can remove the topic name:

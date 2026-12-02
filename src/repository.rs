@@ -42,7 +42,7 @@ pub const MAX_OBJECTS: usize = 100_000;
 const MAX_REQUEST_BYTES: usize = 1024;
 const APPLICATION_ID: i64 = 0x41564331;
 // Native peer receipts do not change the portable history framing.
-const SCHEMA_VERSION: i64 = 60;
+const SCHEMA_VERSION: i64 = 61;
 const PRIMARY_WORKTREE: i64 = 1;
 
 mod backup;
@@ -1611,8 +1611,14 @@ CREATE TABLE branch_name_changes (
     tip BLOB NOT NULL REFERENCES objects(id) CHECK(length(tip) = 33 AND substr(tip, 1, 1) = X'05'),
     renamed_to TEXT CHECK(renamed_to != name AND length(CAST(renamed_to AS BLOB)) BETWEEN 1 AND 1024),
     merged_into BLOB REFERENCES objects(id) CHECK(length(merged_into) = 33 AND substr(merged_into, 1, 1) = X'05'),
-    CHECK((renamed_to IS NULL) != (merged_into IS NULL))
+    created INTEGER NOT NULL CHECK(created IN (0, 1)),
+    CHECK((renamed_to IS NOT NULL) + (merged_into IS NOT NULL) + created = 1)
 ) STRICT;
+CREATE TRIGGER branch_name_created BEFORE INSERT ON branch_name_changes
+WHEN NEW.created = 1 AND NOT EXISTS (
+    SELECT 1 FROM branches WHERE name = NEW.name AND worktree IS NULL AND detached_revision = NEW.tip
+)
+BEGIN SELECT RAISE(ABORT, 'branch creation receipt requires the exact detached tip'); END;
 CREATE TRIGGER branch_name_changes_no_update BEFORE UPDATE ON branch_name_changes
 BEGIN SELECT RAISE(ABORT, 'immutable branch name receipt'); END;
 CREATE TRIGGER branch_name_changes_no_delete BEFORE DELETE ON branch_name_changes

@@ -843,6 +843,145 @@ fn detach_rename_merge_and_delete_preserve_the_editor_and_history() {
 }
 
 #[test]
+fn create_detached_at_exact_history_preserves_the_current_editor() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().canonicalize().unwrap();
+    let editor = path.join("editor");
+    fs::create_dir(&editor).unwrap();
+    ok(&editor, &["--experimental", "init"]);
+    write(&editor, "payload", "initial bytes");
+    commit(&editor, "initial", &["payload"]);
+    let repo = Repository::open(&editor).unwrap();
+    let old = repo.status().unwrap().revision.unwrap().to_string();
+    ok(&editor, &["--experimental", "branch", "new", "main"]);
+    write(&editor, "payload", "new authored bytes");
+    commit(&editor, "advance", &["payload"]);
+    write(&editor, "payload", "saved draft");
+    ok(&editor, &["--experimental", "capture", "payload"]);
+    write(&editor, "payload", "later live bytes");
+    let saved = repo.branch_context().unwrap();
+    let head = saved.0.revision.unwrap().to_string();
+    let inode = fs::metadata(editor.join("payload")).unwrap().ino();
+    let create = |name, revision, key| {
+        avc(
+            &editor,
+            &[
+                "--experimental",
+                "branch",
+                "create",
+                name,
+                revision,
+                "--request-key",
+                key,
+            ],
+        )
+    };
+    let (success, created) = create("base", &old, "create-base");
+    assert!(success && created.contains(&old), "{created}");
+    assert_eq!(ok(&editor, &["branch", "receipt", "create-base"]), created);
+    assert_eq!(repo.branch_context().unwrap(), saved);
+    assert_eq!(read(&editor, "payload"), "later live bytes");
+    assert_eq!(fs::metadata(editor.join("payload")).unwrap().ino(), inode);
+    let (success, message) = create("base", &head, "create-base");
+    assert!(
+        !success && message.contains("request key reused"),
+        "{message}"
+    );
+    let (success, message) = create("base", &head, "new-key");
+    assert!(!success && message.contains("already exists"), "{message}");
+
+    let db = rusqlite::Connection::open(editor.join(".avc/store.sqlite")).unwrap();
+    db.execute_batch("CREATE TRIGGER test_deny_creation BEFORE INSERT ON branch_name_changes BEGIN SELECT RAISE(ABORT, 'test creation receipt failure'); END").unwrap();
+    let (success, message) = create("blocked", &old, "blocked");
+    assert!(
+        !success && message.contains("test creation receipt failure"),
+        "{message}"
+    );
+    assert_eq!(repo.branch_tip(&"blocked".parse().unwrap()).unwrap(), None);
+    assert!(repo.branch_name_receipt("blocked").unwrap().is_none());
+    db.execute_batch("DROP TRIGGER test_deny_creation").unwrap();
+
+    std::thread::scope(|scope| {
+        let left = scope.spawn(|| create("race", &old, "race-old"));
+        let right = scope.spawn(|| create("race", &head, "race-head"));
+        let (left, right) = (left.join().unwrap(), right.join().unwrap());
+        // Competing opens can fail a durability fence before taking the write
+        // lease. Replay the same request after both processes have exited.
+        let verify = |result: (bool, String), revision, key| {
+            if !result.0 && result.1.contains("WAL durability checkpoint incomplete") {
+                create("race", revision, key)
+            } else {
+                result
+            }
+        };
+        let left = verify(left, &old, "race-old");
+        let right = verify(right, &head, "race-head");
+        assert_ne!(left.0, right.0, "{left:?} {right:?}");
+        let (winner, rejection) = if left.0 { (&old, right) } else { (&head, left) };
+        assert!(rejection.1.contains("already exists"), "{rejection:?}");
+        assert_eq!(
+            repo.branch_tip(&"race".parse().unwrap())
+                .unwrap()
+                .unwrap()
+                .to_string(),
+            *winner
+        );
+    });
+
+    let linked = path.join("linked");
+    ok(
+        &editor,
+        &[
+            "--experimental",
+            "worktree",
+            "add",
+            linked.to_str().unwrap(),
+            "--branch",
+            "base",
+        ],
+    );
+    assert_eq!(read(&linked, "payload"), "initial bytes");
+    assert_eq!(
+        Repository::open(&linked)
+            .unwrap()
+            .status()
+            .unwrap()
+            .revision
+            .unwrap()
+            .to_string(),
+        old
+    );
+    ok(&linked, &["--experimental", "branch", "detach"]);
+    ok(
+        &editor,
+        &["--experimental", "branch", "rename", "base", "old-base"],
+    );
+    assert!(create("base", &head, "new-base").0);
+    assert_eq!(create("base", &old, "create-base"), (true, created));
+    assert_eq!(
+        repo.branch_tip(&"base".parse().unwrap()).unwrap(),
+        saved.0.revision
+    );
+
+    // An intact revision row and map cannot stand in for damaged ancestry.
+    let blob = avc::Id::hash(avc::BLOB_KIND, b"initial bytes").unwrap();
+    db.execute_batch("DROP TRIGGER objects_no_update").unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE objects SET payload = zeroblob(length) WHERE id = ?1",
+            [blob.to_bytes().unwrap().as_slice()]
+        )
+        .unwrap(),
+        1
+    );
+    let (success, message) = create("damaged", &head, "damaged");
+    assert!(!success && message.contains("hash mismatch"), "{message}");
+    assert_eq!(repo.branch_tip(&"damaged".parse().unwrap()).unwrap(), None);
+    assert_eq!(repo.branch_context().unwrap(), saved);
+    assert_eq!(read(&editor, "payload"), "later live bytes");
+}
+
+#[test]
 fn switching_entry_types_keeps_the_old_inode_and_checks_each_directory() {
     use avc::engine::Edit;
     use std::os::unix::fs::symlink;

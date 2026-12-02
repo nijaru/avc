@@ -42,7 +42,7 @@ pub const MAX_OBJECTS: usize = 100_000;
 const MAX_REQUEST_BYTES: usize = 1024;
 const APPLICATION_ID: i64 = 0x41564331;
 // Native peer receipts do not change the portable history framing.
-const SCHEMA_VERSION: i64 = 59;
+const SCHEMA_VERSION: i64 = 60;
 const PRIMARY_WORKTREE: i64 = 1;
 
 mod backup;
@@ -88,7 +88,7 @@ pub use restack_scope::RevisionRewrite;
 use staged_objects::StagedObjects;
 mod references;
 pub use references::{
-    NamedRef, RefAbsenceProof, RefFileProof, RefName, RefOperation, RefReceipt, RefValue,
+    NamedRef, RefAbsenceProof, RefFileProof, RefName, RefOperation, RefReceipt, RefState, RefValue,
     TrackedGit,
 };
 mod transfer;
@@ -121,6 +121,7 @@ pub enum Error {
         expected: u64,
         actual: u64,
     },
+    ReferenceRetired(RefName),
     NotFastForward,
     NotGitUpstream(RefName),
     GitUpstreamRequiresFetch(RefName),
@@ -182,6 +183,7 @@ impl fmt::Display for Error {
                     name.as_str().escape_debug()
                 )
             }
+            Self::ReferenceRetired(name) => write!(f, "reference {} is retired; reopen it explicitly", name.as_str().escape_debug()),
             Self::NotFastForward => f.write_str("not a fast-forward: the requested revision does not descend from the current branch tip"),
             Self::NotGitUpstream(name) => {
                 write!(f, "not a Git upstream: {}", name.as_str().escape_debug())
@@ -1644,7 +1646,7 @@ CREATE TABLE git_exports (
 ) STRICT;
 CREATE TABLE operations (
     request_key TEXT PRIMARY KEY CHECK(length(CAST(request_key AS BLOB)) BETWEEN 1 AND 1024),
-    kind TEXT NOT NULL CHECK(kind IN ('source', 'capture', 'commit', 'commit-worktree', 'commit-hunks', 'merge-commit', 'amend', 'rebase', 'revert-source', 'restack', 'import-history', 'import-git', 'undo', 'select', 'branch-new', 'branch-attach', 'branch-detach', 'branch-switch', 'branch-advance', 'branch-merge', 'branch-pick', 'branch-revert', 'merge-prepare', 'merge-cancel', 'pick-prepare', 'revert-prepare', 'shelf-prepare', 'pick-cancel', 'revert-cancel', 'shelf-cancel', 'git-advance-here', 'git-merge-here', 'git-rebase-here', 'git-rebase-prepare', 'restack-prepare', 'git-rebase-cancel', 'restack-cancel', 'restack-here', 'shelf-save', 'shelf-apply', 'git-update-arrive', 'git-update-depart', 'tag-create', 'import-git-tag', 'ref-set', 'receive-history', 'sync-history', 'fetch-git', 'track-git', 'refresh-git', 'push-git')),
+    kind TEXT NOT NULL CHECK(kind IN ('source', 'capture', 'commit', 'commit-worktree', 'commit-hunks', 'merge-commit', 'amend', 'rebase', 'revert-source', 'restack', 'import-history', 'import-git', 'undo', 'select', 'branch-new', 'branch-attach', 'branch-detach', 'branch-switch', 'branch-advance', 'branch-merge', 'branch-pick', 'branch-revert', 'merge-prepare', 'merge-cancel', 'pick-prepare', 'revert-prepare', 'shelf-prepare', 'pick-cancel', 'revert-cancel', 'shelf-cancel', 'git-advance-here', 'git-merge-here', 'git-rebase-here', 'git-rebase-prepare', 'restack-prepare', 'git-rebase-cancel', 'restack-cancel', 'restack-here', 'shelf-save', 'shelf-apply', 'git-update-arrive', 'git-update-depart', 'tag-create', 'import-git-tag', 'ref-set', 'ref-retire', 'ref-reopen', 'receive-history', 'sync-history', 'fetch-git', 'track-git', 'refresh-git', 'push-git')),
     before_root BLOB REFERENCES objects(id),
     before_generation INTEGER CHECK(before_generation >= 0),
     before_revision BLOB REFERENCES objects(id),
@@ -1678,8 +1680,8 @@ CREATE TABLE operations (
     CHECK(kind NOT IN ('import-history', 'import-git') OR worktree = 1),
     FOREIGN KEY(ref_name, before_ref_generation) REFERENCES operations(ref_name, after_ref_generation),
     FOREIGN KEY(push_name, push_generation) REFERENCES operations(ref_name, after_ref_generation),
-    CHECK((kind NOT IN ('tag-create', 'import-git-tag', 'ref-set', 'receive-history', 'sync-history', 'fetch-git', 'track-git', 'refresh-git', 'push-git') AND before_root IS NOT NULL AND before_generation IS NOT NULL AND after_root IS NOT NULL AND after_generation IS NOT NULL AND ref_name IS NULL AND before_ref_generation IS NULL AND after_ref_generation IS NULL AND after_ref_revision IS NULL) OR
-          (kind IN ('tag-create', 'import-git-tag', 'ref-set', 'receive-history', 'sync-history', 'fetch-git', 'track-git', 'refresh-git') AND before_root IS NULL AND before_generation IS NULL AND before_revision IS NULL AND after_root IS NULL AND after_generation IS NULL AND after_revision IS NULL AND ref_name IS NOT NULL AND after_ref_generation IS NOT NULL AND after_ref_revision IS NOT NULL) OR
+    CHECK((kind NOT IN ('tag-create', 'import-git-tag', 'ref-set', 'ref-retire', 'ref-reopen', 'receive-history', 'sync-history', 'fetch-git', 'track-git', 'refresh-git', 'push-git') AND before_root IS NOT NULL AND before_generation IS NOT NULL AND after_root IS NOT NULL AND after_generation IS NOT NULL AND ref_name IS NULL AND before_ref_generation IS NULL AND after_ref_generation IS NULL AND after_ref_revision IS NULL) OR
+          (kind IN ('tag-create', 'import-git-tag', 'ref-set', 'ref-retire', 'ref-reopen', 'receive-history', 'sync-history', 'fetch-git', 'track-git', 'refresh-git') AND before_root IS NULL AND before_generation IS NULL AND before_revision IS NULL AND after_root IS NULL AND after_generation IS NULL AND after_revision IS NULL AND ref_name IS NOT NULL AND after_ref_generation IS NOT NULL AND after_ref_revision IS NOT NULL) OR
           (kind = 'push-git' AND before_root IS NULL AND before_generation IS NULL AND before_revision IS NULL AND after_root IS NULL AND after_generation IS NULL AND after_revision IS NULL AND ref_name IS NULL AND before_ref_generation IS NULL AND after_ref_generation IS NULL AND after_ref_revision IS NULL)),
     CHECK(CASE WHEN substr(ref_name, 1, 5) = 'tags/' THEN
               length(ref_name) > 5 AND before_ref_generation IS NULL AND kind IN ('tag-create', 'import-git-tag', 'sync-history')
@@ -1711,7 +1713,7 @@ CREATE TABLE operations (
           (kind IN ('shelf-save', 'shelf-apply') AND before_revision IS NOT NULL AND before_revision IS after_revision AND (kind = 'shelf-apply' OR before_root = after_root)) OR
           (kind IN ('merge-prepare', 'merge-cancel', 'pick-prepare', 'revert-prepare', 'shelf-prepare', 'git-rebase-prepare', 'restack-prepare', 'git-rebase-cancel', 'restack-cancel', 'pick-cancel', 'revert-cancel', 'shelf-cancel') AND before_revision IS NOT NULL AND before_revision IS after_revision) OR
           (branch_name IS NOT NULL AND kind NOT IN ('branch-switch', 'branch-advance', 'branch-merge', 'branch-pick', 'branch-revert', 'merge-prepare', 'pick-prepare', 'revert-prepare', 'shelf-prepare', 'git-rebase-prepare', 'restack-prepare', 'git-advance-here', 'git-merge-here', 'git-rebase-here', 'restack-here', 'shelf-save', 'shelf-apply') AND before_root = after_root AND before_revision IS NOT NULL AND before_revision IS after_revision) OR
-          kind IN ('undo', 'tag-create', 'import-git-tag', 'ref-set', 'receive-history', 'sync-history', 'fetch-git', 'track-git', 'refresh-git', 'push-git'))
+          kind IN ('undo', 'tag-create', 'import-git-tag', 'ref-set', 'ref-retire', 'ref-reopen', 'receive-history', 'sync-history', 'fetch-git', 'track-git', 'refresh-git', 'push-git'))
 ) STRICT;
 CREATE TABLE replay_drafts (
     request_key TEXT PRIMARY KEY REFERENCES operations(request_key) DEFERRABLE INITIALLY DEFERRED,
@@ -1841,6 +1843,22 @@ CREATE UNIQUE INDEX operations_selection_generation ON operations(worktree, afte
 CREATE INDEX operations_capture_list ON operations(worktree, request_key) WHERE kind = 'capture';
 CREATE UNIQUE INDEX operations_ref_generation ON operations(ref_name, after_ref_generation);
 CREATE UNIQUE INDEX operations_ref_birth ON operations(ref_name) WHERE ref_name IS NOT NULL AND before_ref_generation IS NULL;
+CREATE TRIGGER reference_lifecycle BEFORE INSERT ON operations
+WHEN new.ref_name IS NOT NULL AND CASE
+    WHEN new.kind IN ('ref-retire', 'ref-reopen') THEN NOT EXISTS (
+        SELECT 1 FROM operations AS prev
+        WHERE prev.ref_name = new.ref_name AND prev.after_ref_generation = new.before_ref_generation
+        AND prev.after_ref_revision = new.after_ref_revision
+        AND ((new.kind = 'ref-retire' AND prev.kind NOT IN ('ref-retire', 'track-git', 'refresh-git'))
+             OR (new.kind = 'ref-reopen' AND prev.kind = 'ref-retire'))
+    )
+    ELSE EXISTS (
+        SELECT 1 FROM operations AS prev
+        WHERE prev.ref_name = new.ref_name AND prev.after_ref_generation = new.before_ref_generation
+        AND prev.kind = 'ref-retire'
+    )
+END
+BEGIN SELECT RAISE(ABORT, 'invalid reference retirement transition'); END;
 CREATE INDEX operations_git_anchor ON operations(after_revision) WHERE kind = 'import-git';
 CREATE INDEX operations_fetched_git_anchor ON operations(after_ref_revision) WHERE ref_name IS NOT NULL AND git_commit IS NOT NULL;
 CREATE TRIGGER git_tracking_chain BEFORE INSERT ON operations
@@ -1876,8 +1894,10 @@ CREATE TABLE native_publications (
     accepted_key TEXT UNIQUE REFERENCES operations(request_key),
     stale_revision BLOB REFERENCES objects(id),
     stale_generation INTEGER CHECK(stale_generation > 0),
+    stale_retired INTEGER NOT NULL DEFAULT 0 CHECK(stale_retired IN (0, 1)),
     PRIMARY KEY(principal, client_key),
     CHECK((stale_revision IS NULL) = (stale_generation IS NULL)),
+    CHECK(stale_retired = 0 OR stale_revision IS NOT NULL),
     CHECK(accepted_key IS NULL OR stale_revision IS NULL)
 ) STRICT;
 CREATE TRIGGER native_publication_scope BEFORE INSERT ON native_publications
@@ -2071,6 +2091,8 @@ fn receipt(connection: &Connection, key: &str, worktree: Option<i64>) -> Result<
         "tag-create"
             | "import-git-tag"
             | "ref-set"
+            | "ref-retire"
+            | "ref-reopen"
             | "receive-history"
             | "sync-history"
             | "fetch-git"
@@ -2133,6 +2155,8 @@ fn receipt(connection: &Connection, key: &str, worktree: Option<i64>) -> Result<
         kind.as_str(),
         "tag-create"
             | "ref-set"
+            | "ref-retire"
+            | "ref-reopen"
             | "receive-history"
             | "sync-history"
             | "fetch-git"

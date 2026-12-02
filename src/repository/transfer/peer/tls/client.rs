@@ -310,6 +310,7 @@ impl TlsPeer {
                 name: actual,
                 observed,
             } if actual == name && *observed != expected => Ok(result),
+            NativePublication::Retired { name: actual, .. } if actual == name => Ok(result),
             _ => Err(invalid(
                 "native peer returned a different publication intent",
             )),
@@ -365,7 +366,7 @@ impl TlsPeer {
             .build()
             .map_err(|_| invalid("invalid native peer HTTP authority"))?;
         let mut request = Request::builder().method(Method::POST).uri(uri);
-        if route == ROUTE
+        if matches!(route, ROUTE | REF)
             && let Some(store) = &self.store
         {
             request = request.header("avc-store", store);
@@ -430,6 +431,7 @@ fn check_response(response: &Response<h2::RecvStream>, conflict: &'static str) -
         return Err(invalid(match response.status() {
             StatusCode::FORBIDDEN => "native peer access denied",
             StatusCode::NOT_FOUND => "no such native reference on the peer",
+            StatusCode::GONE => "native peer reference is retired; ask the holder to reopen it",
             StatusCode::CONFLICT => conflict,
             StatusCode::PRECONDITION_FAILED => {
                 "native peer store does not match the requested store"

@@ -117,6 +117,12 @@ pub enum RefOperation {
     Set {
         revision: Id,
     },
+    Retire {
+        revision: Id,
+    },
+    Reopen {
+        revision: Id,
+    },
     ReceiveHistory {
         revision: Id,
     },
@@ -135,12 +141,46 @@ pub enum RefOperation {
     },
 }
 
-fn tracked_kind(kind: &str) -> Result<bool> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RefClass {
+    Native,
+    Git,
+    Retired,
+}
+
+fn classify(kind: &str) -> Result<RefClass> {
     match kind {
-        "track-git" | "refresh-git" => Ok(true),
+        "track-git" | "refresh-git" => Ok(RefClass::Git),
+        "ref-retire" => Ok(RefClass::Retired),
         "tag-create" | "import-git-tag" | "ref-set" | "receive-history" | "sync-history"
-        | "fetch-git" => Ok(false),
+        | "fetch-git" | "ref-reopen" => Ok(RefClass::Native),
         _ => Err(invalid("reference journal kind")),
+    }
+}
+
+/// The most recent logical state. An absent name has no journal entries.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RefState {
+    Absent,
+    Live(RefValue),
+    /// The last revision is retained, but this name cannot be used for exchange.
+    Retired(RefValue),
+}
+
+impl RefState {
+    pub(super) fn from_current(current: Option<(RefValue, RefClass)>) -> Self {
+        match current {
+            None => Self::Absent,
+            Some((value, RefClass::Retired)) => Self::Retired(value),
+            Some((value, _)) => Self::Live(value),
+        }
+    }
+
+    pub(super) fn value(self) -> Option<RefValue> {
+        match self {
+            Self::Absent => None,
+            Self::Live(value) | Self::Retired(value) => Some(value),
+        }
     }
 }
 
@@ -149,6 +189,7 @@ pub struct RefReceipt {
     pub request_key: String,
     pub name: RefName,
     pub before: Option<RefValue>,
+    /// The next generation and retained revision. For a retirement, not a live tip.
     pub after: RefValue,
     pub operation: RefOperation,
 }
@@ -156,25 +197,34 @@ pub struct RefReceipt {
 pub(super) enum RefLease {
     Generation(u64),
     Exact(RefValue),
+    Retired(RefValue),
 }
 
 impl RefLease {
     fn generation(&self) -> u64 {
         match self {
             Self::Generation(generation) => *generation,
-            Self::Exact(value) => value.generation,
+            Self::Exact(value) | Self::Retired(value) => value.generation,
         }
     }
 
-    pub(super) fn matches(&self, before: Option<RefValue>) -> bool {
+    pub(super) fn matches(&self, before: RefState) -> bool {
         match self {
-            Self::Generation(expected) => before.map_or(0, |v| v.generation) == *expected,
-            Self::Exact(expected) => before == Some(*expected),
+            Self::Generation(expected) => match before {
+                RefState::Absent => *expected == 0,
+                RefState::Live(value) => *expected == value.generation,
+                RefState::Retired(_) => false,
+            },
+            Self::Exact(expected) => before == RefState::Live(*expected),
+            Self::Retired(expected) => before == RefState::Retired(*expected),
         }
     }
 
-    fn check(&self, name: &RefName, before: Option<RefValue>) -> Result<u64> {
-        let actual = before.map_or(0, |value| value.generation);
+    fn check(&self, name: &RefName, before: RefState) -> Result<u64> {
+        if matches!(before, RefState::Retired(_)) && !matches!(self, Self::Retired(_)) {
+            return Err(Error::ReferenceRetired(name.clone()));
+        }
+        let actual = before.value().map_or(0, |value| value.generation);
         let expected = self.generation();
         if actual != expected {
             return Err(Error::StaleReference {
@@ -182,6 +232,9 @@ impl RefLease {
                 expected,
                 actual,
             });
+        }
+        if matches!(self, Self::Retired(_)) && !matches!(before, RefState::Retired(_)) {
+            return Err(invalid("reference is live; reopen requires a retirement"));
         }
         if !self.matches(before) {
             return Err(invalid("named reference revision does not match the lease"));
@@ -204,7 +257,13 @@ impl RefUpdate<'_> {
             Some(Receipt::Ref(prior))
                 if prior.name == *self.name
                     && prior.operation == self.operation
-                    && self.lease.matches(prior.before) =>
+                    && self.lease.matches(match prior.before {
+                        None => RefState::Absent,
+                        Some(value) if matches!(prior.operation, RefOperation::Reopen { .. }) => {
+                            RefState::Retired(value)
+                        }
+                        Some(value) => RefState::Live(value),
+                    }) =>
             {
                 Ok(Some(prior))
             }
@@ -221,31 +280,55 @@ impl RefUpdate<'_> {
     }
 
     pub(super) fn check_before(&self, connection: &Connection) -> Result<(Option<RefValue>, i64)> {
-        let state = current(connection, self.name)?;
-        let before = state.map(|(value, _)| value);
-        let actual = self.lease.check(self.name, before)?;
-        require_tag_transition(self.name, before.is_some(), &self.operation)?;
-        let tracked = state.is_some_and(|(_, tracked)| tracked);
-        match &self.operation {
-            RefOperation::RefreshGit { .. } if !tracked => {
-                return Err(Error::NotGitUpstream(self.name.clone()));
-            }
-            RefOperation::Set { .. }
-            | RefOperation::ReceiveHistory { .. }
-            | RefOperation::SyncHistory { .. }
-            | RefOperation::FetchGit { .. }
-                if tracked =>
-            {
-                return Err(Error::GitUpstreamRequiresFetch(self.name.clone()));
-            }
-            _ => {}
-        }
+        let current = current(connection, self.name)?;
+        let state = RefState::from_current(current);
+        let actual = self.lease.check(self.name, state)?;
+        let before = state.value();
+        require_transition(self.name, current, &self.operation)?;
         let next = i64::try_from(actual)
             .ok()
             .and_then(|generation| generation.checked_add(1))
             .ok_or(Error::Limit("reference generation exhausted"))?;
         Ok((before, next))
     }
+}
+
+fn require_transition(
+    name: &RefName,
+    before: Option<(RefValue, RefClass)>,
+    operation: &RefOperation,
+) -> Result<()> {
+    require_tag_transition(name, before.is_some(), operation)?;
+    let class = before.map(|(_, class)| class);
+    match operation {
+        RefOperation::RefreshGit { .. } if class != Some(RefClass::Git) => {
+            return Err(Error::NotGitUpstream(name.clone()));
+        }
+        _ if class == Some(RefClass::Git)
+            && !matches!(operation, RefOperation::RefreshGit { .. }) =>
+        {
+            return Err(Error::GitUpstreamRequiresFetch(name.clone()));
+        }
+        RefOperation::Retire { revision } if !matches!(before, Some((v, RefClass::Native)) if v.revision == *revision) =>
+        {
+            return Err(invalid(
+                "retirement requires the exact live native reference",
+            ));
+        }
+        RefOperation::Reopen { revision } if !matches!(before, Some((v, RefClass::Retired)) if v.revision == *revision) =>
+        {
+            return Err(invalid(
+                "reopen requires the exact retired native reference",
+            ));
+        }
+        _ if class == Some(RefClass::Retired)
+            && !matches!(operation, RefOperation::Reopen { .. }) =>
+        {
+            return Err(Error::ReferenceRetired(name.clone()));
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn require_tag_transition(
@@ -282,14 +365,23 @@ const LIST: &str = "SELECT birth.ref_name, latest.after_ref_revision, latest.aft
     FROM operations AS birth
     JOIN operations AS latest ON latest.ref_name = birth.ref_name
       AND latest.after_ref_generation = (SELECT MAX(tip.after_ref_generation) FROM operations AS tip WHERE tip.ref_name = birth.ref_name)
-    WHERE birth.before_ref_generation IS NULL AND birth.ref_name > ?1
+    WHERE birth.before_ref_generation IS NULL AND birth.ref_name > ?1 AND latest.kind != 'ref-retire'
     ORDER BY birth.ref_name LIMIT ?2";
 
 impl Repository {
     /// Metadata only: a reference does not certify its target's payload health.
     pub fn reference(&self, name: &RefName) -> Result<Option<RefValue>> {
+        match self.reference_state(name)? {
+            RefState::Absent => Ok(None),
+            RefState::Live(value) => Ok(Some(value)),
+            RefState::Retired(_) => Err(Error::ReferenceRetired(name.clone())),
+        }
+    }
+
+    /// Inspect a name without confusing a retained retirement with absence.
+    pub fn reference_state(&self, name: &RefName) -> Result<RefState> {
         self.ensure_idle()?;
-        Ok(current(&self.connection, name)?.map(|(value, _)| value))
+        Ok(RefState::from_current(current(&self.connection, name)?))
     }
 
     /// Read one existing regular or executable file at an exact name lease.
@@ -344,7 +436,7 @@ impl Repository {
             return Err(invalid("path proof requires a nonempty path"));
         }
         crate::validate_path(path)?;
-        RefLease::Exact(expected).check(name, self.reference(name)?)?;
+        RefLease::Exact(expected).check(name, self.reference_state(name)?)?;
         let revision = self.revision(expected.revision)?;
         self.verify(expected.revision)?;
         let engine = self.load_root(revision.root)?;
@@ -427,6 +519,57 @@ impl Repository {
         )
     }
 
+    /// Withdraw an exact mutable native name without deleting its history.
+    pub fn retire_reference(
+        &mut self,
+        name: &RefName,
+        expected: RefValue,
+        request_key: &str,
+    ) -> Result<RefReceipt> {
+        self.ensure_idle()?;
+        check_request_key(request_key)?;
+        self.publish_reference(
+            RefUpdate {
+                name,
+                key: request_key,
+                lease: RefLease::Exact(expected),
+                operation: RefOperation::Retire {
+                    revision: expected.revision,
+                },
+            },
+            |_| Ok(expected.revision),
+        )
+    }
+
+    /// Restore the exact retained revision of a retired native name.
+    pub fn reopen_reference(
+        &mut self,
+        name: &RefName,
+        expected: RefValue,
+        request_key: &str,
+    ) -> Result<RefReceipt> {
+        self.ensure_idle()?;
+        check_request_key(request_key)?;
+        let update = RefUpdate {
+            name,
+            key: request_key,
+            lease: RefLease::Retired(expected),
+            operation: RefOperation::Reopen {
+                revision: expected.revision,
+            },
+        };
+        if let Some(prior) = update.recover_committed(&self.connection)? {
+            return Ok(prior);
+        }
+        if let Err(error) = update
+            .check_before(&self.connection)
+            .and_then(|_| self.verify_authored_history(expected.revision))
+        {
+            return update.recover_committed(&self.connection)?.ok_or(error);
+        }
+        self.publish_reference(update, |_| Ok(expected.revision))
+    }
+
     pub(super) fn publish_reference(
         &mut self,
         update: RefUpdate<'_>,
@@ -458,6 +601,8 @@ impl Repository {
                 ("import-git-tag", Some(commit.to_bytes()), None)
             }
             RefOperation::Set { .. } => ("ref-set", None, None),
+            RefOperation::Retire { .. } => ("ref-retire", None, None),
+            RefOperation::Reopen { .. } => ("ref-reopen", None, None),
             RefOperation::ReceiveHistory { .. } => ("receive-history", None, None),
             RefOperation::SyncHistory { .. } => ("sync-history", None, None),
             RefOperation::FetchGit { commit } => ("fetch-git", Some(commit.to_bytes()), None),
@@ -492,7 +637,7 @@ pub(super) fn read_upstream(connection: &Connection, name: &RefName) -> Result<O
         [name.as_str()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get(2)?, r.get(3)?, r.get::<_, Vec<u8>>(4)?, r.get::<_, String>(5)?)),
     ).optional()?;
     row.map(|(remote, branch, revision, generation, commit, kind)| {
-        if !tracked_kind(&kind)? {
+        if classify(&kind)? != RefClass::Git {
             return Err(invalid("untracked transition on Git upstream"));
         }
         Ok(TrackedGit {
@@ -515,13 +660,16 @@ pub(super) fn decode_value(revision: Vec<u8>, generation: i64) -> Result<RefValu
     })
 }
 
-pub(super) fn current(connection: &Connection, name: &RefName) -> Result<Option<(RefValue, bool)>> {
+pub(super) fn current(
+    connection: &Connection,
+    name: &RefName,
+) -> Result<Option<(RefValue, RefClass)>> {
     let row = connection.query_row(
         "SELECT after_ref_revision, after_ref_generation, kind FROM operations WHERE ref_name = ?1 ORDER BY after_ref_generation DESC LIMIT 1",
         [name.as_str()], |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?)),
     ).optional()?;
     row.map(|(revision, generation, kind)| {
-        Ok((decode_value(revision, generation)?, tracked_kind(&kind)?))
+        Ok((decode_value(revision, generation)?, classify(&kind)?))
     })
     .transpose()
 }
@@ -548,6 +696,12 @@ pub(super) fn decode_receipt(
         ("ref-set", None, None) => RefOperation::Set {
             revision: after.revision,
         },
+        ("ref-retire", None, None) => RefOperation::Retire {
+            revision: after.revision,
+        },
+        ("ref-reopen", None, None) => RefOperation::Reopen {
+            revision: after.revision,
+        },
         ("receive-history", None, None) => RefOperation::ReceiveHistory {
             revision: after.revision,
         },
@@ -564,17 +718,15 @@ pub(super) fn decode_receipt(
         }
         _ => return Err(invalid("reference receipt operation metadata")),
     };
-    require_tag_transition(&name, before_generation.is_some(), &operation)?;
-    let before = before_generation.map(|generation| {
+    let previous = before_generation.map(|generation| {
         let (revision, previous_kind): (Vec<u8>, String) = connection.query_row(
             "SELECT after_ref_revision, kind FROM operations WHERE ref_name = ?1 AND after_ref_generation = ?2",
             params![name.as_str(), generation], |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional()?.ok_or_else(|| invalid("missing reference receipt predecessor"))?;
-        if tracked_kind(&previous_kind)? != (kind == "refresh-git") {
-            return Err(invalid("reference receipt crosses Git upstream boundary"));
-        }
-        decode_value(revision, generation)
+        Ok::<_, Error>((decode_value(revision, generation)?, classify(&previous_kind)?))
     }).transpose()?;
+    require_transition(&name, previous, &operation)?;
+    let before = previous.map(|(value, _)| value);
     Ok(RefReceipt {
         request_key: key.to_owned(),
         name,

@@ -1613,7 +1613,12 @@ fn actual_cli_tracks_one_branch_and_refreshes_only_the_pinned_snapshot() {
     assert_eq!(repo.references(None, 20).unwrap()[0].value, initial.tip);
     assert_eq!(repo.status().unwrap(), original);
 
-    // An ad hoc write, even to the right revision or exact OID, is not an observation.
+    // A bound Git name may neither be edited nor withdrawn as a native ref.
+    assert!(matches!(
+        repo.retire_reference(&name, initial.tip, "retire-bound"),
+        Err(Error::GitUpstreamRequiresFetch(_))
+    ));
+    assert!(repo.receipt("retire-bound").unwrap().is_none());
     assert!(matches!(
         repo.set_reference(&name, initial.tip.revision, 1, "set"),
         Err(Error::GitUpstreamRequiresFetch(_))

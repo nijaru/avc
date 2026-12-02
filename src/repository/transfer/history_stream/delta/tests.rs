@@ -180,7 +180,7 @@ fn publication_delta_validates_retained_history_and_commits_its_outcome_atomical
     let current = holder.reference(&name).unwrap();
     assert!(matches!(
         publish(&mut holder, &request, &other).unwrap(),
-        Outcome::Stale { observed, .. } if observed == current
+        Outcome::Stale { observed: RefState::Live(observed), .. } if Some(observed) == current
     ));
     assert!(holder.revision(second).is_err());
 

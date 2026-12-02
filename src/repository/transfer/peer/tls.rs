@@ -186,6 +186,10 @@ enum ResultWire {
         name: String,
         observed: Option<LeaseWire>,
     },
+    Retired {
+        name: String,
+        observed: LeaseWire,
+    },
     NotRecorded,
 }
 
@@ -197,9 +201,16 @@ impl From<Option<Outcome>> for ResultWire {
                 before: r.before.map(Into::into),
                 after: r.after.into(),
             },
+            Some(Outcome::Stale {
+                name,
+                observed: RefState::Retired(value),
+            }) => Self::Retired {
+                name: name.as_str().into(),
+                observed: value.into(),
+            },
             Some(Outcome::Stale { name, observed }) => Self::Stale {
                 name: name.as_str().into(),
-                observed: observed.map(Into::into),
+                observed: observed.value().map(Into::into),
             },
             None => Self::NotRecorded,
         }
@@ -213,6 +224,10 @@ pub enum NativePublication {
     Stale {
         name: RefName,
         observed: Option<RefValue>,
+    },
+    Retired {
+        name: RefName,
+        observed: RefValue,
     },
     NotRecorded,
 }
@@ -243,6 +258,10 @@ impl ResultWire {
             Self::Stale { name, observed } => NativePublication::Stale {
                 name: name.parse()?,
                 observed: observed.map(TryInto::try_into).transpose()?,
+            },
+            Self::Retired { name, observed } => NativePublication::Retired {
+                name: name.parse()?,
+                observed: observed.try_into()?,
             },
             Self::NotRecorded => NativePublication::NotRecorded,
         })

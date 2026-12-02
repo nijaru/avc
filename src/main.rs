@@ -8,7 +8,7 @@ use avc::repository::BranchAdvanceBasis;
 use avc::repository::{
     BranchAction, BranchLocation, BranchName, BranchNameChange, BranchNameReceipt, CaptureScope,
     GitPushObservation, GitPushReceipt, GitPushResult, GitUpdateMode, HunkSelection, RefName,
-    RefOperation, RefReceipt, RefValue, Repository, Selection, SelectionReceipt,
+    RefOperation, RefReceipt, RefState, RefValue, Repository, Selection, SelectionReceipt,
     WorkspacePathState,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -581,6 +581,10 @@ enum RefCommand {
     Set(RefSet),
     /// Create an immutable tags/NAME label for a verified authored revision.
     Tag(RefTag),
+    /// Withdraw a mutable native name, retaining its exact revision.
+    Retire(RefLifecycle),
+    /// Restore a retired native name at its retained revision.
+    Reopen(RefLifecycle),
 }
 // Validate names after argument parsing: usage-rs echoes failed typed values
 // verbatim, including controls rejected by RefName.
@@ -605,6 +609,16 @@ struct RefList {
     /// Require this exact peer store ID; use the same ID on subsequent pages.
     #[usage(long, requires("--peer"))]
     store: Option<String>,
+}
+#[derive(Args)]
+struct RefLifecycle {
+    name: String,
+    /// Exact live (retire) or retired (reopen) GENERATION:REVISION.
+    #[usage(long)]
+    expect: String,
+    /// Stable request identity for exact retry.
+    #[usage(long)]
+    request_key: String,
 }
 #[derive(Args)]
 struct RefSet {
@@ -1748,6 +1762,15 @@ fn print_reference(name: &RefName, value: RefValue) -> Result<()> {
     )?;
     Ok(())
 }
+fn print_retired_reference(name: &RefName, value: RefValue) -> Result<()> {
+    outln!(
+        "ref={} revision={} generation={} state=retired",
+        name.as_str().escape_debug(),
+        value.revision,
+        value.generation
+    )?;
+    Ok(())
+}
 fn remote_ref_list(endpoint: &str, args: &RefList) -> Result<()> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
@@ -1782,6 +1805,8 @@ fn remote_ref_list(endpoint: &str, args: &RefList) -> Result<()> {
 fn print_ref_receipt(receipt: &RefReceipt) -> Result<()> {
     let details = match &receipt.operation {
         RefOperation::Set { .. } => String::new(),
+        RefOperation::Retire { .. } => " operation=ref-retire state=retired".to_owned(),
+        RefOperation::Reopen { .. } => " operation=ref-reopen state=live".to_owned(),
         RefOperation::CreateTag { .. } => " operation=tag-create".to_owned(),
         RefOperation::ImportGitTag { commit } => {
             format!(" operation=import-git-tag foreign={commit} ancestry=foreign")
@@ -1807,6 +1832,21 @@ fn print_ref_receipt(receipt: &RefReceipt) -> Result<()> {
     )?;
     Ok(())
 }
+fn parse_ref_lease(expect: &str) -> Result<RefValue> {
+    let (generation, revision) = expect
+        .split_once(':')
+        .ok_or("expected GENERATION:REVISION")?;
+    let generation = generation.parse()?;
+    let revision: Id = revision.parse()?;
+    if generation == 0 || generation > i64::MAX as u64 || revision.kind != avc::REVISION_KIND {
+        return Err("invalid reference generation or revision".into());
+    }
+    Ok(RefValue {
+        generation,
+        revision,
+    })
+}
+
 fn native_sync_scope(
     pin: &NativeSyncPin,
     candidate: impl FnOnce() -> Result<Id>,
@@ -1820,17 +1860,7 @@ fn native_sync_scope(
             let expected = if expect == "absent" {
                 None
             } else {
-                let (generation, revision) = expect
-                    .split_once(':')
-                    .ok_or("--expect must be 'absent' or GENERATION:REVISION")?;
-                let generation = generation.parse()?;
-                if generation == 0 {
-                    return Err("use --expect absent for creation".into());
-                }
-                Some(RefValue {
-                    generation,
-                    revision: revision.parse()?,
-                })
+                Some(parse_ref_lease(expect)?)
             };
             (*revision, expected, key.clone())
         }
@@ -2057,6 +2087,10 @@ fn print_publication(result: NativePublication) -> Result<()> {
                 outln!("ref={} absent", name.as_str().escape_debug())?;
             }
             Err("native push was rejected: stale reference lease (recorded result)".into())
+        }
+        NativePublication::Retired { name, observed } => {
+            print_retired_reference(&name, observed)?;
+            Err("native push was rejected: reference retired (recorded result)".into())
         }
         NativePublication::NotRecorded => {
             outln!(
@@ -3468,7 +3502,10 @@ fn run(cli: CommandLine) -> Result<()> {
                     | HistoryCommand::Fork(_)
             })
             | Command::Ref(References {
-                command: RefCommand::Set(_) | RefCommand::Tag(_)
+                command: RefCommand::Set(_)
+                    | RefCommand::Tag(_)
+                    | RefCommand::Retire(_)
+                    | RefCommand::Reopen(_)
             })
             | Command::Git(Git {
                 command: GitCommand::Clone(_)
@@ -4424,8 +4461,27 @@ fn run(cli: CommandLine) -> Result<()> {
         Command::Ref(args) => match args.command {
             RefCommand::Show(args) => {
                 let name = args.name.parse()?;
-                let value = repo.reference(&name)?.ok_or("reference does not exist")?;
-                print_reference(&name, value)?;
+                match repo.reference_state(&name)? {
+                    RefState::Absent => return Err("reference does not exist".into()),
+                    RefState::Live(value) => print_reference(&name, value)?,
+                    RefState::Retired(value) => print_retired_reference(&name, value)?,
+                }
+            }
+            RefCommand::Retire(args) => {
+                let receipt = repo.retire_reference(
+                    &args.name.parse()?,
+                    parse_ref_lease(&args.expect)?,
+                    &args.request_key,
+                )?;
+                print_ref_receipt(&receipt)?;
+            }
+            RefCommand::Reopen(args) => {
+                let receipt = repo.reopen_reference(
+                    &args.name.parse()?,
+                    parse_ref_lease(&args.expect)?,
+                    &args.request_key,
+                )?;
+                print_ref_receipt(&receipt)?;
             }
             RefCommand::List(args) => {
                 let after = args.after.as_deref().map(str::parse).transpose()?;

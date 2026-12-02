@@ -79,6 +79,153 @@ fn tags_require_verified_birth_and_have_no_second_generation() {
 }
 
 #[test]
+fn retirement_retains_custody_without_an_absence_lease() {
+    let (_project, mut repo, revision) = fixture();
+    let topic = "topic".parse().unwrap();
+    let other = repo
+        .commit("Author", "different", 1, "second")
+        .unwrap()
+        .after
+        .revision
+        .unwrap();
+    let before = repo.status().unwrap();
+    let published = repo
+        .set_reference(&topic, revision, 0, "publish")
+        .unwrap()
+        .after;
+    let tag = "tags/v1".parse().unwrap();
+    let label = repo.create_tag(&tag, revision, "tag").unwrap().after;
+    assert!(repo.retire_reference(&tag, label, "refuse-tag").is_err());
+    assert!(
+        repo.retire_reference(
+            &topic,
+            RefValue {
+                revision: other,
+                ..published
+            },
+            "wrong-live-revision"
+        )
+        .is_err()
+    );
+    let retired = repo
+        .retire_reference(&topic, published, "retire")
+        .unwrap()
+        .after;
+    assert_eq!(
+        retired,
+        RefValue {
+            revision,
+            generation: 2
+        }
+    );
+    assert_eq!(
+        repo.reference_state(&topic).unwrap(),
+        RefState::Retired(retired)
+    );
+    assert!(matches!(
+        repo.reference(&topic),
+        Err(Error::ReferenceRetired(_))
+    ));
+    assert_eq!(repo.references(None, 1).unwrap().len(), 1);
+    for generation in [0, published.generation, retired.generation] {
+        assert!(matches!(
+            repo.set_reference(&topic, other, generation, "implicit-reopen"),
+            Err(Error::ReferenceRetired(_))
+        ));
+    }
+    assert!(
+        repo.reopen_reference(&topic, published, "wrong-retired-lease")
+            .is_err()
+    );
+    assert!(
+        repo.reopen_reference(
+            &topic,
+            RefValue {
+                revision: other,
+                ..retired
+            },
+            "wrong-retired-revision"
+        )
+        .is_err()
+    );
+    // A direct malformed journal row may not reopen with a changed target or
+    // borrow a retired predecessor as if it were live.
+    assert!(insert(&repo.connection, "raw-set", "topic", Some(2), 3, other).is_err());
+    assert!(repo.connection.execute(
+        "INSERT INTO operations (request_key, kind, ref_name, before_ref_generation, after_ref_generation, after_ref_revision) VALUES ('raw-reopen', 'ref-reopen', 'topic', 2, 3, ?1)",
+        [other.to_bytes().unwrap().as_slice()],
+    ).is_err());
+    let reopened = repo.reopen_reference(&topic, retired, "reopen").unwrap();
+    assert_eq!(
+        reopened.after,
+        RefValue {
+            revision,
+            generation: 3
+        }
+    );
+    assert_eq!(
+        repo.reference_state(&topic).unwrap(),
+        RefState::Live(reopened.after)
+    );
+    assert_eq!(
+        repo.retire_reference(&topic, published, "retire")
+            .unwrap()
+            .after,
+        retired
+    );
+    assert_eq!(
+        repo.reopen_reference(&topic, retired, "reopen").unwrap(),
+        reopened
+    );
+    assert!(matches!(
+        repo.retire_reference(&topic, reopened.after, "retire"),
+        Err(Error::RequestKeyReuse(_))
+    ));
+    assert!(
+        repo.set_reference(&topic, other, published.generation, "old-push")
+            .is_err()
+    );
+    assert_eq!(repo.status().unwrap(), before);
+    assert!(repo.receipt("implicit-reopen").unwrap().is_none());
+}
+
+#[test]
+fn reopen_cannot_publish_damaged_retained_history() {
+    let (_project, mut repo, parent) = fixture();
+    let revision = repo
+        .commit("Author", "child", 1, "child")
+        .unwrap()
+        .after
+        .revision
+        .unwrap();
+    let topic = "topic".parse().unwrap();
+    let published = repo
+        .set_reference(&topic, revision, 0, "publish")
+        .unwrap()
+        .after;
+    let retired = repo
+        .retire_reference(&topic, published, "retire")
+        .unwrap()
+        .after;
+    repo.connection
+        .execute_batch("DROP TRIGGER objects_no_update")
+        .unwrap();
+    repo.connection
+        .execute(
+            "UPDATE objects SET payload = zeroblob(length) WHERE id = ?1",
+            [parent.to_bytes().unwrap().as_slice()],
+        )
+        .unwrap();
+    assert!(repo.revision(revision).is_ok());
+    assert!(repo.reopen_reference(&topic, retired, "damaged").is_err());
+    assert_eq!(
+        repo.reference_state(&topic).unwrap(),
+        RefState::Retired(retired)
+    );
+    assert!(repo.receipt("damaged").unwrap().is_none());
+}
+
+#[test]
 fn journal_enforces_disjoint_shapes_and_explicit_presence() {
     let (_project, repo, revision) = fixture();
     let root = repo.status().unwrap().root.to_bytes().unwrap();

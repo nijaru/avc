@@ -616,7 +616,9 @@ fn real_mtls_clone_fetch_pull_and_publish_without_git() {
             assert_eq!(observed, Some(current));
             assert!(first_result.status.success(), "{first_result:?}");
         }
-        NativePublication::NotRecorded => panic!("push never returns not-recorded"),
+        NativePublication::Retired { .. } | NativePublication::NotRecorded => {
+            panic!("main is live and has a durable result")
+        }
     }
     let first_is_winner = first_result.status.success();
     assert!(matches!(
@@ -673,10 +675,89 @@ fn real_mtls_clone_fetch_pull_and_publish_without_git() {
         other.publication(&id, key).unwrap(),
         NativePublication::NotRecorded
     ));
+    let published = store.reference(&alt).unwrap().unwrap();
+    let change_lifecycle = |action: &str, value: avc::repository::RefValue| {
+        success(
+            cli(&holder)
+                .args([
+                    "ref",
+                    action,
+                    alt.as_str(),
+                    "--expect",
+                    &format!("{}:{}", value.generation, value.revision),
+                    "--request-key",
+                    action,
+                ])
+                .output()
+                .unwrap(),
+        )
+    };
+    let retired_output = change_lifecycle("retire", published);
+    let avc::repository::RefState::Retired(retired) = store.reference_state(&alt).unwrap() else {
+        panic!("expected retained retirement");
+    };
+    assert!(retired_output.contains("state=retired"));
+    assert!(
+        success(
+            cli(&holder)
+                .args(["ref", "show", alt.as_str()])
+                .output()
+                .unwrap()
+        )
+        .contains("state=retired")
+    );
+    assert!(!success(cli(&holder).args(["ref", "list"]).output().unwrap()).contains(alt.as_str()));
+    assert!(
+        publisher
+            .observe(&alt)
+            .unwrap_err()
+            .to_string()
+            .contains("retired")
+    );
+    assert!(
+        reader
+            .download(&alt, Some(d))
+            .unwrap_err()
+            .to_string()
+            .contains("retired")
+    );
+    for (expected, request_key) in [
+        (None, "absent-while-retired"),
+        (Some(published), "live-while-retired"),
+    ] {
+        assert!(matches!(
+            publisher.push_history(&colleague, &id, &alt, d, expected, request_key).unwrap(),
+            NativePublication::Retired { name, observed } if name == alt && observed == retired
+        ));
+    }
+    assert_eq!(
+        store.reference_state(&alt).unwrap(),
+        avc::repository::RefState::Retired(retired)
+    );
     drop(service);
 
     let (_service, endpoint) = Server::start(&holder, &root.join("service.json"));
     let publisher = TlsPeer::new(&endpoint, &publisher_config).unwrap();
+    let reopened = change_lifecycle("reopen", retired);
+    assert!(reopened.contains("state=live"));
+    assert_eq!(
+        store.reference(&alt).unwrap().unwrap().generation,
+        retired.generation + 1
+    );
+    assert_eq!(change_lifecycle("retire", published), retired_output);
+    for (expected, request_key) in [
+        (None, "absent-while-retired"),
+        (Some(published), "live-while-retired"),
+    ] {
+        assert!(matches!(
+            publisher.publication(&id, request_key).unwrap(),
+            NativePublication::Retired { name, observed } if name == alt && observed == retired
+        ));
+        assert!(matches!(
+            publisher.push_history(&colleague, &id, &alt, d, expected, request_key).unwrap(),
+            NativePublication::Retired { name, observed } if name == alt && observed == retired
+        ));
+    }
     let other = TlsPeer::new(&endpoint, &other_config).unwrap();
     assert!(
         matches!(publisher.publication(&id, key).unwrap(), NativePublication::Published(r) if r.name == alt && r.after.revision == d)

@@ -138,6 +138,17 @@ impl Service {
             .path_and_query()
             .map(|p| p.as_str())
             .unwrap_or("");
+        if (route == REF || (read && route == ROUTE)) && request.headers().contains_key("avc-store")
+        {
+            match header_str(request.headers(), "avc-store") {
+                Ok(store) if check_store(store).is_ok() => {
+                    if store != self.project.store {
+                        return send_error(&mut respond, StatusCode::PRECONDITION_FAILED);
+                    }
+                }
+                _ => return send_error(&mut respond, StatusCode::BAD_REQUEST),
+            }
+        }
         match route {
             ROUTE if read => self.history(request, respond, slot).await,
             REF => self.observe(request, respond, slot).await,
@@ -173,6 +184,7 @@ impl Service {
             Ok(Ok(reply)) => send_json_with(&mut respond, &reply, |response| {
                 response.header(PUBLISH_DELTA, "1")
             }),
+            Ok(Err(Error::ReferenceRetired(_))) => send_error(&mut respond, StatusCode::GONE),
             _ => send_error(&mut respond, StatusCode::INTERNAL_SERVER_ERROR),
         }
     }
@@ -362,16 +374,6 @@ impl Service {
         mut respond: Responder,
         slot: Arc<OwnedSemaphorePermit>,
     ) -> Result<()> {
-        if request.headers().contains_key("avc-store") {
-            match header_str(request.headers(), "avc-store") {
-                Ok(store) if check_store(store).is_ok() => {
-                    if store != self.project.store {
-                        return send_error(&mut respond, StatusCode::PRECONDITION_FAILED);
-                    }
-                }
-                _ => return send_error(&mut respond, StatusCode::BAD_REQUEST),
-            }
-        }
         let have = if request.headers().contains_key("avc-have") {
             match header_str(request.headers(), "avc-have").and_then(|s| Ok(s.parse::<Id>()?)) {
                 Ok(id) if id.kind == crate::REVISION_KIND => Some(id),
@@ -395,7 +397,10 @@ impl Service {
         let project = self.project.clone();
         let result = tokio::task::spawn_blocking(move || {
             let _slot = slot;
-            let failed = |_| StatusCode::INTERNAL_SERVER_ERROR;
+            let failed = |error| match error {
+                Error::ReferenceRetired(_) => StatusCode::GONE,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
             let repo = project.open(false).map_err(failed)?;
             let pin = repo
                 .reference(&name)

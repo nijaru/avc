@@ -8,10 +8,7 @@ mod tests;
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum Outcome {
     Published(RefReceipt),
-    Stale {
-        name: RefName,
-        observed: Option<RefValue>,
-    },
+    Stale { name: RefName, observed: RefState },
 }
 
 pub(super) struct Publication<'a> {
@@ -150,12 +147,13 @@ impl Publication<'_> {
         }
         // Capture the losing observed tip and its result in the same write
         // transaction that would otherwise publish. No network work here.
-        let observed = references::current(&tx, self.name)?.map(|(value, _)| value);
+        let observed = RefState::from_current(references::current(&tx, self.name)?);
         if !self.lease().matches(observed) {
-            let revision = observed.map(|v| v.revision.to_bytes()).transpose()?;
+            let value = observed.value();
+            let revision = value.map(|v| v.revision.to_bytes()).transpose()?;
             tx.execute(
-                "INSERT INTO native_publications (principal, client_key, intent, name, stale_revision, stale_generation) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![self.principal.as_slice(), self.key, intent.as_bytes().as_slice(), self.name.as_str(), revision.as_ref().map(|r| r.as_slice()), observed.map(|v| v.generation as i64)],
+                "INSERT INTO native_publications (principal, client_key, intent, name, stale_revision, stale_generation, stale_retired) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![self.principal.as_slice(), self.key, intent.as_bytes().as_slice(), self.name.as_str(), revision.as_ref().map(|r| r.as_slice()), value.map(|v| v.generation as i64), matches!(observed, RefState::Retired(_))],
             )?;
             tx.commit()?;
             return Ok(Outcome::Stale {
@@ -199,15 +197,15 @@ fn read(
     key: &str,
 ) -> Result<Option<(Vec<u8>, Outcome)>> {
     let row = connection.query_row(
-        "SELECT intent, name, accepted_key, stale_revision, stale_generation FROM native_publications WHERE principal = ?1 AND client_key = ?2",
-        params![principal.as_slice(), key], |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, Option<Vec<u8>>>(3)?, row.get::<_, Option<i64>>(4)?)),
+        "SELECT intent, name, accepted_key, stale_revision, stale_generation, stale_retired FROM native_publications WHERE principal = ?1 AND client_key = ?2",
+        params![principal.as_slice(), key], |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, Option<Vec<u8>>>(3)?, row.get::<_, Option<i64>>(4)?, row.get::<_, i64>(5)?)),
     ).optional()?;
-    let Some((intent, name, accepted, revision, generation)) = row else {
+    let Some((intent, name, accepted, revision, generation, retired)) = row else {
         return Ok(None);
     };
     let name: RefName = name.parse()?;
-    let result = match (accepted, revision, generation) {
-        (Some(journal_key), None, None) => match receipt(connection, &journal_key, None)? {
+    let result = match (accepted, revision, generation, retired) {
+        (Some(journal_key), None, None, 0) => match receipt(connection, &journal_key, None)? {
             Some(Receipt::Ref(mut prior))
                 if prior.name == name
                     && matches!(prior.operation, RefOperation::SyncHistory { .. }) =>
@@ -217,10 +215,15 @@ fn read(
             }
             _ => return Err(invalid("missing native publication journal result")),
         },
-        (None, revision, generation) => {
-            let observed = match (revision, generation) {
-                (Some(revision), Some(generation)) => Some(decode_value(revision, generation)?),
-                (None, None) => None,
+        (None, revision, generation, retired) => {
+            let observed = match (revision, generation, retired) {
+                (Some(revision), Some(generation), 0) => {
+                    RefState::Live(decode_value(revision, generation)?)
+                }
+                (Some(revision), Some(generation), 1) => {
+                    RefState::Retired(decode_value(revision, generation)?)
+                }
+                (None, None, 0) => RefState::Absent,
                 _ => return Err(invalid("incomplete native publication observation")),
             };
             Outcome::Stale { name, observed }

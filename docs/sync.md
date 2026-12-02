@@ -41,6 +41,19 @@ Create the tag with `avc --experimental ref tag v1.2 --revision REVISION`. Then 
 
 For a separate folder at that snapshot, run `avc --experimental clone ../shared ../release-check --ref tags/v1.2`. To keep the label in an existing project without changing its files, use `avc --experimental fetch ../shared --ref tags/v1.2 --into tags/v1.2`. Tags are independent of branch tips, specific to each repository, and are not imported as part of a normal clone of `main`.
 
+### Retire a shared name
+
+Run these commands on the repository that owns the published ref, not on a colleague's clone:
+
+```sh
+avc ref show topic
+avc --experimental ref retire topic --expect GENERATION:REVISION --request-key close-topic
+# To restore the same revision, take the new retired generation from ref show:
+avc --experimental ref reopen topic --expect RETIRED_GENERATION:REVISION --request-key reopen-topic
+```
+
+Retirement hides the name from `ref list` and stops new fetches and pushes under that name. It leaves the revision, its history, and all existing copies in place. A retired name is not absent: even an old push expecting absence cannot create it. Reopening verifies the retained history before restoring the name at a new generation. Local branches, immutable tags, and bound Git upstreams are separate. There is no remote retirement command; a holder operator runs it locally.
+
 ## Share across machines
 
 `avc --experimental serve` serves one repository for native clone, fetch, pull, and push. Use a trusted filesystem on the server; clients do not open the server's database or working files. The service authenticates both ends with TLS 1.3 and HTTP/2. It uses only the specified CA files, and the server grants access to exact client leaf certificates. Readers can list published refs and download any named ref's owning ancestry. Writers can observe a named ref, create or fast-forward untracked native refs, and look up their own publication results. A write-only certificate cannot list refs. Put a certificate in both lists to grant both permissions. There is no path or per-ref authorization, Git, system credential lookup, redirect, or HTTP/1 fallback.
@@ -85,7 +98,7 @@ The listener pins its repository when it starts. A history request observes and 
 
 A network pull offers the prior incoming revision, or the current authored revision on a first pull. At the same tip, it downloads only a verification record. If the offered revision is an ancestor, it downloads only the new objects plus exact Git origins. Both stores still verify their history and origin bytes. The pull records a new incoming ref generation and then tries to advance the branch you are working on. Missing or damaged retained history fails verification; download never repairs it. If the peer does not offer a delta for the pinned tip, pull can use a complete archive. A complete archive does not override an existing incoming ref's fast-forward requirement.
 
-Push submits the authored revision, not working files or saved drafts. When the peer supports delta uploads and its ref is behind, push sends only objects outside the leased revision's owning history, plus exact Git origins. The client refuses if its authored history does not own the leased revision. The server verifies its retained base independently and checks the upload before admitting it. It commits objects and the publication result together, or records a stale lease with the tip observed at rejection. Neither outcome moves the server's selection or working files.
+Push submits the authored revision, not working files or saved drafts. When the peer supports delta uploads and its ref is behind, push sends only objects outside the leased revision's owning history, plus exact Git origins. The client refuses if its authored history does not own the leased revision. The server verifies its retained base independently and checks the upload before admitting it. It commits objects and the publication result together, or records a stale lease with the live tip, absence, or retirement observed at rejection. Neither outcome moves the server's selection or working files.
 
 If the response is lost, use the printed store and key with the original endpoint and certificate:
 

@@ -64,12 +64,11 @@ Detach before retiring a linked directory. If the directory is lost, or you rest
 
 **Available Git clone (Linux or macOS):** [`avc --experimental git clone URL PATH --branch NAME`](git.md#clone-one-git-branch) opens a fresh native project at a branch's current source. It starts a local branch and records `origin/NAME` for later fetch and push. The older Git ancestry remains a foreign boundary. Use `--commit` to require a particular fetched tip. [Fetch and push](git.md#fetch-and-push-a-bound-branch) use the named binding; fetch updates the recorded upstream snapshot, and push publishes the current commit under the last accepted Git tip. Neither touches working files.
 
-**Available local Git subset:** `git import --git-dir DIR --commit OID --request-key KEY` imports one exact SHA-1 tip into an untouched store; `git export --git-dir DIR [--revision ID]` writes candidate objects, not refs. Both require `--experimental`. Native-born parentless history exports as Git roots without a prior import; known foreign anchors still require exact retained origins. Without an exact `--revision`, export requires selected source equal to the authored head. `git origins` reports retained foreign boundaries without contacting Git. The native and sparse-clone examples below are design targets, not available commands. See [Git](git.md#available-local-round-trip) for examples, metadata projection and portable Git-origin history. Selected-history restore needs neither Git nor network; subsequent export can reconstruct exact original current-source objects in an empty Git target without fetching foreign ancestors.
+**Available native clone (Linux or macOS):** [`avc --experimental clone PEER PATH`](sync.md) verifies the complete owning history of one named ref and opens an attached branch in a fresh directory. `PEER` can be a separate local project or an `avc+https://HOST:PORT` endpoint with `--tls-config FILE`. Native clone does not need Git.
+
+**Available local Git subset:** `git import --git-dir DIR --commit OID --request-key KEY` imports one exact SHA-1 tip into an untouched store; `git export --git-dir DIR [--revision ID]` writes candidate objects, not refs. Both require `--experimental`. Native-born parentless history exports as Git roots without a prior import; known foreign anchors still require exact retained origins. Without an exact `--revision`, export requires selected source equal to the authored head. `git origins` reports retained foreign boundaries without contacting Git. The sparse-clone examples below are design targets, not available commands. See [Git](git.md#available-local-round-trip) for examples, metadata projection and portable Git-origin history. Selected-history restore needs neither Git nor network; subsequent export can reconstruct exact original current-source objects in an empty Git target without fetching foreign ancestors.
 
 ```sh
-avc init
-avc clone https://github.com/org/repo
-avc clone avc+https://source.example/org/repo --ref main
 avc clone avc+https://source.example/org/mono --paths src/api/,Cargo.toml
 avc clone avc+https://source.example/org/repo --no-checkout
 avc clone URL --full
@@ -451,16 +450,9 @@ Agents can operate without Git, checkout, shell, or local file copy. An authenti
 
 **Git publication:** `git push --upstream NAME --revision ID --expected-generation N --expected-commit OID --request-key KEY` with `--experimental` fast-forwards a bound trusted bare or smart HTTPS branch. HTTPS writes require [explicit credentials](git.md#authenticated-https-publication). A pending retry reads the branch and never sends another write.
 
-**Future native remote workflows:**
+**Native collaboration:** [Fetch, pull, and push](sync.md) work with an independent local project or a repository served over mutual TLS. Fetch records a named incoming tip without updating live files. Pull records the incoming tip, then fast-forwards the branch you are working on if it can do so without overwriting local edits. On refusal, the incoming ref is available for inspection or merge. Push transfers only authored history and checks the exact remote lease. `push-status` uses the original certificate, store ID and request key to look up a network publication result.
 
-```sh
-avc fetch origin
-avc push origin main
-avc verify --full
-avc export --full --output backup.avc
-```
-
-`fetch` updates explicit remote tracking refs, not automatically the current work/files. `push` uses exact expected remote version/lease and rejects concurrent movement, incomplete source, unauthorized refs or lossy Git conversion; a lost result is reconciled by operation ID/actual remote state, not assumed failed. `verify` distinguishes complete, promised, unexpectedly missing and corrupt; `export --full` must pin an exact closure and independently restore without remote. A foreign Git partial view cannot claim native full export.
+Partial availability is not implemented. A foreign Git partial view cannot claim native full export.
 
 ## 9. User and safety acceptance
 

@@ -4,6 +4,9 @@ use super::*;
 use crate::git::GitOid;
 use std::io::BufWriter;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) mod delta;
+
 fn verify_graph(
     root: Id,
     revision: Option<Id>,
@@ -108,10 +111,20 @@ impl Export {
             has_origins,
         }
         .write(&mut writer, &mut hash, Format::History)?;
-        let mut statement = repo
-            .connection
-            .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
-        for id in self.ids {
+        Self::write_records(&repo.connection, &mut writer, &mut hash, self.ids)?;
+        origins::write(&mut writer, &mut hash, self.claims, &repo.connection)?;
+        write_completion(writer, hash, Format::History.markers(has_origins).1)
+    }
+
+    fn write_records(
+        connection: &Connection,
+        writer: &mut impl Write,
+        hash: &mut blake3::Hasher,
+        ids: impl IntoIterator<Item = Id>,
+    ) -> Result<()> {
+        let mut statement =
+            connection.prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
+        for id in ids {
             let payload = query_payload(&mut statement, id, |payload| {
                 if Id::hash(id.kind, payload)? != id {
                     return Err(invalid("object hash mismatch"));
@@ -119,10 +132,9 @@ impl Export {
                 Ok(payload.to_vec())
             })?
             .ok_or(Error::MissingObject(id))?;
-            write_record(&mut writer, &mut hash, id, &payload)?;
+            write_record(writer, hash, id, &payload)?;
         }
-        origins::write(&mut writer, &mut hash, self.claims, &repo.connection)?;
-        write_completion(writer, hash, Format::History.markers(has_origins).1)
+        Ok(())
     }
 }
 
@@ -375,12 +387,19 @@ impl Import {
     }
 
     fn prepare(self, connection: &Connection) -> Result<(Vec<Id>, Prepared)> {
-        let Self {
-            mut file,
-            index,
-            native_roots,
-            ..
-        } = self;
+        Ok((
+            self.native_roots.into_iter().collect(),
+            Prepared::for_records(self.file, self.index, connection)?,
+        ))
+    }
+}
+
+impl Prepared {
+    fn for_records(
+        mut file: File,
+        index: BTreeMap<Id, (u64, usize)>,
+        connection: &Connection,
+    ) -> Result<Self> {
         // Preflight every retained slot before inserting anything. Otherwise
         // an imported dependency could mask damage in a later retained row.
         let mut missing = Vec::new();
@@ -393,14 +412,9 @@ impl Import {
                 missing.push((id, offset, length));
             }
         }
-        Ok((
-            native_roots.into_iter().collect(),
-            Prepared { file, missing },
-        ))
+        Ok(Self { file, missing })
     }
-}
 
-impl Prepared {
     fn install_with_origins(
         self,
         tx: &Connection,

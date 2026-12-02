@@ -31,6 +31,7 @@ const PUSH: &str = "/v1/publish";
 const STATUS: &str = "/v1/publication";
 const CONTROL: &str = "application/json";
 const HISTORY: &str = "application/octet-stream";
+const DELTA: &str = "application/vnd.avc.history-delta.v1";
 const MAX_CONTROL: usize = 8192;
 const MAX_CONFIG: u64 = 64 * 1024;
 const MAX_PEM: u64 = 1024 * 1024;

@@ -291,6 +291,14 @@ impl Service {
         } else {
             None
         };
+        let delta = if request.headers().contains_key("avc-delta") {
+            if have.is_none() || !matches!(header_str(request.headers(), "avc-delta"), Ok("1")) {
+                return send_error(&mut respond, StatusCode::BAD_REQUEST);
+            }
+            have
+        } else {
+            None
+        };
         let (name, revision) = match read_query(request).await {
             Ok(query) => query,
             Err(_) => return send_error(&mut respond, StatusCode::BAD_REQUEST),
@@ -324,7 +332,16 @@ impl Service {
                 left: MAX_HISTORY,
                 exceeded: false,
             };
-            if history.write(&repo, &mut limited).is_err() {
+            let base = delta
+                .map(|base| history.delta_base(&repo, base))
+                .transpose()
+                .map_err(failed)?
+                .flatten();
+            let (content_type, written) = match base {
+                Some(base) => (DELTA, history.write_delta(&repo, &mut limited, base)),
+                None => (HISTORY, history.write(&repo, &mut limited)),
+            };
+            if written.is_err() {
                 return Err(if limited.exceeded {
                     StatusCode::PAYLOAD_TOO_LARGE
                 } else {
@@ -335,17 +352,19 @@ impl Service {
             let length = MAX_HISTORY - limited.left;
             file.rewind()
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            Ok(HistoryResponse::Archive(pin, file, length))
+            Ok(HistoryResponse::File(pin, file, length, content_type))
         })
         .await;
-        let (pin, file, length) = match result {
+        let (pin, file, length, content_type) = match result {
             Ok(Ok(HistoryResponse::Verified(tip))) => return send_json(&mut respond, &tip),
-            Ok(Ok(HistoryResponse::Archive(pin, file, length))) => (pin, file, length),
+            Ok(Ok(HistoryResponse::File(pin, file, length, content_type))) => {
+                (pin, file, length, content_type)
+            }
             Ok(Err(status)) => return send_error(&mut respond, status),
             Err(_) => return send_error(&mut respond, StatusCode::INTERNAL_SERVER_ERROR),
         };
         let response = Response::builder()
-            .header(header::CONTENT_TYPE, HISTORY)
+            .header(header::CONTENT_TYPE, content_type)
             .header(header::CONTENT_LENGTH, length)
             .header("avc-revision", pin.revision.to_string())
             .header("avc-generation", pin.generation)
@@ -358,7 +377,7 @@ impl Service {
 
 enum HistoryResponse {
     Verified(VerifiedTip),
-    Archive(RefValue, File, u64),
+    File(RefValue, File, u64, &'static str),
 }
 
 type Responder = h2::server::SendResponse<Bytes>;

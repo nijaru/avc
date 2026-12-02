@@ -304,7 +304,7 @@ fn real_mtls_clone_fetch_pull_and_publish_without_git() {
                 "fetch",
                 &endpoint,
                 "--into",
-                "incoming/main",
+                "review/unselected",
                 "--tls-config",
             ])
             .arg(&tls)
@@ -522,6 +522,9 @@ fn real_mtls_clone_fetch_pull_and_publish_without_git() {
     let reader = TlsPeer::new(&endpoint, &tls).unwrap();
     let target = NativeFetchTarget::pin(&colleague).unwrap();
     let same = reader.download_for_pull(&main, d).unwrap();
+    let delta_target = NativeFetchTarget::pin(&colleague).unwrap();
+    let delta = reader.download_for_pull(&main, b).unwrap();
+    assert_eq!(delta.pin(), now);
     let missing = Id::hash(avc::BLOB_KIND, &first).unwrap();
     let db = rusqlite::Connection::open_with_flags(
         colleague.join(".avc/store.sqlite"),
@@ -544,4 +547,24 @@ fn real_mtls_clone_fetch_pull_and_publish_without_git() {
     );
     assert!(clone.reference(&put).unwrap().is_none());
     assert!(clone.receipt("bad-custody").unwrap().is_none());
+    assert!(
+        matches!(delta_target.receive_pull(delta, &incoming, Some(clone.reference(&incoming).unwrap().unwrap()), "bad-delta-base"), Err(avc::repository::Error::MissingObject(id)) if id == missing)
+    );
+    assert!(clone.receipt("bad-delta-base").unwrap().is_none());
+
+    // An authenticated, verified response is still not permission to write
+    // into a different destination that has appeared at the same path.
+    let original = root.join("receiver-to-replace");
+    fs::create_dir(&original).unwrap();
+    Repository::init(&original).unwrap();
+    let target = NativeFetchTarget::pin(&original).unwrap();
+    let delta = reader.download_for_pull(&main, b).unwrap();
+    fs::rename(&original, root.join("replaced-receiver")).unwrap();
+    fs::create_dir(&original).unwrap();
+    let replacement = Repository::init(&original).unwrap();
+    let error = target
+        .receive_pull(delta, &put, None, "wrong-instance")
+        .unwrap_err();
+    assert!(error.to_string().contains("project changed"), "{error}");
+    assert!(replacement.reference(&put).unwrap().is_none());
 }

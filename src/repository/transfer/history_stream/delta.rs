@@ -1,0 +1,242 @@
+//! Network-only difference of two exact owning histories. Not a portable archive.
+use super::*;
+use std::io::{BufReader, Seek};
+
+#[cfg(test)]
+mod tests;
+
+const MAGIC: &[u8; 8] = b"AVCDLT01";
+const END: &[u8; 8] = b"AVCDEND1";
+const HEADER_BYTES: u64 = 8 + 3 * 33 + 1 + 8;
+const RECORD_HEADER_BYTES: u64 = 33 + 8;
+
+pub(in crate::repository::transfer) struct DeltaBase {
+    revision: Id,
+    ids: BTreeSet<Id>,
+}
+
+impl Export {
+    /// The target already verified these bytes, including all owning parents.
+    /// Find the subset beneath the offered revision without rereading blobs.
+    pub(in crate::repository::transfer) fn delta_base(
+        &self,
+        repo: &Repository,
+        revision: Id,
+    ) -> Result<Option<DeltaBase>> {
+        if revision.kind != crate::REVISION_KIND || !self.ids.contains(&revision) {
+            return Ok(None);
+        }
+        let mut row = repo
+            .connection
+            .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
+        let mut ids = BTreeSet::from([revision]);
+        let mut pending = vec![revision];
+        while let Some(id) = pending.pop() {
+            if id.kind == crate::BLOB_KIND {
+                continue;
+            }
+            let refs = query_payload(&mut row, id, |raw| {
+                Ok(owning_refs(&Object::decode(id, raw)?))
+            })?
+            .ok_or(Error::MissingObject(id))?;
+            for next in refs {
+                if !self.ids.contains(&next) {
+                    return Err(invalid("delta base is outside verified target history"));
+                }
+                if ids.insert(next) {
+                    pending.push(next);
+                }
+            }
+        }
+        Ok(Some(DeltaBase { revision, ids }))
+    }
+
+    pub(in crate::repository::transfer) fn write_delta(
+        self,
+        repo: &Repository,
+        mut writer: impl Write,
+        base: DeltaBase,
+    ) -> Result<()> {
+        let revision = self
+            .revision
+            .ok_or_else(|| invalid("delta requires an authored tip"))?;
+        let count = self.ids.len() - base.ids.len();
+        if count == 0 || revision == base.revision {
+            return Err(invalid("delta requires a strict ancestor"));
+        }
+        let mut hash = blake3::Hasher::new();
+        write_hashed(&mut writer, &mut hash, MAGIC)?;
+        for id in [base.revision, revision, self.root] {
+            write_hashed(&mut writer, &mut hash, &id.to_bytes()?)?;
+        }
+        write_hashed(&mut writer, &mut hash, &[u8::from(!self.claims.is_empty())])?;
+        write_hashed(&mut writer, &mut hash, &(count as u64).to_le_bytes())?;
+        Self::write_records(
+            &repo.connection,
+            &mut writer,
+            &mut hash,
+            self.ids.difference(&base.ids).copied(),
+        )?;
+        origins::write(&mut writer, &mut hash, self.claims, &repo.connection)?;
+        write_completion(writer, hash, END)
+    }
+}
+
+pub(in crate::repository::transfer) struct Delta {
+    file: File,
+    index: BTreeMap<Id, (u64, usize)>,
+    root: Id,
+    revision: Id,
+    base: Id,
+    origins: Option<git_bridge::StagedOrigins>,
+}
+
+impl Delta {
+    // The HTTP/2 receiver already bounded the complete file length. Keep
+    // offsets into that anonymous file; don't spool a second object archive.
+    pub(in crate::repository::transfer) fn read(
+        mut file: File,
+        base: Id,
+        revision: Id,
+    ) -> Result<Self> {
+        file.rewind()?;
+        let mut reader = BufReader::new(file);
+        let mut hash = blake3::Hasher::new();
+        if read_hashed::<8>(&mut reader, &mut hash)? != *MAGIC {
+            return Err(invalid("history delta version/magic"));
+        }
+        let mut id =
+            || -> Result<Id> { Ok(Id::from_bytes(&read_hashed::<33>(&mut reader, &mut hash)?)?) };
+        if id()? != base
+            || id()? != revision
+            || base == revision
+            || base.kind != crate::REVISION_KIND
+        {
+            return Err(invalid(
+                "history delta does not match the exact base and tip",
+            ));
+        }
+        let root = id()?;
+        check_roots(root, Some(revision))?;
+        let has_origins = match read_hashed::<1>(&mut reader, &mut hash)?[0] {
+            0 => false,
+            1 => true,
+            _ => return Err(invalid("history delta origin tag")),
+        };
+        let count = u64::from_le_bytes(read_hashed::<8>(&mut reader, &mut hash)?);
+        if count == 0 || count > MAX_OBJECTS as u64 {
+            return Err(Error::Limit("history delta object count"));
+        }
+        let mut index = BTreeMap::new();
+        let mut previous = None;
+        let mut offset = HEADER_BYTES;
+        for _ in 0..count {
+            let (id, payload) = read_record(&mut reader, &mut hash, &mut previous, None)?;
+            offset += RECORD_HEADER_BYTES;
+            index.insert(id, (offset, payload.len()));
+            offset += payload.len() as u64;
+        }
+        let origins = has_origins
+            .then(|| origins::read(&mut reader, &mut hash))
+            .transpose()?;
+        read_completion(&mut reader, hash, END)?;
+        Ok(Self {
+            file: reader.into_inner(),
+            index,
+            root,
+            revision,
+            base,
+            origins,
+        })
+    }
+
+    pub(in crate::repository::transfer) fn receive(
+        mut self,
+        repo: &mut Repository,
+        name: &RefName,
+        expected: Option<RefValue>,
+        key: &str,
+    ) -> Result<RefReceipt> {
+        check_request_key(key)?;
+        let revision = self.revision;
+        if expected.is_some_and(|tip| tip.revision != self.base) {
+            return Err(invalid(
+                "history delta base does not match the incoming lease",
+            ));
+        }
+        let update = RefUpdate {
+            name,
+            lease: expected.map_or(RefLease::Generation(0), RefLease::Exact),
+            operation: RefOperation::SyncHistory { revision },
+            key,
+        };
+        // Verify local custody by itself, before admitting the incoming bytes
+        // to any graph loader. A duplicate never stands in for retained bytes.
+        let base = Export::authored(repo, self.base)?;
+        self.verify(&repo.connection, &base)?;
+        let prepared = Prepared::for_records(self.file, self.index, &repo.connection)?;
+        repo.publish_reference(update, |tx| {
+            prepared.install_with_origins(tx, self.origins)?;
+            Ok(revision)
+        })
+    }
+
+    fn verify(&mut self, connection: &Connection, base: &Export) -> Result<()> {
+        let Self {
+            file,
+            index,
+            root,
+            revision,
+            origins,
+            ..
+        } = self;
+        if index.keys().any(|id| base.ids.contains(id)) {
+            return Err(invalid("history delta repeats an object from the base"));
+        }
+        let mut row = connection.prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
+        // No arbitrary local rows may fill holes left by the sender.
+        let mut load = |id| {
+            if let Some(&(offset, length)) = index.get(&id) {
+                Ok(Object::decode(id, &read_at(file, offset, length)?)?)
+            } else if base.ids.contains(&id) {
+                query_payload(&mut row, id, |raw| Ok(Object::decode(id, raw)?))?
+                    .ok_or(Error::MissingObject(id))
+            } else {
+                Err(Error::MissingObject(id))
+            }
+        };
+        let mut origin_ids = BTreeSet::new();
+        let visited = verify_graph(*root, Some(*revision), |id| {
+            let object = load(id)?;
+            if let Object::Revision(r) = &object {
+                if id == *revision && r.root != *root {
+                    return Err(invalid("history delta requires clean authored source"));
+                }
+                if r.git_origin.is_some() {
+                    origin_ids.insert(id);
+                }
+            }
+            Ok(object)
+        })?;
+        if !visited.contains(&self.base) {
+            return Err(invalid("history delta tip does not own the exact base"));
+        }
+        if !visited.difference(&base.ids).eq(index.keys()) {
+            return Err(invalid("history delta contains non-owning objects"));
+        }
+        if let Some(evidence) = origins {
+            evidence.require_exact(&origin_ids)?;
+            let combined = super::origins::qualify(&origin_ids, load, |id, _| evidence.commit(id))?;
+            if base
+                .claims
+                .iter()
+                .any(|(id, claim)| combined.get(id) != Some(claim))
+            {
+                return Err(invalid("history delta changes a retained Git origin"));
+            }
+        } else if !origin_ids.is_empty() {
+            return Err(invalid("missing required Git origin"));
+        }
+        Ok(())
+    }
+}

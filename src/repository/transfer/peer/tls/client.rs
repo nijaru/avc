@@ -51,7 +51,7 @@ impl TlsPeer {
         let history = self.download_history(name, revision, None)?;
         match history.body {
             HistoryBody::Archive(file) => Ok((history.pin, file)),
-            HistoryBody::Verified(_) => Err(invalid("unsolicited verified history response")),
+            _ => Err(invalid("unsolicited conditional history response")),
         }
     }
 
@@ -210,7 +210,9 @@ impl TlsPeer {
             .map_err(|_| invalid("invalid native peer HTTP authority"))?;
         let mut request = Request::builder().method(Method::POST).uri(uri);
         if let Some(have) = have {
-            request = request.header("avc-have", have.to_string());
+            request = request
+                .header("avc-have", have.to_string())
+                .header("avc-delta", "1");
         }
         if let Some((_, length)) = &archive {
             let meta = URL_SAFE_NO_PAD.encode(&body);
@@ -307,6 +309,7 @@ impl PullHistory {
 
 enum HistoryBody {
     Archive(File),
+    Delta(File, Id),
     Verified(blake3::Hash),
 }
 
@@ -319,8 +322,9 @@ async fn read_history(
     check_response(&response, "peer reference does not match the requested pin")?;
     let (parts, stream) = response.into_parts();
     let headers = &parts.headers;
-    let (pin, body) = match header_str(headers, "content-type")? {
-        HISTORY => {
+    let content_type = header_str(headers, "content-type")?;
+    let (pin, body) = match content_type {
+        HISTORY | DELTA => {
             let pin = RefValue::try_from(LeaseWire {
                 revision: header_str(headers, "avc-revision")?.into(),
                 generation: header_str(headers, "avc-generation")?
@@ -331,10 +335,15 @@ async fn read_history(
             if revision.is_some_and(|id| id != pin.revision) {
                 return Err(invalid("native peer responded with the wrong history pin"));
             }
-            (
-                pin,
-                HistoryBody::Archive(receive_file(stream, length).await?),
-            )
+            let body = if content_type == DELTA {
+                let base = offered
+                    .filter(|&id| id != pin.revision)
+                    .ok_or_else(|| invalid("unsolicited history delta"))?;
+                HistoryBody::Delta(receive_file(stream, length).await?, base)
+            } else {
+                HistoryBody::Archive(receive_file(stream, length).await?)
+            };
+            (pin, body)
         }
         CONTROL if offered.is_some() => {
             let tip: VerifiedTip = read_json(headers, stream).await?;
@@ -388,6 +397,10 @@ impl NativeFetchTarget {
                     history_stream::Export::authored(&repo, base)?;
                 }
                 repo.receive_peer_history(file, name, revision, expected, key)
+            }
+            HistoryBody::Delta(file, base) => {
+                history_stream::delta::Delta::read(file, base, revision)?
+                    .receive(&mut repo, name, expected, key)
             }
             HistoryBody::Verified(digest) => {
                 check_request_key(key)?;

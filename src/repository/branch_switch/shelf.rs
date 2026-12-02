@@ -121,7 +121,7 @@ impl Repository {
         }
     }
 
-    /// Apply a retained shelf to an exact authored base without consuming it.
+    /// Apply at the shelf's base or a descendant without consuming it.
     pub fn apply_shelf(project: &Path, source: &str, key: &str) -> Result<SelectionReceipt> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         return unix::shelf::run(project, key, Some(source));

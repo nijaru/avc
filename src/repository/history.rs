@@ -288,6 +288,33 @@ pub(super) fn read_revision(connection: &Connection, id: Id) -> Result<Revision>
     Ok(revision)
 }
 
+/// Prove an exact native parent path, without reading historical file contents
+/// or following projected Git parents. Both ordered parent edges count.
+pub(super) fn owns_revision(connection: &Connection, tip: Id, ancestor: Id) -> Result<bool> {
+    let mut discovered = BTreeSet::from([tip]);
+    let mut pending = vec![tip];
+    let mut bytes = 0;
+    while let Some(id) = pending.pop() {
+        let payload = read_object_optional(connection, id)?.ok_or(Error::MissingObject(id))?;
+        budget(&mut bytes, payload.len())?;
+        let Object::Revision(revision) = Object::decode(id, &payload)? else {
+            return Err(invalid("ancestry requires exact revision IDs"));
+        };
+        if id == ancestor {
+            return Ok(true);
+        }
+        for parent in revision.parents.into_iter().rev() {
+            if discovered.insert(parent) {
+                if discovered.len() > MAX_OBJECTS {
+                    return Err(Error::Limit("revision ancestry records"));
+                }
+                pending.push(parent);
+            }
+        }
+    }
+    Ok(false)
+}
+
 pub(super) fn authored_root(connection: &Connection, head: Option<Id>) -> Result<Id> {
     match head {
         Some(head) => Ok(read_revision(connection, head)?.root),

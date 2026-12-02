@@ -446,7 +446,7 @@ struct Shelves {
 enum ShelfCommand {
     /// Save tracked changes and restore those paths to the current authored bytes.
     Save(ShelfSave),
-    /// Reapply a saved shelf at its original authored revision. The shelf is retained.
+    /// Reapply a shelf at its original revision or a descendant. The shelf is retained.
     Apply(ShelfApply),
     /// List recoverable shelves and their original authored revisions.
     List(ShelfList),

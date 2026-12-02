@@ -42,7 +42,7 @@ pub const MAX_OBJECTS: usize = 100_000;
 const MAX_REQUEST_BYTES: usize = 1024;
 const APPLICATION_ID: i64 = 0x41564331;
 // Native peer receipts do not change the portable history framing.
-const SCHEMA_VERSION: i64 = 45;
+const SCHEMA_VERSION: i64 = 46;
 const PRIMARY_WORKTREE: i64 = 1;
 
 mod backup;
@@ -1380,8 +1380,8 @@ BEGIN SELECT RAISE(ABORT, 'workspace update requires its exact Git observation')
 CREATE TRIGGER switch_shelf_source BEFORE INSERT ON branch_switches
 WHEN NEW.shelf_source IS NOT NULL AND NOT EXISTS (
     SELECT 1 FROM branch_switches WHERE request_key = NEW.shelf_source AND shelf_source IS NULL
-       AND state IN (1, 2) AND shelf_root = NEW.shelf_root AND before_root = NEW.before_root
-       AND before_revision = NEW.before_revision
+       AND state IN (1, 2) AND shelf_root IS NOT NULL
+       AND (before_revision != NEW.before_revision OR (shelf_root = NEW.shelf_root AND before_root = NEW.before_root))
 )
 BEGIN SELECT RAISE(ABORT, 'shelf application requires its exact retained save'); END;
 CREATE TRIGGER switch_plan_state BEFORE UPDATE ON branch_switches

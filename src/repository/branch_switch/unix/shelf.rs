@@ -38,19 +38,44 @@ pub(super) fn prepare_shelf(
         if saved.state == ShelfState::Pending {
             return Err(invalid("finish or abort the pending shelf save first"));
         }
-        if saved.base != base || base_root != from.root {
-            return Err(invalid(
-                "shelf application requires its exact authored base",
-            ));
-        }
-        let engine = ctx.repo.load_roots([from.root, saved.root])?;
+        let (engine, root, records) = if saved.base == base {
+            let engine = ctx.repo.load_roots([from.root, saved.root])?;
+            (engine, saved.root, Vec::new())
+        } else {
+            if !history::owns_revision(&ctx.repo.connection, base, saved.base)? {
+                return Err(invalid(
+                    "the current revision does not descend from the shelf's exact authored base",
+                ));
+            }
+            let mut engine = ctx.repo.load_roots([base_root, from.root, saved.root])?;
+            let retained = engine.objects().map(|(id, _)| id).collect();
+            let merged = engine.merge(
+                base_root,
+                from.root,
+                saved.root,
+                crate::engine::MergeBudget::default(),
+            )?;
+            if merged.unresolved {
+                return Err(invalid(
+                    "shelf conflicts with changes committed since it was saved; no files changed",
+                ));
+            }
+            if merged.root == from.root {
+                return Err(invalid(
+                    "the current revision already contains the shelved changes",
+                ));
+            }
+            let records =
+                prepare_shelf_objects(&ctx.repo, &engine, &retained, [from.root, merged.root])?;
+            (engine, merged.root, records)
+        };
         (
             engine,
             ShelfPlan::Apply {
                 source: saved.key,
-                root: saved.root,
+                root,
             },
-            Vec::new(),
+            records,
         )
     } else {
         let mut engine = ctx.repo.load_root(from.root)?;
@@ -66,16 +91,8 @@ pub(super) fn prepare_shelf(
         if observed.root == from.root {
             return Err(invalid("no modified tracked paths to shelve"));
         }
-        let owning =
-            engine.verify_bounded_roots([from.root, observed.root], limits(), MAX_OBJECT_BYTES)?;
-        if owning.iter().any(|id| id.kind == crate::CONFLICT_KIND) {
-            return Err(invalid("shelf source contains unresolved conflicts"));
-        }
-        let records = owning
-            .difference(&retained)
-            .map(|&id| Ok((id, encode_bounded(engine.object(id)?)?)))
-            .collect::<Result<_>>()?;
-        let records = ctx.repo.prepare_objects(records)?;
+        let records =
+            prepare_shelf_objects(&ctx.repo, &engine, &retained, [from.root, observed.root])?;
         (engine, ShelfPlan::Save(observed.root), records)
     };
     prepare_move(
@@ -95,4 +112,21 @@ pub(super) fn prepare_shelf(
             records,
         },
     )
+}
+
+fn prepare_shelf_objects(
+    repo: &Repository,
+    engine: &Engine,
+    retained: &BTreeSet<Id>,
+    roots: [Id; 2],
+) -> Result<Vec<(Id, Vec<u8>)>> {
+    let owning = engine.verify_bounded_roots(roots, limits(), MAX_OBJECT_BYTES)?;
+    if owning.iter().any(|id| id.kind == crate::CONFLICT_KIND) {
+        return Err(invalid("shelf source contains unresolved conflicts"));
+    }
+    let records = owning
+        .difference(retained)
+        .map(|&id| Ok((id, encode_bounded(engine.object(id)?)?)))
+        .collect::<Result<_>>()?;
+    repo.prepare_objects(records)
 }

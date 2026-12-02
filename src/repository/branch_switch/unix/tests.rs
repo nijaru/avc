@@ -125,6 +125,8 @@ fn switch_child() {
         .unwrap()
     } else if matches!(point.as_str(), "shelf-prepared" | "shelf-exchanged") {
         shelf::prepare_shelf(&mut ctx, KEY, None).unwrap()
+    } else if point == "shelf-apply-exchanged" {
+        shelf::prepare_shelf(&mut ctx, KEY, Some(DRAFT)).unwrap()
     } else if point == "resolution-exchanged" {
         prepare_resolution(&mut ctx, DRAFT, "Ada", "finish merge", KEY).unwrap()
     } else if matches!(point.as_str(), "native-exchanged" | "merge-exchanged") {
@@ -148,6 +150,7 @@ fn switch_child() {
         | "git-exchanged"
         | "git-replay-exchanged"
         | "shelf-exchanged"
+        | "shelf-apply-exchanged"
         | "native-exchanged"
         | "merge-exchanged"
         | "resolution-exchanged" => {
@@ -775,6 +778,40 @@ fn interrupted_git_move(rebase: bool) {
         third
     );
     assert_eq!(fs::read(editor.join("a")).unwrap(), b"third");
+}
+
+#[test]
+fn applying_a_shelf_after_advancing_resumes_the_checked_candidate() {
+    let seed = Seed::new();
+    fs::write(seed.project.join("a"), b"shelved a").unwrap();
+    fs::write(seed.project.join("b"), b"shelved b").unwrap();
+    Repository::save_shelf(&seed.project, DRAFT).unwrap();
+    let mut repo = Repository::open(&seed.project).unwrap();
+    fs::write(seed.project.join("c"), b"committed c").unwrap();
+    let scope = CaptureScope::new(&seed.project, vec![vec![b"c".to_vec()]]).unwrap();
+    let before_apply = repo
+        .commit_worktree(
+            &scope,
+            "Ada",
+            "change elsewhere",
+            repo.status().unwrap().generation,
+            "new head",
+        )
+        .unwrap()
+        .after;
+    seed.simulate_exit("shelf-apply-exchanged");
+    assert!(repo.receipt(KEY).unwrap().is_none());
+    assert_eq!(repo.status().unwrap(), before_apply);
+    assert_eq!(fs::read(seed.project.join("a")).unwrap(), b"shelved a");
+    assert_eq!(fs::read(seed.project.join("b")).unwrap(), b"before b");
+    fs::write(seed.project.join("c"), b"later c").unwrap();
+    let receipt = Repository::resume_switch(&seed.project).unwrap();
+    assert!(matches!(receipt.operation, Operation::ShelfApply { source, .. } if source == DRAFT));
+    assert_eq!(receipt.before.root, receipt.after.root);
+    assert_eq!(receipt.after.revision, before_apply.revision);
+    assert_eq!(fs::read(seed.project.join("a")).unwrap(), b"shelved a");
+    assert_eq!(fs::read(seed.project.join("b")).unwrap(), b"shelved b");
+    assert_eq!(fs::read(seed.project.join("c")).unwrap(), b"later c");
 }
 
 #[test]

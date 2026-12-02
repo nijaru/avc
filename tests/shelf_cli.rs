@@ -40,6 +40,147 @@ fn refused(cwd: &Path, args: &[&str], reason: &str) {
 }
 
 #[test]
+fn pull_then_apply_keeps_incoming_history_and_unrelated_editor_bytes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let peer = root.join("peer");
+    let holder = root.join("holder");
+    let editor = root.join("editor");
+    fs::create_dir(&peer).unwrap();
+    fs::create_dir(&holder).unwrap();
+    ok(&peer, &["--experimental", "init"]);
+    ok(&holder, &["--experimental", "init"]);
+    fs::write(peer.join("a"), b"base a").unwrap();
+    fs::write(peer.join("b"), b"base b").unwrap();
+    fs::write(peer.join("c"), b"base c").unwrap();
+    ok(
+        &peer,
+        &[
+            "--experimental",
+            "commit",
+            "--author",
+            "Ada",
+            "-m",
+            "base",
+            "a",
+            "b",
+            "c",
+        ],
+    );
+    ok(&peer, &["--experimental", "branch", "new", "main"]);
+    let publish = ["--experimental", "push", "../holder"];
+    ok(&peer, &publish);
+    ok(&root, &["--experimental", "clone", "holder", "editor"]);
+    let repo = Repository::open(&editor).unwrap();
+    let dir = fs::metadata(&editor).unwrap().ino();
+    let base = repo.status().unwrap();
+    fs::write(editor.join("a"), b"shelved a").unwrap();
+    fs::remove_file(editor.join("b")).unwrap();
+    ok(
+        &editor,
+        &["--experimental", "shelf", "save", "--request-key", SAVE],
+    );
+    let shelf = Repository::list_shelves(&editor).unwrap().remove(0);
+
+    fs::write(peer.join("c"), b"incoming c").unwrap();
+    ok(
+        &peer,
+        &[
+            "--experimental",
+            "commit",
+            "--author",
+            "Ada",
+            "-m",
+            "incoming",
+        ],
+    );
+    let incoming = Repository::open(&peer).unwrap().status().unwrap();
+    ok(&peer, &publish);
+    ok(&editor, &["--experimental", "pull", "../holder"]);
+    assert_ne!(incoming.revision, base.revision);
+    let before_apply = repo.status().unwrap();
+    assert_eq!(before_apply.revision, incoming.revision);
+    assert_eq!(before_apply.root, incoming.root);
+    assert_eq!(fs::read(editor.join("a")).unwrap(), b"base a");
+    assert_eq!(fs::read(editor.join("c")).unwrap(), b"incoming c");
+    fs::write(editor.join("c"), b"live edit after pull").unwrap();
+    let apply = [
+        "--experimental",
+        "shelf",
+        "apply",
+        SAVE,
+        "--request-key",
+        APPLY,
+    ];
+    let receipt = ok(&editor, &apply);
+    assert!(receipt.contains("operation=shelf-apply"));
+    assert_eq!(fs::read(editor.join("a")).unwrap(), b"shelved a");
+    assert!(!editor.join("b").exists());
+    assert_eq!(fs::read(editor.join("c")).unwrap(), b"live edit after pull");
+    assert_eq!(fs::metadata(&editor).unwrap().ino(), dir);
+    let after_apply = repo.status().unwrap();
+    assert_eq!(after_apply.revision, incoming.revision);
+    assert_eq!(after_apply.root, incoming.root);
+    assert_eq!(after_apply.generation, before_apply.generation + 1);
+    assert_eq!(Repository::list_shelves(&editor).unwrap(), [shelf]);
+    fs::write(editor.join("a"), b"later edits").unwrap();
+    assert_eq!(ok(&editor, &apply), receipt);
+    assert_eq!(fs::read(editor.join("a")).unwrap(), b"later edits");
+}
+
+#[test]
+fn an_equal_tree_on_an_unrelated_revision_is_not_a_shelf_base() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let editor = root.join("editor");
+    let sibling = root.join("sibling");
+    fs::create_dir(&editor).unwrap();
+    ok(&editor, &["--experimental", "init"]);
+    fs::write(editor.join("a"), b"common a").unwrap();
+    ok(
+        &editor,
+        &[
+            "--experimental",
+            "commit",
+            "--author",
+            "Ada",
+            "-m",
+            "common",
+            "a",
+        ],
+    );
+    let repo = Repository::open(&editor).unwrap();
+    let common = repo.status().unwrap().revision;
+    Repository::add_worktree(&editor, common, &sibling).unwrap();
+    ok(&editor, &["--experimental", "branch", "new", "main"]);
+    ok(&sibling, &["--experimental", "branch", "new", "other"]);
+    for (dir, message) in [(&editor, "first"), (&sibling, "second")] {
+        fs::write(dir.join("a"), b"equal source").unwrap();
+        ok(
+            dir,
+            &["--experimental", "commit", "--author", "Ada", "-m", message],
+        );
+    }
+    let saved_base = repo.status().unwrap();
+    let other = Repository::open(&sibling).unwrap().status().unwrap();
+    assert_eq!(saved_base.root, other.root);
+    assert_ne!(saved_base.revision, other.revision);
+    fs::write(editor.join("a"), b"shelved a").unwrap();
+    ok(
+        &editor,
+        &["--experimental", "shelf", "save", "--request-key", SAVE],
+    );
+    refused(
+        &sibling,
+        &["--experimental", "shelf", "apply", SAVE],
+        "does not descend from the shelf's exact authored base",
+    );
+    assert_eq!(fs::read(sibling.join("a")).unwrap(), b"equal source");
+    assert_eq!(Repository::open(&sibling).unwrap().status().unwrap(), other);
+    assert!(Repository::pending_switch(&sibling).unwrap().is_none());
+}
+
+#[test]
 fn put_tracked_work_aside_switch_and_reapply_in_one_editor_without_git() {
     let project = tempfile::tempdir().unwrap();
     let project = project.path();
@@ -158,7 +299,20 @@ fn put_tracked_work_aside_switch_and_reapply_in_one_editor_without_git() {
     )));
 
     ok(&inner, &["--experimental", "branch", "switch", "other"]);
-    refused(&inner, &apply, "requires its exact authored base");
+    let before_conflict = repo.status().unwrap();
+    refused(
+        &inner,
+        &apply,
+        "shelf conflicts with changes committed since it was saved",
+    );
+    assert_eq!(repo.status().unwrap(), before_conflict);
+    assert!(Repository::pending_switch(project).unwrap().is_none());
+    assert!(
+        !project
+            .join(".avc")
+            .join(format!("switch-{APPLY}"))
+            .exists()
+    );
     assert_eq!(fs::read(&a).unwrap(), b"other branch a");
     assert_eq!(ok(&inner, &save), first);
     assert_eq!(fs::read(&a).unwrap(), b"other branch a");

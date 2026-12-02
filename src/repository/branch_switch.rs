@@ -482,7 +482,7 @@ struct Plan {
 impl Plan {
     fn checksum(&self) -> Result<blake3::Hash> {
         let mut h = blake3::Hasher::new();
-        h.update(b"AVCSWITCH08");
+        h.update(b"AVCSWITCH09");
         h.update(self.key.as_bytes());
         h.update(&self.worktree.to_le_bytes());
         for name in [Some(&self.target), self.previous.as_ref()] {
@@ -692,15 +692,17 @@ impl Plan {
         }
         if let Some(key) = plan.source() {
             let (source, base_root) = shelf::read_shelf(connection, key)?;
-            if source.state == ShelfState::Pending
-                || Some(source.base) != self.from.revision
-                || base_root != self.from.root
-                || source.root != plan.root()
-            {
-                return Err(invalid(
-                    "shelf plan does not match its original base and snapshot",
-                ));
+            if source.state == ShelfState::Pending {
+                return Err(invalid("shelf application refers to an unfinished save"));
             }
+            if Some(source.base) == self.from.revision
+                && (base_root != self.from.root || source.root != plan.root())
+            {
+                return Err(invalid("shelf plan does not match its original snapshot"));
+            }
+            // For a descendant, admission verifies ancestry and computes the
+            // candidate before reserving the paths. Resume uses the exact
+            // checksummed root rather than recomposing against later state.
         }
         Ok(())
     }

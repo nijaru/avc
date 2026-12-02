@@ -86,6 +86,8 @@ In the larger fixture, removing a redundant closure verification pass reduced th
 
 The smaller runs do not show a clear improvement. Git was substantially faster in both workloads. These commands produce the same checked working files, not the same recovery guarantees: AVC checks the owning source closure and retains a resumable lease and displaced files. These benchmarks do not test concurrent edits, crash recovery, or remote operations.
 
+A separate seven-pair warm release test on an M3 Max timed only apply at the original revision (`fd3aab9` versus `1470ae6`). With eight unchanged 8 MiB assets, median peak RSS fell from 79.0 to 14.9 MiB. Elapsed ranges overlapped: 108.5 (98.9–147.3) versus 94.0 (90.7–102.8) ms. The 32 KiB fixture did not show a clear timing difference. Both builds restored the same edits and deletion without replacing the editor directory or changing unrelated files or the authored tip.
+
 ### Open a linked working directory
 
 After the first commit, run `avc --experimental worktree add ../task` on Linux or macOS. The destination must be unused, with an existing parent outside any AVC project. It starts at the current authored revision, or the one specified by `--revision ID`. Saved changes and live edits in the original stay there.

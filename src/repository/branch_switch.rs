@@ -14,6 +14,13 @@ pub(super) fn require_no_pending(connection: &Connection, worktree: Option<i64>)
     if pending {
         return Err(Error::SwitchPending);
     }
+    let restore: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM file_restores WHERE state = 0 AND (?1 IS NULL OR worktree = ?1))",
+        [worktree], |row| row.get(0),
+    )?;
+    if restore {
+        return Err(Error::RestorePending);
+    }
     Ok(())
 }
 
@@ -144,6 +151,70 @@ impl BranchAdvanceBasis {
 }
 
 impl Repository {
+    /// Inspect a pending file restore without opening live source or escrow.
+    pub fn pending_file_restore(project: &Path) -> Result<Option<String>> {
+        let repo = Self::open_for_inspection(project)?;
+        let key: Option<String> = repo
+            .connection
+            .query_row(
+                "SELECT request_key FROM file_restores WHERE worktree = ?1 AND state = 0",
+                [repo.worktree],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(key) = &key {
+            check_key(key)?;
+        }
+        Ok(key)
+    }
+
+    /// Restore one existing regular file from saved source without changing
+    /// selection or history. Its before-image is retained before live effects.
+    /// Returns false if the file already matched and no exchange was needed.
+    pub fn restore_file_here(project: &Path, path: &[Vec<u8>], key: &str) -> Result<bool> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::restore::start(project, path, key);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (project, path, key);
+            Err(invalid("file restore requires Linux or macOS"))
+        }
+    }
+
+    /// Finish a checked file restore in its original worktree.
+    pub fn resume_file_restore(project: &Path) -> Result<String> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::restore::resume(project);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = project;
+            Err(invalid("file restore requires Linux or macOS"))
+        }
+    }
+
+    /// Release a file restore lease. Does not roll back live effects.
+    pub fn abort_file_restore(project: &Path) -> Result<String> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::restore::abort(project);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = project;
+            Err(invalid("file restore requires Linux or macOS"))
+        }
+    }
+
+    /// Return the checked bytes authorized for displacement by this worktree.
+    pub fn file_before_restore(&self, key: &str) -> Result<Vec<u8>> {
+        self.ensure_idle()?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::restore::before(self, key);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = key;
+            Err(invalid("file restore requires Linux or macOS"))
+        }
+    }
+
     /// Inspect the pending operation without accessing source files or escrow.
     pub fn pending_switch(project: &Path) -> Result<Option<(BranchName, String)>> {
         let repo = Self::open_for_inspection(project)?;

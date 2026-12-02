@@ -320,6 +320,22 @@ This keeps the branch and directory open in your editor. AVC verifies the receiv
 
 The operation uses the same escrow and [resume or abort commands as branch switch](#switch-branches-in-this-directory). After an uncertain response, retry the same revision with the printed `--request-key KEY` or inspect `avc receipt KEY`. History undo cannot reverse the file moves.
 
+### Restore one file in the editor folder
+
+```sh
+avc --experimental restore --here src/parser.rs
+```
+
+This replaces one existing regular file with its saved version, which can include uncommitted captured edits. The path is relative to the project root. The command keeps the saved selection, authored head and other files unchanged. It does not work on missing files, directories, links or unresolved conflicts. AVC sees files on disk, not unsaved editor buffers; reload the restored file if your editor still shows old contents.
+
+AVC stores the original bytes before the exchange. Use the printed request key to recover them without overwriting the restored file:
+
+```sh
+(set -C; avc recover before-restore KEY > ../parser-before-restore.rs)
+```
+
+If interrupted, `avc status` identifies the request. In the same worktree, `avc --experimental restore --resume` finishes only if the file and escrow still match, and `avc --experimental restore --abort` stops without rolling back files. If an editor saves through the old file descriptor, those later bytes may be in `.avc/restore-KEY/0`; they are not part of the original before-image. Retrying the same path with the completed request's `--request-key` reports its result without restoring over any later edits.
+
 ### Open an authored snapshot beside current work
 
 ```sh

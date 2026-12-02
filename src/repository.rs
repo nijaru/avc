@@ -42,7 +42,7 @@ pub const MAX_OBJECTS: usize = 100_000;
 const MAX_REQUEST_BYTES: usize = 1024;
 const APPLICATION_ID: i64 = 0x41564331;
 // Native peer receipts do not change the portable history framing.
-const SCHEMA_VERSION: i64 = 40;
+const SCHEMA_VERSION: i64 = 41;
 const PRIMARY_WORKTREE: i64 = 1;
 
 mod backup;
@@ -137,6 +137,7 @@ pub enum Error {
     NotEmpty,
     RecoveryRequired,
     SwitchPending,
+    RestorePending,
     DurabilityPending,
     MissingObject(Id),
     NoMergeBase,
@@ -157,6 +158,7 @@ impl fmt::Display for Error {
             ),
             Self::Invalid(s) => write!(f, "invalid repository data: {s}"),
             Self::SwitchPending => f.write_str("branch switch pending; use avc --experimental branch resume or branch abort in that worktree"),
+            Self::RestorePending => f.write_str("file restore pending; use avc --experimental restore --resume or restore --abort in that worktree"),
             Self::Limit(s) => write!(f, "repository resource limit: {s}"),
             Self::Stale { expected, actual } => {
                 write!(f, "stale selection: expected {expected}, actual {actual}")
@@ -1293,6 +1295,30 @@ CREATE TABLE branches (
     detached_revision BLOB REFERENCES objects(id) CHECK(length(detached_revision) = 33 AND substr(detached_revision, 1, 1) = X'05'),
     CHECK((worktree IS NULL) != (detached_revision IS NULL))
 ) STRICT;
+CREATE TABLE file_restores (
+    request_key TEXT PRIMARY KEY CHECK(length(request_key) = 38 AND substr(request_key, 1, 6) = 'local-'),
+    worktree INTEGER NOT NULL REFERENCES worktrees(worktree),
+    path BLOB NOT NULL CHECK(length(path) BETWEEN 1 AND 4096),
+    generation INTEGER NOT NULL CHECK(generation >= 0),
+    root BLOB NOT NULL REFERENCES objects(id) CHECK(substr(root, 1, 1) IN (X'02', X'03')),
+    before_blob BLOB NOT NULL REFERENCES objects(id) CHECK(substr(before_blob, 1, 1) = X'01'),
+    physical BLOB NOT NULL CHECK(length(physical) = 64),
+    witness BLOB NOT NULL CHECK(length(witness) = 56),
+    checksum BLOB NOT NULL CHECK(length(checksum) = 32),
+    state INTEGER NOT NULL CHECK(state IN (0, 1, 2, 3))
+) STRICT;
+CREATE UNIQUE INDEX restore_pending_worktree ON file_restores(worktree) WHERE state = 0;
+CREATE TRIGGER file_restore_state BEFORE UPDATE ON file_restores
+WHEN OLD.state != 0 OR NEW.state NOT IN (1, 2) OR NEW.request_key != OLD.request_key
+    OR NEW.worktree != OLD.worktree OR NEW.path != OLD.path OR NEW.generation != OLD.generation
+    OR NEW.root != OLD.root OR NEW.before_blob != OLD.before_blob OR NEW.physical != OLD.physical
+    OR NEW.witness != OLD.witness OR NEW.checksum != OLD.checksum
+BEGIN SELECT RAISE(ABORT, 'immutable file restore plan'); END;
+CREATE TRIGGER file_restore_no_delete BEFORE DELETE ON file_restores
+BEGIN SELECT RAISE(ABORT, 'retained file restore plan'); END;
+CREATE TRIGGER file_restore_selection_lease BEFORE UPDATE ON selection
+WHEN EXISTS(SELECT 1 FROM file_restores WHERE worktree = OLD.worktree AND state = 0)
+BEGIN SELECT RAISE(ABORT, 'file restore pending; resume or abort in the affected worktree'); END;
 CREATE TABLE branch_switches (
     request_key TEXT PRIMARY KEY CHECK(length(request_key) = 38 AND substr(request_key, 1, 6) = 'local-'),
     worktree INTEGER NOT NULL REFERENCES worktrees(worktree),
@@ -1478,6 +1504,18 @@ OR (NEW.kind IN ('branch-switch', 'branch-advance', 'branch-merge', 'git-advance
                             WHEN previous IS target THEN 'branch-advance'
                             ELSE 'branch-switch' END
 )) BEGIN SELECT RAISE(ABORT, 'workspace move request/receipt mismatch'); END;
+CREATE TRIGGER file_restore_keys BEFORE INSERT ON file_restores
+WHEN NEW.state NOT IN (0, 3)
+    OR EXISTS(SELECT 1 FROM operations WHERE request_key = NEW.request_key)
+    OR EXISTS(SELECT 1 FROM branch_switches WHERE request_key = NEW.request_key OR (worktree = NEW.worktree AND state = 0))
+    OR NOT EXISTS(SELECT 1 FROM selection WHERE worktree = NEW.worktree AND generation = NEW.generation AND root = NEW.root)
+BEGIN SELECT RAISE(ABORT, 'file restore requires its exact selection and unused request key'); END;
+CREATE TRIGGER file_restore_operation_keys BEFORE INSERT ON operations
+WHEN EXISTS(SELECT 1 FROM file_restores WHERE request_key = NEW.request_key)
+BEGIN SELECT RAISE(ABORT, 'request key belongs to a file restore'); END;
+CREATE TRIGGER file_restore_switch_keys BEFORE INSERT ON branch_switches
+WHEN EXISTS(SELECT 1 FROM file_restores WHERE request_key = NEW.request_key OR (worktree = NEW.worktree AND state = 0))
+BEGIN SELECT RAISE(ABORT, 'file restore owns the request key or worktree'); END;
 CREATE TRIGGER switch_upstream_lease BEFORE INSERT ON operations
 WHEN NEW.kind = 'refresh-git' AND EXISTS(
     SELECT 1 FROM branch_switches WHERE upstream = NEW.ref_name AND state = 0

@@ -57,6 +57,73 @@ fn commit(path: &Path, message: &str, paths: &[&str]) {
 }
 
 #[test]
+fn restore_one_file_from_saved_source_keeps_the_editor_and_a_before_image() {
+    const FIRST: &str = "local-00000000000000000000000000002001";
+    const NOOP: &str = "local-00000000000000000000000000002002";
+    let temp = tempfile::tempdir().unwrap();
+    let editor = temp.path().canonicalize().unwrap();
+    ok(&editor, &["--experimental", "init"]);
+    write(&editor, "a", "authored");
+    write(&editor, "b", "authored b");
+    commit(&editor, "base", &["a", "b"]);
+    write(&editor, "a", "saved draft");
+    ok(&editor, &["--experimental", "capture", "a"]);
+    let repo = Repository::open(&editor).unwrap();
+    let saved = repo.status().unwrap();
+    write(&editor, "a", "uncommitted editor bytes");
+    write(&editor, "b", "unrelated live edit");
+    let restore = |key| {
+        ok(
+            &editor,
+            &[
+                "--experimental",
+                "restore",
+                "--here",
+                "a",
+                "--request-key",
+                key,
+            ],
+        )
+    };
+    restore(FIRST);
+    assert_eq!(read(&editor, "a"), "saved draft");
+    assert_eq!(read(&editor, "b"), "unrelated live edit");
+    assert_eq!(
+        ok(&editor, &["recover", "before-restore", FIRST]),
+        "uncommitted editor bytes"
+    );
+    assert!(restore(NOOP).contains("No file exchange"));
+    assert_eq!(repo.status().unwrap(), saved);
+    write(&editor, "a", "later edit");
+    restore(FIRST);
+    restore(NOOP);
+    assert_eq!(read(&editor, "a"), "later edit");
+    refuse(
+        &editor,
+        &[
+            "--experimental",
+            "restore",
+            "--here",
+            "b",
+            "--request-key",
+            FIRST,
+        ],
+        "different identity",
+    );
+
+    fs::remove_file(editor.join("a")).unwrap();
+    std::os::unix::fs::symlink("b", editor.join("a")).unwrap();
+    refuse(
+        &editor,
+        &["--experimental", "restore", "--here", "a"],
+        "regular file",
+    );
+    assert_eq!(fs::read_link(editor.join("a")).unwrap(), Path::new("b"));
+    assert_eq!(read(&editor, "b"), "unrelated live edit");
+    assert_eq!(repo.status().unwrap(), saved);
+}
+
+#[test]
 fn receive_and_fast_forward_between_independent_native_projects() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();

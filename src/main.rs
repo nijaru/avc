@@ -411,7 +411,7 @@ struct BackupRestore {
     #[usage(long)]
     to: PathBuf,
 }
-/// Materialize exact source into an exclusively new directory (not a workspace).
+/// Materialize source in a new directory, or restore one file in this worktree.
 #[derive(Args)]
 struct Restore {
     /// Exact source root. Defaults to selected source unless --revision is given.
@@ -421,9 +421,21 @@ struct Restore {
     #[usage(long, conflicts("--root"))]
     revision: Option<Id>,
     #[usage(long)]
-    to: PathBuf,
+    to: Option<PathBuf>,
+    /// Restore an existing regular file from saved source, relative to the project root.
+    #[usage(long, conflicts("--to", "--root", "--revision", "--resume", "--abort"))]
+    here: Option<PathBuf>,
+    /// Finish an interrupted in-place restore in its original worktree.
+    #[usage(long, conflicts("--to", "--root", "--revision", "--abort"))]
+    resume: bool,
+    /// Release an interrupted restore without undoing any live effects.
+    #[usage(long, conflicts("--to", "--root", "--revision"))]
+    abort: bool,
+    /// Replay an exact completed in-place restore without writing any files.
+    #[usage(long, requires("--here"))]
+    request_key: Option<String>,
 }
-/// Discover and recover retained capture snapshots, without switching workspaces.
+/// Discover and recover retained work, without switching workspaces.
 #[derive(Args)]
 struct Recover {
     #[usage(subcommand)]
@@ -435,6 +447,8 @@ enum RecoverCommand {
     List(RecoveryList),
     /// Restore a committed capture's exact after-source into a fresh directory.
     Capture(RecoverCapture),
+    /// Write the original bytes recorded by a file restore to stdout.
+    BeforeRestore(ReceiptArgs),
 }
 #[derive(Args)]
 struct RecoveryList {
@@ -1330,6 +1344,13 @@ fn status(location: &Project, args: StatusArgs) -> Result<()> {
         )?;
         outln!("Use `avc --experimental branch resume` or `avc --experimental branch abort`.")?;
         outln!("File slot map: .avc/switch-{key}/paths.txt\n")?;
+    }
+    if let Some(key) = Repository::pending_file_restore(project)? {
+        outln!("File restore {key} is incomplete; the file may already have changed.")?;
+        outln!(
+            "Use `avc --experimental restore --resume` or `avc --experimental restore --abort`."
+        )?;
+        outln!("Original bytes: `avc recover before-restore {key}`\n")?;
     }
     let directory = args.from.as_deref().unwrap_or(project);
     let tracked = args.tracked || !args.worktree;
@@ -2898,6 +2919,35 @@ fn run(cli: CommandLine) -> Result<()> {
         Command::Pull(args) => return native_pull(project, args),
         Command::Merge(args) => return native_merge(project, args),
         Command::Push(args) => return native_push(project, args),
+        Command::Restore(args) if args.resume => {
+            let key = Repository::resume_file_restore(project)?;
+            outln!("Completed file restore {key}.")?;
+            return Ok(());
+        }
+        Command::Restore(args) if args.abort => {
+            let key = Repository::abort_file_restore(project)?;
+            outln!("Aborted file restore {key}; did not roll back files.")?;
+            return Ok(());
+        }
+        Command::Restore(args) if args.here.is_some() => {
+            let path = args.here.as_ref().expect("guarded");
+            let components = path
+                .as_os_str()
+                .as_encoded_bytes()
+                .split(|&byte| byte == b'/')
+                .map(<[u8]>::to_vec)
+                .collect::<Vec<_>>();
+            let key = args.request_key.clone().map_or_else(new_request_key, Ok)?;
+            errln!("File restore request: --request-key {key}")?;
+            if Repository::restore_file_here(project, &components, &key)? {
+                outln!(
+                    "Restore {key} complete for {path:?}. Original bytes: avc recover before-restore {key}"
+                )?;
+            } else {
+                outln!("No file exchange needed for restore {key}.")?;
+            }
+            return Ok(());
+        }
         _ => {}
     }
     if let Command::Worktree(Worktrees {
@@ -3402,19 +3452,22 @@ fn run(cli: CommandLine) -> Result<()> {
             print_receipt(&receipt)?;
         }
         Command::Restore(args) => {
+            let to = args
+                .to
+                .ok_or("use --to DIR, --here PATH, --resume or --abort")?;
             if let Some(revision) = args.revision {
                 let root = repo.revision(revision)?.root;
-                materialize_source(&repo, root, &args.to)?;
+                materialize_source(&repo, root, &to)?;
                 outln!(
                     "Materialized revision {revision} (source {root}) into {}; selection unchanged, no workspace registered.",
-                    args.to.display()
+                    to.display()
                 )?;
             } else {
                 let root = selected(&repo, args.root)?;
-                materialize_source(&repo, root, &args.to)?;
+                materialize_source(&repo, root, &to)?;
                 outln!(
                     "Materialized {root} into {}; no workspace registered.",
-                    args.to.display()
+                    to.display()
                 )?;
             }
         }
@@ -3437,6 +3490,11 @@ fn run(cli: CommandLine) -> Result<()> {
                         capture.after.generation
                     )?;
                 }
+            }
+            RecoverCommand::BeforeRestore(args) => {
+                std::io::stdout()
+                    .lock()
+                    .write_all(&repo.file_before_restore(&args.request_key)?)?;
             }
             RecoverCommand::Capture(capture) => {
                 let after = if capture.linked {

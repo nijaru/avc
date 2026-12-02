@@ -267,6 +267,32 @@ impl Destination<'_> {
         self.guard()
     }
 
+    /// Read the current bytes of one existing regular file for a new move
+    /// plan. Neither the pathname nor the size from the first stat is trusted.
+    pub(crate) fn snapshot_file(&self) -> Result<(Binding, Vec<u8>)> {
+        let before = self
+            .binding()?
+            .ok_or_else(|| refused(&self.context, "expected an existing regular file"))?;
+        let (bytes, symlink, _, stat) = leaf(
+            &self.parent().fd,
+            self.name,
+            &self.context,
+            MAX_OBJECT_BYTES,
+        )?;
+        if symlink
+            || identity(&stat) != before.id
+            || u64::from(before.mode)
+                != u64::from_le_bytes(stat.0[16..24].try_into().expect("mode field")) & 0o777
+            || self.binding()? != Some(before)
+        {
+            return Err(refused(
+                &self.context,
+                "regular file binding changed during observation",
+            ));
+        }
+        Ok((before, bytes))
+    }
+
     pub(crate) fn effect(
         &self,
         stage: &Stage,

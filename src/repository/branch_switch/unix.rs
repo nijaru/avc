@@ -5,6 +5,8 @@ use crate::{
 };
 use std::fmt::Write as _;
 
+pub(super) mod restore;
+
 #[cfg(test)]
 mod tests;
 
@@ -719,19 +721,7 @@ fn prepare_move(
                     ..
                 }
             );
-            let mode = match witness.before {
-                Some(before) if (before.mode & 0o100 != 0) == exec => before.mode,
-                Some(before) => {
-                    (before.mode & !0o111)
-                        | if exec {
-                            (before.mode & 0o444) >> 2 | 0o100
-                        } else {
-                            0
-                        }
-                }
-                None if exec => 0o755,
-                None => 0o644,
-            };
+            let mode = staged_mode(witness.before, exec);
             witness.after = Some(stage.write_entry(&slot, &engine, &change.after, mode)?);
         }
         writeln!(manifest, "{slot}: {}", display_path(&change.path)).expect("writing to String");
@@ -931,6 +921,22 @@ fn changes(engine: &Engine, from: Id, to: Id) -> Result<Vec<Difference>> {
         budget.check(engine, &change.after, true)?;
     }
     Ok(changes)
+}
+
+fn staged_mode(before: Option<Binding>, executable: bool) -> u32 {
+    match before {
+        Some(before) if (before.mode & 0o100 != 0) == executable => before.mode,
+        Some(before) => {
+            (before.mode & !0o111)
+                | if executable {
+                    (before.mode & 0o444) >> 2 | 0o100
+                } else {
+                    0
+                }
+        }
+        None if executable => 0o755,
+        None => 0o644,
+    }
 }
 
 fn display_path(path: &[Vec<u8>]) -> String {

@@ -124,7 +124,7 @@ pub(super) fn start(
         return Err(Error::RequestKeyReuse(key.to_owned()));
     }
     require_no_pending(&ctx.repo.connection, Some(ctx.repo.worktree))?;
-    require_no_merge(&ctx.repo.connection, ctx.repo.worktree)?;
+    require_no_draft(&ctx.repo.connection, ctx.repo.worktree)?;
     let (from, previous) = ctx.repo.branch_context()?;
     if previous.as_ref() == Some(target) {
         return Ok(None);
@@ -138,7 +138,7 @@ pub(super) fn pin_native(project: &Path) -> Result<BranchAdvanceBasis> {
     let ctx = Context::open(project)?;
     require_no_pending(&ctx.repo.connection, Some(ctx.repo.worktree))?;
     let (from, branch) = ctx.repo.branch_context()?;
-    require_no_merge(&ctx.repo.connection, ctx.repo.worktree)?;
+    require_no_draft(&ctx.repo.connection, ctx.repo.worktree)?;
     let branch = branch.ok_or_else(|| invalid("attach a branch before pulling"))?;
     history::require_clean_selection(&ctx.repo.connection, from)?;
     Ok(BranchAdvanceBasis {
@@ -183,7 +183,7 @@ fn prepare_native(
 ) -> Result<Option<Prepared>> {
     require_no_pending(&ctx.repo.connection, Some(ctx.repo.worktree))?;
     let (from, branch) = ctx.repo.branch_context()?;
-    require_no_merge(&ctx.repo.connection, ctx.repo.worktree)?;
+    require_no_draft(&ctx.repo.connection, ctx.repo.worktree)?;
     if let Some(pin) = basis
         && (ctx.physical_scope().as_flattened() != pin.physical
             || ctx.repo.worktree != pin.worktree
@@ -278,7 +278,7 @@ pub(super) fn cherry_pick(
     history::validate_authoring(author, message)?;
     let mut ctx = Context::open(project)?;
     if let Some(prior) = ctx.repo.selection_receipt(key)? {
-        if matches!(prior.operation, Operation::BranchPick { picked: original, .. } if original == picked)
+        if matches!(prior.operation, Operation::BranchPick { picked: original, preparation: None, .. } if original == picked)
             && history::authoring_matches(
                 &ctx.repo.connection,
                 &prior,
@@ -301,31 +301,34 @@ fn prepare_pick(
     message: &str,
     key: &str,
 ) -> Result<Prepared> {
-    require_no_pending(&ctx.repo.connection, Some(ctx.repo.worktree))?;
-    require_no_merge(&ctx.repo.connection, ctx.repo.worktree)?;
-    let (from, branch) = ctx.repo.branch_context()?;
+    let (candidate, unresolved) = compose_pick(&ctx.repo, picked)?;
+    if unresolved {
+        return Err(invalid(
+            "cherry-pick has conflicts; no selection or files changed. Use cherry-pick --prepare REVISION",
+        ));
+    }
+    prepare_authored_move(ctx, key, candidate, None, author, message)
+}
+
+fn compose_pick(repo: &Repository, picked: Id) -> Result<(AuthoredMove, bool)> {
+    require_no_pending(&repo.connection, Some(repo.worktree))?;
+    require_no_draft(&repo.connection, repo.worktree)?;
+    let (from, branch) = repo.branch_context()?;
     let target = branch.ok_or_else(|| invalid("attach a branch before cherry-picking"))?;
     switch_revision(from)?;
-    history::require_clean_selection(&ctx.repo.connection, from)?;
-    let (base, revision) = pick_change(&ctx.repo.connection, picked)?;
-    let mut engine = ctx.repo.load_roots([base, from.root, revision.root])?;
+    history::require_clean_selection(&repo.connection, from)?;
+    let (base, revision) = pick_change(&repo.connection, picked)?;
+    let mut engine = repo.load_roots([base, from.root, revision.root])?;
     let merged = engine.merge(
         base,
         from.root,
         revision.root,
         crate::engine::MergeBudget::default(),
     )?;
-    if merged.unresolved {
-        return Err(invalid(
-            "cherry-pick has conflicts; no selection or files changed",
-        ));
-    }
     if merged.root == from.root {
         return Err(invalid("cherry-pick would leave the source unchanged"));
     }
-    prepare_authored_move(
-        ctx,
-        key,
+    Ok((
         AuthoredMove {
             from,
             target,
@@ -333,10 +336,8 @@ fn prepare_pick(
             root: merged.root,
             engine,
         },
-        None,
-        author,
-        message,
-    )
+        merged.unresolved,
+    ))
 }
 
 fn prepare_merge(
@@ -386,7 +387,7 @@ fn history_limits() -> Limits {
 
 fn compose_merge(repo: &Repository, parent: Id) -> Result<Option<MergeCandidate>> {
     require_no_pending(&repo.connection, Some(repo.worktree))?;
-    require_no_merge(&repo.connection, repo.worktree)?;
+    require_no_draft(&repo.connection, repo.worktree)?;
     let (from, branch) = repo.branch_context()?;
     let target = branch.ok_or_else(|| invalid("attach a branch before merging"))?;
     let head = switch_revision(from)?;
@@ -439,61 +440,108 @@ pub(super) fn draft_merge(project: &Path, parent: Id, key: &str) -> Result<Selec
             "merge is conflict-free; use merge REVISION -m MESSAGE",
         ));
     }
+    let base = candidate.base;
+    save_draft(&mut ctx, candidate.move_spec, key, Some(base))
+}
+
+pub(super) fn draft_pick(project: &Path, picked: Id, key: &str) -> Result<SelectionReceipt> {
+    check_key(key)?;
+    let mut ctx = Context::open(project)?;
+    if let Some(prior) = ctx.repo.selection_receipt(key)? {
+        return match prior.operation {
+            Operation::PickPrepare {
+                picked: recorded, ..
+            } if recorded == picked => Ok(prior),
+            _ => Err(Error::RequestKeyReuse(key.to_owned())),
+        };
+    }
+    let (candidate, unresolved) = compose_pick(&ctx.repo, picked)?;
+    if !unresolved {
+        return Err(invalid(
+            "cherry-pick is conflict-free; use cherry-pick REVISION -m MESSAGE",
+        ));
+    }
+    ctx.repo.verify_graph(
+        [switch_revision(candidate.from)?, picked],
+        history_limits(),
+        |_| Ok(None),
+    )?;
+    save_draft(&mut ctx, candidate, key, None)
+}
+
+fn save_draft(
+    ctx: &mut Context,
+    movement: AuthoredMove,
+    key: &str,
+    merge_base: Option<Id>,
+) -> Result<SelectionReceipt> {
     let AuthoredMove {
         from,
         target,
         root,
         engine,
-        ..
-    } = candidate.move_spec;
+        history,
+    } = movement;
     let records = collect_closure([root], |id| encode_bounded(engine.object(id)?))?;
     engine.verify(root, limits())?;
     let records = ctx.repo.prepare_objects(records)?;
-    ctx.guard(&ctx.repo.connection)?;
-    ctx.repo.publish(
-        from.generation,
-        key,
-        records,
-        Mutation::MergePrepare {
+    let mutation = match (history, merge_base) {
+        (MoveHistory::Merge(parent), Some(base)) => Mutation::MergePrepare {
             name: &target,
-            base: candidate.base,
+            base,
             parent,
             root,
         },
-    )
+        (MoveHistory::Pick(picked), None) => Mutation::PickPrepare {
+            name: &target,
+            picked,
+            root,
+        },
+        _ => return Err(invalid("invalid integration preparation inputs")),
+    };
+    ctx.guard(&ctx.repo.connection)?;
+    ctx.repo.publish(from.generation, key, records, mutation)
 }
 
-pub(super) fn finish_merge(
+pub(super) fn finish_draft(
     project: &Path,
     preparation: &str,
     author: &str,
     message: &str,
     key: &str,
+    kind: DraftKind,
 ) -> Result<SelectionReceipt> {
     check_key(key)?;
     check_key(preparation)?;
     history::validate_authoring(author, message)?;
     let mut ctx = Context::open(project)?;
     if let Some(prior) = ctx.repo.selection_receipt(key)? {
-        if let Operation::BranchMerge {
-            parent,
-            preparation: Some(ref prepared),
-            ..
-        } = prior.operation
-            && prepared == preparation
-            && history::authoring_matches(
-                &ctx.repo.connection,
-                &prior,
-                author,
-                message,
-                Authoring::Merge { parent },
-            )?
+        let matching = match (&prior.operation, kind) {
+            (
+                Operation::BranchMerge {
+                    parent,
+                    preparation: Some(prepared),
+                    ..
+                },
+                DraftKind::Merge,
+            ) if prepared == preparation => Some(Authoring::Merge { parent: *parent }),
+            (
+                Operation::BranchPick {
+                    preparation: Some(prepared),
+                    ..
+                },
+                DraftKind::Pick,
+            ) if prepared == preparation => Some(Authoring::Commit),
+            _ => None,
+        };
+        if let Some(authoring) = matching
+            && history::authoring_matches(&ctx.repo.connection, &prior, author, message, authoring)?
         {
             return Ok(prior);
         }
         return Err(Error::RequestKeyReuse(key.to_owned()));
     }
-    prepare_resolution(&mut ctx, preparation, author, message, key)?.apply(&mut ctx)
+    prepare_resolution(&mut ctx, preparation, author, message, key, kind)?.apply(&mut ctx)
 }
 
 fn prepare_resolution(
@@ -502,27 +550,38 @@ fn prepare_resolution(
     author: &str,
     message: &str,
     key: &str,
+    kind: DraftKind,
 ) -> Result<Prepared> {
+    require_no_pending(&ctx.repo.connection, Some(ctx.repo.worktree))?;
     let from = ctx.repo.status()?;
-    let draft = require_merge(&ctx.repo.connection, ctx.repo.worktree, preparation, from)?;
-    let Operation::MergePrepare {
-        name: target,
-        parent,
-        ..
-    } = draft.operation
-    else {
-        return Err(invalid("invalid merge preparation kind"));
+    let draft = require_draft(
+        &ctx.repo.connection,
+        ctx.repo.worktree,
+        preparation,
+        from,
+        Some(kind),
+    )?;
+    let (target, history) = match draft.operation {
+        Operation::MergePrepare { name, parent, .. } => (name, MoveHistory::Merge(parent)),
+        Operation::PickPrepare { name, picked } => {
+            if from.root == draft.before.root {
+                return Err(invalid(
+                    "cherry-pick would leave the source unchanged; use cherry-pick --cancel",
+                ));
+            }
+            (name, MoveHistory::Pick(picked))
+        }
+        _ => return Err(invalid("invalid integration preparation kind")),
     };
     let engine = ctx.repo.load_roots([draft.before.root, from.root])?;
-    let root = from.root;
     prepare_authored_move(
         ctx,
         key,
         AuthoredMove {
             from,
             target,
-            history: MoveHistory::Merge(parent),
-            root,
+            history,
+            root: from.root,
             engine,
         },
         Some(preparation.to_owned()),
@@ -552,7 +611,9 @@ fn prepare_authored_move(
             MoveHistory::Merge(_) => {
                 "merge still has unresolved conflicts; inspect with avc show and resolve the saved source"
             }
-            MoveHistory::Pick(_) => "cherry-pick has conflicts; no selection or files changed",
+            MoveHistory::Pick(_) => {
+                "cherry-pick still has unresolved conflicts; inspect with avc show and resolve the saved source"
+            }
         }));
     }
     let (authoring, donor) = match history {
@@ -1062,9 +1123,10 @@ impl Plan {
             });
         }
         if let Some(preparation) = &self.preparation {
-            require_merge(connection, self.worktree, preparation, current)?;
+            let draft = require_draft(connection, self.worktree, preparation, current, None)?;
+            self.verify_draft(&draft)?;
         } else {
-            require_no_merge(connection, self.worktree)?;
+            require_no_draft(connection, self.worktree)?;
         }
         if branch::attached(connection, self.worktree)? != self.previous {
             return Err(invalid("branch switch departure attachment changed"));
@@ -1314,7 +1376,7 @@ fn finish(ctx: &mut Context, plan: &Plan, stage: &Stage) -> Result<SelectionRece
     // journal together. No other SQLite writer can see the lease released early.
     plan.set_state(&tx, 1)?;
     if let Some(preparation) = &plan.preparation {
-        close_merge(&tx, plan.worktree, preparation)?;
+        close_draft(&tx, plan.worktree, preparation)?;
     }
     if plan.switches_attachment() {
         if let Some(previous) = &plan.previous {

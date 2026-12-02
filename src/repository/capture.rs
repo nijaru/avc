@@ -190,14 +190,14 @@ pub struct WorktreeStatus {
     pub observed: CaptureReport,
 }
 
-/// Both comparisons use one pinned worktree state. During merge preparation,
-/// live files are compared with the pre-merge authored root. `live` is absent
+/// Both comparisons use one pinned worktree state. During integration preparation,
+/// live files are compared with the prior authored root. `live` is absent
 /// when no filesystem observation was requested.
 #[derive(Debug)]
 pub struct StatusReport {
     pub selected: Selection,
     pub branch: Option<BranchName>,
-    pub merge_preparation: Option<SelectionReceipt>,
+    pub preparation: Option<SelectionReceipt>,
     pub saved: Vec<Difference>,
     pub live: Option<LiveStatus>,
 }
@@ -267,7 +267,7 @@ impl Repository {
 
     /// Compare selected source to the authored head (or empty source at init),
     /// and optionally inspect live paths against the live basis (saved source
-    /// normally, authored root during merge preparation). Verify both retained roots.
+    /// normally, authored root during integration preparation). Verify both retained roots.
     pub fn inspect_status(project: &Path, live: Option<&CaptureScope>) -> Result<StatusReport> {
         Self::inspect_status_inner(project, live, false)
     }
@@ -287,22 +287,18 @@ impl Repository {
         let tx = repo.connection.unchecked_transaction()?;
         let selected = selection(&tx, repo.worktree)?;
         let branch = branch::attached(&tx, repo.worktree)?;
-        let merge_preparation = branch_switch::active_merge(&tx, repo.worktree, selected)?;
+        let preparation = branch_switch::active_draft(&tx, repo.worktree, selected)?;
         tx.commit()?;
         let ([head, root], mut engine) = repo.load_saved_pair(selected)?;
         let saved = engine.diff(head, root)?;
-        let basis = if merge_preparation.is_some() {
-            head
-        } else {
-            root
-        };
+        let basis = if preparation.is_some() { head } else { root };
         let live = live
             .map(|scope| compare_live(&mut engine, basis, scope, discover))
             .transpose()?;
         Ok(StatusReport {
             selected,
             branch,
-            merge_preparation,
+            preparation,
             saved,
             live,
         })
@@ -328,7 +324,7 @@ impl Repository {
     fn live_basis(&self) -> Result<(Selection, Id)> {
         let tx = self.connection.unchecked_transaction()?;
         let selected = selection(&tx, self.worktree)?;
-        let basis = branch_switch::active_merge(&tx, self.worktree, selected)?
+        let basis = branch_switch::active_draft(&tx, self.worktree, selected)?
             .map_or(selected.root, |draft| draft.before.root);
         tx.commit()?;
         Ok((selected, basis))

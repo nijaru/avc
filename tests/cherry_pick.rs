@@ -168,3 +168,127 @@ fn cherry_pick_from_a_linked_branch_takes_only_the_requested_change() {
     assert_eq!(repo.status().unwrap(), after);
     assert!(Repository::pending_switch(&project).unwrap().is_none());
 }
+
+#[test]
+fn conflicting_pick_is_saved_then_resolved_without_a_merge_parent() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("editor");
+    let donor = temp.path().join("donor");
+    fs::create_dir(&project).unwrap();
+    Repository::init(&project).unwrap();
+    commit(&project, "data", b"base\0");
+    success(cli(&project, &["branch", "new", "main"]));
+    Repository::add_worktree(&project, None, &donor).unwrap();
+    let picked = commit(&donor, "data", b"donor\0");
+    let head = commit(&project, "data", b"head\0");
+    let repo = Repository::open(&project).unwrap();
+    let before = repo.status().unwrap();
+    let first = "local-000000000000000000000000000000ab";
+    let cancel = "local-000000000000000000000000000000ac";
+    let second = "local-000000000000000000000000000000ad";
+    let finished = "local-000000000000000000000000000000ae";
+    let revision = picked.to_string();
+    let prepare = |key| ["cherry-pick", "--prepare", &revision, "--request-key", key];
+    let run = |args: &[&str]| success(cli(&project, args));
+    let refuse = |args: &[&str], reason: &str| {
+        let out = cli(&project, args);
+        assert!(
+            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains(reason),
+            "{out:?}"
+        );
+    };
+    assert!(run(&prepare(first)).contains("operation=pick-prepare"));
+    let saved = repo.status().unwrap();
+    assert_eq!(saved.revision, Some(head));
+    assert_ne!(saved.root, before.root);
+    let status = run(&["status"]);
+    assert!(
+        status.contains(&format!("cherry-pick --finish {first}")),
+        "{status}"
+    );
+    assert!(status.contains("relative to the pre-cherry-pick source"));
+    assert_eq!(fs::read(project.join("data")).unwrap(), b"head\0");
+    run(&prepare(first));
+    assert_eq!(repo.status().unwrap(), saved);
+    refuse(&["branch", "detach"], "a cherry-pick is active");
+    refuse(
+        &["merge", "--cancel", first],
+        "not the active merge preparation",
+    );
+    refuse(
+        &["merge", "--finish", first, "--author", "Ada", "-m", "wrong"],
+        "not the active merge preparation",
+    );
+    let cancel_args = ["cherry-pick", "--cancel", first, "--request-key", cancel];
+    fs::write(project.join("note"), b"keep unsaved work on disk").unwrap();
+    run(&cancel_args);
+    let cancelled = repo.status().unwrap();
+    run(&cancel_args);
+    assert_eq!(repo.status().unwrap(), cancelled);
+    assert_eq!(cancelled.revision, before.revision);
+    assert_eq!(cancelled.root, before.root);
+    assert_eq!(
+        fs::read(project.join("note")).unwrap(),
+        b"keep unsaved work on disk"
+    );
+
+    run(&prepare(second));
+    let finish = [
+        "cherry-pick",
+        "--finish",
+        second,
+        "--request-key",
+        finished,
+        "--author",
+        "Ada",
+        "-m",
+        "Resolved binary edit",
+    ];
+    refuse(&finish, "still has unresolved conflicts");
+    let (saved, engine) = repo.load().unwrap();
+    let avc::Entry::Conflict(conflict) = engine.read(saved.root, &[b"data".to_vec()]).unwrap()
+    else {
+        panic!("expected a saved conflict");
+    };
+    fs::write(temp.path().join("resolution"), b"resolved\0").unwrap();
+    run(&[
+        "source",
+        "resolve",
+        "data",
+        "--expect",
+        &conflict.to_string(),
+        "--file",
+        "../resolution",
+    ]);
+    fs::write(project.join("data"), b"new live write").unwrap();
+    refuse(&finish, "file size differs");
+    assert!(Repository::pending_switch(&project).unwrap().is_none());
+    assert!(repo.receipt(finished).unwrap().is_none());
+    assert_eq!(fs::read(project.join("data")).unwrap(), b"new live write");
+    fs::write(project.join("data"), b"head\0").unwrap();
+    assert!(run(&finish).contains(&format!("picked={picked} preparation={second}")));
+    let after = repo.status().unwrap();
+    let tip = repo.revision(after.revision.unwrap()).unwrap();
+    assert_eq!(tip.parents, [head]);
+    assert_eq!(fs::read(project.join("data")).unwrap(), b"resolved\0");
+    assert_eq!(
+        fs::read(project.join("note")).unwrap(),
+        b"keep unsaved work on disk"
+    );
+    assert!(!run(&["status"]).contains("is prepared"));
+    run(&finish);
+    refuse(
+        &[
+            "cherry-pick",
+            &revision,
+            "--request-key",
+            finished,
+            "--author",
+            "Ada",
+            "-m",
+            "Resolved binary edit",
+        ],
+        "request key",
+    );
+    assert_eq!(repo.status().unwrap(), after);
+}

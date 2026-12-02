@@ -37,7 +37,7 @@ pub(super) fn prepare_shelf(
     request: Request<'_>,
 ) -> Result<Prepared> {
     require_no_pending(&ctx.repo.connection, Some(ctx.repo.worktree))?;
-    require_no_merge(&ctx.repo.connection, ctx.repo.worktree)?;
+    require_no_draft(&ctx.repo.connection, ctx.repo.worktree)?;
     let (from, branch) = ctx.repo.branch_context()?;
     let target = branch.ok_or_else(|| invalid("attach a branch before shelving"))?;
     let base = switch_revision(from)?;

@@ -449,6 +449,14 @@ pub(super) fn undo_selection(
     }
     if matches!(
         original.operation,
+        Operation::PickPrepare { .. } | Operation::PickCancel { .. }
+    ) {
+        return Err(invalid(
+            "undo cannot change cherry-pick preparation state; use cherry-pick --cancel",
+        ));
+    }
+    if matches!(
+        original.operation,
         Operation::ShelfSave { .. } | Operation::ShelfApply { .. }
     ) {
         return Err(invalid(

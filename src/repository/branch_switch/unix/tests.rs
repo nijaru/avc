@@ -133,8 +133,26 @@ fn switch_child() {
         shelf::prepare_shelf(&mut ctx, KEY, shelf::Request::Save(&scope)).unwrap()
     } else if point == "shelf-apply-exchanged" {
         shelf::prepare_shelf(&mut ctx, KEY, shelf::Request::Apply(DRAFT)).unwrap()
+    } else if point == "pick-resolution-exchanged" {
+        prepare_resolution(
+            &mut ctx,
+            DRAFT,
+            "Ada",
+            "finished pick",
+            KEY,
+            DraftKind::Pick,
+        )
+        .unwrap()
     } else if point == "resolution-exchanged" {
-        prepare_resolution(&mut ctx, DRAFT, "Ada", "finish merge", KEY).unwrap()
+        prepare_resolution(
+            &mut ctx,
+            DRAFT,
+            "Ada",
+            "finish merge",
+            KEY,
+            DraftKind::Merge,
+        )
+        .unwrap()
     } else if point == "pick-exchanged" {
         let picked = picked_revision(&ctx.repo);
         prepare_pick(&mut ctx, picked, "Ada", "take edits", KEY).unwrap()
@@ -163,6 +181,7 @@ fn switch_child() {
         | "native-exchanged"
         | "merge-exchanged"
         | "pick-exchanged"
+        | "pick-resolution-exchanged"
         | "resolution-exchanged" => {
             let dest = ctx
                 .workspace
@@ -498,6 +517,68 @@ fn interrupted_native_advance_recovers_without_reattaching_the_branch() {
 }
 
 #[test]
+fn interrupted_pick_resolution_keeps_the_exact_preparation_until_finish() {
+    let seed = Seed::new();
+    fs::write(seed.project.join("a"), b"local a").unwrap();
+    let mut repo = Repository::open(&seed.project).unwrap();
+    let picked = picked_revision(&repo);
+    let local = repo
+        .commit_worktree(
+            &CaptureScope::new(&seed.project, vec![vec![b"a".to_vec()]]).unwrap(),
+            "Ada",
+            "local a",
+            seed.from.generation,
+            "local a",
+        )
+        .unwrap()
+        .after;
+    let draft = Repository::prepare_cherry_pick(&seed.project, picked, DRAFT).unwrap();
+    let root = repo.revision(picked).unwrap().root;
+    let engine = repo.load_root(root).unwrap();
+    let saved = repo
+        .commit_source(&engine, root, draft.after.generation, "take both files")
+        .unwrap()
+        .after;
+    seed.simulate_exit("pick-resolution-exchanged");
+    assert_eq!(repo.status().unwrap(), saved);
+    assert!(repo.receipt(KEY).unwrap().is_none());
+    assert_eq!(fs::read(seed.project.join("a")).unwrap(), b"after a");
+    assert_eq!(fs::read(seed.project.join("b")).unwrap(), b"before b");
+    assert!(
+        Repository::cancel_cherry_pick(
+            &seed.project,
+            DRAFT,
+            "local-00000000000000000000000000000124"
+        )
+        .is_err()
+    );
+    let (plan, state) = Plan::read(&repo.connection, KEY).unwrap();
+    assert_eq!(state, 0);
+    assert_eq!(plan.live_basis, local.root);
+    assert_eq!(plan.from, saved);
+    assert_eq!(plan.preparation.as_deref(), Some(DRAFT));
+    let receipt = Repository::resume_switch(&seed.project).unwrap();
+    assert_eq!(receipt.before, saved);
+    assert_eq!(receipt.after, plan.to);
+    assert_eq!(
+        repo.revision(receipt.after.revision.unwrap())
+            .unwrap()
+            .parents,
+        [local.revision.unwrap()]
+    );
+    assert_eq!(fs::read(seed.project.join("b")).unwrap(), b"after b");
+    assert_eq!(
+        Repository::finish_cherry_pick(&seed.project, DRAFT, "Ada", "finished pick", KEY).unwrap(),
+        receipt
+    );
+    assert!(
+        active_draft(&repo.connection, repo.worktree, receipt.after)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn interrupted_resolution_uses_authored_file_basis_but_fences_the_saved_root() {
     let seed = Seed::new();
     let tip = seed.to.revision.unwrap();
@@ -653,7 +734,8 @@ fn interrupted_pick_resumes_a_single_parent_candidate_without_touching_other_edi
         receipt.operation,
         Operation::BranchPick {
             name: "main".parse().unwrap(),
-            picked
+            picked,
+            preparation: None,
         }
     );
     assert_eq!(fs::read(seed.project.join("b")).unwrap(), b"after b");

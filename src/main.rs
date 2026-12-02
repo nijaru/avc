@@ -656,10 +656,19 @@ struct NativeMerge {
 #[derive(Args)]
 struct CherryPick {
     /// Exact native revision with one parent. Root, merge and Git import revisions are excluded.
-    revision: Id,
-    /// Commit message for the new revision.
+    revision: Option<Id>,
+    /// Save a conflicting pick for resolution without writing working files.
+    #[usage(long, conflicts("--finish", "--cancel", "--message", "--author"))]
+    prepare: bool,
+    /// Author the resolved saved source and update this folder.
+    #[usage(long, conflicts("--cancel"), value_name = "PREPARATION")]
+    finish: Option<String>,
+    /// Discard the saved candidate without writing working files.
+    #[usage(long, conflicts("--message", "--author"), value_name = "PREPARATION")]
+    cancel: Option<String>,
+    /// Commit message for the new revision (required for a clean pick or --finish).
     #[usage(short, long)]
-    message: String,
+    message: Option<String>,
     /// Author identity, supplied explicitly or through AVC_AUTHOR.
     #[usage(long)]
     author: Option<String>,
@@ -1447,19 +1456,28 @@ fn status(location: &Project, args: StatusArgs) -> Result<()> {
     } else {
         Repository::inspect_status(project, scope.as_ref())?
     };
-    if let Some(draft) = &report.merge_preparation {
-        let avc::repository::Operation::MergePrepare { parent, .. } = draft.operation else {
-            return Err("invalid active merge receipt".into());
+    let prepared_operation = if let Some(draft) = &report.preparation {
+        use avc::repository::Operation;
+        let (title, command, revision) = match draft.operation {
+            Operation::MergePrepare { parent, .. } => ("Merge", "merge", parent),
+            Operation::PickPrepare { picked, .. } => ("Cherry-pick", "cherry-pick", picked),
+            _ => return Err("invalid active integration receipt".into()),
         };
-        outln!("Merge of {parent} is prepared ({}).", draft.request_key)?;
+        outln!("{title} of {revision} is prepared ({}).", draft.request_key)?;
         outln!(
-            "Resolve the saved source, then run `avc --experimental merge --finish {} -m MESSAGE` or `avc --experimental merge --cancel {}`.\n",
+            "Resolve the saved source, then run `avc --experimental {command} --finish {} -m MESSAGE` or `avc --experimental {command} --cancel {}`.\n",
             draft.request_key,
             draft.request_key
         )?;
-    }
-    let description = if report.merge_preparation.is_some() && report.live.is_some() {
-        "compared live files with pre-merge source (not an atomic snapshot)"
+        Some(command)
+    } else {
+        None
+    };
+    let comparison;
+    let description = if let Some(command) = prepared_operation.filter(|_| report.live.is_some()) {
+        comparison =
+            format!("compared live files with pre-{command} source (not an atomic snapshot)");
+        comparison.as_str()
     } else {
         description
     };
@@ -1474,8 +1492,8 @@ fn status(location: &Project, args: StatusArgs) -> Result<()> {
         print_status_changes(&report.saved, false)?;
     }
     if let Some(live) = report.live {
-        if report.merge_preparation.is_some() {
-            outln!("\nOn disk, relative to the pre-merge source:")?;
+        if let Some(command) = prepared_operation {
+            outln!("\nOn disk, relative to the pre-{command} source:")?;
         } else {
             outln!("\nOn disk, not saved:")?;
         }
@@ -2231,13 +2249,47 @@ fn native_merge(project: &Path, args: &NativeMerge) -> Result<()> {
 
 fn cherry_pick(project: &Path, args: &CherryPick) -> Result<()> {
     let key = args.request_key.clone().map_or_else(new_request_key, Ok)?;
+    if (args.finish.is_some() || args.cancel.is_some()) == args.revision.is_some() {
+        return Err("provide a revision, --finish PREPARATION, or --cancel PREPARATION".into());
+    }
+    if let Some(preparation) = args.cancel.as_deref() {
+        errln!("Cherry-pick cancel request: {key}")?;
+        let receipt = Repository::cancel_cherry_pick(project, preparation, &key)?;
+        outln!("Cherry-pick cancelled. Live files were not changed.")?;
+        return print_receipt(&receipt);
+    }
+    if args.prepare {
+        let revision = args.revision.ok_or("--prepare requires a revision")?;
+        errln!("Cherry-pick preparation request: {key}")?;
+        let receipt = Repository::prepare_cherry_pick(project, revision, &key)?;
+        outln!("Cherry-pick candidate saved. Live files and branch tip were not changed.")?;
+        outln!(
+            "Use `avc diff --saved` and `avc show PATH`, then resolve with `avc --experimental source resolve`. Finish or cancel using preparation key {key}."
+        )?;
+        return print_receipt(&receipt);
+    }
+    let message = args
+        .message
+        .as_deref()
+        .ok_or("cherry-pick requires -m MESSAGE")?;
     let author = args
         .author
         .clone()
         .or_else(|| std::env::var("AVC_AUTHOR").ok())
         .ok_or("cherry-pick requires --author or AVC_AUTHOR")?;
     errln!("Cherry-pick request: {key}")?;
-    match Repository::cherry_pick_here(project, args.revision, &author, &args.message, &key) {
+    let result = if let Some(preparation) = args.finish.as_deref() {
+        Repository::finish_cherry_pick(project, preparation, &author, message, &key)
+    } else {
+        Repository::cherry_pick_here(
+            project,
+            args.revision.expect("checked revision"),
+            &author,
+            message,
+            &key,
+        )
+    };
+    match result {
         Ok(receipt) => print_workspace_move(&receipt),
         Err(error) => {
             if matches!(Repository::pending_switch(project), Ok(Some(_))) {
@@ -2265,7 +2317,7 @@ fn print_workspace_move(receipt: &SelectionReceipt) -> Result<()> {
             "Merged {parent} into {} in this directory.",
             name.as_str().escape_debug()
         )?,
-        Operation::BranchPick { name, picked } => outln!(
+        Operation::BranchPick { name, picked, .. } => outln!(
             "Cherry-picked {picked} onto {} in this directory.",
             name.as_str().escape_debug()
         )?,
@@ -2354,10 +2406,24 @@ fn print_receipt(receipt: &SelectionReceipt) -> Result<()> {
                 .as_ref()
                 .map_or_else(String::new, |key| format!(" preparation={key}"))
         ),
-        avc::repository::Operation::BranchPick { name, picked } => format!(
-            " operation=branch-pick branch={} picked={picked}",
+        avc::repository::Operation::BranchPick {
+            name,
+            picked,
+            preparation,
+        } => format!(
+            " operation=branch-pick branch={} picked={picked}{}",
+            name.as_str().escape_debug(),
+            preparation
+                .as_ref()
+                .map_or_else(String::new, |key| format!(" preparation={key}"))
+        ),
+        avc::repository::Operation::PickPrepare { name, picked } => format!(
+            " operation=pick-prepare branch={} picked={picked}",
             name.as_str().escape_debug(),
         ),
+        avc::repository::Operation::PickCancel { preparation } => {
+            format!(" operation=pick-cancel preparation={preparation}")
+        }
         avc::repository::Operation::MergePrepare { name, base, parent } => format!(
             " operation=merge-prepare branch={} base={base} merge-parent={parent}",
             name.as_str().escape_debug(),

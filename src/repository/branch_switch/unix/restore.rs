@@ -108,7 +108,7 @@ impl RestorePlan {
         if selection.generation != self.generation || selection.root != self.root {
             return Err(invalid("saved source changed during file restore"));
         }
-        require_no_merge(connection, self.worktree)
+        require_no_draft(connection, self.worktree)
     }
 
     fn acquire(&self, ctx: &mut Context, before: Option<(Id, Vec<u8>)>) -> Result<()> {
@@ -285,7 +285,7 @@ fn prepare(
     key: &str,
 ) -> Result<PreparedRestore> {
     require_no_pending(&ctx.repo.connection, Some(ctx.repo.worktree))?;
-    require_no_merge(&ctx.repo.connection, ctx.repo.worktree)?;
+    require_no_draft(&ctx.repo.connection, ctx.repo.worktree)?;
     let selection = ctx.repo.status()?;
     let root = source_root(&ctx.repo, selection.root, revision)?;
     let (mut engine, after) = load_file(&ctx.repo, root, path)?;

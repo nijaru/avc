@@ -234,7 +234,19 @@ avc --experimental cherry-pick REVISION -m 'Backport the parser fix'
 
 Use an exact native revision with one parent. AVC applies the source difference from that parent to the chosen revision, against the branch you're working on. The result has a new ChangeId and only your previous head as parent. Earlier commits on the incoming branch aren't brought in. Use `--author` or set `AVC_AUTHOR`.
 
-The command keeps the editor folder and unrelated live edits. It refuses saved edits, overlapping live edits, a no-op, or a conflicting result. Conflicting cherry-picks cannot yet be saved for resolution. After an interruption, use `branch resume` to finish the exact prepared move or `branch abort` to release the lease without reversing any file moves. To recover a lost reply, use `avc receipt KEY` or retry with the same revision, author, message, and printed `--request-key KEY`.
+The command keeps the editor folder and unrelated live edits. It refuses pending saved edits, overlapping live edits, and a no-op. On a conflict, it leaves the branch and files alone. To save and resolve the candidate:
+
+```sh
+avc --experimental cherry-pick --prepare REVISION
+avc diff --saved
+avc show PATH
+avc --experimental source resolve PATH --expect CONFLICT --file SEPARATE_FILE
+avc --experimental cherry-pick --finish PREPARATION -m 'Backport the parser fix'
+```
+
+Use the preparation key printed by the command or shown by `avc status`. While resolving, live files are compared with the prior authored source, not the saved conflict. If you want to discard the candidate, run `avc --experimental cherry-pick --cancel PREPARATION`; this also leaves live files alone. If your resolutions leave the source unchanged, cancel rather than finish.
+
+After an interruption during file application, use `branch resume` to finish the exact move or `branch abort` to release the lease without reversing any file moves. To recover a lost reply, use `avc receipt KEY` or retry the same subcommand and arguments with the printed `--request-key KEY`.
 
 ### Revert an authored change
 

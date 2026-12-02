@@ -43,27 +43,59 @@ pub(super) fn require_available(connection: &Connection, branch: &BranchName) ->
 fn active_preparation(connection: &Connection, worktree: i64) -> Result<Option<String>> {
     Ok(connection
         .query_row(
-            "SELECT preparation FROM merge_drafts WHERE worktree = ?1",
+            "SELECT preparation FROM integration_drafts WHERE worktree = ?1",
             [worktree],
             |row| row.get(0),
         )
         .optional()?)
 }
 
-pub(super) fn active_merge(
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DraftKind {
+    Merge,
+    Pick,
+}
+
+impl DraftKind {
+    pub(super) fn of(operation: &Operation) -> Option<Self> {
+        match operation {
+            Operation::MergePrepare { .. } => Some(Self::Merge),
+            Operation::PickPrepare { .. } => Some(Self::Pick),
+            _ => None,
+        }
+    }
+
+    pub(super) fn cancellation(self, preparation: &str) -> Operation {
+        let preparation = preparation.to_owned();
+        match self {
+            Self::Merge => Operation::MergeCancel { preparation },
+            Self::Pick => Operation::PickCancel { preparation },
+        }
+    }
+}
+
+pub(super) fn active_draft(
     connection: &Connection,
     worktree: i64,
     current: Selection,
 ) -> Result<Option<SelectionReceipt>> {
     active_preparation(connection, worktree)?
-        .map(|key| require_merge(connection, worktree, &key, current))
+        .map(|key| require_draft(connection, worktree, &key, current, None))
         .transpose()
 }
 
-pub(super) fn require_no_merge(connection: &Connection, worktree: i64) -> Result<()> {
-    if active_preparation(connection, worktree)?.is_some() {
+pub(super) fn require_no_draft(connection: &Connection, worktree: i64) -> Result<()> {
+    if let Some(key) = active_preparation(connection, worktree)? {
         return Err(invalid(
-            "a merge is active; run avc status, then finish or cancel it",
+            match DraftKind::of(&read_preparation(connection, worktree, &key)?.operation) {
+                Some(DraftKind::Merge) => {
+                    "a merge is active; run avc status, then finish or cancel it"
+                }
+                Some(DraftKind::Pick) => {
+                    "a cherry-pick is active; run avc status, then finish or cancel it"
+                }
+                None => "an invalid integration preparation reserves this worktree",
+            },
         ));
     }
     Ok(())
@@ -78,30 +110,43 @@ pub(super) fn read_preparation(
     // Check the kind before decoding; a malformed cancellation must not
     // recursively follow arbitrary operation links.
     let prepared: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM operations WHERE request_key = ?1 AND worktree = ?2 AND kind = 'merge-prepare')",
+        "SELECT EXISTS(SELECT 1 FROM operations WHERE request_key = ?1 AND worktree = ?2 AND kind IN ('merge-prepare', 'pick-prepare'))",
         params![key, worktree], |row| row.get(0),
     )?;
     if !prepared {
         return Err(invalid(
-            "merge preparation does not belong to this worktree",
+            "integration preparation does not belong to this worktree",
         ));
     }
     selection_receipt(connection, key, worktree)?
-        .ok_or_else(|| invalid("missing merge preparation"))
+        .ok_or_else(|| invalid("missing integration preparation"))
 }
 
-pub(super) fn require_merge(
+pub(super) fn require_draft(
     connection: &Connection,
     worktree: i64,
     key: &str,
     current: Selection,
+    kind: Option<DraftKind>,
 ) -> Result<SelectionReceipt> {
+    let wrong_preparation = || {
+        invalid(match kind {
+            Some(DraftKind::Merge) => "not the active merge preparation in this worktree",
+            Some(DraftKind::Pick) => "not the active cherry-pick preparation in this worktree",
+            None => "not the active integration preparation in this worktree",
+        })
+    };
     if active_preparation(connection, worktree)?.as_deref() != Some(key) {
-        return Err(invalid("not the active merge preparation in this worktree"));
+        return Err(wrong_preparation());
     }
     let draft = read_preparation(connection, worktree, key)?;
-    let Operation::MergePrepare { name, .. } = &draft.operation else {
-        return Err(invalid("invalid merge preparation kind"));
+    if kind.is_some() && DraftKind::of(&draft.operation) != kind {
+        return Err(wrong_preparation());
+    }
+    let (Operation::MergePrepare { name, .. } | Operation::PickPrepare { name, .. }) =
+        &draft.operation
+    else {
+        return Err(invalid("invalid integration preparation kind"));
     };
     if current.revision != draft.before.revision
         || current.generation < draft.after.generation
@@ -109,19 +154,19 @@ pub(super) fn require_merge(
         || (current.generation == draft.after.generation && current != draft.after)
     {
         return Err(invalid(
-            "merge preparation lost its branch or saved selection",
+            "integration preparation lost its branch or saved selection",
         ));
     }
     Ok(draft)
 }
 
-pub(super) fn close_merge(connection: &Connection, worktree: i64, key: &str) -> Result<()> {
+pub(super) fn close_draft(connection: &Connection, worktree: i64, key: &str) -> Result<()> {
     if connection.execute(
-        "DELETE FROM merge_drafts WHERE worktree = ?1 AND preparation = ?2",
+        "DELETE FROM integration_drafts WHERE worktree = ?1 AND preparation = ?2",
         params![worktree, key],
     )? != 1
     {
-        return Err(invalid("active merge changed"));
+        return Err(invalid("active integration preparation changed"));
     }
     Ok(())
 }
@@ -349,9 +394,9 @@ impl Repository {
     pub fn pending_merge(project: &Path) -> Result<Option<SelectionReceipt>> {
         let repo = Self::open_for_inspection(project)?;
         let tx = repo.connection.unchecked_transaction()?;
-        let draft = active_merge(&tx, repo.worktree, selection(&tx, repo.worktree)?)?;
+        let draft = active_draft(&tx, repo.worktree, selection(&tx, repo.worktree)?)?;
         tx.commit()?;
-        Ok(draft)
+        Ok(draft.filter(|r| DraftKind::of(&r.operation) == Some(DraftKind::Merge)))
     }
 
     /// Save an unresolved merge against the current attached branch, with no live effects.
@@ -374,7 +419,7 @@ impl Repository {
         key: &str,
     ) -> Result<SelectionReceipt> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        return unix::finish_merge(project, preparation, author, message, key);
+        return unix::finish_draft(project, preparation, author, message, key, DraftKind::Merge);
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (project, preparation, author, message, key);
@@ -388,15 +433,64 @@ impl Repository {
         preparation: &str,
         key: &str,
     ) -> Result<SelectionReceipt> {
+        Self::cancel_draft(project, preparation, key, DraftKind::Merge)
+    }
+
+    /// Save a conflicting cherry-pick without touching live files or advancing the branch.
+    pub fn prepare_cherry_pick(project: &Path, picked: Id, key: &str) -> Result<SelectionReceipt> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::draft_pick(project, picked, key);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (project, picked, key);
+            Err(invalid(
+                "same-directory cherry-pick requires Linux or macOS",
+            ))
+        }
+    }
+
+    /// Author and apply one exact resolved cherry-pick, with a single parent.
+    pub fn finish_cherry_pick(
+        project: &Path,
+        preparation: &str,
+        author: &str,
+        message: &str,
+        key: &str,
+    ) -> Result<SelectionReceipt> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::finish_draft(project, preparation, author, message, key, DraftKind::Pick);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (project, preparation, author, message, key);
+            Err(invalid(
+                "same-directory cherry-pick requires Linux or macOS",
+            ))
+        }
+    }
+
+    /// Cancel one exact cherry-pick preparation, leaving live files alone.
+    pub fn cancel_cherry_pick(
+        project: &Path,
+        preparation: &str,
+        key: &str,
+    ) -> Result<SelectionReceipt> {
+        Self::cancel_draft(project, preparation, key, DraftKind::Pick)
+    }
+
+    fn cancel_draft(
+        project: &Path,
+        preparation: &str,
+        key: &str,
+        kind: DraftKind,
+    ) -> Result<SelectionReceipt> {
         check_key(preparation)?;
         check_key(key)?;
         let mut repo = Self::open(project)?;
         if let Some(prior) = repo.selection_receipt(key)? {
-            return match &prior.operation {
-                Operation::MergeCancel {
-                    preparation: prior_key,
-                } if prior_key == preparation => Ok(prior),
-                _ => Err(Error::RequestKeyReuse(key.to_owned())),
+            return if prior.operation == kind.cancellation(preparation) {
+                Ok(prior)
+            } else {
+                Err(Error::RequestKeyReuse(key.to_owned()))
             };
         }
         let generation = repo.status()?.generation;
@@ -404,7 +498,7 @@ impl Repository {
             generation,
             key,
             Vec::new(),
-            Mutation::MergeCancel { preparation },
+            Mutation::CancelDraft { preparation, kind },
         )
     }
 
@@ -507,7 +601,7 @@ struct Plan {
 impl Plan {
     fn checksum(&self) -> Result<blake3::Hash> {
         let mut h = blake3::Hasher::new();
-        h.update(b"AVCSWITCH12");
+        h.update(b"AVCSWITCH13");
         h.update(self.key.as_bytes());
         h.update(&self.worktree.to_le_bytes());
         for name in [Some(&self.target), self.previous.as_ref()] {
@@ -631,22 +725,6 @@ impl Plan {
         }
         let live_basis = history::read_revision(connection, before)?.root;
         let before_root = Id::from_bytes(&before_root)?;
-        if let Some(draft_key) = &preparation {
-            let draft = read_preparation(connection, worktree, draft_key)?;
-            if !matches!(draft.operation, Operation::MergePrepare { name, parent, .. }
-                if name.as_str() == target && Some(parent) == merge_parent)
-                || draft.before.revision != Some(before)
-                || draft.before.root != live_basis
-                || draft.after.generation > generation
-                || before_root != after_revision.root
-            {
-                return Err(invalid("workspace merge does not match its preparation"));
-            }
-        } else if before_root != live_basis {
-            return Err(invalid(
-                "workspace move has a different saved and authored basis",
-            ));
-        }
         let replay = replay
             .map(|bytes| {
                 if bytes.len() > git_update::MAX_REPLAY_SCOPE {
@@ -689,10 +767,38 @@ impl Plan {
         if plan.checksum()?.as_bytes() != &checksum {
             return Err(invalid("branch switch plan checksum mismatch"));
         }
+        if let Some(key) = &plan.preparation {
+            plan.verify_draft(&read_preparation(connection, worktree, key)?)?;
+        } else if plan.from.root != plan.live_basis {
+            return Err(invalid(
+                "workspace move has a different saved and authored basis",
+            ));
+        }
         plan.verify_replay(connection)?;
         plan.verify_shelf(connection)?;
         plan.verify_pick(connection)?;
         Ok((plan, state))
+    }
+
+    fn verify_draft(&self, draft: &SelectionReceipt) -> Result<()> {
+        let matches = match &draft.operation {
+            Operation::MergePrepare { name, parent, .. } => {
+                name == &self.target && Some(*parent) == self.merge_parent
+            }
+            Operation::PickPrepare { name, picked } => {
+                name == &self.target && Some(*picked) == self.picked
+            }
+            _ => false,
+        };
+        if !matches
+            || draft.before.revision != self.from.revision
+            || draft.before.root != self.live_basis
+            || draft.after.generation > self.from.generation
+            || self.from.root != self.to.root
+        {
+            return Err(invalid("workspace move does not match its preparation"));
+        }
+        Ok(())
     }
 
     fn verify_pick(&self, connection: &Connection) -> Result<()> {
@@ -701,11 +807,10 @@ impl Plan {
         };
         if self.upstream.is_some()
             || self.merge_parent.is_some()
-            || self.preparation.is_some()
             || self.replay.is_some()
             || self.shelf.is_some()
             || self.switches_attachment()
-            || self.from.root == self.to.root
+            || self.live_basis == self.to.root
         {
             return Err(invalid("invalid workspace cherry-pick scope"));
         }
@@ -846,6 +951,7 @@ impl Plan {
             None if let Some(picked) = self.picked => Operation::BranchPick {
                 name: self.target.clone(),
                 picked,
+                preparation: self.preparation.clone(),
             },
             None => Operation::BranchAdvance {
                 name: self.target.clone(),
@@ -854,7 +960,7 @@ impl Plan {
     }
 }
 
-fn pick_change(connection: &Connection, picked: Id) -> Result<(Id, crate::Revision)> {
+pub(super) fn pick_change(connection: &Connection, picked: Id) -> Result<(Id, crate::Revision)> {
     let changed = history::read_revision(connection, picked)?;
     if let [parent] = changed.parents.as_slice()
         && changed.git_origin.is_none()

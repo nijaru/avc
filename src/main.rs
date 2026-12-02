@@ -386,20 +386,23 @@ impl Show {
         }
     }
 }
-/// Review unsaved tracked edits, saved changes, or two exact sources.
+/// Review unsaved tracked edits, a capture or shelf, saved changes, or two exact sources.
 #[derive(Args)]
 struct Diff {
-    #[usage(conflicts("--capture", "--saved"))]
+    #[usage(conflicts("--capture", "--saved", "--shelf"))]
     left: Option<Id>,
-    #[usage(conflicts("--capture", "--saved"))]
+    #[usage(conflicts("--capture", "--saved", "--shelf"))]
     right: Option<Id>,
     /// Compare this capture to its authored parent (or empty source if unborn).
-    #[usage(long, conflicts("--saved"))]
+    #[usage(long, conflicts("--saved", "--shelf"))]
     capture: Option<String>,
     /// Compare saved source to the last commit without scanning live files.
-    #[usage(long)]
+    #[usage(long, conflicts("--shelf"))]
     saved: bool,
-    /// Include changed lines when using --capture or explicit roots.
+    /// Compare this retained shelf to its original authored source.
+    #[usage(long)]
+    shelf: Option<String>,
+    /// Include changed lines when using --capture, --shelf, or explicit roots.
     #[usage(long)]
     text: bool,
     /// Number exact text hunks in a captured file for commit --hunk.
@@ -1624,8 +1627,13 @@ fn diff(location: &Project, args: Diff) -> Result<()> {
         std::io::stdout().write_all(review.as_bytes())?;
         return Ok(());
     }
-    let (engine, [left, right], text) = match (args.left, args.right, args.capture, args.saved) {
-        (None, None, None, false) => {
+    let selection = (args.left, args.right, args.capture, args.saved, args.shelf);
+    let (engine, [left, right], text) = match selection {
+        (None, None, None, false, Some(key)) => {
+            let (engine, roots) = Repository::preview_shelf(project, &key)?;
+            (engine, roots, args.text)
+        }
+        (None, None, None, false, None) => {
             let scope = if let Some(path) = &path {
                 CaptureScope::recursive_removing_missing(project, vec![path.clone()])?
             } else {
@@ -1634,11 +1642,11 @@ fn diff(location: &Project, args: Diff) -> Result<()> {
             let (engine, roots) = Repository::preview_worktree(project, &scope)?;
             (engine, roots, true)
         }
-        (None, None, None, true) => {
+        (None, None, None, true, None) => {
             let (engine, roots) = Repository::preview_saved(project)?;
             (engine, roots, true)
         }
-        (Some(left), Some(right), None, false) => {
+        (Some(left), Some(right), None, false, None) => {
             let repo = Repository::open(project)?;
             (
                 repo.load_review_sources(left, right)?,
@@ -1646,7 +1654,7 @@ fn diff(location: &Project, args: Diff) -> Result<()> {
                 args.text,
             )
         }
-        (None, None, Some(key), false) => {
+        (None, None, Some(key), false, None) => {
             let repo = Repository::open(project)?;
             let captured = repo.captured_source(&key)?;
             let left = match captured.revision {
@@ -1660,7 +1668,12 @@ fn diff(location: &Project, args: Diff) -> Result<()> {
                 args.text,
             )
         }
-        _ => return Err("specify both exact roots, --capture KEY, --saved, or no selector".into()),
+        _ => {
+            return Err(
+                "specify both exact roots, --capture KEY, --shelf KEY, --saved, or no selector"
+                    .into(),
+            );
+        }
     };
     let changes = if let Some(path) = path {
         engine.diff_at(left, right, &path)?

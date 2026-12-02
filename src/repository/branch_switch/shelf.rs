@@ -141,6 +141,19 @@ impl Repository {
             .collect()
     }
 
+    /// Verify both sources of a retained save for review, without opening
+    /// worktree files or asking whether the shelf could be applied here.
+    pub fn preview_shelf(project: &Path, key: &str) -> Result<(Engine, [Id; 2])> {
+        let repo = Self::open_for_inspection(project)?;
+        let tx = repo.connection.unchecked_transaction()?;
+        let (saved, base) = read_shelf(&tx, key)?;
+        tx.commit()?;
+        Ok((
+            repo.load_review_sources(base, saved.root)?,
+            [base, saved.root],
+        ))
+    }
+
     /// Retain changed tracked bytes, then reset only those paths to the
     /// unchanged authored selection. Untracked paths are not shelved.
     pub fn save_shelf(project: &Path, key: &str) -> Result<SelectionReceipt> {

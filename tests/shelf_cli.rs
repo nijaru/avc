@@ -152,6 +152,60 @@ fn including_untracked_frees_the_editor_for_a_branch_that_tracks_the_same_path()
         fs::read(editor.join("src/new")).unwrap(),
         b"new on other branch"
     );
+    let other_selection = repo.status().unwrap();
+    fs::write(editor.join("src/base"), b"later live bytes").unwrap();
+    let report = ok(&editor, &["diff", "--shelf", SAVE, "--text"]);
+    let [saved_entry] = Repository::list_shelves(&editor)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let roots = [base.root.to_string(), saved_entry.root.to_string()];
+    assert_eq!(
+        report,
+        ok(&editor, &["diff", &roots[0], &roots[1], "--text"])
+    );
+    for expected in [
+        "-base",
+        "+unsaved to history",
+        "-restore me",
+        "+new local bytes",
+        "+a whole new directory",
+    ] {
+        assert!(report.contains(expected), "{report}");
+    }
+    for excluded in [
+        "new on other branch",
+        "later live bytes",
+        "ignored output",
+        "blocking.tmp",
+    ] {
+        assert!(!report.contains(excluded), "{report}");
+    }
+    let scoped = ok(
+        &editor.join("src"),
+        &["diff", "--shelf", SAVE, "--text", "--path", "new"],
+    );
+    assert!(scoped.contains("+new local bytes") && !scoped.contains("unsaved to history"));
+    for incompatible in [
+        vec!["--saved"],
+        vec!["--capture", SAVE],
+        vec![&roots[0], &roots[1]],
+        vec!["--hunks", "--path", "src/new"],
+    ] {
+        let words = [&["diff", "--shelf", SAVE][..], &incompatible].concat();
+        let output = avc(&editor, &words);
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "{words:?}: {output:?}"
+        );
+    }
+    refused(&editor, &["diff", "--shelf", APPLY], "no such shelf save");
+    assert_eq!(repo.status().unwrap(), other_selection);
+    assert_eq!(
+        fs::read(editor.join("src/base")).unwrap(),
+        b"later live bytes"
+    );
+    fs::write(editor.join("src/base"), b"base").unwrap();
     ok(&editor, &["--experimental", "branch", "switch", "main"]);
     ok(
         &editor,

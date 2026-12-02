@@ -992,6 +992,27 @@ pub(crate) fn verify_graph_records<T: Borrow<Object>, E: From<Error>>(
     check_graph_records(roots, limits, max_object_bytes, load).map(|(visited, _)| visited)
 }
 
+/// Check a set of source roots together and report unresolved status for each
+/// root, without treating conflicts owned only by another root as live.
+#[cfg(unix)]
+pub(crate) fn verify_source_records<T: Borrow<Object>, E: From<Error>, const N: usize>(
+    roots: [Id; N],
+    limits: Limits,
+    max_object_bytes: usize,
+    load: impl FnMut(Id) -> VerifyResult<GraphRecord<T>, E>,
+) -> VerifyResult<(BTreeSet<Id>, [bool; N]), E> {
+    let (visited, summaries) = check_graph_records(roots, limits, max_object_bytes, load)?;
+    let mut unresolved = [false; N];
+    for (slot, root) in unresolved.iter_mut().zip(roots) {
+        *slot = summaries
+            .roots
+            .get(&root)
+            .ok_or_else(|| invalid("expected a verified source root"))?
+            .unresolved;
+    }
+    Ok((visited, unresolved))
+}
+
 fn check_graph_records<T: Borrow<Object>, E: From<Error>>(
     roots: impl IntoIterator<Item = Id>,
     limits: Limits,

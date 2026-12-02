@@ -1,7 +1,7 @@
 use super::*;
 use crate::engine::{
     DecodedObject, GraphRecord, Limits, MergeBudget, Merged, diff_verified_maps,
-    merge_graph_records, verify_graph_records,
+    merge_graph_records, verify_source_records,
 };
 use std::{borrow::Borrow, collections::btree_map::Entry as Slot};
 
@@ -66,6 +66,7 @@ pub(super) fn compose_shelf(
 }
 
 pub(super) struct ShelfMove {
+    pub basis: Id,
     pub root: Id,
     pub engine: Engine,
     pub changes: Vec<Difference>,
@@ -73,47 +74,96 @@ pub(super) struct ShelfMove {
 }
 
 impl ComposedShelf {
-    pub(super) fn for_move(self, repo: &Repository) -> Result<ShelfMove> {
-        let Self {
-            merged: Merged { root: after, .. },
-            before,
-            bounds,
-            retained,
-            mut generated,
-        } = self;
-        let records = verify_workspace_roots([before, after], bounds, |id| {
-            retained
+    fn qualify(&self) -> Result<WorkspaceInventory<&Object, 2>> {
+        let checked = verify_workspace_roots([self.before, self.merged.root], self.bounds, |id| {
+            self.retained
                 .get(&id)
                 .map(GraphRecord::as_ref)
-                .or_else(|| generated.get(&id).map(GraphRecord::from))
+                .or_else(|| self.generated.get(&id).map(GraphRecord::from))
                 .ok_or(Error::MissingObject(id))
         })?;
-        if records.keys().any(|id| id.kind == crate::CONFLICT_KIND) {
-            return Err(invalid("shelf source contains unresolved conflicts"));
+        if checked.unresolved != [false, self.merged.unresolved] {
+            return Err(invalid("unexpected conflicts in shelf source"));
         }
-        let changes = diff_inventory(before, after, &records)?;
-        let new_records = generated
+        Ok(checked)
+    }
+
+    fn prepare_records(
+        &self,
+        repo: &Repository,
+        checked: &WorkspaceInventory<&Object, 2>,
+    ) -> Result<Vec<(Id, Vec<u8>)>> {
+        let new_records = self
+            .generated
             .iter()
-            .filter(|(id, _)| records.contains_key(id))
+            .filter(|(id, _)| checked.records.contains_key(id))
             .map(|(&id, row)| Ok((id, encode_bounded(row.object())?)))
             .collect::<Result<_>>()?;
-        drop(records);
-        drop(retained);
-        let records = repo.prepare_objects(new_records)?;
+        repo.prepare_objects(new_records)
+    }
+
+    pub(super) fn for_draft(self, repo: &Repository) -> Result<Vec<(Id, Vec<u8>)>> {
+        let checked = self.qualify()?;
+        self.prepare_records(repo, &checked)
+    }
+
+    pub(super) fn for_move(mut self, repo: &Repository) -> Result<ShelfMove> {
+        let checked = self.qualify()?;
+        if checked.unresolved[1] {
+            return Err(invalid("shelf source contains unresolved conflicts"));
+        }
+        let (basis, root) = (self.before, self.merged.root);
+        let changes = diff_inventory(basis, root, &checked.records)?;
+        let records = self.prepare_records(repo, &checked)?;
+        drop(checked);
+        drop(self.retained);
         let mut statement = repo
             .connection
             .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
-        let (engine, changes) = materialize(changes, |id| match generated.remove(&id) {
+        let (engine, changes) = materialize(changes, |id| match self.generated.remove(&id) {
             Some(row) => Ok(row),
             None => read_decoded(&mut statement, id),
         })?;
         Ok(ShelfMove {
-            root: after,
+            basis,
+            root,
             engine,
             changes,
             records,
         })
     }
+}
+
+pub(super) fn finish_shelf(
+    repo: &Repository,
+    [basis, root]: [Id; 2],
+    [base, shelf, draft]: [Id; 3],
+    bounds: Limits,
+) -> Result<ShelfMove> {
+    repo.ensure_idle()?;
+    let mut statement = repo
+        .connection
+        .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
+    // The resolution may no longer reference the conflict or any of its
+    // alternatives. Prove all retained inputs anyway, without an overlay.
+    let checked = verify_workspace_roots([basis, root, base, shelf, draft], bounds, |id| {
+        read_graph_record(&mut statement, id)
+    })?;
+    if checked.unresolved[0] || checked.unresolved[1] {
+        return Err(invalid(
+            "resolve all saved shelf conflicts before finishing",
+        ));
+    }
+    let changes = diff_inventory(basis, root, &checked.records)?;
+    drop(checked);
+    let (engine, changes) = materialize(changes, |id| read_decoded(&mut statement, id))?;
+    Ok(ShelfMove {
+        basis,
+        root,
+        engine,
+        changes,
+        records: Vec::new(),
+    })
 }
 
 /// A shelf save has a checked base and an observed candidate in memory, but
@@ -140,8 +190,8 @@ fn verified_diff<T: Borrow<Object>>(
     [before, after]: [Id; 2],
     read: impl FnMut(Id) -> Result<GraphRecord<T>>,
 ) -> Result<Vec<Difference>> {
-    let records = verify_workspace_roots([before, after], limits(), read)?;
-    diff_inventory(before, after, &records)
+    let checked = verify_workspace_roots([before, after], limits(), read)?;
+    diff_inventory(before, after, &checked.records)
 }
 
 fn diff_inventory<T: Borrow<Object>>(
@@ -189,31 +239,41 @@ fn materialize(
     Ok((engine, changes))
 }
 
-fn verify_workspace_roots<T: Borrow<Object>>(
-    roots: [Id; 2],
+#[derive(Debug)]
+struct WorkspaceInventory<T, const N: usize> {
+    records: BTreeMap<Id, GraphRecord<T>>,
+    unresolved: [bool; N],
+}
+
+fn verify_workspace_roots<T: Borrow<Object>, const N: usize>(
+    roots: [Id; N],
     bounds: Limits,
     read: impl FnMut(Id) -> Result<GraphRecord<T>>,
-) -> Result<BTreeMap<Id, GraphRecord<T>>> {
+) -> Result<WorkspaceInventory<T, N>> {
     let records = workspace_inventory(roots, bounds, read)?;
     // Contextual verification charges one aggregate binding and object budget.
     // Per-root accounting already bounded the distinct bytes by their sum.
     let union_bounds = Limits {
         bytes: bounds
             .bytes
-            .checked_mul(2)
+            .checked_mul(N)
             .ok_or(Error::Limit("closure bytes"))?,
         ..bounds
     };
-    let reached = verify_graph_records(roots, union_bounds, MAX_OBJECT_BYTES, |id| {
-        records
-            .get(&id)
-            .map(GraphRecord::as_ref)
-            .ok_or(Error::MissingObject(id))
-    })?;
+    let (reached, unresolved) =
+        verify_source_records(roots, union_bounds, MAX_OBJECT_BYTES, |id| {
+            records
+                .get(&id)
+                .map(GraphRecord::as_ref)
+                .ok_or(Error::MissingObject(id))
+        })?;
     if reached.len() != records.len() {
         return Err(invalid("surplus objects in decoded closure"));
     }
-    Ok(records)
+    Ok(WorkspaceInventory {
+        records,
+        unresolved,
+    })
 }
 
 fn workspace_inventory<T: Borrow<Object>, const N: usize>(
@@ -346,6 +406,115 @@ mod tests {
     }
 
     #[test]
+    fn shelf_draft_and_finish_bound_roots_including_discarded_alternatives() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut repo = Repository::init(dir.path()).unwrap();
+        let mut engine = Engine::new();
+        let kept = engine.blob(vec![1; 512]).unwrap();
+        let old = engine.blob(vec![5; 512]).unwrap();
+        let authored = engine.blob(vec![0, 2]).unwrap();
+        let shelved = engine.blob(vec![0, 3]).unwrap();
+        let resolved = engine.blob(vec![0, 4]).unwrap();
+        let [base, basis, shelf, root] = [old, authored, shelved, resolved]
+            .map(|change| files(&mut engine, &[(b"kept", kept), (b"change", change)]));
+        let merged = engine
+            .merge(base, basis, shelf, MergeBudget::default())
+            .unwrap();
+        assert!(merged.unresolved);
+        let mut generation = 0;
+        for root in [base, basis, shelf, root] {
+            generation = repo
+                .commit_source(&engine, root, generation, &format!("fixture-{generation}"))
+                .unwrap()
+                .after
+                .generation;
+        }
+        let size = |ids: BTreeSet<_>| {
+            ids.into_iter()
+                .map(|id| engine.admitted_object(id).unwrap().encoded_len())
+                .sum::<usize>()
+        };
+        let draft_bytes = size(
+            engine
+                .verify_bounded_closure(merged.root, limits(), MAX_OBJECT_BYTES)
+                .unwrap(),
+        );
+        let input_union = size(
+            engine
+                .verify_bounded_roots([base, basis, shelf], limits(), MAX_OBJECT_BYTES)
+                .unwrap(),
+        );
+        assert!(input_union > draft_bytes);
+        let bounds = Limits {
+            bytes: draft_bytes,
+            ..limits()
+        };
+        let prepared = compose_shelf(&repo, [base, basis, shelf], bounds).unwrap();
+        assert_eq!(prepared.merged, merged);
+        let records = prepared.for_draft(&repo).unwrap();
+        let expected: BTreeSet<_> = engine
+            .verify_bounded_closure(merged.root, limits(), MAX_OBJECT_BYTES)
+            .unwrap()
+            .into_iter()
+            .filter(|id| {
+                read_object_optional(&repo.connection, *id)
+                    .unwrap()
+                    .is_none()
+            })
+            .collect();
+        assert_eq!(
+            records.iter().map(|(id, _)| *id).collect::<BTreeSet<_>>(),
+            expected
+        );
+        insert_objects(&repo.connection, records).unwrap();
+
+        let proof = [base, shelf, merged.root];
+        let finish = |root, bounds| finish_shelf(&repo, [basis, root], proof, bounds);
+        assert!(matches!(
+            finish(
+                root,
+                Limits {
+                    bytes: draft_bytes - 1,
+                    ..bounds
+                }
+            ),
+            Err(Error::Limit("closure bytes"))
+        ));
+        assert!(
+            finish(merged.root, bounds)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("resolve all saved shelf conflicts")
+        );
+        let files = finish(root, bounds).unwrap();
+        assert_eq!(files.basis, basis);
+        assert_eq!(files.root, root);
+        assert_eq!(files.changes, engine.diff(basis, root).unwrap());
+        assert_eq!(files.engine.object_count(), 2);
+        assert!(files.records.is_empty());
+
+        // Only the original and unresolved roots own these bytes. A clean
+        // resolution must not stand in for their exact retained payload.
+        repo.connection
+            .execute_batch("DROP TRIGGER objects_no_update")
+            .unwrap();
+        repo.connection
+            .execute(
+                "UPDATE objects SET payload = zeroblob(length) WHERE id = ?1",
+                [old.to_bytes().unwrap()],
+            )
+            .unwrap();
+        assert!(
+            finish(root, bounds)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("hash mismatch")
+        );
+    }
+
+    #[test]
     fn metadata_merge_reloads_only_overlapping_blob_inputs_and_matches_eager_merge() {
         let mut engine = Engine::new();
         let kept = engine.blob(vec![0; 512]).unwrap();
@@ -457,7 +626,7 @@ mod tests {
         let mut verify = |roots, bounds| {
             verify_workspace_roots(roots, bounds, |id| read_graph_record(&mut statement, id))
         };
-        let rows = verify([before, after], bounds).unwrap();
+        let rows = verify([before, after], bounds).unwrap().records;
         assert!(union_bytes > bounds.bytes);
         assert_eq!(rows.len(), 5);
         assert_eq!(
@@ -519,7 +688,7 @@ mod tests {
                 .ok_or(Error::MissingObject(id))
         })
         .unwrap();
-        assert!(admitted.keys().eq(rows.keys()));
+        assert!(admitted.records.keys().eq(rows.keys()));
         let (captured, save) = captured_delta(engine, after, before).unwrap();
         let (retained, resumed) = retained_delta(&repo, after, before).unwrap();
         assert_eq!(save, resumed);

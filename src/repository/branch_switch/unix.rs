@@ -1709,16 +1709,17 @@ enum Admission {
         source: String,
         root: Id,
     },
-    ComposedShelfApply {
+    CheckedShelfApply {
         source: String,
         files: delta::ShelfMove,
     },
     Git(git_update::AdvanceHere),
     GitRebase(git_update::PreparedReplayHere),
     NativeReplay(restack::PreparedRestack),
-    Shelf {
+    ShelfSave {
         engine: Engine,
-        plan: ShelfPlan,
+        root: Id,
+        scope: [u8; 32],
         records: Vec<(Id, Vec<u8>)>,
     },
     Authored {
@@ -1843,16 +1844,17 @@ fn prepare_move(
             None,
             Install::Records(records),
         ),
-        Admission::Shelf {
+        Admission::ShelfSave {
             engine,
-            plan,
+            root,
+            scope,
             records,
         } => (
             MoveSource::Roots(engine),
             None,
             None,
             None,
-            Some(plan),
+            Some(ShelfPlan::Save { root, scope }),
             Install::Records(records),
         ),
         Admission::Git(continuation) => (
@@ -1898,23 +1900,29 @@ fn prepare_move(
             Some(ShelfPlan::Apply { source, root }),
             Install::None,
         ),
-        Admission::ComposedShelfApply {
+        Admission::CheckedShelfApply {
             source,
             files:
                 delta::ShelfMove {
+                    basis,
                     root,
                     engine,
                     changes,
                     records,
                 },
-        } => (
-            MoveSource::Affected(engine, changes),
-            None,
-            None,
-            None,
-            Some(ShelfPlan::Apply { source, root }),
-            Install::Records(records),
-        ),
+        } => {
+            if basis != live_basis || preparation.is_some() && root != from.root {
+                return Err(invalid("checked shelf move does not match its selection"));
+            }
+            (
+                MoveSource::Affected(engine, changes),
+                None,
+                None,
+                None,
+                Some(ShelfPlan::Apply { source, root }),
+                Install::Records(records),
+            )
+        }
     };
     let [before_root, after_root] = shelf
         .as_ref()

@@ -4,7 +4,8 @@ use crate::repository::{Error, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::{
     ffi::OsString,
-    io::Read,
+    fs::OpenOptions,
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
 };
@@ -180,6 +181,21 @@ impl StagedGit {
             .small(&["check-ref-format", branch], &[], 0)
             .map_err(|_| invalid("invalid Git branch name"))?;
         let mut command = staged.transport_command(protocol, https)?;
+        if protocol == "file" {
+            // For a depth-one snapshot on the same machine, searching for
+            // deltas among current files and compressing harder can cost
+            // more than the saved private pack I/O. Git clears command-line
+            // -c settings when starting upload-pack for a local path. Supply
+            // only these defaults via a private file that survives that
+            // boundary, not through the user's configuration.
+            let config = store.git_dir.join("avc-local-snapshot.conf");
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&config)?
+                .write_all(b"[pack]\n\twindow = 0\n\tcompression = 1\n")?;
+            command.env("GIT_CONFIG_GLOBAL", config);
+        }
         command.args(["-c", "fetch.fsckObjects=true", "fetch", "--quiet"]);
         // Git's INFINITE_DEPTH requests the entire history, but still requires
         // smart HTTP. An ordinary unbounded fetch could fall back to a dumb

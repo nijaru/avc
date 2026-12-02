@@ -1335,6 +1335,67 @@ fn transport_fetches_only_the_requested_branch_and_requires_the_observed_tip() {
 }
 
 #[test]
+fn local_snapshot_staging_still_requires_strict_git_object_checks() {
+    let f = Fixture::new();
+    let (native, repo) = f.native();
+    // A correctly hashed but invalid tree. The diagnostic below proves
+    // stock strict fetch refused it before AVC tried to import its paths.
+    let blob: GitOid = hash(&f.git, "blob", b"file").parse().unwrap();
+    let mut raw_tree = Vec::new();
+    for _ in 0..2 {
+        raw_tree.extend_from_slice(b"100644 duplicate\0");
+        raw_tree.extend_from_slice(&blob.to_bytes()[1..]);
+    }
+    let tree = text(git(
+        &f.git,
+        &["hash-object", "--literally", "-w", "-t", "tree", "--stdin"],
+        &raw_tree,
+    ));
+    let raw = commit_bytes(&tree, None, b"invalid tree\n");
+    let tip = hash(&f.git, "commit", &raw);
+    git(&f.git, &["update-ref", "refs/heads/main", &tip], b"");
+    let before = repo.status().unwrap();
+    let inventory = counts(native.path());
+    let remote_objects = objects(&f.git);
+    let remote_refs = git(&f.git, &["for-each-ref"], b"");
+    let scratch = tempfile::tempdir().unwrap();
+    let out = cli_command(
+        native.path(),
+        &[
+            "--experimental",
+            "git",
+            "fetch",
+            "--remote",
+            f.git.to_str().unwrap(),
+            "--branch",
+            "refs/heads/main",
+            "--commit",
+            &format!("sha1:{tip}"),
+            "--into",
+            "upstream/fsck",
+            "--expected-generation",
+            "0",
+            "--request-key",
+            "fsck",
+        ],
+    )
+    .env("TMPDIR", scratch.path())
+    .output()
+    .unwrap();
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("Git transport failed"),
+        "{out:?}"
+    );
+    assert_eq!(repo.status().unwrap(), before);
+    assert_eq!(counts(native.path()), inventory);
+    assert!(repo.receipt("fsck").unwrap().is_none());
+    assert_eq!(objects(&f.git), remote_objects);
+    assert_eq!(git(&f.git, &["for-each-ref"], b""), remote_refs);
+    assert!(fs::read_dir(scratch.path()).unwrap().next().is_none());
+}
+
+#[test]
 fn actual_cli_tracks_one_branch_and_refreshes_only_the_pinned_snapshot() {
     let f = Fixture::new();
     let (native, mut repo) = f.native();

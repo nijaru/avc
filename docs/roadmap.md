@@ -168,6 +168,8 @@ Use mature Git subprocess/library support and the boundary in [git.md](git.md), 
 
 **Implemented HTTPS publication:** an isolated stock-Git server enforces the old-OID transaction when its branch changes after advertisement. A dropped response produces a pending intent; subsequent readback observes the candidate without attributing the write or sending another update. Explicit credentials never enter journal identity. Hosted policy coverage and large-transfer cost are not established by the loopback tests.
 
+**Implemented new Git branch publication:** push a feature branch for review using a bound base and a distinct, absent destination. Local Git and smart HTTPS use an absence check at the ref transaction. Tests cover an intervening creation at a fast-forwardable tip, lost HTTPS replies, and binding and fast-forwarding the newly published branch.
+
 **Implemented same-folder Git merge integration:** when a Git teammate's merge contains the exact projected AVC tip, `git update --merge` can preserve both histories and bring the fetched files into the current editor folder. The lease pins the observed Git anchor and fences refresh. Tests exercise an actual Git merge, a preserved live edit, refusal on overlap, offline continuation after a file exchange, and exact guarded publication back to Git.
 
 **Acceptance:** an isolated Git remote round trip preserves bytes and ancestry; an upstream race or unknown push response cannot silently overwrite remote work or duplicate publication.

@@ -4940,6 +4940,310 @@ fn https_pull_reuses_the_verified_snapshot_and_rejects_a_tip_change_while_deepen
 }
 
 #[test]
+fn git_push_creates_only_the_named_absent_branch_from_an_exact_base() {
+    let f = Fixture::new();
+    let (native, mut repo) = f.native();
+    let work = native.path();
+    let upstream = track_main(&f, &mut repo);
+    let old = f.commit.to_string();
+    let old_hex = old.strip_prefix("sha1:").unwrap();
+    let base = repo.status().unwrap().revision.unwrap().to_string();
+    put(
+        &mut repo,
+        "topic-bytes",
+        b"topic",
+        b"exact published bytes\r\n",
+    );
+    let revision = author(&mut repo, "Native <native@example.test>", "review me").to_string();
+    put(&mut repo, "only-saved", b"draft", b"do not publish");
+    let selected = repo.status().unwrap();
+    let track = repo.git_upstream(&upstream).unwrap();
+    let push = |branch: &str, revision: &str, key: &str| {
+        cli(
+            work,
+            &[
+                "--experimental",
+                "git",
+                "push",
+                "--upstream",
+                upstream.as_str(),
+                "--create",
+                branch,
+                "--expected-generation",
+                "1",
+                "--expected-commit",
+                &old,
+                "--revision",
+                revision,
+                "--request-key",
+                key,
+            ],
+        )
+    };
+    for branch in [
+        "topic",
+        "refs/tags/topic",
+        "refs/heads/main",
+        "refs/heads/../topic",
+    ] {
+        assert!(
+            !push(branch, &revision, "invalid-target").status.success(),
+            "{branch}"
+        );
+        assert!(repo.receipt("invalid-target").unwrap().is_none());
+    }
+    git(
+        &f.git,
+        &["symbolic-ref", "refs/heads/dangling", "refs/heads/missing"],
+        b"",
+    );
+    assert!(
+        !push("refs/heads/dangling", &revision, "symbolic")
+            .status
+            .success()
+    );
+    assert!(repo.receipt("symbolic").unwrap().is_none());
+    assert_eq!(
+        text(git(&f.git, &["symbolic-ref", "refs/heads/dangling"], b"")),
+        "refs/heads/missing"
+    );
+    git(
+        &f.git,
+        &["symbolic-ref", "--delete", "refs/heads/dangling"],
+        b"",
+    );
+
+    success(push("refs/heads/same-base", &base, "publish-base"));
+    assert_eq!(
+        text(git(&f.git, &["rev-parse", "refs/heads/same-base"], b"")),
+        old_hex
+    );
+    let target = "refs/heads/review/topic";
+    let published = success(push(target, &revision, "new-review"));
+    assert!(
+        published.contains("expected=absent") && published.contains("publication=acknowledged")
+    );
+    let Some(Receipt::GitPush(receipt)) = repo.receipt("new-review").unwrap() else {
+        panic!("missing Git branch creation receipt")
+    };
+    assert_eq!(receipt.new_branch.unwrap().branch(), target);
+    let candidate = text(git(&f.git, &["rev-parse", target], b""));
+    assert_eq!(candidate.parse::<GitOid>().unwrap(), receipt.candidate);
+    assert_eq!(
+        text(git(&f.git, &["show", "-s", "--format=%P", &candidate], b"")),
+        old_hex
+    );
+    assert_eq!(
+        git(&f.git, &["show", &format!("{candidate}:topic")], b""),
+        b"exact published bytes\r\n"
+    );
+    assert!(git(&f.git, &["ls-tree", &candidate, "draft"], b"").is_empty());
+    assert_eq!(
+        text(git(&f.git, &["rev-parse", "refs/heads/main"], b"")),
+        old_hex
+    );
+    assert_eq!(repo.status().unwrap(), selected);
+    assert_eq!(repo.git_upstream(&upstream).unwrap(), track);
+    assert_eq!(fs::read(work.join("live")).unwrap(), b"untouched");
+    assert!(
+        !push(target, &revision, "same-oid-different-key")
+            .status
+            .success()
+    );
+    assert!(repo.receipt("same-oid-different-key").unwrap().is_none());
+    assert!(
+        !push("refs/heads/other", &revision, "new-review")
+            .status
+            .success()
+    );
+    assert!(
+        !push("refs/heads/review", &revision, "namespace-in-use")
+            .status
+            .success()
+    );
+    assert_eq!(text(git(&f.git, &["rev-parse", target], b"")), candidate);
+    assert_eq!(success(push(target, &revision, "new-review")), published);
+    assert_eq!(
+        success(cli(
+            work,
+            &["--experimental", "git", "push", "--resume", "new-review"]
+        )),
+        published
+    );
+    success(cli(
+        work,
+        &[
+            "--experimental",
+            "git",
+            "upstream",
+            "add",
+            "review/topic",
+            "--remote",
+            f.git.to_str().unwrap(),
+            "--branch",
+            target,
+            "--commit",
+            &candidate,
+            "--request-key",
+            "bind-review",
+        ],
+    ));
+    let followup = author(&mut repo, "Native <native@example.test>", "address review");
+    let GitPushResult::Acknowledged(followup) = repo
+        .push_git(
+            &"review/topic".parse().unwrap(),
+            1,
+            receipt.candidate,
+            followup,
+            "push-review",
+        )
+        .unwrap()
+    else {
+        panic!("follow-up push did not finish")
+    };
+    let tip = text(git(&f.git, &["rev-parse", target], b""));
+    assert_eq!(tip.parse::<GitOid>().unwrap(), followup.candidate);
+    assert_eq!(
+        text(git(&f.git, &["show", "-s", "--format=%P", &tip], b"")),
+        candidate
+    );
+    assert_eq!(
+        text(git(&f.git, &["rev-parse", "refs/heads/main"], b"")),
+        old_hex
+    );
+
+    let moved = f.advance();
+    let stale = push("refs/heads/stale-base", &revision, "stale-base");
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("stale Git push target"));
+    assert!(repo.receipt("stale-base").unwrap().is_none());
+    repo.refresh_git(&upstream, 1, moved, "observe-main")
+        .unwrap();
+    let no_ancestry = repo
+        .publish_git(
+            avc::repository::GitPushRequest {
+                key: "unrelated-candidate",
+                name: &upstream,
+                generation: 2,
+                expected: moved,
+                revision: revision.parse().unwrap(),
+                create: Some("refs/heads/unrelated"),
+            },
+            &Default::default(),
+        )
+        .unwrap_err();
+    assert!(
+        no_ancestry
+            .to_string()
+            .contains("not a proven fast-forward")
+    );
+    assert!(repo.receipt("unrelated-candidate").unwrap().is_none());
+    git(&f.git, &["fsck", "--full", "--strict"], b"");
+}
+
+#[test]
+fn git_https_creates_branches_with_an_absence_lease_and_read_only_retry() {
+    let f = Fixture::new();
+    let server = https::HttpsServer::start(f.git.parent().unwrap());
+    let (native, mut repo) = f.native();
+    let ca = server.ca_file();
+    let remote = server.url("foreign.git");
+    let old = f.commit.to_string();
+    let old_hex = old.strip_prefix("sha1:").unwrap();
+    let auth = ["--https-auth", "--https-ca-file", ca.to_str().unwrap()];
+    let run = |options: &[&str], args: &[&str]| {
+        let mut cmd = cli_command(native.path(), &["--experimental", "git"]);
+        server.command(&mut cmd);
+        cmd.args(options).args(args).output().unwrap()
+    };
+    success(run(
+        &auth,
+        &[
+            "upstream",
+            "add",
+            "network",
+            "--remote",
+            &remote,
+            "--branch",
+            "refs/heads/main",
+            "--commit",
+            &old,
+            "--request-key",
+            "topic-base",
+        ],
+    ));
+    put(&mut repo, "net-topic", b"topic", b"approved for review\n");
+    let revision = author(&mut repo, "Native <native@example.test>", "publish feature").to_string();
+    let push = |opts: &[&str], branch: &str, key: &str| {
+        run(
+            opts,
+            &[
+                "push",
+                "--upstream",
+                "network",
+                "--create",
+                branch,
+                "--expected-generation",
+                "1",
+                "--expected-commit",
+                &old,
+                "--revision",
+                &revision,
+                "--request-key",
+                key,
+            ],
+        )
+    };
+    let topic = "refs/heads/topic";
+    let live = |branch| text(git(&f.git, &["rev-parse", branch], b""));
+    // The server creates topic with a *fast-forwardable* tip after Git sees it
+    // absent. The wire old-OID must be zero, not the base commit.
+    server.on_receive("race-topic-oid", old_hex.as_bytes());
+    let raced = push(&auth, topic, "create-race");
+    assert!(!raced.status.success());
+    assert!(String::from_utf8_lossy(&raced.stdout).contains("publication=pending"));
+    assert_eq!(server.receives(), 1);
+    assert_eq!(live(topic), old_hex);
+    assert!(!push(&auth, topic, "already-there").status.success());
+    assert!(repo.receipt("already-there").unwrap().is_none());
+    let ack = success(push(&auth, "refs/heads/ack", "create-ack"));
+    assert!(ack.contains("expected=absent") && ack.contains("publication=acknowledged"));
+    assert_eq!(ack, success(push(&[], "refs/heads/ack", "create-ack")));
+    assert_eq!(server.receives(), 2);
+
+    git(&f.git, &["update-ref", "-d", topic, old_hex], b"");
+    server.on_receive("drop-reply", b"");
+    let lost = push(&auth, topic, "create-lost");
+    assert!(!lost.status.success());
+    assert!(String::from_utf8_lossy(&lost.stderr).contains("candidate observed, writer unknown"));
+    let Some(Receipt::GitPush(receipt)) = repo.receipt("create-lost").unwrap() else {
+        panic!("missing Git create intent")
+    };
+    assert!(!receipt.acknowledged);
+    assert_eq!(receipt.new_branch.unwrap().branch(), topic);
+    let candidate = live(topic);
+    assert_eq!(candidate.parse::<GitOid>().unwrap(), receipt.candidate);
+    assert_eq!(live("refs/heads/ack"), candidate);
+    assert_eq!(live("refs/heads/main"), old_hex);
+    assert_eq!(
+        git(&f.git, &["show", &format!("{candidate}:topic")], b""),
+        b"approved for review\n"
+    );
+    assert_eq!(server.receives(), 3);
+    let resume = ["push", "--resume", "create-lost"];
+    let retry = run(&auth, &resume);
+    assert!(!retry.status.success());
+    assert!(String::from_utf8_lossy(&retry.stderr).contains("candidate observed, writer unknown"));
+    git(&f.git, &["update-ref", "-d", topic, &candidate], b"");
+    let retry = run(&auth, &resume);
+    assert!(!retry.status.success());
+    assert!(String::from_utf8_lossy(&retry.stderr).contains("branch missing"));
+    assert_eq!(server.receives(), 3);
+    assert!(!server.saw_webdav());
+    git(&f.git, &["fsck", "--full", "--strict"], b"");
+}
+
+#[test]
 fn authenticated_https_push_enforces_server_lease_and_reconciles_lost_reply() {
     let f = Fixture::new();
     let server = https::HttpsServer::start(f.git.parent().unwrap());

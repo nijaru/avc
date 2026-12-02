@@ -460,7 +460,7 @@ impl StagedHttpsPush {
     pub(crate) fn publish(
         &self,
         upstream: &GitUpstream,
-        expected: GitOid,
+        expected: Option<GitOid>,
         candidate: GitOid,
         https: &GitHttpsOptions,
     ) -> Result<()> {
@@ -472,7 +472,7 @@ impl StagedHttpsPush {
         let lease = format!(
             "--force-with-lease={}:{}",
             upstream.branch(),
-            expected.hex()
+            expected.map_or_else(String::new, |oid| oid.hex())
         );
         command.args([
             "push",
@@ -486,10 +486,12 @@ impl StagedHttpsPush {
             &spec,
         ]);
         let (output, status) = transport_output(command)?;
-        if !status.success() || !confirmed_fast_forward(&output, &spec, expected, candidate) {
-            return Err(invalid(
-                "Git HTTPS push did not acknowledge the leased fast-forward",
-            ));
+        if !status.success() || !confirmed_update(&output, &spec, expected, candidate) {
+            return Err(invalid(if expected.is_some() {
+                "Git HTTPS push did not acknowledge the leased fast-forward"
+            } else {
+                "Git HTTPS push did not acknowledge the branch creation"
+            }));
         }
         Ok(())
     }
@@ -510,7 +512,7 @@ fn transport_output(mut cmd: Command) -> Result<(Vec<u8>, ExitStatus)> {
     Ok((bytes, child.0.wait()?))
 }
 
-fn confirmed_fast_forward(bytes: &[u8], spec: &str, expected: GitOid, candidate: GitOid) -> bool {
+fn confirmed_update(bytes: &[u8], spec: &str, expected: Option<GitOid>, candidate: GitOid) -> bool {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return false;
     };
@@ -528,15 +530,21 @@ fn confirmed_fast_forward(bytes: &[u8], spec: &str, expected: GitOid, candidate:
         return false;
     }
     let mut fields = update.split('\t');
-    let (Some(" "), Some(refspec), Some(summary), None) =
+    let (Some(flag), Some(refspec), Some(summary), None) =
         (fields.next(), fields.next(), fields.next(), fields.next())
     else {
         return false;
     };
+    if refspec != spec {
+        return false;
+    }
+    let Some(expected) = expected else {
+        return flag == "*" && summary == "[new branch]";
+    };
     let Some((old, new)) = summary.split_once("..") else {
         return false;
     };
-    refspec == spec
+    flag == " "
         && !old.is_empty()
         && !new.is_empty()
         && expected.hex().starts_with(old)
@@ -603,24 +611,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn push_porcelain_acknowledges_only_the_exact_fast_forward() {
+    fn push_porcelain_acknowledges_only_the_requested_ref_transaction() {
         let old: GitOid = "1111111111111111111111111111111111111111".parse().unwrap();
         let new: GitOid = "2222222222222222222222222222222222222222".parse().unwrap();
         let spec = format!("{}:refs/heads/main", new.hex());
-        let check = |status: &str, summary: &str| {
-            confirmed_fast_forward(
-                format!("To https://example.test/repo\n{status}\t{spec}\t{summary}\nDone\n")
+        let check = |lease, status: &str, refspec: &str, summary: &str| {
+            confirmed_update(
+                format!("To https://example.test/repo\n{status}\t{refspec}\t{summary}\nDone\n")
                     .as_bytes(),
                 &spec,
-                old,
+                lease,
                 new,
             )
         };
-        assert!(check(" ", "1111111..2222222"));
-        assert!(!check("=", "[up to date]"));
-        assert!(!check("+", "1111111...2222222 (forced update)"));
-        assert!(!check(" ", "3333333..2222222"));
-        assert!(!confirmed_fast_forward(b"Done\n", &spec, old, new));
+        assert!(check(Some(old), " ", &spec, "1111111..2222222"));
+        assert!(!check(Some(old), "=", &spec, "[up to date]"));
+        assert!(!check(
+            Some(old),
+            "+",
+            &spec,
+            "1111111...2222222 (forced update)"
+        ));
+        assert!(!check(Some(old), " ", &spec, "3333333..2222222"));
+        assert!(!check(Some(old), "*", &spec, "[new branch]"));
+        assert!(check(None, "*", &spec, "[new branch]"));
+        assert!(!check(None, "*", "HEAD:refs/heads/main", "[new branch]"));
+        assert!(!check(None, "=", &spec, "[up to date]"));
+        assert!(!check(None, " ", &spec, "1111111..2222222"));
+        assert!(!confirmed_update(b"Done\n", &spec, Some(old), new));
     }
 
     #[test]

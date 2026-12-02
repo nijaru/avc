@@ -7,9 +7,9 @@ use avc::git::{
 use avc::repository::BranchAdvanceBasis;
 use avc::repository::{
     BranchAction, BranchLocation, BranchName, BranchNameChange, BranchNameReceipt, CaptureScope,
-    GitPushObservation, GitPushReceipt, GitPushResult, GitUpdateMode, HunkSelection, RefName,
-    RefOperation, RefReceipt, RefState, RefValue, Repository, Selection, SelectionReceipt,
-    SourceAt, WorkspacePathState,
+    GitPushObservation, GitPushReceipt, GitPushRequest, GitPushResult, GitUpdateMode,
+    HunkSelection, RefName, RefOperation, RefReceipt, RefState, RefValue, Repository, Selection,
+    SelectionReceipt, SourceAt, WorkspacePathState,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use avc::repository::{NativeFetchTarget, NativePublication, TlsPeer, serve_native};
@@ -1114,9 +1114,12 @@ struct GitExport {
 }
 #[derive(Args)]
 struct GitPush {
-    /// Bound upstream name for a trusted local bare or HTTPS endpoint.
+    /// Bound upstream on a trusted bare or HTTPS endpoint; the base for --create.
     #[usage(long)]
     upstream: Option<RefName>,
+    /// Publish to this exact new refs/heads/NAME on the same endpoint, if absent.
+    #[usage(long)]
+    create: Option<String>,
     /// Exact native revision for a pinned push; otherwise use the current commit.
     #[usage(long)]
     revision: Option<Id>,
@@ -1134,6 +1137,7 @@ struct GitPush {
         long,
         conflicts(
             "--upstream",
+            "--create",
             "--revision",
             "--expected-generation",
             "--expected-commit",
@@ -2458,13 +2462,26 @@ fn print_branch_name_receipt(receipt: &BranchNameReceipt) -> Result<()> {
 }
 
 fn print_git_push(receipt: &GitPushReceipt) -> Result<()> {
+    let target = if let Some(branch) = &receipt.new_branch {
+        format!(
+            "branch={:?} generation={} expected=absent base-branch={:?} base-oid={}",
+            branch.branch(),
+            receipt.generation,
+            receipt.upstream.branch(),
+            receipt.expected
+        )
+    } else {
+        format!(
+            "branch={:?} generation={} expected={}",
+            receipt.upstream.branch(),
+            receipt.generation,
+            receipt.expected
+        )
+    };
     outln!(
-        "upstream={} remote={:?} branch={:?} generation={} expected={} candidate={} revision={} request={} publication={}",
+        "upstream={} remote={:?} {target} candidate={} revision={} request={} publication={}",
         receipt.name.as_str().escape_debug(),
         receipt.upstream.remote(),
-        receipt.upstream.branch(),
-        receipt.generation,
-        receipt.expected,
         receipt.candidate,
         receipt.revision,
         receipt.request_key.escape_debug(),
@@ -2505,7 +2522,17 @@ fn push_git(repo: &mut Repository, args: GitPush, https: &GitHttpsOptions) -> Re
             }
             _ => return Err("a pinned push requires --revision, --expected-generation, --expected-commit and --request-key together".into()),
         };
-        repo.push_git_with_https(&name, generation, commit, revision, &key, https)?
+        repo.publish_git(
+            GitPushRequest {
+                key: &key,
+                name: &name,
+                generation,
+                expected: commit,
+                revision,
+                create: args.create.as_deref(),
+            },
+            https,
+        )?
     };
     match result {
         GitPushResult::Acknowledged(receipt) => print_git_push(&receipt)?,

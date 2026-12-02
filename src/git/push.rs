@@ -52,7 +52,7 @@ impl BareTag {
     }
 
     pub(crate) fn create(&self, plan: &GitPlan, commit: GitOid) -> Result<()> {
-        self.0.require_absent_tag()?;
+        self.0.require_absent_ref()?;
         plan.write(&self.0.store)?;
         self.0.store.connected(commit)?;
         self.0.update(None, commit)
@@ -77,17 +77,24 @@ impl BarePush {
     /// Borrow exact objects the receiver already owns. Write only the absent
     /// subset to the isolated scratch store before attaching the alternate.
     /// Publication still checks all recipient slots again after the intent.
-    pub(crate) fn verify_native_fast_forward(
+    pub(crate) fn verify_native_candidate(
         &self,
         scratch: StagedGit,
         plan: &GitPlan,
-        expected: GitOid,
+        base: GitOid,
         candidate: GitOid,
+        create: bool,
     ) -> Result<()> {
         let objects = plan.usable_objects()?;
         let missing = objects.preflight(&self.store)?;
         objects.install_missing(&scratch.store, &missing)?;
-        self.verify_staged_fast_forward(scratch, expected, candidate)
+        self.with_alternate(scratch, |store| {
+            if create {
+                store.verify_based_on(base, candidate)
+            } else {
+                store.verify_fast_forward(base, candidate)
+            }
+        })
     }
 
     /// Consume the private store once it borrows target objects. No writer may
@@ -172,7 +179,7 @@ impl BarePush {
     pub(crate) fn publish(
         &self,
         plan: &GitPlan,
-        expected: GitOid,
+        expected: Option<GitOid>,
         candidate: GitOid,
     ) -> Result<()> {
         self.install_and_update(expected, candidate, |store| plan.write(store))
@@ -184,26 +191,34 @@ impl BarePush {
         expected: GitOid,
         candidate: GitOid,
     ) -> Result<()> {
-        self.install_and_update(expected, candidate, |store| plan.write(store))
+        self.install_and_update(Some(expected), candidate, |store| plan.write(store))
     }
 
     fn install_and_update(
         &self,
-        expected: GitOid,
+        expected: Option<GitOid>,
         candidate: GitOid,
         install: impl FnOnce(&GitStore) -> Result<()>,
     ) -> Result<()> {
-        self.require_tip(expected)?;
+        match expected {
+            Some(expected) => self.require_tip(expected)?,
+            None => self.require_absent_ref()?,
+        }
         install(&self.store)?;
         // Confirm dependencies against the actual recipient after installing
         // the plan, not only against the working scratch store.
         self.store.connected(candidate)?;
-        self.update(Some(expected), candidate)
+        self.update(expected, candidate)
     }
 
-    fn require_absent_tag(&self) -> Result<()> {
+    pub(crate) fn require_absent_ref(&self) -> Result<()> {
+        let tag = self.reference.starts_with("refs/tags/");
         if self.tip()?.is_some() {
-            return Err(invalid("Git tag already exists; nothing was published"));
+            return Err(invalid(if tag {
+                "Git tag already exists; nothing was published"
+            } else {
+                "Git branch already exists; nothing was published"
+            }));
         }
         // for-each-ref can omit a dangling symref. Check its type separately,
         // including again with the named target locked before commit.
@@ -222,9 +237,11 @@ impl BarePush {
             .stderr(Stdio::null())
             .status()?;
         if status.code() != Some(1) {
-            return Err(invalid(
-                "Git tag is symbolic or its absence could not be verified",
-            ));
+            return Err(invalid(if tag {
+                "Git tag is symbolic or its absence could not be verified"
+            } else {
+                "Git branch is symbolic or its absence could not be verified"
+            }));
         }
         Ok(())
     }
@@ -268,7 +285,7 @@ impl BarePush {
             // With the named ref locked, reject symbolic aliases before commit.
             match expected {
                 Some(expected) => self.require_tip(expected)?,
-                None => self.require_absent_tag()?,
+                None => self.require_absent_ref()?,
             }
             commit_sent = true;
             input.write_all(b"commit\n")?;
@@ -423,7 +440,14 @@ impl GitStore {
                 "Git push requires a distinct fast-forward candidate",
             ));
         }
+        self.verify_based_on(expected, candidate)
+    }
+
+    pub(crate) fn verify_based_on(&self, expected: GitOid, candidate: GitOid) -> Result<()> {
         self.connected(candidate)?;
+        if expected == candidate {
+            return Ok(());
+        }
         let (_, status) = self.run_status(
             &[
                 "merge-base",
@@ -574,7 +598,7 @@ mod tests {
         let candidate = commit(store, Some(older), "later candidate");
         let name = "tags/v1".parse().unwrap();
         let tag = BareTag::open(&store.git_dir, &name).unwrap();
-        tag.0.require_absent_tag().unwrap();
+        tag.0.require_absent_ref().unwrap();
         let reference = "refs/tags/v1";
         store
             .small(&["update-ref", reference, &older.hex()], &[], 0)

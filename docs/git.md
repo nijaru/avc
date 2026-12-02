@@ -112,6 +112,16 @@ Push publishes the current commit, not saved changes or edits on disk. It uses t
 
 Push prints a request key before attempting publication. If the reply is lost, run `avc --experimental git push --resume KEY` with the same HTTPS options if needed. Resume checks an existing intent and never sends another write. Use `avc receipt KEY` to inspect local journal state without contacting Git.
 
+### Publish a new branch for review
+
+```sh
+avc --experimental git push --upstream origin/main --create refs/heads/parser-fix
+```
+
+`--upstream` names the base observation and endpoint. `--create` names a different, previously absent branch on that endpoint. The current commit's Git history must include the observed base tip; publishing that exact tip is also allowed. Neither the base branch nor any local branch or file moves. AVC checks the base before publication; it does not acquire a lease on two Git refs. The destination is checked for absence in the Git ref transaction and is never overwritten, even if it already points to the same commit.
+
+The same pinned options and lost-reply recovery apply. Creation has no automatic local tracking side effect: to push follow-up changes, [bind a separate upstream name](#keep-a-named-upstream) to the new branch using the published Git OID. With HTTPS, opt in to authentication just as for an ordinary push.
+
 ### Fast-forward in your current working directory
 
 ```sh
@@ -275,7 +285,7 @@ avc --experimental git push --upstream upstream/main --revision "$revision" \
 avc receipt publish-main
 ```
 
-This is a direct update of a **trusted, standalone bare SHA-1 repository you are authorized to write**, not a network push or a way to apply a hosting service's branch policies. Git plumbing runs without receive hooks. Repositories with linked worktrees, shallow boundaries or alternate object stores refuse. Do not concurrently replace the repository administration path or run destructive object pruning. Branch creation, deletion, symbolic branches, no-op and forced updates are not supported.
+This is a direct update of a **trusted, standalone bare SHA-1 repository you are authorized to write**, not a network push or a way to apply a hosting service's branch policies. Git plumbing runs without receive hooks. Repositories with linked worktrees, shallow boundaries or alternate object stores refuse. Do not concurrently replace the repository administration path or run destructive object pruning. Use `--create` to publish an absent branch. Branch deletion, symbolic branches, no-op updates to existing branches and forced updates are not supported.
 
 The old OID must match both the named observation and the target branch. AVC translates the **exact** revision and checks every planned object slot at the receiver. It stages only missing objects privately, then borrows the receiver's existing objects read-only. Stock Git checks candidate connectivity and proves a Git fast-forward; a native ancestry comparison alone would not suffice across import anchors. The Git walk can traverse the full candidate history, beyond AVC's bounded native projection. AVC retains the exact publication intent before rechecking the receiver and installing any missing candidate objects there. Once those objects are present, Git locks the named ref, checks the exact old OID and confirms the ref is direct while locked before committing. No other Git ref, native name, selection or worktree is advanced. Ordinary concurrent Git writers are subject to the same ref lock; the old-OID lease cannot detect an intervening change that returned the ref to that exact OID.
 
@@ -293,9 +303,9 @@ avc --experimental git --https-auth push --upstream upstream/main --revision "$r
   --expected-generation 1 --expected-commit "$old_oid" --request-key publish-main
 ```
 
-Network push requires a smart HTTPS SHA-1 server that implements Git's old-OID ref transaction. It fetches the **complete bound branch history** into a temporary Git store and independently proves the candidate is a distinct fast-forward of the pinned tip. There is no size bound on Git's transfer; this is not the workflow for partial repositories. AVC then sends one exact refspec with an explicit `--force-with-lease=<ref>:<old-oid>`; the lease is an equality check, not permission for non-fast-forward publication. The server owns branch policy and the atomic update. An advertised symbolic branch refuses; unlike local bare publication, the client cannot lock or verify ref type inside the server transaction. Dumb HTTP reads of history and WebDAV push fallback are disabled. SSH, interactive authentication, OAuth flows and non-Unix publication are not implemented.
+Network push requires a smart HTTPS SHA-1 server that implements Git's old-OID ref transaction. It fetches the **complete bound branch history** into a temporary Git store and independently proves the candidate is based on the pinned tip. There is no size bound on Git's transfer; this is not the workflow for partial repositories. AVC then sends one exact refspec with `--force-with-lease=<ref>:<old-oid>` for a distinct fast-forward or `--force-with-lease=<ref>:` for creation. The lease is a check for equality or absence, not permission to overwrite history. The server owns branch policy and the atomic update. An advertised symbolic branch refuses; unlike local bare publication, the client cannot lock or verify ref type inside the server transaction. Dumb HTTP reads of history and WebDAV push fallback are disabled. SSH, interactive authentication, OAuth flows and non-Unix publication are not implemented.
 
-The same durable intent governs local and network publication. Only a successful Git fast-forward status for the exact refspec is acknowledged; “already up to date” is not evidence that this request wrote anything. Retrying a pending HTTPS intent performs a read-only ref query, using credentials if supplied. A flush or connection failure never authorizes resubmission. Acknowledged retries and `avc receipt KEY` need neither credentials nor network.
+The same durable intent governs local and network publication. Only a successful Git fast-forward or new-branch status (matching the requested operation and exact refspec) is acknowledged. “Already up to date” is not evidence that this request wrote anything. Retrying a pending HTTPS intent performs a read-only ref query, using credentials if supplied. A flush or connection failure never authorizes resubmission. Acknowledged retries and `avc receipt KEY` need neither credentials nor network.
 
 ## Exchange lightweight tags
 

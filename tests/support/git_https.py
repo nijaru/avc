@@ -86,23 +86,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if receive:
             with (controls / "receive-count").open("ab") as log:
                 log.write(b"1\n")
-            race = controls / "race-oid"
-            if race.exists():
-                competing = race.read_text().strip()
-                race.unlink()
-                subprocess.run(
-                    [
-                        "git",
-                        "--git-dir",
-                        str(root / "foreign.git"),
-                        "update-ref",
-                        "refs/heads/main",
-                        competing,
-                    ],
-                    env=git_env,
-                    check=True,
-                    capture_output=True,
-                )
+            for marker, branch in (
+                ("race-oid", "refs/heads/main"),
+                ("race-topic-oid", "refs/heads/topic"),
+            ):
+                race = controls / marker
+                if race.exists():
+                    competing = race.read_text().strip()
+                    race.unlink()
+                    subprocess.run(
+                        ["git", "--git-dir", str(root / "foreign.git"), "update-ref", branch, competing],
+                        env=git_env,
+                        check=True,
+                        capture_output=True,
+                    )
         response = subprocess.run(
             ["git", "http-backend"],
             check=False,

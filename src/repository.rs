@@ -42,7 +42,7 @@ pub const MAX_OBJECTS: usize = 100_000;
 const MAX_REQUEST_BYTES: usize = 1024;
 const APPLICATION_ID: i64 = 0x41564331;
 // Native peer receipts do not change the portable history framing.
-const SCHEMA_VERSION: i64 = 65;
+const SCHEMA_VERSION: i64 = 66;
 const PRIMARY_WORKTREE: i64 = 1;
 
 mod backup;
@@ -64,7 +64,7 @@ use worktree::OpenTarget;
 mod git_bridge;
 pub use git_bridge::GitOrigin;
 mod git_push;
-pub use git_push::{GitPushObservation, GitPushReceipt, GitPushResult};
+pub use git_push::{GitPushObservation, GitPushReceipt, GitPushRequest, GitPushResult};
 mod git_update;
 pub use git_update::{GitBranchUpdate, GitReplayBase, GitUpdateMode, GitUpdateReplay};
 mod history;
@@ -1680,6 +1680,9 @@ CREATE TABLE operations (
     push_generation INTEGER CHECK(push_generation > 0),
     push_revision BLOB REFERENCES objects(id) CHECK(length(push_revision) = 33 AND substr(push_revision, 1, 1) = X'05'),
     push_oid BLOB CHECK(length(push_oid) = 21 AND substr(push_oid, 1, 1) = X'01'),
+    push_create_branch TEXT COLLATE BINARY CHECK(push_create_branch IS NULL OR
+        (kind = 'push-git' AND substr(push_create_branch, 1, 11) = 'refs/heads/' AND
+         length(CAST(push_create_branch AS BLOB)) BETWEEN 12 AND 1024)),
     worktree INTEGER REFERENCES worktrees(worktree),
     branch_name TEXT COLLATE BINARY CHECK(length(CAST(branch_name AS BLOB)) BETWEEN 1 AND 1024),
     shelf_donor TEXT REFERENCES branch_switches(request_key) CHECK((kind = 'shelf-prepare') = (shelf_donor IS NOT NULL)),
@@ -1798,9 +1801,13 @@ CREATE TABLE git_push_acks (
 ) STRICT;
 CREATE TRIGGER git_push_target BEFORE INSERT ON operations
 WHEN NEW.kind = 'push-git' AND NOT EXISTS (
-    SELECT 1 FROM operations WHERE ref_name = NEW.push_name AND after_ref_generation = NEW.push_generation
-        AND kind IN ('track-git', 'refresh-git') AND git_commit != NEW.push_oid
-) BEGIN SELECT RAISE(ABORT, 'Git push requires a tracked observation and a distinct candidate'); END;
+    SELECT 1 FROM operations observed JOIN operations binding ON binding.ref_name = observed.ref_name
+        AND binding.kind = 'track-git' AND binding.after_ref_generation = 1
+    WHERE observed.ref_name = NEW.push_name AND observed.after_ref_generation = NEW.push_generation
+        AND observed.kind IN ('track-git', 'refresh-git')
+        AND CASE WHEN NEW.push_create_branch IS NULL THEN observed.git_commit != NEW.push_oid
+                 ELSE NEW.push_create_branch != binding.git_branch END
+) BEGIN SELECT RAISE(ABORT, 'Git push requires a tracked observation and a distinct candidate or destination'); END;
 CREATE TRIGGER git_push_ack_scope BEFORE INSERT ON git_push_acks
 WHEN NOT EXISTS (SELECT 1 FROM operations WHERE request_key = NEW.request_key AND kind = 'push-git')
 BEGIN SELECT RAISE(ABORT, 'Git push acknowledgement has no intent'); END;

@@ -1216,6 +1216,13 @@ fn actual_cli_roundtrip_guards_mutations_and_reports_foreign_scope() {
     assert_eq!(log.matches("Revision: ").count(), 1);
     assert!(log.contains("Boundary: Git import (native history stops here)"));
     assert!(!log.contains("Parent: "));
+    let scoped_log = success(
+        cli_command(dir.path(), &["log", "--path", "not-in-snapshot"])
+            .env("PATH", "")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(scoped_log, log);
     let bytes = dir.path().join("supplier");
     fs::write(&bytes, b"native CLI\r\n").unwrap();
     success(cli(

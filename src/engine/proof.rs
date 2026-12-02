@@ -64,6 +64,7 @@ impl Engine {
                 Ok::<_, Error>(node.clone())
             },
             |_| {},
+            PathRead::Proof,
         )?;
         Ok((entry, payloads))
     }
@@ -159,6 +160,7 @@ fn verify_witness(base: Id, path: &[Vec<u8>], payloads: &[Vec<u8>]) -> Result<(E
             decode_path_node(id, bytes)
         },
         |frame| route.push(frame),
+        PathRead::Proof,
     )?;
     if payloads.next().is_some() {
         return Err(invalid("surplus map nodes in path proof"));
@@ -183,7 +185,23 @@ pub(crate) fn read_path_scoped<E: From<Error>>(
     path: &[Vec<u8>],
     load: impl FnMut(Id) -> std::result::Result<Node, E>,
 ) -> std::result::Result<Entry, E> {
-    trace(base, path, load, |_| {})
+    trace(base, path, load, |_| {}, PathRead::Proof)
+}
+
+/// Compare authored path bindings, not file bytes. An ordinary non-map
+/// ancestor cannot contain descendants; a conflict leaves them unknown.
+pub(crate) fn read_history_binding<E: From<Error>>(
+    base: Id,
+    path: &[Vec<u8>],
+    load: impl FnMut(Id) -> std::result::Result<Node, E>,
+) -> std::result::Result<Entry, E> {
+    trace(base, path, load, |_| {}, PathRead::History)
+}
+
+#[derive(Clone, Copy)]
+enum PathRead {
+    Proof,
+    History,
 }
 
 fn trace<E: From<Error>>(
@@ -191,6 +209,7 @@ fn trace<E: From<Error>>(
     path: &[Vec<u8>],
     mut load: impl FnMut(Id) -> std::result::Result<Node, E>,
     mut observe: impl FnMut(Frame),
+    read: PathRead,
 ) -> std::result::Result<Entry, E> {
     validate_nonempty(path)?;
     let mut map = base;
@@ -245,10 +264,14 @@ fn trace<E: From<Error>>(
             observe(Frame { node, slot });
             break entry;
         };
+        let at_target = index + 1 == path.len();
         match entry {
-            Entry::Conflict(id) => return Err(Error::Conflict(id).into()),
-            _ if index + 1 == path.len() => return Ok(entry),
+            Entry::Conflict(id) if !at_target || matches!(read, PathRead::Proof) => {
+                return Err(Error::Conflict(id).into());
+            }
+            _ if at_target => return Ok(entry),
             Entry::Directory(id) => map = id,
+            _ if matches!(read, PathRead::History) => return Ok(Entry::Absent),
             _ => return Err(invalid("non-directory ancestor").into()),
         }
     }

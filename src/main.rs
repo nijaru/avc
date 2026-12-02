@@ -1152,6 +1152,9 @@ struct Log {
     /// Omit this exact revision and its native ancestors; implies --all-parents.
     #[usage(long)]
     exclude: Option<Id>,
+    /// Show changes to this exact project-relative path compared with the first parent.
+    #[usage(long)]
+    path: Option<String>,
     /// Maximum number of revisions to display.
     #[usage(long, default = "20")]
     limit: usize,
@@ -4172,7 +4175,16 @@ fn run(cli: CommandLine) -> Result<()> {
                 args.revision
             };
             let graph = args.all_parents || args.exclude.is_some();
-            let records = if graph {
+            let scoped = args.path.is_some();
+            let records = if let Some(path) = args.path.as_deref() {
+                repo.log_path(
+                    start,
+                    args.exclude,
+                    args.all_parents,
+                    &source_path(Some(path))?,
+                    args.limit,
+                )?
+            } else if graph {
                 repo.log_graph(start, args.exclude, args.limit)?
             } else {
                 repo.log(start, args.limit)?
@@ -4192,7 +4204,8 @@ fn run(cli: CommandLine) -> Result<()> {
                     revision.time_ns,
                     revision.timezone_minutes
                 )?;
-                if graph && revision.git_origin.is_some() && revision.parents.is_empty() {
+                if (graph || scoped) && revision.git_origin.is_some() && revision.parents.is_empty()
+                {
                     writeln!(output, "Boundary: Git import (native history stops here)")?;
                 }
                 for parent in revision.parents {

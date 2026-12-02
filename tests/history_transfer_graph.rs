@@ -89,6 +89,10 @@ fn native_merge_graph_preserves_parents_and_conflicts_through_transfer_amend_and
             .collect::<Vec<_>>(),
         vec![head, first]
     );
+    assert!(
+        repo.log_path(Some(head), None, false, &[b"f".to_vec()], 10)
+            .is_err()
+    );
     let loaded = repo.load_root(head).unwrap();
     assert_eq!(loaded.object(conflict_id).unwrap(), &conflict);
     assert!(loaded.object(second).is_ok());
@@ -133,6 +137,151 @@ fn native_merge_graph_preserves_parents_and_conflicts_through_transfer_amend_and
     let undo = repo.undo("amend", 2, "undo").unwrap();
     assert_eq!((undo.after.root, undo.after.revision), (left, Some(head)));
     repo.load_root(head).unwrap();
+}
+
+#[test]
+fn path_log_filters_exact_bindings_without_reading_file_payloads() {
+    use std::{fs, process::Command};
+    let mut engine = Engine::new();
+    let empty = engine.empty().unwrap();
+    let blob = engine.blob(b"same file bytes".to_vec()).unwrap();
+    let mut dir = |executable| {
+        engine
+            .edit(
+                empty,
+                &[Edit {
+                    path: vec![b"file".to_vec()],
+                    expected: Entry::Absent,
+                    value: Entry::File { blob, executable },
+                }],
+            )
+            .unwrap()
+    };
+    let ordinary = dir(false);
+    let executable = dir(true);
+    let mut root = |entry, unrelated| {
+        let mut edits = vec![Edit {
+            path: vec![b"dir".to_vec()],
+            expected: Entry::Absent,
+            value: entry,
+        }];
+        if unrelated {
+            edits.push(Edit {
+                path: vec![b"note".to_vec()],
+                expected: Entry::Absent,
+                value: Entry::File {
+                    blob,
+                    executable: false,
+                },
+            });
+        }
+        engine.edit(empty, &edits).unwrap()
+    };
+    let a = root(Entry::Directory(ordinary), false);
+    let b = root(Entry::Directory(ordinary), true);
+    let c = root(Entry::Directory(executable), false);
+    let d = root(
+        Entry::File {
+            blob,
+            executable: false,
+        },
+        false,
+    );
+    let e = root(
+        Entry::File {
+            blob,
+            executable: false,
+        },
+        true,
+    );
+    let mut records: BTreeMap<_, _> = engine
+        .objects()
+        .map(|(id, o)| (id, o.encode().unwrap()))
+        .collect();
+    let mut revision = |root, parents, change| {
+        let obj = Object::Revision(Revision {
+            root,
+            parents,
+            change: [change; 16],
+            author: "Ada".into(),
+            message: "path fixture".into(),
+            time_ns: 0,
+            timezone_minutes: 0,
+            git_origin: None,
+        });
+        let id = obj.id().unwrap();
+        records.insert(id, obj.encode().unwrap());
+        id
+    };
+    let base = revision(a, vec![], 1);
+    let note = revision(b, vec![base], 2);
+    let mode = revision(c, vec![base], 3);
+    let merge = revision(c, vec![note, mode], 4);
+    let removal = revision(d, vec![merge], 5);
+    let tip = revision(e, vec![removal], 6);
+    records.remove(&empty);
+    let temp = tempfile::tempdir().unwrap();
+    let mut repo = Repository::init(temp.path()).unwrap();
+    repo.import_history(literal(e, tip, &records).as_slice(), "seed")
+        .unwrap();
+    let selection = repo.status().unwrap();
+    fs::write(temp.path().join("dir"), b"live file, not the authored path").unwrap();
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_avc"))
+            .current_dir(temp.path())
+            .env("PATH", "")
+            .args(["log", "--path", "dir/file"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let ids = |args: &[&str]| -> Vec<Id> {
+        let result = cli(args);
+        assert!(result.status.success(), "{result:?}");
+        String::from_utf8(result.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix("Revision: ")
+                    .map(|id| id.parse().unwrap())
+            })
+            .collect()
+    };
+    assert_eq!(ids(&[]), [removal, merge, base]);
+    assert_eq!(ids(&["--limit", "1"]), [removal]);
+    assert_eq!(ids(&["--all-parents"]), [removal, merge, mode, base]);
+    assert_eq!(ids(&["--exclude", &mode.to_string()]), [removal, merge]);
+    assert_eq!(
+        ids(&["--exclude", &note.to_string()]),
+        [removal, merge, mode]
+    );
+    assert_eq!(repo.status().unwrap(), selection);
+    assert_eq!(
+        fs::read(temp.path().join("dir")).unwrap(),
+        b"live file, not the authored path"
+    );
+    let db = rusqlite::Connection::open(temp.path().join(".avc/store.sqlite")).unwrap();
+    db.execute_batch("DROP TRIGGER objects_no_delete").unwrap();
+    let remove = |id: Id| {
+        assert_eq!(
+            db.execute(
+                "DELETE FROM objects WHERE id = ?1",
+                [id.to_bytes().unwrap().as_slice()]
+            )
+            .unwrap(),
+            1
+        )
+    };
+    remove(blob);
+    assert!(repo.verify(tip).is_err());
+    assert_eq!(ids(&[]), [removal, merge, base]);
+    remove(ordinary);
+    let broken = cli(&[]);
+    assert!(
+        !broken.status.success() && broken.stdout.is_empty(),
+        "{broken:?}"
+    );
+    assert!(String::from_utf8_lossy(&broken.stderr).contains(&ordinary.to_string()));
 }
 
 #[test]

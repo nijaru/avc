@@ -6,7 +6,7 @@ mod merge;
 mod proof;
 pub use merge::{Candidate, MergeBudget, Merged};
 pub use proof::{ConditionalFileRoot, VerifiedFilePath, verify_absent_path};
-pub(crate) use proof::{decode_path_node, read_path_scoped};
+pub(crate) use proof::{decode_path_node, read_history_binding, read_path_scoped};
 
 pub type Path = Vec<Vec<u8>>;
 

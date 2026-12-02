@@ -283,6 +283,71 @@ impl Repository {
         exclude: Option<Id>,
         limit: usize,
     ) -> Result<Vec<(Id, Revision)>> {
+        self.log_graph_filtered(start, exclude, limit, None)
+    }
+
+    /// Filter authored history by changes to one exact path binding relative
+    /// to each revision's first parent. Reads map routes, not file payloads.
+    pub fn log_path(
+        &self,
+        start: Option<Id>,
+        exclude: Option<Id>,
+        all_parents: bool,
+        path: &[Vec<u8>],
+        limit: usize,
+    ) -> Result<Vec<(Id, Revision)>> {
+        self.ensure_idle()?;
+        crate::validate_path(path)?;
+        if path.is_empty() {
+            return Err(invalid("path history requires an exact nonempty path"));
+        }
+        let mut path = LogPath::new(&self.connection, path)?;
+        if all_parents || exclude.is_some() {
+            return self.log_graph_filtered(start, exclude, limit, Some(path));
+        }
+        if limit > MAX_OBJECTS {
+            return Err(Error::Limit("history records"));
+        }
+        let mut next = match start {
+            Some(id) => Some(id),
+            None => self.status()?.revision,
+        };
+        let mut seen = BTreeSet::new();
+        let mut records = Vec::new();
+        let mut total = 0;
+        let mut parent = None;
+        while let Some(id) = next {
+            if records.len() == limit {
+                break;
+            }
+            let revision = match parent.take() {
+                Some(revision) => revision,
+                None => self.read_log_record(id, &mut total)?,
+            };
+            if !seen.insert(id) {
+                return Err(invalid("revision ancestry cycle"));
+            }
+            next = revision.parents.first().copied();
+            if let Some(id) = next {
+                if seen.len() == MAX_OBJECTS {
+                    return Err(Error::Limit("history ancestry records"));
+                }
+                parent = Some(self.read_log_record(id, &mut total)?);
+            }
+            if path.changed(&revision, parent.as_ref().map(|revision| revision.root))? {
+                records.push((id, revision));
+            }
+        }
+        Ok(records)
+    }
+
+    fn log_graph_filtered(
+        &self,
+        start: Option<Id>,
+        exclude: Option<Id>,
+        limit: usize,
+        mut path: Option<LogPath<'_>>,
+    ) -> Result<Vec<(Id, Revision)>> {
         self.ensure_idle()?;
         if limit > MAX_OBJECTS {
             return Err(Error::Limit("history records"));
@@ -299,6 +364,7 @@ impl Repository {
             return Err(invalid("history requires a revision ID"));
         }
         let mut seen = BTreeMap::new();
+        let mut roots = BTreeMap::new();
         let mut total = 0;
         let mut records = Vec::new();
         // Excluded ancestry is closed under parents, so it can seed the
@@ -321,6 +387,9 @@ impl Repository {
                         }
                         seen.insert(id, LogState::Active);
                         let revision = self.read_log_record(id, &mut total)?;
+                        if path.is_some() {
+                            roots.insert(id, revision.root);
+                        }
                         // LIFO visits the last parent first. Reversing the
                         // postorder favors the first parent where edges allow.
                         let parents = revision.parents.clone();
@@ -337,8 +406,31 @@ impl Repository {
             }
         }
         records.reverse();
-        records.truncate(limit);
-        Ok(records)
+        if let Some(path) = &mut path {
+            let mut matches = Vec::new();
+            for (id, revision) in records {
+                if matches.len() == limit {
+                    break;
+                }
+                let parent = revision
+                    .parents
+                    .first()
+                    .map(|id| {
+                        roots
+                            .get(id)
+                            .copied()
+                            .ok_or_else(|| invalid("missing path history comparison root"))
+                    })
+                    .transpose()?;
+                if path.changed(&revision, parent)? {
+                    matches.push((id, revision));
+                }
+            }
+            Ok(matches)
+        } else {
+            records.truncate(limit);
+            Ok(records)
+        }
     }
 
     fn read_log_record(&self, id: Id, total: &mut usize) -> Result<Revision> {
@@ -348,6 +440,55 @@ impl Repository {
             return Err(invalid("history requires a revision ID"));
         };
         Ok(revision)
+    }
+}
+
+struct LogPath<'a> {
+    objects: rusqlite::Statement<'a>,
+    path: &'a [Vec<u8>],
+    bindings: BTreeMap<Id, Entry>,
+    visits: usize,
+    bytes: usize,
+}
+
+impl<'a> LogPath<'a> {
+    fn new(connection: &'a Connection, path: &'a [Vec<u8>]) -> Result<Self> {
+        Ok(Self {
+            objects: connection.prepare("SELECT length, payload FROM objects WHERE id = ?1")?,
+            path,
+            bindings: BTreeMap::new(),
+            visits: 0,
+            bytes: 0,
+        })
+    }
+
+    fn binding(&mut self, root: Id) -> Result<Entry> {
+        if let Some(entry) = self.bindings.get(&root) {
+            return Ok(entry.clone());
+        }
+        let entry = crate::engine::read_history_binding(root, self.path, |id| {
+            if self.visits == MAX_OBJECTS {
+                return Err(Error::Limit("path history map visits"));
+            }
+            self.visits += 1;
+            query_payload(&mut self.objects, id, |bytes| {
+                budget(&mut self.bytes, bytes.len())?;
+                Ok(crate::engine::decode_path_node(id, bytes)?)
+            })?
+            .ok_or(Error::MissingObject(id))
+        })?;
+        self.bindings.insert(root, entry.clone());
+        Ok(entry)
+    }
+
+    fn changed(&mut self, revision: &Revision, parent: Option<Id>) -> Result<bool> {
+        let here = self.binding(revision.root)?;
+        if let Some(root) = parent {
+            Ok(here != self.binding(root)?)
+        } else {
+            // An anchor is a visible boundary even when the path is absent.
+            Ok(revision.git_origin.is_some() || here != Entry::Absent)
+        }
     }
 }
 

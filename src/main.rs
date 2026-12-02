@@ -1898,8 +1898,6 @@ fn native_fetch(
     pull: Option<&BranchAdvanceBasis>,
 ) -> Result<RefReceipt> {
     let (peer, name) = (&route.peer, &route.name);
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let _ = pull;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some((target, remote)) = route.tls {
         let lease = target.reference(into)?;
@@ -1938,8 +1936,21 @@ fn native_fetch(
         project,
         into,
     )?;
-    Ok(Repository::fetch_native(
-        project, peer, name, into, source, expected, &key,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let authored_basis = pull.and_then(BranchAdvanceBasis::authored_revision);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let authored_basis = {
+        let _ = pull;
+        None
+    };
+    Ok(Repository::fetch_native_with_basis(
+        project,
+        peer,
+        (name, source),
+        into,
+        expected,
+        authored_basis,
+        &key,
     )?)
 }
 

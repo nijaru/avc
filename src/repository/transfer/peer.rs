@@ -1,4 +1,4 @@
-//! Explicit, complete-history exchange between trusted local native stores.
+//! Verified history exchange between independent native stores.
 use super::*;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::io::Seek;
@@ -16,6 +16,89 @@ fn spool(write: impl FnOnce(&mut File) -> Result<()>) -> Result<File> {
     write(&mut file)?;
     file.rewind()?;
     Ok(file)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+enum HistoryBody {
+    Archive(File),
+    Delta(File, Id),
+    Verified(blake3::Hash),
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl HistoryBody {
+    fn stage_local(
+        sender: &Repository,
+        history: history_stream::Export,
+        revision: Id,
+        offered: Option<Id>,
+    ) -> Result<Self> {
+        if let Some(offered) = offered {
+            if offered == revision {
+                return Ok(Self::Verified(history.descriptor()?));
+            }
+            if let Some(base) = history.delta_base(sender, offered)? {
+                let file = spool(|file| history.write_delta(sender, file, base))?;
+                return Ok(Self::Delta(file, offered));
+            }
+        }
+        Ok(Self::Archive(spool(|file| history.write(sender, file))?))
+    }
+
+    fn receive(
+        self,
+        repo: &mut Repository,
+        tip_and_offer: (Id, Option<Id>),
+        name: &RefName,
+        expected: Option<RefValue>,
+        key: &str,
+        check_endpoint: impl FnOnce() -> Result<()>,
+    ) -> Result<RefReceipt> {
+        let (revision, offered) = tip_and_offer;
+        if expected
+            .is_some_and(|tip| tip.generation == 0 || tip.revision.kind != crate::REVISION_KIND)
+        {
+            return Err(invalid("native exchange requires a valid reference lease"));
+        }
+        match self {
+            Self::Archive(file) => {
+                if expected.is_none()
+                    && let Some(base) = offered
+                {
+                    // The full importer can check a prior incoming tip, but
+                    // not an authored basis offered on the first pull.
+                    history_stream::Export::authored(repo, base)?;
+                }
+                check_endpoint()?;
+                repo.receive_peer_history(file, name, revision, expected, key)
+            }
+            Self::Delta(file, base) => {
+                let delta = history_stream::delta::Delta::read(file, base, revision)?;
+                check_endpoint()?;
+                delta.receive(repo, name, expected, key)
+            }
+            Self::Verified(digest) => {
+                check_request_key(key)?;
+                if expected.is_some_and(|tip| tip.revision != revision) {
+                    return Err(invalid("verified peer history does not own the leased tip"));
+                }
+                let local = history_stream::Export::authored(repo, revision)?.descriptor()?;
+                if local != digest {
+                    return Err(invalid("peer history custody differs from local custody"));
+                }
+                check_endpoint()?;
+                repo.publish_reference(
+                    RefUpdate {
+                        name,
+                        lease: expected.map_or(RefLease::Generation(0), RefLease::Exact),
+                        operation: RefOperation::SyncHistory { revision },
+                        key,
+                    },
+                    |_| Ok(revision),
+                )
+            }
+        }
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -171,20 +254,55 @@ impl Repository {
         expected: Option<RefValue>,
         request_key: &str,
     ) -> Result<RefReceipt> {
+        Self::fetch_native_with_basis(local, peer, (from, pin), into, expected, None, request_key)
+    }
+
+    /// Like `fetch_native`, with an exact authored basis for an initial pull.
+    /// An existing incoming lease always takes precedence over the basis.
+    pub fn fetch_native_with_basis(
+        local: &Path,
+        peer: &Path,
+        source: (&RefName, RefValue),
+        into: &RefName,
+        expected: Option<RefValue>,
+        authored_basis: Option<Id>,
+        request_key: &str,
+    ) -> Result<RefReceipt> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
+            let (from, pin) = source;
+            let offered = expected.map(|tip| tip.revision).or(authored_basis);
             let endpoints = Endpoints::resolve(local, peer)?;
             let sender = Self::open_for_inspection(&endpoints.peer)?;
-            let history = spool(|file| sender.write_named_history(from, pin, file))?;
+            let history = HistoryBody::stage_local(
+                &sender,
+                sender.prepare_named_history(from, pin)?,
+                pin.revision,
+                offered,
+            )?;
             drop(sender);
             endpoints.check()?;
             let mut destination = Self::open(&endpoints.local)?;
-            endpoints.check()?;
-            destination.receive_peer_history(history, into, pin.revision, expected, request_key)
+            history.receive(
+                &mut destination,
+                (pin.revision, offered),
+                into,
+                expected,
+                request_key,
+                || endpoints.check(),
+            )
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            let _ = (local, peer, from, into, pin, expected, request_key);
+            let _ = (
+                local,
+                peer,
+                source,
+                into,
+                expected,
+                authored_basis,
+                request_key,
+            );
             Err(invalid("local native fetch requires Linux or macOS"))
         }
     }
@@ -203,12 +321,24 @@ impl Repository {
         {
             let endpoints = Endpoints::resolve(local, peer)?;
             let sender = Self::open_for_inspection(&endpoints.local)?;
-            let history = spool(|file| sender.write_authored_history(revision, file))?;
+            let offered = expected.map(|tip| tip.revision);
+            let history = HistoryBody::stage_local(
+                &sender,
+                history_stream::Export::authored(&sender, revision)?,
+                revision,
+                offered,
+            )?;
             drop(sender);
             endpoints.check()?;
             let mut destination = Self::open(&endpoints.peer)?;
-            endpoints.check()?;
-            destination.receive_peer_history(history, into, revision, expected, request_key)
+            history.receive(
+                &mut destination,
+                (revision, offered),
+                into,
+                expected,
+                request_key,
+                || endpoints.check(),
+            )
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
@@ -259,6 +389,92 @@ mod tests {
         assert!(bytes.is_empty());
         repo.write_named_history(&name, after, &mut bytes).unwrap();
         assert!(!bytes.is_empty());
+    }
+
+    #[test]
+    fn local_exchange_stages_only_missing_records_and_refuses_damaged_custody() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("sender");
+        let destination = root.path().join("receiver");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&destination).unwrap();
+        let mut sender = Repository::init(&source).unwrap();
+        let receiver = Repository::init(&destination).unwrap();
+        let name = "main".parse().unwrap();
+        let asset = vec![b'x'; 256 * 1024];
+        fs::write(source.join("asset"), &asset).unwrap();
+        let scope = CaptureScope::recursive(&source, vec![vec![b"asset".to_vec()]]).unwrap();
+        let generation = sender.status().unwrap().generation;
+        let captured = sender.capture(&scope, generation, "capture").unwrap();
+        let first = sender
+            .commit("Ada", "first", captured.after.generation, "first")
+            .unwrap()
+            .after;
+        let base = first.revision.unwrap();
+        let seeded =
+            Repository::push_native(&source, &destination, &name, base, None, "seed").unwrap();
+        let stage = |revision, offer| {
+            HistoryBody::stage_local(
+                &sender,
+                history_stream::Export::authored(&sender, revision).unwrap(),
+                revision,
+                offer,
+            )
+            .unwrap()
+        };
+        assert!(matches!(stage(base, Some(base)), HistoryBody::Verified(_)));
+        assert!(
+            matches!(stage(base, None), HistoryBody::Archive(file) if file.metadata().unwrap().len() > asset.len() as u64)
+        );
+        let tip = sender
+            .commit("Ada", "second", first.generation, "second")
+            .unwrap()
+            .after
+            .revision
+            .unwrap();
+        let delta = HistoryBody::stage_local(
+            &sender,
+            history_stream::Export::authored(&sender, tip).unwrap(),
+            tip,
+            Some(base),
+        )
+        .unwrap();
+        assert!(
+            matches!(delta, HistoryBody::Delta(file, id) if id == base && file.metadata().unwrap().len() < 2048)
+        );
+        let push = |id, key| {
+            Repository::push_native(&source, &destination, &name, id, Some(seeded.after), key)
+        };
+        let same = push(base, "same").unwrap();
+        assert_eq!(same.after.generation, seeded.after.generation + 1);
+        assert_eq!(push(base, "same").unwrap(), same);
+        assert!(matches!(
+            push(tip, "stale"),
+            Err(Error::StaleReference { .. })
+        ));
+        assert!(receiver.revision(tip).is_err());
+        assert!(receiver.receipt("stale").unwrap().is_none());
+
+        let blob = Id::hash(crate::BLOB_KIND, &asset).unwrap();
+        // Model a damaged store out of band; normal AVC never deletes object rows.
+        receiver
+            .connection
+            .execute_batch("DROP TRIGGER objects_no_delete")
+            .unwrap();
+        receiver
+            .connection
+            .execute(
+                "DELETE FROM objects WHERE id = ?1",
+                [blob.to_bytes().unwrap().as_slice()],
+            )
+            .unwrap();
+        assert!(matches!(push(base, "same"), Err(Error::MissingObject(id)) if id == blob));
+        assert!(
+            matches!(Repository::push_native(&source, &destination, &name, tip, Some(same.after), "damaged"), Err(Error::MissingObject(id)) if id == blob)
+        );
+        assert_eq!(receiver.reference(&name).unwrap(), Some(same.after));
+        assert!(receiver.receipt("damaged").unwrap().is_none());
+        assert!(receiver.revision(tip).is_err());
     }
 
     #[test]

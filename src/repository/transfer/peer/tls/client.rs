@@ -415,12 +415,6 @@ impl PullHistory {
     }
 }
 
-enum HistoryBody {
-    Archive(File),
-    Delta(File, Id),
-    Verified(blake3::Hash),
-}
-
 async fn read_history(
     response: Response<h2::RecvStream>,
     name: &RefName,
@@ -524,41 +518,14 @@ impl NativeFetchTarget {
         expected: Option<RefValue>,
         key: &str,
     ) -> Result<RefReceipt> {
-        let revision = history.pin.revision;
-        let mut repo = self.0.open(true)?;
-        match history.body {
-            HistoryBody::Archive(file) => {
-                if expected.is_none()
-                    && let Some(base) = history.offered
-                {
-                    // An initial branch offer has no incoming ref for the full importer to check.
-                    history_stream::Export::authored(&repo, base)?;
-                }
-                repo.receive_peer_history(file, name, revision, expected, key)
-            }
-            HistoryBody::Delta(file, base) => {
-                history_stream::delta::Delta::read(file, base, revision)?
-                    .receive(&mut repo, name, expected, key)
-            }
-            HistoryBody::Verified(digest) => {
-                check_request_key(key)?;
-                if expected.is_some_and(|tip| tip.revision != revision) {
-                    return Err(invalid("verified peer history does not own the leased tip"));
-                }
-                let update = RefUpdate {
-                    name,
-                    lease: expected.map_or(RefLease::Generation(0), RefLease::Exact),
-                    operation: RefOperation::SyncHistory { revision },
-                    key,
-                };
-                let local = history_stream::Export::authored(&repo, revision)?.descriptor()?;
-                if local != digest {
-                    return Err(invalid("peer history custody differs from local custody"));
-                }
-                self.0.check()?;
-                repo.publish_reference(update, |_| Ok(revision))
-            }
-        }
+        history.body.receive(
+            &mut self.0.open(true)?,
+            (history.pin.revision, history.offered),
+            name,
+            expected,
+            key,
+            || self.0.check(),
+        )
     }
 
     pub fn receive(

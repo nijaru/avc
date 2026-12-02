@@ -171,6 +171,16 @@ fn independent_native_clone_push_fetch_and_advance_use_no_git() {
 
     let fresh = root.join("fresh");
     ok(&root, &["--experimental", "clone", "holder", "fresh"]);
+    let fresh_repo = Repository::open(&fresh).unwrap();
+    let incoming = "incoming/main".parse().unwrap();
+    let unchanged = fresh_repo.status().unwrap();
+    assert!(fresh_repo.reference(&incoming).unwrap().is_none());
+    assert!(ok(&fresh, &["--experimental", "pull", "../holder"]).contains("already contains"));
+    let first_pull = fresh_repo.reference(&incoming).unwrap().unwrap();
+    assert_eq!((first_pull.revision, first_pull.generation), (b, 1));
+    assert_eq!(fresh_repo.status().unwrap(), unchanged);
+    assert_eq!(fs::read(fresh.join("a")).unwrap(), b"second version");
+
     let d = commit(&editor, "third version");
     let d_id = d.to_string();
     ok(&editor, &["--experimental", "push", "../holder"]);
@@ -185,16 +195,9 @@ fn independent_native_clone_push_fetch_and_advance_use_no_git() {
             "incoming/main",
         ],
     );
-    let fresh_repo = Repository::open(&fresh).unwrap();
     assert_eq!(fresh_repo.status().unwrap().revision, Some(b));
-    assert_eq!(
-        fresh_repo
-            .reference(&"incoming/main".parse().unwrap())
-            .unwrap()
-            .unwrap()
-            .revision,
-        d
-    );
+    let fetched = fresh_repo.reference(&incoming).unwrap().unwrap();
+    assert_eq!((fetched.revision, fetched.generation), (d, 2));
     assert_eq!(fs::read(fresh.join("a")).unwrap(), b"second version");
     ok(&fresh, &["--experimental", "branch", "advance", &d_id]);
     assert_eq!(fs::read(fresh.join("a")).unwrap(), b"third version");
@@ -218,7 +221,6 @@ fn independent_native_clone_push_fetch_and_advance_use_no_git() {
         fs::read(colleague.join("a")).unwrap(),
         b"independent version"
     );
-    let incoming = "incoming/main".parse().unwrap();
     assert_eq!(peer_repo.reference(&incoming).unwrap().unwrap().revision, d);
     let unchanged = peer_repo.status().unwrap();
     let merge_key = "local-00000000000000000000000000000023";

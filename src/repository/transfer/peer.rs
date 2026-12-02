@@ -7,7 +7,8 @@ use std::io::Seek;
 mod tls;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use tls::{
-    NativeFetchTarget, NativePeerBinding, NativePublication, PullHistory, TlsPeer, serve_native,
+    NativeFetchTarget, NativePeerBinding, NativePublication, NativeRefPage, PullHistory, TlsPeer,
+    serve_native,
 };
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

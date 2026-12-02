@@ -226,6 +226,156 @@ fn commit(path: &Path, data: &[u8], message: &str) -> Id {
 }
 
 #[test]
+fn discover_published_refs_before_cloning_without_git() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let holder = root.join("holder");
+    fs::create_dir(&holder).unwrap();
+    let mut repo = Repository::init(&holder).unwrap();
+    let revision = commit(&holder, b"released", "release");
+    repo.set_reference(&"main".parse().unwrap(), revision, 0, "publish-main")
+        .unwrap();
+    for i in 0..8 {
+        // Each valid name is 1024 bytes but needs 2046 bytes in a JSON string.
+        let name = format!("a{i}{}", "\\".repeat(1022)).parse().unwrap();
+        repo.set_reference(&name, revision, 0, &format!("publish-{i}"))
+            .unwrap();
+    }
+    let tag = "tags/v1".parse().unwrap();
+    repo.create_tag(&tag, revision, "publish-tag").unwrap();
+    repo.set_reference(&"topic/é".parse().unwrap(), revision, 0, "publish-topic")
+        .unwrap();
+    let expected = repo.references(None, 32).unwrap();
+    let before = repo.status().unwrap();
+    fs::write(holder.join("tracked"), b"unpublished").unwrap();
+
+    generate_ca(&root, "ca");
+    generate_leaf(&root, "holder", "serverAuth", "2");
+    generate_leaf(&root, "reader", "clientAuth", "3");
+    generate_leaf(&root, "writer", "clientAuth", "4");
+    generate_leaf(&root, "excluded", "clientAuth", "5");
+    for name in ["reader", "writer", "excluded"] {
+        fs::write(
+            root.join(format!("{name}.json")),
+            format!(r#"{{"ca":"ca.pem","certificate":"{name}.pem","key":"{name}.key"}}"#),
+        )
+        .unwrap();
+    }
+    let config = root.join("service.json");
+    fs::write(&config, r#"{"listen":"127.0.0.1:0","tls":{"ca":"ca.pem","certificate":"holder.pem","key":"holder.key"},"readers":["reader.pem"],"writers":["writer.pem"]}"#).unwrap();
+    let (_server, endpoint) = Server::start(&holder, &config);
+    let reader = TlsPeer::new(&endpoint, &root.join("reader.json")).unwrap();
+    let first = reader.references(None, 32).unwrap();
+    assert!(first.more && !first.refs.is_empty() && first.refs.len() < 8);
+    let reader = reader.bind_store(&first.store).unwrap();
+    let mut all = first.refs;
+    while all.len() < expected.len() {
+        let page = reader
+            .references(all.last().map(|entry| &entry.name), 32)
+            .unwrap();
+        assert_eq!(page.store, first.store);
+        assert!(!page.refs.is_empty());
+        all.extend(page.refs);
+        assert_eq!(page.more, all.len() < expected.len());
+    }
+    assert_eq!(all, expected);
+    let end = reader
+        .references(Some(&all.last().unwrap().name), 32)
+        .unwrap();
+    assert!(end.refs.is_empty() && !end.more);
+    let writer = TlsPeer::new(&endpoint, &root.join("writer.json")).unwrap();
+    assert_eq!(
+        writer.observe(&tag).unwrap().1,
+        repo.reference(&tag).unwrap()
+    );
+    for name in ["writer", "excluded"] {
+        let peer = TlsPeer::new(&endpoint, &root.join(format!("{name}.json"))).unwrap();
+        assert!(
+            peer.references(None, 20)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("access denied")
+        );
+    }
+    assert!(
+        reader
+            .references(None, 33)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("1..=32")
+    );
+
+    // Read-only onboarding does not require an AVC project or --experimental.
+    let page = success(
+        Command::new(env!("CARGO_BIN_EXE_avc"))
+            .current_dir(&root)
+            .env("PATH", "")
+            .args([
+                "ref",
+                "list",
+                "--peer",
+                &endpoint,
+                "--tls-config",
+                "reader.json",
+                "--store",
+                &first.store,
+                "--after",
+                "main",
+                "--limit",
+                "1",
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        page,
+        format!(
+            "store={} more=yes\nref=tags/v1 revision={revision} generation=1\n",
+            first.store
+        )
+    );
+    let clone = |store: &str| {
+        cli(&root)
+            .args([
+                "clone",
+                &endpoint,
+                "release-check",
+                "--tls-config",
+                "reader.json",
+                "--store",
+                store,
+                "--ref",
+                tag.as_str(),
+                "--revision",
+                &revision.to_string(),
+            ])
+            .output()
+            .unwrap()
+    };
+    let wrong = if first.store == "0".repeat(32) {
+        "1".repeat(32)
+    } else {
+        "0".repeat(32)
+    };
+    let rejected = clone(&wrong);
+    assert!(
+        !rejected.status.success()
+            && String::from_utf8_lossy(&rejected.stderr).contains("store does not match")
+    );
+    assert!(!root.join("release-check").exists());
+    success(clone(&first.store));
+    assert_eq!(
+        fs::read(root.join("release-check/tracked")).unwrap(),
+        b"released"
+    );
+    assert_eq!(repo.status().unwrap(), before);
+    assert_eq!(repo.references(None, 32).unwrap(), expected);
+    assert_eq!(fs::read(holder.join("tracked")).unwrap(), b"unpublished");
+}
+
+#[test]
 fn real_mtls_clone_fetch_pull_and_publish_without_git() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
@@ -844,6 +994,14 @@ fn configured_peer_streamlines_daily_sync_and_refuses_a_replacement_store() {
     let (_server, new_endpoint) = Server::start(&replacement, &config);
     assert_eq!(endpoint, new_endpoint);
     let before = target.reference(&incoming).unwrap();
+    let listing = TlsPeer::new(&endpoint, &root.join("client.json"))
+        .unwrap()
+        .bind_store(&binding.store)
+        .unwrap()
+        .references(None, 20)
+        .err()
+        .unwrap();
+    assert!(listing.to_string().contains("store does not match"));
     for action in ["fetch", "pull", "push"] {
         refuse(&[action], "store does not match");
         assert_eq!(target.reference(&incoming).unwrap(), before);

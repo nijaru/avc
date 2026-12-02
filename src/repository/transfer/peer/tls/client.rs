@@ -137,6 +137,54 @@ impl TlsPeer {
         })
     }
 
+    /// List a byte-ordered metadata page, without fetching objects.
+    pub fn references(&self, after: Option<&RefName>, limit: usize) -> Result<NativeRefPage> {
+        check_page_limit(limit)?;
+        let query = RefListQuery {
+            store: self.store.clone(),
+            after: after.map(|cursor| cursor.as_str().into()),
+            limit,
+        };
+        let body = encode(&query)?;
+        let answer: RefListReply = runtime()?.block_on(async {
+            timeout(SESSION, async {
+                let response = self.exchange(REFS, body, None, None).await?;
+                if response.status() == StatusCode::NOT_FOUND {
+                    return Err(invalid("native peer does not support reference listing"));
+                }
+                read_json_response(response).await
+            })
+            .await?
+        })?;
+        self.require_store(&answer.store)?;
+        if answer.refs.len() > limit || (answer.more && answer.refs.is_empty()) {
+            return Err(invalid("invalid native peer reference page length"));
+        }
+        let mut refs: Vec<NamedRef> = Vec::with_capacity(answer.refs.len());
+        for entry in answer.refs {
+            let name: RefName = entry.name.parse()?;
+            if refs
+                .last()
+                .map(|entry| &entry.name)
+                .or(after)
+                .is_some_and(|prev| prev >= &name)
+            {
+                return Err(invalid(
+                    "native peer reference page is not strictly ordered after the cursor",
+                ));
+            }
+            refs.push(NamedRef {
+                name,
+                value: entry.tip.try_into()?,
+            });
+        }
+        Ok(NativeRefPage {
+            store: answer.store,
+            refs,
+            more: answer.more,
+        })
+    }
+
     pub fn publication(&self, store: &str, key: &str) -> Result<NativePublication> {
         self.require_store(store)?;
         check_request_key(key)?;

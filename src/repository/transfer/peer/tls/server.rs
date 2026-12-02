@@ -141,9 +141,10 @@ impl Service {
         match route {
             ROUTE if read => self.history(request, respond, slot).await,
             REF => self.observe(request, respond, slot).await,
+            REFS if read => self.references(request, respond, slot).await,
             STATUS if write => self.status(request, respond, principal, slot).await,
             PUSH if write => self.publish(request, respond, principal, slot).await,
-            ROUTE | STATUS | PUSH => send_error(&mut respond, StatusCode::FORBIDDEN),
+            ROUTE | REFS | STATUS | PUSH => send_error(&mut respond, StatusCode::FORBIDDEN),
             _ => send_error(&mut respond, StatusCode::NOT_FOUND),
         }
     }
@@ -172,6 +173,72 @@ impl Service {
             Ok(Ok(reply)) => send_json_with(&mut respond, &reply, |response| {
                 response.header(PUBLISH_DELTA, "1")
             }),
+            _ => send_error(&mut respond, StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    }
+
+    async fn references(
+        &self,
+        request: Request<h2::RecvStream>,
+        mut respond: Responder,
+        slot: Arc<OwnedSemaphorePermit>,
+    ) -> Result<()> {
+        let (parts, body) = request.into_parts();
+        let query: RefListQuery = match read_json(&parts.headers, body).await {
+            Ok(query) => query,
+            Err(_) => return send_error(&mut respond, StatusCode::BAD_REQUEST),
+        };
+        let after = query
+            .after
+            .as_deref()
+            .map(str::parse::<RefName>)
+            .transpose();
+        let (Ok(after), Ok(())) = (after, check_page_limit(query.limit)) else {
+            return send_error(&mut respond, StatusCode::BAD_REQUEST);
+        };
+        if let Some(store) = &query.store {
+            if check_store(store).is_err() {
+                return send_error(&mut respond, StatusCode::BAD_REQUEST);
+            }
+            if *store != self.project.store {
+                return send_error(&mut respond, StatusCode::PRECONDITION_FAILED);
+            }
+        }
+        let project = self.project.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            let refs = project
+                .open(false)?
+                .references(after.as_ref(), query.limit + 1)?;
+            project.check()?;
+            let mut reply = RefListReply {
+                store: project.store,
+                refs: Vec::new(),
+                more: refs.len() > query.limit,
+            };
+            // Count the serialized entries, not their UTF-8 name lengths. The
+            // empty envelope with more=false is one byte longer than true.
+            let mut len = encode(&reply)?.len() + usize::from(reply.more);
+            for entry in refs.into_iter().take(query.limit) {
+                let wire = NamedRefWire {
+                    name: entry.name.as_str().into(),
+                    tip: entry.value.into(),
+                };
+                len += encode(&wire)?.len() + usize::from(!reply.refs.is_empty());
+                if len > MAX_CONTROL {
+                    reply.more = true;
+                    break;
+                }
+                reply.refs.push(wire);
+            }
+            if reply.more && reply.refs.is_empty() {
+                return Err(invalid("native peer reference does not fit on a page"));
+            }
+            Ok(reply)
+        })
+        .await;
+        match result {
+            Ok(Ok(reply)) => send_json(&mut respond, &reply),
             _ => send_error(&mut respond, StatusCode::INTERNAL_SERVER_ERROR),
         }
     }

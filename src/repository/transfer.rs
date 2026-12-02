@@ -37,7 +37,8 @@ mod peer;
 mod publication;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use peer::{
-    NativeFetchTarget, NativePeerBinding, NativePublication, PullHistory, TlsPeer, serve_native,
+    NativeFetchTarget, NativePeerBinding, NativePublication, NativeRefPage, PullHistory, TlsPeer,
+    serve_native,
 };
 
 struct Header {

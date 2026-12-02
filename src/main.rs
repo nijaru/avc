@@ -105,6 +105,9 @@ struct NativeClone {
     /// Client certificate, key and CA config for an avc+https:// peer.
     #[usage(long)]
     tls_config: Option<PathBuf>,
+    /// Require this exact TLS peer store ID, as printed by ref list --peer.
+    #[usage(long, requires("--tls-config"))]
+    store: Option<String>,
 }
 /// Fetch a native reference without touching working files.
 #[derive(Args)]
@@ -572,7 +575,7 @@ struct References {
 enum RefCommand {
     /// Inspect one name's current target and independent generation.
     Show(RefShow),
-    /// List names in exact UTF-8 byte order; each page is one metadata snapshot.
+    /// List published names locally or on an authenticated peer, one metadata page at a time.
     List(RefList),
     /// Create or move one mutable name without changing selected source/head.
     Set(RefSet),
@@ -590,8 +593,18 @@ struct RefList {
     /// Exclusive name cursor; it need not exist.
     #[usage(long)]
     after: Option<String>,
+    /// Maximum number of rows (1..=32 for a TLS peer).
     #[usage(long, default = "20")]
     limit: usize,
+    /// List a peer at avc+https://HOST:PORT instead of a local store.
+    #[usage(long, requires("--tls-config"))]
+    peer: Option<String>,
+    /// Client certificate, key and CA config.
+    #[usage(long, requires("--peer"))]
+    tls_config: Option<PathBuf>,
+    /// Require this exact peer store ID; use the same ID on subsequent pages.
+    #[usage(long, requires("--peer"))]
+    store: Option<String>,
 }
 #[derive(Args)]
 struct RefSet {
@@ -1734,6 +1747,37 @@ fn print_reference(name: &RefName, value: RefValue) -> Result<()> {
         value.generation
     )?;
     Ok(())
+}
+fn remote_ref_list(endpoint: &str, args: &RefList) -> Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let config = args
+            .tls_config
+            .as_deref()
+            .ok_or("ref list --peer requires --tls-config")?;
+        let after = args.after.as_deref().map(str::parse).transpose()?;
+        let peer = TlsPeer::new(endpoint, config)?;
+        let peer = if let Some(store) = &args.store {
+            peer.bind_store(store)?
+        } else {
+            peer
+        };
+        let page = peer.references(after.as_ref(), args.limit)?;
+        outln!(
+            "store={} more={}",
+            page.store,
+            if page.more { "yes" } else { "no" }
+        )?;
+        for named in page.refs {
+            print_reference(&named.name, named.value)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (endpoint, args);
+        Err("native TLS exchange requires Linux or macOS".into())
+    }
 }
 fn print_ref_receipt(receipt: &RefReceipt) -> Result<()> {
     let details = match &receipt.operation {
@@ -3465,11 +3509,16 @@ fn run(cli: CommandLine) -> Result<()> {
         let selected = if let Some(config) = &args.tls_config {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
-                TlsPeer::new(
+                let peer = TlsPeer::new(
                     args.peer.to_str().ok_or("native endpoint must be UTF-8")?,
                     config,
-                )?
-                .clone_history(&args.name, args.revision, &args.destination)?
+                )?;
+                let peer = if let Some(store) = &args.store {
+                    peer.bind_store(store)?
+                } else {
+                    peer
+                };
+                peer.clone_history(&args.name, args.revision, &args.destination)?
             }
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             {
@@ -3477,6 +3526,9 @@ fn run(cli: CommandLine) -> Result<()> {
                 return Err("native TLS exchange requires Linux or macOS".into());
             }
         } else {
+            if args.store.is_some() {
+                return Err("clone --store needs a TLS endpoint and --tls-config".into());
+            }
             Repository::clone_native(&args.peer, &args.name, args.revision, &args.destination)?
         };
         outln!(
@@ -3531,6 +3583,16 @@ fn run(cli: CommandLine) -> Result<()> {
     }
     if let Command::PushStatus(args) = &cli.command {
         return native_push_status(args);
+    }
+    if let Command::Ref(References {
+        command: RefCommand::List(args),
+    }) = &cli.command
+        && let Some(endpoint) = &args.peer
+    {
+        if cli.repository.is_some() {
+            return Err("ref list --peer does not use a local repository".into());
+        }
+        return remote_ref_list(endpoint, args);
     }
     let location = Project::locate(cli.repository)?;
     let project = &location.root;

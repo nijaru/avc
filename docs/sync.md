@@ -43,7 +43,7 @@ For a separate folder at that snapshot, run `avc --experimental clone ../shared 
 
 ## Share across machines
 
-`avc --experimental serve` serves one repository for native clone, fetch, pull, and push. Use a trusted filesystem on the server; clients do not open the server's database or working files. The service authenticates both ends with TLS 1.3 and HTTP/2. It uses only the specified CA files, and the server grants access to exact client leaf certificates. Readers can download any named ref and its owning ancestry. Writers can observe refs, create or fast-forward untracked native refs, and look up their own publication results. Put a certificate in both lists to grant both permissions. There is no path or per-ref authorization, Git, system credential lookup, redirect, or HTTP/1 fallback.
+`avc --experimental serve` serves one repository for native clone, fetch, pull, and push. Use a trusted filesystem on the server; clients do not open the server's database or working files. The service authenticates both ends with TLS 1.3 and HTTP/2. It uses only the specified CA files, and the server grants access to exact client leaf certificates. Readers can list published refs and download any named ref's owning ancestry. Writers can observe a named ref, create or fast-forward untracked native refs, and look up their own publication results. A write-only certificate cannot list refs. Put a certificate in both lists to grant both permissions. There is no path or per-ref authorization, Git, system credential lookup, redirect, or HTTP/1 fallback.
 
 Supply JSON configuration files explicitly. PEM paths are absolute or relative to the configuration file, and certificates are leaf-first if a chain is needed. Use provisioned certificates with `serverAuth` or `clientAuth` as appropriate; the endpoint's hostname or IP must match the server certificate. Bind only an address intended for the service. For example, this service config binds to loopback:
 
@@ -64,6 +64,7 @@ The client config contains its own TLS identity and the CA it trusts for the ser
 
 ```sh
 avc --repository /path/to/server/project --experimental serve --tls-config service.json
+avc ref list --peer avc+https://127.0.0.1:8742 --tls-config client.json
 avc --experimental clone avc+https://127.0.0.1:8742 colleague --tls-config client.json
 cd colleague
 avc --experimental peer add avc+https://127.0.0.1:8742 --tls-config ../client.json
@@ -73,6 +74,8 @@ avc --experimental pull    # fetch and advance the attached main branch
 # After authoring a commit on main:
 avc --experimental push
 ```
+
+You can list refs before cloning, from outside any project. This shows published names, revisions, and generations, not local editor branches or a proof that the objects are available. Use `clone --store STORE --ref NAME --revision REVISION` to require the listed store and revision. If the list prints `more=yes`, use `--after NAME` with the last returned name and `--store STORE` with the reported store ID. Each page is a separate observation; refs can change between pages.
 
 `peer add` authenticates the endpoint and records its exact store ID and ref (`main` unless you specify `--ref`). It records the absolute path to the TLS config, not the credentials themselves. Keep the config and private key outside tracked source and under your control. The default is shared by linked worktrees, but pull and push without arguments only operate from the attached branch of the configured name. `peer show` works offline and prints the incoming ref. `peer remove` forgets the binding without changing history or refs; a later binding to a different store or ref uses a different incoming name. Removing a binding does not cancel an exchange already in progress.
 

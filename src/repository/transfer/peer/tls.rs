@@ -27,6 +27,8 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 const ROUTE: &str = "/v1/history";
 const REF: &str = "/v1/ref";
+const REFS: &str = "/v1/refs";
+const MAX_REF_PAGE: usize = 32;
 const PUSH: &str = "/v1/publish";
 const STATUS: &str = "/v1/publication";
 const CONTROL: &str = "application/json";
@@ -115,6 +117,44 @@ struct VerifiedTip {
 struct RefReply {
     store: String,
     tip: Option<LeaseWire>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RefListQuery {
+    store: Option<String>,
+    after: Option<String>,
+    limit: usize,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct NamedRefWire {
+    name: String,
+    tip: LeaseWire,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RefListReply {
+    store: String,
+    refs: Vec<NamedRefWire>,
+    more: bool,
+}
+
+/// A single metadata snapshot of published names on the authenticated store.
+/// Another page may see different refs. This does not verify object availability.
+pub struct NativeRefPage {
+    pub store: String,
+    pub refs: Vec<NamedRef>,
+    pub more: bool,
+}
+
+fn check_page_limit(limit: usize) -> Result<()> {
+    if !(1..=MAX_REF_PAGE).contains(&limit) {
+        return Err(invalid("native peer reference page limit must be 1..=32"));
+    }
+    Ok(())
 }
 
 #[derive(Deserialize, Serialize)]

@@ -9,7 +9,7 @@ use avc::repository::{
     BranchAction, BranchLocation, BranchName, BranchNameChange, BranchNameReceipt, CaptureScope,
     GitPushObservation, GitPushReceipt, GitPushResult, GitUpdateMode, HunkSelection, RefName,
     RefOperation, RefReceipt, RefState, RefValue, Repository, Selection, SelectionReceipt,
-    WorkspacePathState,
+    SourceAt, WorkspacePathState,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use avc::repository::{NativeFetchTarget, NativePublication, TlsPeer, serve_native};
@@ -358,12 +358,30 @@ struct StatusArgs {
 /// Inspect exact source without a checkout. Omit path to list the root.
 #[derive(Args)]
 struct Show {
-    #[usage(long)]
+    /// Read an exact source root instead of the current saved source.
+    #[usage(long, conflicts("--revision"))]
     root: Option<Id>,
-    /// Read the exact bytes of a file or symlink term listed by this conflict.
+    /// Read the source of an exact authored revision.
     #[usage(long)]
+    revision: Option<Id>,
+    /// Read the exact bytes of a file or symlink term listed by this conflict.
+    #[usage(long, conflicts("--path-only"))]
     variant: Option<Id>,
+    /// Read one file or symlink; verify its map route and bytes, not the rest of the source.
+    #[usage(long)]
+    path_only: bool,
     path: Option<String>,
+}
+impl Show {
+    fn at(&self) -> SourceAt {
+        if let Some(revision) = self.revision {
+            SourceAt::Revision(revision)
+        } else if let Some(root) = self.root {
+            SourceAt::Root(root)
+        } else {
+            SourceAt::Saved
+        }
+    }
 }
 /// Review unsaved tracked edits, saved changes, or two exact sources.
 #[derive(Args)]
@@ -3669,6 +3687,12 @@ fn run(cli: CommandLine) -> Result<()> {
     let location = Project::locate(cli.repository)?;
     let project = &location.root;
     match &cli.command {
+        Command::Show(args) if args.path_only => {
+            let path = source_path(args.path.as_deref())?;
+            let bytes = Repository::inspect_source_leaf(project, args.at(), &path)?;
+            std::io::stdout().lock().write_all(&bytes)?;
+            return Ok(());
+        }
         Command::Serve(args) => {
             if !cli.experimental {
                 return Err("native TLS service requires --experimental".into());
@@ -4284,7 +4308,7 @@ fn run(cli: CommandLine) -> Result<()> {
             }
         }
         Command::Show(args) => {
-            let root = selected(&repo, args.root)?;
+            let root = repo.source_at(args.at())?;
             let engine = repo.load_root(root)?;
             let path = source_path(args.path.as_deref())?;
             let entry = engine.read(root, &path)?;

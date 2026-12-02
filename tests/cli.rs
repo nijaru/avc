@@ -22,6 +22,103 @@ fn success(project: &Path, args: &[&str]) -> Output {
     output
 }
 #[test]
+fn show_exact_file_checks_the_scope_it_names_without_scanning_live_files() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let ok = |args: &[&str]| success(root, args).stdout;
+    let refuse = |args: &[&str], expected: &str| {
+        let out = run(root, args);
+        let why = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && out.stdout.is_empty() && why.contains(expected),
+            "{args:?}: {out:?}"
+        );
+    };
+    ok(&["--experimental", "init"]);
+    fs::create_dir(root.join("nested")).unwrap();
+    fs::write(root.join("nested/file"), b"authored\0bytes\xff").unwrap();
+    fs::write(root.join("unrelated"), b"off path").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("../unrelated", root.join("nested/link")).unwrap();
+    ok(&[
+        "--experimental",
+        "commit",
+        "-m",
+        "base",
+        "--author",
+        "Ada",
+        "nested",
+        "unrelated",
+    ]);
+    let repo = Repository::open(root).unwrap();
+    let base = repo.status().unwrap();
+    let revision = base.revision.unwrap().to_string();
+    let root_id = base.root.to_string();
+    fs::write(root.join("nested/file"), b"saved bytes").unwrap();
+    ok(&["--experimental", "capture", "nested/file"]);
+    fs::write(root.join("nested/file"), b"later editor bytes").unwrap();
+
+    let exact = [
+        "show",
+        "nested/file",
+        "--revision",
+        &revision,
+        "--path-only",
+    ];
+    assert_eq!(ok(&exact), b"authored\0bytes\xff");
+    assert_eq!(
+        ok(&["show", "nested/file", "--revision", &revision]),
+        b"authored\0bytes\xff"
+    );
+    assert_eq!(
+        ok(&["show", "nested/file", "--root", &root_id, "--path-only"]),
+        b"authored\0bytes\xff"
+    );
+    assert_eq!(ok(&["show", "nested/file", "--path-only"]), b"saved bytes");
+    #[cfg(unix)]
+    assert_eq!(ok(&["show", "nested/link", "--path-only"]), b"../unrelated");
+    refuse(&["show", "--path-only"], "needs a file or symlink path");
+    refuse(
+        &["show", "nested", "--path-only"],
+        "requires a file or symlink",
+    );
+    refuse(&["show", "nested/missing", "--path-only"], "path is absent");
+    refuse(
+        &["show", "nested/file/inner", "--path-only"],
+        "non-directory ancestor",
+    );
+    refuse(
+        &["show", "--root", &root_id, "--revision", &revision],
+        "cannot be used",
+    );
+
+    let db = rusqlite::Connection::open(root.join(".avc/store.sqlite")).unwrap();
+    db.execute_batch("DROP TRIGGER objects_no_update").unwrap();
+    let damage = |id: avc::Id| {
+        assert_eq!(
+            db.execute(
+                "UPDATE objects SET payload = zeroblob(length) WHERE id = ?1",
+                [id.to_bytes().unwrap().as_slice()],
+            )
+            .unwrap(),
+            1
+        );
+    };
+    damage(avc::Id::hash(avc::BLOB_KIND, b"off path").unwrap());
+    assert_eq!(ok(&exact), b"authored\0bytes\xff");
+    refuse(
+        &["show", "nested/file", "--revision", &revision],
+        "hash mismatch",
+    );
+    refuse(&["verify", "--root", &root_id], "hash mismatch");
+    damage(avc::Id::hash(avc::BLOB_KIND, b"authored\0bytes\xff").unwrap());
+    refuse(&exact, "hash mismatch");
+    assert_eq!(ok(&["show", "nested/file", "--path-only"]), b"saved bytes");
+    damage(repo.status().unwrap().root);
+    refuse(&["show", "nested/file", "--path-only"], "hash mismatch");
+}
+
+#[test]
 fn cli_discovers_nearest_project_and_scopes_paths_from_subdirectories() {
     let project = tempfile::tempdir().unwrap();
     let root = project.path();

@@ -245,54 +245,43 @@ struct PreparedObservation {
 }
 
 fn compare_live(
-    engine: &mut Engine,
+    view: &mut crate::engine::ObservationView,
     root: Id,
     scope: &CaptureScope,
     discover: bool,
 ) -> Result<LiveStatus> {
-    let (observation, untracked) = if discover {
-        let directory = scope.directory().canonicalize()?;
-        let (observed, untracked) = crate::capture::observe_project(engine, root, &directory)?;
-        (observed, Some(untracked))
-    } else {
-        (observe_scope(engine, root, scope)?.0, None)
-    };
+    let directory = scope.directory().canonicalize()?;
+    let (observation, untracked) = crate::capture::observe_for_status(
+        view,
+        root,
+        &directory,
+        scope.paths(),
+        scope.mode(),
+        discover,
+    )?;
     Ok(LiveStatus {
-        differences: engine.diff(root, observation.root)?,
+        differences: view.diff_observed(root, observation.root)?,
         observed: crate::capture::report(&observation.witnesses)?,
-        untracked,
+        untracked: discover.then_some(untracked),
     })
 }
 
 impl Repository {
-    /// Verify both source closures under separate byte limits. Status needs
-    /// maps and authenticated blob identities, not the old file contents.
-    fn inspect_saved_changes(
+    /// Authenticate every retained owning record within its source's budget.
+    /// Only canonical metadata and blob identities survive the proof.
+    fn inspect_sources<const N: usize>(
         &self,
-        [head, selected]: [Id; 2],
-        live: Option<&Engine>,
+        roots: [Id; N],
         bounds: crate::engine::Limits,
-    ) -> Result<Vec<Difference>> {
-        use crate::engine::{GraphRecord, diff_verified_maps};
+    ) -> Result<crate::engine::ObservationView> {
         self.ensure_idle()?;
         let mut statement = self
             .connection
             .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
-        let checked = source_inventory::verify_sources([head, selected], bounds, |id| match live
-            .and_then(|basis| basis.admitted_object(id))
-        {
-            Some(row) => Ok(GraphRecord::metadata(row)),
-            None => read_graph_record(&mut statement, id),
+        let checked = source_inventory::verify_sources(roots, bounds, |id| {
+            read_graph_record(&mut statement, id)
         })?;
-        Ok(diff_verified_maps(
-            head,
-            selected,
-            bounds.bindings,
-            |id| match checked.records.get(&id).and_then(GraphRecord::object) {
-                Some(Object::Map(node)) => Ok(node),
-                _ => Err(crate::Error::Invalid("expected directory map".to_owned())),
-            },
-        )?)
+        Ok(checked.into_observation(bounds, MAX_OBJECT_BYTES))
     }
 
     /// Compare selected source to the authored head (or empty source at init),
@@ -320,21 +309,17 @@ impl Repository {
         let preparation = branch_switch::active_draft(&tx, repo.worktree, selected)?;
         tx.commit()?;
         let head = history::authored_root(&repo.connection, selected.revision)?;
-        let roots = [head, selected.root];
-        let (saved, live) = if let Some(scope) = live {
+        let mut view = repo.inspect_sources([head, selected.root], limits())?;
+        let saved = view.diff(head, selected.root)?;
+        let live = if let Some(scope) = live {
             let basis = if preparation.is_some() {
                 head
             } else {
                 selected.root
             };
-            let mut engine = repo.load_root(basis)?;
-            let saved = repo.inspect_saved_changes(roots, Some(&engine), limits())?;
-            (
-                saved,
-                Some(compare_live(&mut engine, basis, scope, discover)?),
-            )
+            Some(compare_live(&mut view, basis, scope, discover)?)
         } else {
-            (repo.inspect_saved_changes(roots, None, limits())?, None)
+            None
         };
         Ok(StatusReport {
             selected,
@@ -384,12 +369,12 @@ impl Repository {
     pub fn inspect_worktree(project: &Path, scope: &CaptureScope) -> Result<WorktreeStatus> {
         let repo = Self::open_for_inspection(project)?;
         let (selected, basis) = repo.live_basis()?;
-        let mut engine = repo.load_root(basis)?;
+        let mut view = repo.inspect_sources([basis], limits())?;
         let LiveStatus {
             differences,
             observed,
             ..
-        } = compare_live(&mut engine, basis, scope, false)?;
+        } = compare_live(&mut view, basis, scope, false)?;
         Ok(WorktreeStatus {
             selected,
             basis,
@@ -738,7 +723,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn status_bounds_both_sources_and_checks_old_only_bytes_with_a_live_basis() {
+    fn status_checks_old_only_bytes_with_independent_source_budgets() {
         let dir = tempfile::tempdir().unwrap();
         let mut repo = Repository::init(dir.path()).unwrap();
         let mut engine = Engine::new();
@@ -772,17 +757,18 @@ mod tests {
         };
         assert!(size(saved) + size(new) + size(kept) + size(head) + size(old) > bounds.bytes);
         let expected = engine.diff(head, saved).unwrap();
-        let basis = repo.load_root(saved).unwrap();
-        let metadata = crate::engine::GraphRecord::metadata(basis.admitted_object(new).unwrap());
-        assert!(metadata.object().is_none());
-        assert_eq!(metadata.encoded_len(), size(new));
-        for live in [None, Some(&basis)] {
-            assert_eq!(
-                repo.inspect_saved_changes([head, saved], live, bounds)
-                    .unwrap(),
-                expected
-            );
-        }
+        let view = repo.inspect_sources([head, saved], bounds).unwrap();
+        assert_eq!(view.diff(head, saved).unwrap(), expected);
+        assert!(matches!(
+            repo.inspect_sources(
+                [head, saved],
+                crate::engine::Limits {
+                    bytes: bounds.bytes - 1,
+                    ..bounds
+                }
+            ),
+            Err(Error::Limit("closure bytes"))
+        ));
         // Discarding old bodies is not permission to trust an old-only ID.
         repo.connection
             .execute_batch("DROP TRIGGER objects_no_update")
@@ -793,12 +779,10 @@ mod tests {
                 [old.to_bytes().unwrap()],
             )
             .unwrap();
-        for live in [None, Some(&basis)] {
-            let error = repo
-                .inspect_saved_changes([head, saved], live, bounds)
-                .unwrap_err();
-            assert!(error.to_string().contains("hash mismatch"), "{error}");
-        }
+        let Err(error) = repo.inspect_sources([head, saved], bounds) else {
+            panic!("old-only damage was not detected");
+        };
+        assert!(error.to_string().contains("hash mismatch"), "{error}");
     }
 
     #[test]

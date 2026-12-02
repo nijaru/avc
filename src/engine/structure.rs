@@ -15,6 +15,70 @@ pub(super) trait Structure {
         Ok(id)
     }
 
+    /// Builds one complete directory from logical raw-byte basenames, without
+    /// retaining intermediate edit roots. Child source values must already be
+    /// admitted so the resulting root gets the same bounds as incremental edits.
+    fn build_directory(&mut self, mut entries: Vec<(Vec<u8>, Entry)>) -> Result<Id> {
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        for (index, (name, entry)) in entries.iter().enumerate() {
+            validate_name(name)?;
+            if index != 0 && entries[index - 1].0 == *name {
+                return Err(invalid("duplicate directory basename"));
+            }
+            if *entry == Entry::Absent {
+                return Err(invalid("Absent is not a directory binding"));
+            }
+            self.check_entry(entry, std::slice::from_ref(name))?;
+        }
+        let entries = entries
+            .into_iter()
+            .map(|(name, entry)| (nibbles(&name), entry))
+            .collect();
+        let root = self.build_node(entries)?;
+        let bounds = self.map_bounds(root)?;
+        self.summaries_mut().roots.insert(root, bounds);
+        Ok(root)
+    }
+
+    fn read_binding(&self, root: Id, path: &[Vec<u8>]) -> Result<Entry> {
+        validate_path(path)?;
+        self.root(root)?;
+        let mut entry = root_entry(root)?;
+        for name in path {
+            entry = match entry {
+                Entry::Directory(id) => self.lookup(id, &nibbles(name))?,
+                Entry::Absent => return Ok(Entry::Absent),
+                Entry::Conflict(id) => return Err(Error::Conflict(id)),
+                _ => return Err(invalid("non-directory ancestor")),
+            };
+        }
+        Ok(entry)
+    }
+
+    /// Immediate bindings only; conflict endpoints remain exact opaque values.
+    fn list_bindings(&self, root: Id, path: &[Vec<u8>]) -> Result<Vec<(Vec<u8>, Entry)>> {
+        let entry = self.read_binding(root, path)?;
+        let id = match entry {
+            Entry::Directory(id) => id,
+            Entry::Conflict(id) => return Err(Error::Conflict(id)),
+            _ => return Err(invalid("not a directory")),
+        };
+        self.directory_bindings(id, usize::MAX)
+    }
+
+    /// List one exact directory ID, refusing before allocation if it is wider than `limit`.
+    fn directory_bindings(&self, id: Id, limit: usize) -> Result<Vec<(Vec<u8>, Entry)>> {
+        if self.count(id)? as usize > limit {
+            return Err(Error::Limit("directory bindings"));
+        }
+        let mut bindings = Vec::new();
+        self.collect_node(id, &[], &mut bindings)?;
+        bindings
+            .into_iter()
+            .map(|(key, entry)| Ok((bytes_from_nibbles(&key)?, entry)))
+            .collect()
+    }
+
     fn store_node(&mut self, node: Node) -> Result<Id> {
         let count = match &node {
             Node::Leaf(entries) => {

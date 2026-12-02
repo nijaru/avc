@@ -1,13 +1,7 @@
 //! Shared metadata proofs for commands that compare independently bounded sources.
 use super::*;
-use crate::engine::{GraphRecord, Limits, verify_source_records};
+use crate::engine::{CheckedSources, GraphRecord, Limits};
 use std::{borrow::Borrow, collections::btree_map::Entry as Slot};
-
-#[derive(Debug)]
-pub(super) struct CheckedSources<T, const N: usize> {
-    pub(super) records: BTreeMap<Id, GraphRecord<T>>,
-    pub(super) unresolved: [bool; N],
-}
 
 pub(super) fn verify_sources<T: Borrow<Object>, const N: usize>(
     roots: [Id; N],
@@ -24,20 +18,12 @@ pub(super) fn verify_sources<T: Borrow<Object>, const N: usize>(
             .ok_or(Error::Limit("closure bytes"))?,
         ..bounds
     };
-    let (reached, unresolved) =
-        verify_source_records(roots, union_bounds, MAX_OBJECT_BYTES, |id| {
-            records
-                .get(&id)
-                .map(GraphRecord::as_ref)
-                .ok_or(Error::MissingObject(id))
-        })?;
-    if reached.len() != records.len() {
-        return Err(invalid("surplus objects in decoded closure"));
-    }
-    Ok(CheckedSources {
+    Ok(CheckedSources::verify(
+        roots,
         records,
-        unresolved,
-    })
+        union_bounds,
+        MAX_OBJECT_BYTES,
+    )?)
 }
 
 pub(super) fn source_inventory<T: Borrow<Object>, const N: usize>(

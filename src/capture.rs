@@ -164,28 +164,22 @@ pub struct UntrackedPath {
     pub directory: bool,
 }
 
-pub(crate) fn observe_project(
-    engine: &mut Engine,
+pub(crate) fn observe_for_status(
+    view: &mut crate::engine::ObservationView,
     base: Id,
     directory: &Path,
+    paths: &[Vec<Vec<u8>>],
+    mode: CaptureMode,
+    discover: bool,
 ) -> Result<(Observation, Vec<UntrackedPath>)> {
+    validate_paths(paths, mode)?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        use crate::repository::{MAX_OBJECT_BYTES, limits};
-        let result = unix::observe(
-            engine,
-            base,
-            directory,
-            &[vec![]],
-            CaptureMode::Tracked,
-            true,
-        )?;
-        engine.verify_admitted_roots([result.0.root], limits(), MAX_OBJECT_BYTES)?;
-        Ok(result)
+        unix::observe(view, base, directory, paths, mode, discover)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = (engine, base, directory);
+        let _ = (view, base, directory, discover);
         Err(refused(
             "status",
             "requires Linux or macOS directory descriptors",
@@ -551,7 +545,7 @@ mod unix {
     use super::*;
     use crate::{
         Entry,
-        engine::Edit,
+        engine::ObservationTree,
         repository::{MAX_CLOSURE_BYTES, MAX_OBJECT_BYTES},
     };
     use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
@@ -1022,20 +1016,18 @@ mod unix {
         Ok((bytes, symlink, executable, before))
     }
 
-    fn put(engine: &mut Engine, root: Id, path: &[Vec<u8>], value: Entry) -> Result<Id> {
+    fn put(
+        engine: &mut dyn ObservationTree,
+        root: Id,
+        path: &[Vec<u8>],
+        value: Entry,
+    ) -> Result<Id> {
         let context = format!("{path:?}");
         let expected = checked(&context, "read source", engine.read(root, path))?;
         checked(
             &context,
             "edit source",
-            engine.edit(
-                root,
-                &[Edit {
-                    path: path.to_vec(),
-                    expected,
-                    value,
-                }],
-            ),
+            engine.put(root, path, expected, value),
         )
     }
 
@@ -1129,7 +1121,7 @@ mod unix {
     }
 
     struct Scanner<'a> {
-        engine: &'a mut Engine,
+        engine: &'a mut dyn ObservationTree,
         discovery: Option<Discovery>,
         evidence: Evidence,
         captured: usize,
@@ -1239,7 +1231,7 @@ mod unix {
         ) -> Result<Frame> {
             let context = format!("{path:?}");
             let prior = match prior {
-                Entry::Directory(id) => self.engine.list(id, &[])?.into_iter().collect(),
+                Entry::Directory(id) => self.engine.list(id)?.into_iter().collect(),
                 Entry::Conflict(_) => {
                     return Err(refused(
                         &context,
@@ -1389,9 +1381,8 @@ mod unix {
                 if !self.checked_prunable.insert(id) {
                     continue;
                 }
-                // Engine.list reads only directory metadata; never open Blob
-                // payloads or interpret opaque conflict alternatives as absent.
-                for (name, entry) in self.engine.list(id, &[])? {
+                // Check directory metadata without looking into conflict alternatives.
+                for (name, entry) in self.engine.list(id)? {
                     if administrative(&name) {
                         return Err(refused(
                             "missing directory",
@@ -1580,7 +1571,7 @@ mod unix {
     }
 
     pub(super) fn observe(
-        engine: &mut Engine,
+        engine: &mut dyn ObservationTree,
         base: Id,
         directory: &Path,
         paths: &[Vec<Vec<u8>>],

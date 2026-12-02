@@ -1,0 +1,260 @@
+//! Canonical source observation with either retained payloads or identity facts.
+use super::*;
+
+/// Filesystem observation has the same structural operations in both modes.
+/// Status cannot turn an observed blob identity into an admitted payload.
+pub(crate) trait ObservationTree {
+    fn read(&self, root: Id, path: &[Vec<u8>]) -> Result<Entry>;
+    fn list(&self, root: Id) -> Result<Vec<(Vec<u8>, Entry)>>;
+    fn put(&mut self, root: Id, path: &[Vec<u8>], expected: Entry, value: Entry) -> Result<Id>;
+    fn empty(&mut self) -> Result<Id>;
+    fn directory(&mut self, entries: Vec<(Vec<u8>, Entry)>) -> Result<Id>;
+    fn blob(&mut self, bytes: Vec<u8>) -> Result<Id>;
+}
+
+impl ObservationTree for Engine {
+    fn read(&self, root: Id, path: &[Vec<u8>]) -> Result<Entry> {
+        Engine::read(self, root, path)
+    }
+    fn list(&self, root: Id) -> Result<Vec<(Vec<u8>, Entry)>> {
+        Engine::list(self, root, &[])
+    }
+    fn put(&mut self, root: Id, path: &[Vec<u8>], expected: Entry, value: Entry) -> Result<Id> {
+        self.edit(
+            root,
+            &[Edit {
+                path: path.to_vec(),
+                expected,
+                value,
+            }],
+        )
+    }
+    fn empty(&mut self) -> Result<Id> {
+        Engine::empty(self)
+    }
+    fn directory(&mut self, entries: Vec<(Vec<u8>, Entry)>) -> Result<Id> {
+        Engine::directory(self, entries)
+    }
+    fn blob(&mut self, bytes: Vec<u8>) -> Result<Id> {
+        Engine::blob(self, bytes)
+    }
+}
+
+/// A checked, read-only comparison. Only its private candidate can acquire
+/// new metadata. This view never carries file bytes or publishes a source.
+pub(crate) struct ObservationView {
+    retained: BTreeMap<Id, GraphRecord<Object>>,
+    summaries: Summaries,
+    observed: BTreeMap<Id, GraphRecord<Object>>,
+    limits: Limits,
+    max_object_bytes: usize,
+    remaining_metadata: usize,
+}
+
+impl ObservationView {
+    /// The retained inventory and summaries must come from the same proof.
+    pub(super) fn new(
+        mut retained: BTreeMap<Id, GraphRecord<Object>>,
+        summaries: Summaries,
+        limits: Limits,
+        max_object_bytes: usize,
+    ) -> Self {
+        for (id, row) in &mut retained {
+            if id.kind == crate::BLOB_KIND {
+                row.object = None;
+            }
+        }
+        Self {
+            retained,
+            summaries,
+            observed: BTreeMap::new(),
+            limits,
+            max_object_bytes,
+            remaining_metadata: limits.bytes,
+        }
+    }
+
+    fn record(&self, id: Id) -> Result<&GraphRecord<Object>> {
+        self.retained
+            .get(&id)
+            .or_else(|| self.observed.get(&id))
+            .ok_or(Error::NeedObjects(id))
+    }
+
+    fn store_record(&mut self, record: GraphRecord<Object>) -> Result<Id> {
+        let id = record.id;
+        if let Ok(prior) = self.record(id) {
+            if prior.bytes != record.bytes || prior.object() != record.object() {
+                return Err(invalid("object hash collision"));
+            }
+            return Ok(id);
+        }
+        if record.bytes > self.max_object_bytes {
+            return Err(Error::Limit("object payload bytes"));
+        }
+        if self.observed.len() == self.limits.objects {
+            return Err(Error::Limit("observation objects"));
+        }
+        // The scanner already bounds the bytes it reads. Charge the private
+        // map overlay too, including intermediate roots from explicit paths.
+        if record.object().is_some() {
+            self.remaining_metadata = self
+                .remaining_metadata
+                .checked_sub(record.bytes)
+                .ok_or(Error::Limit("observation metadata bytes"))?;
+        }
+        self.observed.insert(id, record);
+        Ok(id)
+    }
+
+    pub(crate) fn diff(&self, before: Id, after: Id) -> Result<Vec<Difference>> {
+        self.root(before)?;
+        self.root(after)?;
+        diff_verified_maps(before, after, self.limits.bindings, |id| self.node(id))
+    }
+
+    pub(crate) fn diff_observed(&self, before: Id, after: Id) -> Result<Vec<Difference>> {
+        // The observed root pays its own full owning/contextual limits even
+        // when some paths were untouched, excluded, or outside the scope.
+        verify_graph_records([after], self.limits, self.max_object_bytes, |id| {
+            Ok::<_, Error>(self.record(id)?.as_ref())
+        })?;
+        self.diff(before, after)
+    }
+}
+
+impl Structure for ObservationView {
+    fn object(&self, id: Id) -> Result<&Object> {
+        self.record(id)?
+            .object()
+            .ok_or_else(|| invalid("expected source metadata"))
+    }
+    fn require_blob(&self, id: Id) -> Result<()> {
+        if id.kind != crate::BLOB_KIND {
+            return Err(invalid("expected blob"));
+        }
+        self.record(id)?;
+        Ok(())
+    }
+    fn store(&mut self, object: Object) -> Result<Id> {
+        if matches!(object, Object::Blob(_)) {
+            return Err(invalid("observation only stores blob identities"));
+        }
+        self.store_record(DecodedObject::constructed(object)?.into())
+    }
+    fn summaries(&self) -> &Summaries {
+        &self.summaries
+    }
+    fn summaries_mut(&mut self) -> &mut Summaries {
+        &mut self.summaries
+    }
+}
+
+impl ObservationTree for ObservationView {
+    fn read(&self, root: Id, path: &[Vec<u8>]) -> Result<Entry> {
+        self.read_binding(root, path)
+    }
+    fn list(&self, root: Id) -> Result<Vec<(Vec<u8>, Entry)>> {
+        self.list_bindings(root, &[])
+    }
+    fn put(&mut self, root: Id, path: &[Vec<u8>], expected: Entry, value: Entry) -> Result<Id> {
+        self.root(root)?;
+        if root.kind == crate::CONFLICT_KIND {
+            return Err(Error::Conflict(root));
+        }
+        validate_nonempty(path)?;
+        if self.read_binding(root, path)? != expected {
+            return Err(Error::Stale);
+        }
+        self.check_entry(&value, path)?;
+        self.update_path(root, path, value)
+    }
+    fn empty(&mut self) -> Result<Id> {
+        self.empty_map()
+    }
+    fn directory(&mut self, entries: Vec<(Vec<u8>, Entry)>) -> Result<Id> {
+        self.build_directory(entries)
+    }
+    fn blob(&mut self, bytes: Vec<u8>) -> Result<Id> {
+        self.store_record(GraphRecord {
+            id: Id::hash(crate::BLOB_KIND, &bytes)?,
+            bytes: bytes.len(),
+            object: None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn observed_blob_facts_preserve_exact_ids_and_candidate_bounds() {
+        let mut engine = Engine::new();
+        let file = |blob| Entry::File {
+            blob,
+            executable: false,
+        };
+        let kept = engine.blob(vec![1; 1024]).unwrap();
+        let small = engine.blob(vec![2; 512]).unwrap();
+        let before = engine
+            .directory(vec![
+                (b"kept".to_vec(), file(kept)),
+                (b"edit".to_vec(), file(small)),
+            ])
+            .unwrap();
+        let limits = Limits {
+            bytes: engine.admitted_object(before).unwrap().encoded_len() + 1024 + 512,
+            bindings: 16,
+            objects: 16,
+        };
+        let view = |engine: &Engine, limits| {
+            let records = [before, kept, small]
+                .into_iter()
+                .map(|id| {
+                    (
+                        id,
+                        DecodedObject::constructed(engine.object(id).unwrap().clone())
+                            .unwrap()
+                            .into(),
+                    )
+                })
+                .collect();
+            CheckedSources::verify([before], records, limits, 2048)
+                .unwrap()
+                .into_observation(limits, 2048)
+        };
+        let mut limited = view(&engine, limits);
+        let mut roomy = view(
+            &engine,
+            Limits {
+                bytes: limits.bytes + 512,
+                ..limits
+            },
+        );
+        assert!(limited.record(kept).unwrap().object().is_none());
+        let path = vec![b"edit".to_vec()];
+        let new_bytes = vec![3; 1024];
+        let expected_blob = engine.blob(new_bytes.clone()).unwrap();
+        let expected =
+            ObservationTree::put(&mut engine, before, &path, file(small), file(expected_blob))
+                .unwrap();
+        for view in [&mut limited, &mut roomy] {
+            let observed_blob = view.blob(new_bytes.clone()).unwrap();
+            assert_eq!(observed_blob, expected_blob);
+            assert!(view.record(observed_blob).unwrap().object().is_none());
+            let after = view
+                .put(before, &path, file(small), file(observed_blob))
+                .unwrap();
+            assert_eq!(after, expected);
+        }
+        assert!(matches!(
+            limited.diff_observed(before, expected),
+            Err(Error::Limit("verification bytes"))
+        ));
+        assert_eq!(
+            roomy.diff_observed(before, expected).unwrap(),
+            engine.diff(before, expected).unwrap()
+        );
+    }
+}

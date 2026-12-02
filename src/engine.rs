@@ -3,7 +3,9 @@ use crate::codec::{Entry, Error, Id, Node, Object, Result};
 use std::borrow::{Borrow, Cow};
 use std::collections::{BTreeMap, BTreeSet};
 mod merge;
+mod observation;
 mod proof;
+pub(crate) use observation::{ObservationTree, ObservationView};
 mod structure;
 #[cfg(unix)]
 pub(crate) use merge::merge_graph_records;
@@ -152,7 +154,7 @@ pub struct Engine {
     summaries: Summaries,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Summaries {
     counts: BTreeMap<Id, u32>,
     roots: BTreeMap<Id, Bounds>,
@@ -219,29 +221,8 @@ impl Engine {
     pub fn empty(&mut self) -> Result<Id> {
         self.empty_map()
     }
-    /// Builds one complete directory from logical raw-byte basenames, without
-    /// retaining intermediate edit roots. Child source values must already be
-    /// admitted so the resulting root gets the same bounds as incremental edits.
-    pub(crate) fn directory(&mut self, mut entries: Vec<(Vec<u8>, Entry)>) -> Result<Id> {
-        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        for (index, (name, entry)) in entries.iter().enumerate() {
-            validate_name(name)?;
-            if index != 0 && entries[index - 1].0 == *name {
-                return Err(invalid("duplicate directory basename"));
-            }
-            if *entry == Entry::Absent {
-                return Err(invalid("Absent is not a directory binding"));
-            }
-            self.check_entry(entry, std::slice::from_ref(name))?;
-        }
-        let entries = entries
-            .into_iter()
-            .map(|(name, entry)| (nibbles(&name), entry))
-            .collect();
-        let root = self.build_node(entries)?;
-        let bounds = self.map_bounds(root)?;
-        self.summaries.roots.insert(root, bounds);
-        Ok(root)
+    pub(crate) fn directory(&mut self, entries: Vec<(Vec<u8>, Entry)>) -> Result<Id> {
+        self.build_directory(entries)
     }
 
     pub(crate) fn store(&mut self, object: Object) -> Result<Id> {
@@ -497,18 +478,7 @@ impl Engine {
     }
 
     pub fn read(&self, root: Id, path: &[Vec<u8>]) -> Result<Entry> {
-        validate_path(path)?;
-        self.root(root)?;
-        let mut entry = root_entry(root)?;
-        for name in path {
-            entry = match entry {
-                Entry::Directory(id) => self.lookup(id, &nibbles(name))?,
-                Entry::Absent => return Ok(Entry::Absent),
-                Entry::Conflict(id) => return Err(Error::Conflict(id)),
-                _ => return Err(invalid("non-directory ancestor")),
-            };
-        }
-        Ok(entry)
+        self.read_binding(root, path)
     }
     pub fn edit(&mut self, root: Id, edits: &[Edit]) -> Result<Id> {
         self.transform(root, &[], edits)
@@ -616,26 +586,12 @@ impl Engine {
 
     /// Immediate bindings only; conflict endpoints remain exact opaque values.
     pub fn list(&self, root: Id, path: &[Vec<u8>]) -> Result<Vec<(Vec<u8>, Entry)>> {
-        let entry = self.read(root, path)?;
-        let id = match entry {
-            Entry::Directory(id) => id,
-            Entry::Conflict(id) => return Err(Error::Conflict(id)),
-            _ => return Err(invalid("not a directory")),
-        };
-        self.list_directory_with_limit(id, usize::MAX)
+        self.list_bindings(root, path)
     }
 
     /// List one exact directory ID, refusing before allocation if it is wider than `limit`.
     pub fn list_directory_with_limit(&self, id: Id, limit: usize) -> Result<Vec<(Vec<u8>, Entry)>> {
-        if self.count(id)? as usize > limit {
-            return Err(Error::Limit("directory bindings"));
-        }
-        let mut bindings = Vec::new();
-        self.collect_node(id, &[], &mut bindings)?;
-        bindings
-            .into_iter()
-            .map(|(key, entry)| Ok((bytes_from_nibbles(&key)?, entry)))
-            .collect()
+        self.directory_bindings(id, limit)
     }
 
     pub fn diff(&self, before: Id, after: Id) -> Result<Vec<Difference>> {
@@ -956,20 +912,6 @@ impl<'a, T: Borrow<Object>> From<&'a DecodedObject<T>> for GraphRecord<&'a Objec
     }
 }
 
-impl GraphRecord<Object> {
-    /// Reuse an authenticated in-memory row without copying file contents.
-    pub(crate) fn metadata(row: &DecodedObject) -> Self {
-        Self {
-            id: row.id,
-            bytes: row.bytes,
-            object: match row.object() {
-                Object::Blob(_) => None,
-                metadata => Some(metadata.clone()),
-            },
-        }
-    }
-}
-
 impl<T: Borrow<Object>> GraphRecord<T> {
     pub(crate) fn blob(id: Id, bytes: &[u8]) -> Result<Self> {
         Object::verify_blob(id, bytes)?;
@@ -1006,24 +948,59 @@ pub(crate) fn verify_graph_records<T: Borrow<Object>, E: From<Error>>(
     check_graph_records(roots, limits, max_object_bytes, load).map(|(visited, _)| visited)
 }
 
-/// Check a set of source roots together and report unresolved status for each
-/// root, without treating conflicts owned only by another root as live.
-pub(crate) fn verify_source_records<T: Borrow<Object>, E: From<Error>, const N: usize>(
-    roots: [Id; N],
-    limits: Limits,
-    max_object_bytes: usize,
-    load: impl FnMut(Id) -> VerifyResult<GraphRecord<T>, E>,
-) -> VerifyResult<(BTreeSet<Id>, [bool; N]), E> {
-    let (visited, summaries) = check_graph_records(roots, limits, max_object_bytes, load)?;
-    let mut unresolved = [false; N];
-    for (slot, root) in unresolved.iter_mut().zip(roots) {
-        *slot = summaries
-            .roots
-            .get(&root)
-            .ok_or_else(|| invalid("expected a verified source root"))?
-            .unresolved;
+/// Contextual proof for one exact inventory. Keep its summaries bound to
+/// those records; an unverified map cannot enter the observation view.
+#[derive(Debug)]
+pub(crate) struct CheckedSources<T, const N: usize> {
+    records: BTreeMap<Id, GraphRecord<T>>,
+    summaries: Summaries,
+    pub(crate) unresolved: [bool; N],
+}
+
+impl<T: Borrow<Object>, const N: usize> CheckedSources<T, N> {
+    pub(crate) fn verify(
+        roots: [Id; N],
+        records: BTreeMap<Id, GraphRecord<T>>,
+        limits: Limits,
+        max_object_bytes: usize,
+    ) -> Result<Self> {
+        let (visited, summaries) = check_graph_records(roots, limits, max_object_bytes, |id| {
+            records
+                .get(&id)
+                .map(GraphRecord::as_ref)
+                .ok_or(Error::NeedObjects(id))
+        })?;
+        if visited.len() != records.len() {
+            return Err(invalid("surplus objects in decoded closure"));
+        }
+        let mut unresolved = [false; N];
+        for (slot, root) in unresolved.iter_mut().zip(roots) {
+            *slot = summaries
+                .roots
+                .get(&root)
+                .ok_or_else(|| invalid("expected a verified source root"))?
+                .unresolved;
+        }
+        Ok(Self {
+            records,
+            summaries,
+            unresolved,
+        })
     }
-    Ok((visited, unresolved))
+
+    pub(crate) fn records(&self) -> &BTreeMap<Id, GraphRecord<T>> {
+        &self.records
+    }
+}
+
+impl<const N: usize> CheckedSources<Object, N> {
+    pub(crate) fn into_observation(
+        self,
+        limits: Limits,
+        max_object_bytes: usize,
+    ) -> ObservationView {
+        ObservationView::new(self.records, self.summaries, limits, max_object_bytes)
+    }
 }
 
 fn check_graph_records<T: Borrow<Object>, E: From<Error>>(

@@ -1,9 +1,10 @@
 use super::*;
+use crate::engine::CheckedSources;
 use crate::engine::{
     DecodedObject, GraphRecord, Limits, MergeBudget, Merged, diff_verified_maps,
     merge_graph_records,
 };
-use crate::repository::source_inventory::{CheckedSources, source_inventory, verify_sources};
+use crate::repository::source_inventory::{source_inventory, verify_sources};
 use std::borrow::Borrow;
 
 /// Check the full retained union before trusting an equal tree or blob ID.
@@ -97,7 +98,7 @@ impl ComposedShelf {
         let new_records = self
             .generated
             .iter()
-            .filter(|(id, _)| checked.records.contains_key(id))
+            .filter(|(id, _)| checked.records().contains_key(id))
             .map(|(&id, row)| Ok((id, encode_bounded(row.object())?)))
             .collect::<Result<_>>()?;
         repo.prepare_objects(new_records)
@@ -114,7 +115,7 @@ impl ComposedShelf {
             return Err(invalid("shelf source contains unresolved conflicts"));
         }
         let (basis, root) = (self.before, self.merged.root);
-        let changes = diff_inventory(basis, root, &checked.records)?;
+        let changes = diff_inventory(basis, root, checked.records())?;
         let records = self.prepare_records(repo, &checked)?;
         drop(checked);
         drop(self.retained);
@@ -155,7 +156,7 @@ pub(super) fn finish_shelf(
             "resolve all saved shelf conflicts before finishing",
         ));
     }
-    let changes = diff_inventory(basis, root, &checked.records)?;
+    let changes = diff_inventory(basis, root, checked.records())?;
     drop(checked);
     let (engine, changes) = materialize(changes, |id| read_decoded(&mut statement, id))?;
     Ok(ShelfMove {
@@ -192,7 +193,7 @@ fn verified_diff<T: Borrow<Object>>(
     read: impl FnMut(Id) -> Result<GraphRecord<T>>,
 ) -> Result<Vec<Difference>> {
     let checked = verify_sources([before, after], limits(), read)?;
-    diff_inventory(before, after, &checked.records)
+    diff_inventory(before, after, checked.records())
 }
 
 fn diff_inventory<T: Borrow<Object>>(
@@ -552,7 +553,8 @@ mod tests {
         let mut verify = |roots, bounds| {
             verify_sources(roots, bounds, |id| read_graph_record(&mut statement, id))
         };
-        let rows = verify([before, after], bounds).unwrap().records;
+        let checked = verify([before, after], bounds).unwrap();
+        let rows = checked.records();
         assert!(union_bytes > bounds.bytes);
         assert_eq!(rows.len(), 5);
         assert_eq!(
@@ -614,7 +616,7 @@ mod tests {
                 .ok_or(Error::MissingObject(id))
         })
         .unwrap();
-        assert!(admitted.records.keys().eq(rows.keys()));
+        assert!(admitted.records().keys().eq(rows.keys()));
         let (captured, save) = captured_delta(engine, after, before).unwrap();
         let (retained, resumed) = retained_delta(&repo, after, before).unwrap();
         assert_eq!(save, resumed);

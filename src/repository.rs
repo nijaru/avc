@@ -964,7 +964,7 @@ impl Repository {
             .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
         use crate::engine::{DecodedObject, GraphRecord, verify_graph_records};
         verify_graph_records(roots, limits, MAX_OBJECT_BYTES, |id| -> Result<_> {
-            let record = match staged(id)? {
+            let record: GraphRecord<Cow<'_, Object>> = match staged(id)? {
                 Some(object) => DecodedObject::constructed(object)?.into(),
                 None => query_payload(&mut statement, id, |raw| {
                     if id.kind == crate::BLOB_KIND {

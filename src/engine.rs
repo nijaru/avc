@@ -155,6 +155,11 @@ enum InstallScope {
     ExtendExact,
 }
 
+enum CheckedStart<'a> {
+    Root(Id),
+    Entry(&'a Entry),
+}
+
 impl Engine {
     pub fn new() -> Self {
         Self::default()
@@ -300,7 +305,12 @@ impl Engine {
                 }
             }
         }
-        self.install_objects(objects, roots, limits, InstallScope::Import)
+        self.install_objects(
+            objects,
+            roots.into_iter().map(CheckedStart::Root),
+            limits,
+            InstallScope::Import,
+        )
     }
 
     /// Check the context and exact membership of a decoded owning graph.
@@ -310,7 +320,29 @@ impl Engine {
         limits: Limits,
     ) -> Result<Self> {
         let mut engine = Self::new();
-        engine.install_objects(objects, roots, limits, InstallScope::Exact)?;
+        engine.install_objects(
+            objects,
+            roots.into_iter().map(CheckedStart::Root),
+            limits,
+            InstallScope::Exact,
+        )?;
+        Ok(engine)
+    }
+
+    /// Materialize the exact owning closure of changed entries, not their
+    /// surrounding source roots. Each directory still needs rooted bounds.
+    pub(crate) fn from_decoded_entries<'a>(
+        objects: BTreeMap<Id, DecodedObject>,
+        entries: impl IntoIterator<Item = &'a Entry>,
+        limits: Limits,
+    ) -> Result<Self> {
+        let mut engine = Self::new();
+        engine.install_objects(
+            objects,
+            entries.into_iter().map(CheckedStart::Entry),
+            limits,
+            InstallScope::Exact,
+        )?;
         Ok(engine)
     }
 
@@ -322,13 +354,18 @@ impl Engine {
         root: Id,
         limits: Limits,
     ) -> Result<()> {
-        self.install_objects(objects, [root], limits, InstallScope::ExtendExact)
+        self.install_objects(
+            objects,
+            [CheckedStart::Root(root)],
+            limits,
+            InstallScope::ExtendExact,
+        )
     }
 
-    fn install_objects(
+    fn install_objects<'a>(
         &mut self,
         objects: BTreeMap<Id, DecodedObject>,
-        roots: impl IntoIterator<Item = Id>,
+        starts: impl IntoIterator<Item = CheckedStart<'a>>,
         limits: Limits,
         scope: InstallScope,
     ) -> Result<()> {
@@ -345,8 +382,15 @@ impl Engine {
             }
             bounds.check(decoded.bytes)
         });
-        for root in roots {
-            verifier.verify(root)?;
+        for start in starts {
+            match start {
+                CheckedStart::Root(root) => verifier.verify(root)?,
+                CheckedStart::Entry(entry) => {
+                    if let Some(child) = verifier.entry_source(entry)? {
+                        verifier.source(child, 0)?;
+                    }
+                }
+            }
         }
         let surplus = match scope {
             InstallScope::Import => false,
@@ -956,21 +1000,13 @@ impl Engine {
     pub fn diff_with_limit(&self, before: Id, after: Id, limit: usize) -> Result<Vec<Difference>> {
         self.root(before)?;
         self.root(after)?;
-        let mut output = Vec::new();
-        self.diff_entry(
-            root_entry(before)?,
-            root_entry(after)?,
-            &[],
-            &mut output,
-            limit,
-        )?;
-        Ok(output)
+        diff_verified_maps(before, after, limit, |id| self.node(id))
     }
     /// Compare one exact path or subtree. Absent bindings are allowed, but a
     /// path through a conflict or non-directory ancestor cannot be compared.
     pub fn diff_at(&self, before: Id, after: Id, path: &[Vec<u8>]) -> Result<Vec<Difference>> {
         let mut output = Vec::new();
-        self.diff_entry(
+        MapDiff(|id| self.node(id)).diff_entry(
             self.read(before, path)?,
             self.read(after, path)?,
             path,
@@ -980,6 +1016,40 @@ impl Engine {
         Ok(output)
     }
 
+    fn diff_views(
+        &self,
+        left: View,
+        right: View,
+        prefix: &[u8],
+        output: &mut Vec<(Vec<u8>, Entry, Entry)>,
+        limit: usize,
+    ) -> Result<()> {
+        MapDiff(|id| self.node(id)).diff_views(left, right, prefix, output, limit)
+    }
+}
+
+/// Diff reads only map nodes. The caller must establish complete rooted
+/// context before trusting an equal ID or looking through a directory.
+pub(crate) fn diff_verified_maps<'a>(
+    before: Id,
+    after: Id,
+    limit: usize,
+    load_map: impl Fn(Id) -> Result<&'a Node>,
+) -> Result<Vec<Difference>> {
+    let mut output = Vec::new();
+    MapDiff(load_map).diff_entry(
+        root_entry(before)?,
+        root_entry(after)?,
+        &[],
+        &mut output,
+        limit,
+    )?;
+    Ok(output)
+}
+
+struct MapDiff<F>(F);
+
+impl<'a, F: Fn(Id) -> Result<&'a Node>> MapDiff<F> {
     fn diff_entry(
         &self,
         before: Entry,
@@ -1003,7 +1073,7 @@ impl Engine {
                 self.diff_views(
                     View::Node(*a, 0),
                     View::Node(*b, 0),
-                    &mut Vec::new(),
+                    &[],
                     &mut changes,
                     limit.saturating_sub(output.len()),
                 )?;
@@ -1023,19 +1093,15 @@ impl Engine {
         }
         Ok(())
     }
-    #[expect(
-        clippy::ptr_arg,
-        reason = "Preserve the merge-facing traversal signature"
-    )]
     fn diff_views(
         &self,
         left: View,
         right: View,
-        prefix: &mut Vec<u8>,
+        prefix: &[u8],
         output: &mut Vec<(Vec<u8>, Entry, Entry)>,
         limit: usize,
     ) -> Result<()> {
-        let mut prefix = prefix.clone();
+        let mut prefix = prefix.to_vec();
         let mut pending = vec![(left, right, prefix.len(), None)];
         while let Some((left, right, length, slot)) = pending.pop() {
             prefix.truncate(length);
@@ -1070,7 +1136,7 @@ impl Engine {
         let entries = match view {
             View::Empty => return Ok((Entry::Absent, BTreeMap::new())),
             View::Leaf(entries) => entries,
-            View::Node(id, offset) => match self.node(id)? {
+            View::Node(id, offset) => match (self.0)(id)? {
                 Node::Leaf(entries) => entries.clone(),
                 Node::Branch {
                     prefix,
@@ -1259,6 +1325,14 @@ impl<T: Borrow<Object>> GraphRecord<T> {
 
     pub(crate) fn object(&self) -> Option<&Object> {
         self.object.as_ref().map(Borrow::borrow)
+    }
+
+    pub(crate) fn as_ref(&self) -> GraphRecord<&Object> {
+        GraphRecord {
+            id: self.id,
+            bytes: self.bytes,
+            object: self.object(),
+        }
     }
 }
 
@@ -1699,7 +1773,7 @@ mod decoded_tests {
             let ids = verify_graph_records([root], limits, 256, |id| {
                 if id == blob {
                     reads += 1;
-                    GraphRecord::blob(id, payload)
+                    GraphRecord::<&Object>::blob(id, payload)
                 } else {
                     Ok(DecodedObject::constructed(map.object())?.into())
                 }

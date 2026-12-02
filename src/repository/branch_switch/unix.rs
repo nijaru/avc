@@ -6,6 +6,7 @@ use crate::{
 };
 use std::fmt::Write as _;
 
+mod delta;
 pub(super) mod restore;
 pub(super) mod shelf;
 
@@ -1670,7 +1671,7 @@ fn prepare_move(
             engine,
             records,
         } => (
-            engine,
+            Some(engine),
             Some(history),
             None,
             None,
@@ -1682,7 +1683,7 @@ fn prepare_move(
             plan,
             records,
         } => (
-            engine,
+            Some(engine),
             None,
             None,
             None,
@@ -1690,7 +1691,7 @@ fn prepare_move(
             Install::Records(records),
         ),
         Admission::Git(continuation) => (
-            ctx.repo.load_roots([from.root, to.root])?,
+            Some(ctx.repo.load_roots([from.root, to.root])?),
             None,
             None,
             None,
@@ -1702,8 +1703,10 @@ fn prepare_move(
             origins,
             git_base,
         }) => (
-            ctx.repo
-                .load_roots_with([live_basis, to.root], |id| replay.objects.read(id))?,
+            Some(
+                ctx.repo
+                    .load_roots_with([live_basis, to.root], |id| replay.objects.read(id))?,
+            ),
             None,
             Some(replay.scope),
             git_base,
@@ -1711,27 +1714,29 @@ fn prepare_move(
             Install::Replay(replay.objects, origins),
         ),
         Admission::NativeReplay(mut replay) => (
-            ctx.repo
-                .load_roots_with([live_basis, to.root], |id| replay.objects.read(id))?,
+            Some(
+                ctx.repo
+                    .load_roots_with([live_basis, to.root], |id| replay.objects.read(id))?,
+            ),
             None,
             Some(replay.scope),
             None,
             None,
             Install::Replay(replay.objects, None),
         ),
-        Admission::Retained => (
-            ctx.repo.load_roots([from.root, to.root])?,
-            None,
-            None,
-            None,
-            None,
-            Install::None,
-        ),
+        Admission::Retained => (None, None, None, None, None, Install::None),
     };
     let [before_root, after_root] = shelf
         .as_ref()
         .map_or([live_basis, to.root], |plan| plan.file_roots(live_basis));
-    let changes = changes(&engine, before_root, after_root)?;
+    let (engine, changes) = match engine {
+        Some(engine) => {
+            let mut changes = engine.diff_with_limit(before_root, after_root, MAX_FILES)?;
+            check_changes(&engine, &mut changes)?;
+            (engine, changes)
+        }
+        None => delta::retained_delta(&ctx.repo, before_root, after_root)?,
+    };
     // Verify every affected path before creating the lease or doing any live
     // effects. The later post-rename checks remain essential, not redundant.
     let mut files = Vec::with_capacity(changes.len());
@@ -1846,8 +1851,7 @@ fn checked_delta(
     plan: &Plan,
 ) -> Result<(Engine, Vec<Difference>, Vec<Witness>)> {
     let [before, after] = plan.live_roots();
-    let engine = repo.load_roots([before, after])?;
-    let changes = changes(&engine, before, after)?;
+    let (engine, changes) = delta::retained_delta(repo, before, after)?;
     let files = plan
         .files
         .as_chunks::<FILE_WITNESS>()
@@ -2076,21 +2080,20 @@ impl Plan {
     }
 }
 
-fn changes(engine: &Engine, from: Id, to: Id) -> Result<Vec<Difference>> {
-    let mut changes = engine.diff_with_limit(from, to, MAX_FILES)?;
+fn check_changes(engine: &Engine, changes: &mut [Difference]) -> Result<()> {
     // Retained witness slots are indexed by sorted raw paths, independent of
     // the engine's traversal order.
     changes.sort_unstable_by(|left, right| left.path.cmp(&right.path));
     // The graph limit counts content-addressed blobs once; bound the physical
     // copies as well, including many paths that reference a single large blob.
     let mut budget = DeltaBudget::default();
-    for change in &changes {
+    for change in changes {
         // A kind change stops the diff at this path. Charge both complete
         // entries: exchange will move the old and new inode as a unit.
         budget.check(engine, &change.before, false)?;
         budget.check(engine, &change.after, true)?;
     }
-    Ok(changes)
+    Ok(())
 }
 
 fn staged_mode(before: Option<Binding>, executable: bool) -> u32 {

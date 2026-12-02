@@ -170,14 +170,14 @@ impl Engine {
             self.diff_views(
                 View::Node(base_id, 0),
                 View::Node(*left_id, 0),
-                &mut Vec::new(),
+                &[],
                 &mut changed,
                 budget.paths,
             )?;
             self.diff_views(
                 View::Node(base_id, 0),
                 View::Node(*right_id, 0),
-                &mut Vec::new(),
+                &[],
                 &mut changed,
                 budget.paths,
             )?;

@@ -107,6 +107,57 @@ fn prepare_test(ctx: &mut Context) -> Prepared {
 }
 
 #[test]
+fn retained_delta_keeps_only_complete_affected_entries_in_memory() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut repo = Repository::init(temp.path()).unwrap();
+    let mut engine = Engine::new();
+    let shared = engine.blob(vec![42; 64 * 1024]).unwrap();
+    let replaced = engine.blob(b"replaced".to_vec()).unwrap();
+    let child = engine.blob(b"changed child".to_vec()).unwrap();
+    let file = |blob| Entry::File {
+        blob,
+        executable: false,
+    };
+    let directory = engine
+        .directory(vec![(b"child".to_vec(), file(child))])
+        .unwrap();
+    // Force a radix branch and share an unchanged blob among its leaves.
+    let root = |engine: &mut Engine, entry| {
+        let children = (0..40).map(|n| (format!("kept-{n:02}").into_bytes(), file(shared)));
+        engine
+            .directory(children.chain([(b"changed".to_vec(), entry)]).collect())
+            .unwrap()
+    };
+    let before = root(&mut engine, file(replaced));
+    let after = root(&mut engine, Entry::Directory(directory));
+    let saved = repo
+        .commit_source(&engine, before, 0, "left")
+        .unwrap()
+        .after;
+    repo.commit_source(&engine, after, saved.generation, "right")
+        .unwrap();
+    for (from, to) in [(before, after), (after, before)] {
+        let (affected, changes) = delta::retained_delta(&repo, from, to).unwrap();
+        assert_eq!(changes, engine.diff(from, to).unwrap());
+        assert_eq!(changes.len(), 1);
+        assert_eq!(affected.object_count(), 3);
+        assert!(affected.object(shared).is_err());
+        assert_eq!(
+            affected.object(replaced).unwrap(),
+            engine.object(replaced).unwrap()
+        );
+        assert_eq!(
+            affected.list(directory, &[]).unwrap(),
+            vec![(b"child".to_vec(), file(child))]
+        );
+        assert_eq!(
+            affected.object(child).unwrap(),
+            engine.object(child).unwrap()
+        );
+    }
+}
+
+#[test]
 fn switch_child() {
     let Some(project) = std::env::var_os("AVC_SWITCH_TEST_PROJECT") else {
         return;

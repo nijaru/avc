@@ -884,11 +884,8 @@ impl Engine {
         self.list_directory_with_limit(id, usize::MAX)
     }
 
-    pub(crate) fn list_directory_with_limit(
-        &self,
-        id: Id,
-        limit: usize,
-    ) -> Result<Vec<(Vec<u8>, Entry)>> {
+    /// List one exact directory ID, refusing before allocation if it is wider than `limit`.
+    pub fn list_directory_with_limit(&self, id: Id, limit: usize) -> Result<Vec<(Vec<u8>, Entry)>> {
         if self.count(id)? as usize > limit {
             return Err(Error::Limit("directory bindings"));
         }

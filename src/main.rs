@@ -1643,16 +1643,77 @@ fn diff(location: &Project, args: Diff) -> Result<()> {
     } else {
         engine.diff(left, right)?
     };
+    print_diff(&engine, changes, text)
+}
+
+fn print_diff(engine: &Engine, changes: Vec<Difference>, text: bool) -> Result<()> {
+    const EXPANDED_BINDINGS: usize = 4096;
+    let mut remaining = EXPANDED_BINDINGS;
     let mut review = avc::text::Review::default();
+    let mut pending = Vec::new();
     for change in changes {
-        outln!(
-            "{}\t{} -> {}",
-            display_path(&change.path),
-            entry_text(&change.before),
-            entry_text(&change.after)
-        )?;
-        if text {
-            print_text_review(&engine, &mut review, &change.before, &change.after)?;
+        pending.push(change);
+        while let Some(Difference {
+            path,
+            before,
+            after,
+        }) = pending.pop()
+        {
+            outln!(
+                "{}\t{} -> {}",
+                display_path(&path),
+                entry_text(&before),
+                entry_text(&after)
+            )?;
+            if !text {
+                continue;
+            }
+            // The typed diff owns the binding change. Expand only its directory
+            // side for review; an opposing leaf is a separate line addition or
+            // removal, and opaque conflict alternatives are never traversed.
+            let (directory, added) = match (&before, &after) {
+                (Entry::Directory(id), other) => {
+                    if *other != Entry::Absent {
+                        print_text_review(engine, &mut review, &Entry::Absent, other)?;
+                    }
+                    (*id, false)
+                }
+                (other, Entry::Directory(id)) => {
+                    if *other != Entry::Absent {
+                        print_text_review(engine, &mut review, other, &Entry::Absent)?;
+                    }
+                    (*id, true)
+                }
+                _ => {
+                    print_text_review(engine, &mut review, &before, &after)?;
+                    continue;
+                }
+            };
+            let children = match engine.list_directory_with_limit(directory, remaining) {
+                Ok(children) => children,
+                Err(avc::Error::Limit("directory bindings")) => {
+                    outln!(
+                        "  Directory review omitted: {EXPANDED_BINDINGS}-binding expansion limit; narrow the review with --path."
+                    )?;
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            remaining -= children.len();
+            pending.extend(children.into_iter().rev().map(|(name, value)| {
+                let mut path = path.clone();
+                path.push(name);
+                let (before, after) = if added {
+                    (Entry::Absent, value)
+                } else {
+                    (value, Entry::Absent)
+                };
+                Difference {
+                    path,
+                    before,
+                    after,
+                }
+            }));
         }
     }
     Ok(())

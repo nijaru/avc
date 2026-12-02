@@ -72,11 +72,18 @@ fn reviews_exact_captured_lines_without_reading_later_edits_or_rendering_termina
     fs::write(project.join("text"), b"later live edit\n").unwrap();
 
     let typed = ok(diff(project, before, after.root, &[]));
-    assert!(!typed.contains("@@"));
+    assert!(!typed.contains("@@") && !typed.contains("sub/added"));
     let review = ok(diff(project, before, after.root, &["--text"]));
     assert!(review.contains("binary\tfile "));
     assert!(review.contains("Text review omitted: binary or non-UTF-8 content"));
     assert!(review.contains("sub\tabsent -> directory "));
+    assert!(review.contains("sub/added\tabsent -> file "));
+    assert!(review.contains("@@ -0,0 +1,1 @@\n+no ending\n\\ No line ending\n"));
+    let reversed = ok(diff(project, after.root, before, &["--text"]));
+    assert!(
+        reversed.contains("sub/added\tfile ")
+            && reversed.contains("-no ending\n\\ No line ending\n")
+    );
     assert!(
         review.contains("@@ -2,1 +2,1 @@\n-old\n+captured\\t\\u{1b}[31m\\r\\n\n"),
         "{review}"
@@ -157,6 +164,60 @@ fn reviews_exact_captured_lines_without_reading_later_edits_or_rendering_termina
         assert!(status.stdout.is_empty());
         assert!(String::from_utf8_lossy(&status.stderr).contains("object hash mismatch"));
     }
+}
+
+#[test]
+fn directory_type_replacements_show_both_sides_and_bound_expansion_across_roots() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    let mut repo = Repository::init(project).unwrap();
+    let scope = CaptureScope::recursive_removing_missing(project, vec![vec![]]).unwrap();
+    let path = project.join("replaced");
+    fs::write(&path, b"old leaf\n").unwrap();
+    let before = repo.capture(&scope, 0, "before").unwrap().after;
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("inside"), b"new descendant\n").unwrap();
+    let replaced = repo.capture(&scope, 1, "replaced").unwrap().after;
+    let new_dir = ok(diff(project, before.root, replaced.root, &["--text"]));
+    assert!(
+        new_dir.contains("-old leaf\n") && new_dir.contains("+new descendant\n"),
+        "{new_dir}"
+    );
+    let back = ok(diff(project, replaced.root, before.root, &["--text"]));
+    assert!(
+        back.contains("+old leaf\n") && back.contains("-new descendant\n"),
+        "{back}"
+    );
+
+    let wide = project.join("wide");
+    fs::create_dir(&wide).unwrap();
+    for index in 0..=4096 {
+        fs::write(
+            wide.join(format!("file-{index:04}")),
+            b"visible if scoped\n",
+        )
+        .unwrap();
+    }
+    let complete = repo.capture(&scope, 2, "wide").unwrap().after;
+    let bounded = ok(diff(project, replaced.root, complete.root, &["--text"]));
+    assert!(bounded.contains("wide\tabsent -> directory "), "{bounded}");
+    assert!(
+        bounded.contains("Directory review omitted: 4096-binding expansion limit"),
+        "{bounded}"
+    );
+    assert!(!bounded.contains("wide/file-0000"), "{bounded}");
+    let narrowed = ok(diff(
+        project,
+        replaced.root,
+        complete.root,
+        &["--text", "--path", "wide/file-0000"],
+    ));
+    assert!(
+        narrowed.contains("wide/file-0000\tabsent -> file ")
+            && narrowed.contains("+visible if scoped\n"),
+        "{narrowed}"
+    );
 }
 
 #[test]

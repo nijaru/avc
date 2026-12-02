@@ -327,7 +327,7 @@ avc diff --text --capture CAPTURE_KEY --path src/parser.rs
 avc diff --text BEFORE_ROOT AFTER_ROOT
 ```
 
-Use the capture key to review the whole change from the authored parent to the saved source. Use the two receipt roots instead to inspect just that capture's effect on the selection. Bare `diff` shows typed entries and object IDs. `--text` adds changed lines for regular UTF-8 files and labels skipped content, such as binary files or comparisons over the work or output budget. Tabs, controls and non-LF endings are escaped; this is for review, not for applying a patch. A directory added or removed in full is shown as one binding. Inspect a particular descendant with `--path`; both complete source closures are still verified. If an ancestor is a file or conflict, review that ancestor rather than trying to look through it.
+Use the capture key to review the whole change from the authored parent to the saved source. Use the two receipt roots instead to inspect just that capture's effect on the selection. Bare `diff` shows typed entries and object IDs. `--text` adds changed lines for regular UTF-8 files and labels skipped content, such as binary files or comparisons over the work or output budget. Tabs, controls and non-LF endings are escaped; this is for review, not for applying a patch. The typed diff shows a whole added or removed directory as one binding. Text review also walks its entries, up to 4,096 expanded bindings per command. It reports when it skips a subtree at that limit. Narrow the review to a descendant with `--path`; both complete source closures are still verified. If an ancestor is a file or conflict, review that ancestor rather than trying to look through it.
 
 ### Atomic linear restacking
 

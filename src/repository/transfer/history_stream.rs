@@ -99,6 +99,8 @@ pub(super) struct Import {
     native_roots: BTreeSet<Id>,
     authored_root: Option<Id>,
     origins: Option<git_bridge::StagedOrigins>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    digest: blake3::Hash,
 }
 
 struct Prepared {
@@ -141,6 +143,8 @@ impl Import {
         } else {
             None
         };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let digest = hash.finalize();
         read_completion(reader, hash, Format::History.markers(header.has_origins).1)?;
         let mut scratch = Self {
             file: file.into_inner().map_err(|e| e.into_error())?,
@@ -148,6 +152,8 @@ impl Import {
             native_roots: BTreeSet::new(),
             authored_root: None,
             origins: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            digest,
         };
         let mut origin_ids = BTreeSet::new();
         let visited = verify_graph(header.root, header.revision, |id| -> Result<_> {
@@ -258,7 +264,7 @@ impl Import {
     }
 
     pub(super) fn receive_peer(
-        mut self,
+        self,
         repo: &mut Repository,
         header: Header,
         name: &RefName,
@@ -276,30 +282,62 @@ impl Import {
         if let Some(prior) = update.recover_committed(&repo.connection)? {
             return Ok(prior);
         }
-        let origins = self.origins.take();
-        let prepared = (|| {
-            update.check_before(&repo.connection)?;
-            if let Some(pin) = expected {
-                // The index is the complete verified owning graph. No source
-                // binding can bring an unrelated Revision ID into it.
-                if !self.index.contains_key(&pin.revision) {
-                    return Err(invalid(
-                        "not a fast-forward: peer history does not own the leased tip",
-                    ));
-                }
-                // Incoming copies cannot hide missing retained dependencies.
-                // The receiver's old promise of full custody stands on its own.
-                repo.verify(pin.revision)?;
-            }
-            self.prepare(&repo.connection)
-        })();
-        let (_, prepared) = match prepared {
+        let prepared = update
+            .check_before(&repo.connection)
+            .and_then(|_| self.prepare_peer(repo, expected));
+        let (prepared, origins) = match prepared {
             Ok(value) => value,
             Err(error) => return update.recover_committed(&repo.connection)?.ok_or(error),
         };
         repo.publish_reference(update, |tx| {
             prepared.install_with_origins(tx, origins)?;
             Ok(revision)
+        })
+    }
+
+    fn prepare_peer(
+        mut self,
+        repo: &Repository,
+        expected: Option<RefValue>,
+    ) -> Result<(Prepared, Option<git_bridge::StagedOrigins>)> {
+        if let Some(pin) = expected {
+            if !self.index.contains_key(&pin.revision) {
+                return Err(invalid(
+                    "not a fast-forward: peer history does not own the leased tip",
+                ));
+            }
+            // Verify retained bytes and origin evidence independently. Incoming
+            // copies must not mask a missing dependency of the leased tip.
+            Export::prepare(
+                repo,
+                Selection {
+                    root: repo.revision(pin.revision)?.root,
+                    revision: Some(pin.revision),
+                    generation: 0,
+                },
+            )?;
+        }
+        let origins = self.origins.take();
+        let (_, prepared) = self.prepare(&repo.connection)?;
+        Ok((prepared, origins))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn receive_publication(
+        self,
+        repo: &mut Repository,
+        header: Header,
+        request: &super::publication::Publication<'_>,
+    ) -> Result<super::publication::Outcome> {
+        self.require_pin(&header, request.revision)?;
+        let intent = request.intent(self.digest)?;
+        if let Some(prior) = request.recover(repo, intent)? {
+            return Ok(prior);
+        }
+        let prepared = self.prepare_peer(repo, request.expected);
+        request.finish(repo, intent, |tx| {
+            let (prepared, origins) = prepared?;
+            prepared.install_with_origins(tx, origins)
         })
     }
 

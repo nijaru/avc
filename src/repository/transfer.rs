@@ -34,7 +34,9 @@ mod history_stream;
 mod origins;
 mod peer;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use peer::{NativeFetchTarget, TlsPeer, serve_native};
+mod publication;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use peer::{NativeFetchTarget, NativePublication, TlsPeer, serve_native};
 
 struct Header {
     root: Id,

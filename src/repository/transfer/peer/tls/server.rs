@@ -1,0 +1,362 @@
+use super::*;
+
+/// Serve one pinned native store with explicit certificate grants. Neither
+/// reads nor publication access the current working files.
+pub fn serve_native(
+    project: &Path,
+    tls_config: &Path,
+    ready: impl FnOnce(SocketAddr) -> std::io::Result<()>,
+) -> Result<()> {
+    let (base, config): (_, ServiceConfig) = config(tls_config)?;
+    if !(1..=128).contains(&(config.readers.len() + config.writers.len())) {
+        return Err(invalid(
+            "native TLS service needs 1..=128 explicit certificate grants",
+        ));
+    }
+    let allow = |paths: Vec<PathBuf>| -> Result<BTreeSet<[u8; 32]>> {
+        let mut allowed = BTreeSet::new();
+        for path in paths {
+            let chain = certificates(&base.join(path))?;
+            if !allowed.insert(*blake3::hash(chain[0].as_ref()).as_bytes()) {
+                return Err(invalid("duplicate native TLS certificate in a grant"));
+            }
+        }
+        Ok(allowed)
+    };
+    let readers = allow(config.readers)?;
+    let writers = allow(config.writers)?;
+    let primary = OpenTarget::resolve(project)?.primary;
+    let project = ProjectPin::new(&primary)?;
+    project.open(false)?;
+    let service = Arc::new(Service {
+        project,
+        readers,
+        writers,
+        publication_gate: Arc::new(Mutex::new(())),
+        tls: TlsAcceptor::from(Arc::new(config.tls.server(&base)?)),
+    });
+    runtime()?.block_on(async {
+        let listener = TcpListener::bind(config.listen).await?;
+        ready(listener.local_addr()?)?;
+        service.serve(listener).await
+    })
+}
+
+struct Service {
+    project: ProjectPin,
+    readers: BTreeSet<[u8; 32]>,
+    writers: BTreeSet<[u8; 32]>,
+    // Open and receipt recovery fence SQLite's WAL. Don't contend with our
+    // own writers for that checkpoint. This gate never waits on the network.
+    publication_gate: Arc<Mutex<()>>,
+    tls: TlsAcceptor,
+}
+
+impl Service {
+    async fn serve(self: Arc<Self>, listener: TcpListener) -> Result<()> {
+        let slots = Arc::new(Semaphore::new(MAX_SESSIONS));
+        loop {
+            let permit = slots
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| invalid("native service is stopped"))?;
+            let (tcp, _) = listener.accept().await?;
+            let service = self.clone();
+            tokio::spawn(async move {
+                // Session failures do not terminate the listener or return internal paths.
+                let _ = timeout(SESSION, service.session(tcp, Arc::new(permit))).await;
+            });
+        }
+    }
+
+    async fn session(&self, tcp: TcpStream, slot: Arc<OwnedSemaphorePermit>) -> Result<()> {
+        let tls = timeout(IO_WAIT, self.tls.accept(tcp)).await??;
+        let session = tls.get_ref().1;
+        if session.alpn_protocol() != Some(b"h2") {
+            return Err(invalid("native peer did not negotiate HTTP/2"));
+        }
+        let principal = *blake3::hash(
+            session
+                .peer_certificates()
+                .and_then(|chain| chain.first())
+                .ok_or_else(|| invalid("missing verified native TLS certificate"))?
+                .as_ref(),
+        )
+        .as_bytes();
+        let mut connection = timeout(
+            IO_WAIT,
+            h2::server::Builder::new()
+                .max_header_list_size(MAX_CONTROL as u32)
+                .max_concurrent_streams(1)
+                .max_send_buffer_size(CHUNK)
+                .handshake(tls),
+        )
+        .await?
+        .map_err(h2_error)?;
+        let Some((request, respond)) = timeout(IO_WAIT, connection.accept())
+            .await?
+            .transpose()
+            .map_err(h2_error)?
+        else {
+            return Ok(());
+        };
+        let work = self.respond(request, respond, principal, slot.clone());
+        tokio::pin!(work);
+        loop {
+            tokio::select! {
+                result = &mut work => { result?; break; }
+                stream = connection.accept() => match stream.transpose().map_err(h2_error)? {
+                    Some((_, mut respond)) => respond.send_reset(h2::Reason::REFUSED_STREAM),
+                    None => return Ok(()),
+                },
+            }
+        }
+        connection.graceful_shutdown();
+        timeout(IO_WAIT, poll_fn(|cx| connection.poll_closed(cx)))
+            .await?
+            .map_err(h2_error)
+    }
+
+    async fn respond(
+        &self,
+        request: Request<h2::RecvStream>,
+        mut respond: h2::server::SendResponse<Bytes>,
+        principal: [u8; 32],
+        slot: Arc<OwnedSemaphorePermit>,
+    ) -> Result<()> {
+        let read = self.readers.contains(&principal);
+        let write = self.writers.contains(&principal);
+        if !read && !write {
+            return send_error(&mut respond, StatusCode::FORBIDDEN);
+        }
+        if request.method() != Method::POST || request.uri().scheme_str() != Some("https") {
+            return send_error(&mut respond, StatusCode::NOT_FOUND);
+        }
+        let route = request
+            .uri()
+            .path_and_query()
+            .map(|p| p.as_str())
+            .unwrap_or("");
+        match route {
+            ROUTE if read => self.history(request, respond, slot).await,
+            REF => self.observe(request, respond, slot).await,
+            STATUS if write => self.status(request, respond, principal, slot).await,
+            PUSH if write => self.publish(request, respond, principal, slot).await,
+            ROUTE | STATUS | PUSH => send_error(&mut respond, StatusCode::FORBIDDEN),
+            _ => send_error(&mut respond, StatusCode::NOT_FOUND),
+        }
+    }
+
+    async fn observe(
+        &self,
+        request: Request<h2::RecvStream>,
+        mut respond: Responder,
+        slot: Arc<OwnedSemaphorePermit>,
+    ) -> Result<()> {
+        let name = match read_query(request).await {
+            Ok((name, None)) => name,
+            _ => return send_error(&mut respond, StatusCode::BAD_REQUEST),
+        };
+        let project = self.project.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            let tip = project.open(false)?.reference(&name)?;
+            Ok::<_, Error>(RefReply {
+                store: project.store,
+                tip: tip.map(Into::into),
+            })
+        })
+        .await;
+        match result {
+            Ok(Ok(reply)) => send_json(&mut respond, &reply),
+            _ => send_error(&mut respond, StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    }
+
+    async fn status(
+        &self,
+        request: Request<h2::RecvStream>,
+        mut respond: Responder,
+        principal: [u8; 32],
+        slot: Arc<OwnedSemaphorePermit>,
+    ) -> Result<()> {
+        let (parts, body) = request.into_parts();
+        let query: StatusQuery = match read_json(&parts.headers, body).await {
+            Ok(query) => query,
+            Err(_) => return send_error(&mut respond, StatusCode::BAD_REQUEST),
+        };
+        if query.store != self.project.store {
+            return send_error(&mut respond, StatusCode::PRECONDITION_FAILED);
+        }
+        if check_request_key(&query.key).is_err() {
+            return send_error(&mut respond, StatusCode::BAD_REQUEST);
+        }
+        let project = self.project.clone();
+        let gate = self.publication_gate.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            let _gate = gate
+                .lock()
+                .map_err(|_| invalid("native publication worker failed"))?;
+            project
+                .open(true)?
+                .publication_status(&principal, &query.key)
+        })
+        .await;
+        match result {
+            Ok(Ok(reply)) => send_json(&mut respond, &ResultWire::from(reply)),
+            _ => send_error(&mut respond, StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    }
+
+    async fn publish(
+        &self,
+        request: Request<h2::RecvStream>,
+        mut respond: Responder,
+        principal: [u8; 32],
+        slot: Arc<OwnedSemaphorePermit>,
+    ) -> Result<()> {
+        let (parts, body) = request.into_parts();
+        let parsed = (|| {
+            if header_str(&parts.headers, "content-type")? != HISTORY {
+                return Err(invalid("invalid native publication type"));
+            }
+            let meta = header_str(&parts.headers, "avc-intent")?;
+            let json = URL_SAFE_NO_PAD
+                .decode(meta)
+                .map_err(|_| invalid("invalid native publication metadata"))?;
+            let query: PublishQuery = parse(&json)?;
+            check_request_key(&query.key)?;
+            let name = query.name.parse::<RefName>()?;
+            let rev = query.revision.parse::<Id>()?;
+            if rev.kind != crate::REVISION_KIND {
+                return Err(invalid("invalid native publication revision"));
+            }
+            let expected = query.expected.map(TryInto::try_into).transpose()?;
+            Ok((query.store, query.key, name, rev, expected))
+        })();
+        let Ok((store, key, name, revision, expected)) = parsed else {
+            return send_error(&mut respond, StatusCode::BAD_REQUEST);
+        };
+        if store != self.project.store {
+            return send_error(&mut respond, StatusCode::PRECONDITION_FAILED);
+        }
+        let length = match content_length(&parts.headers, MAX_HISTORY) {
+            Ok(length) => length,
+            Err(_) => return send_error(&mut respond, StatusCode::PAYLOAD_TOO_LARGE),
+        };
+        let file = match receive_file(body, length).await {
+            Ok(file) => file,
+            Err(_) => return send_error(&mut respond, StatusCode::BAD_REQUEST),
+        };
+        let project = self.project.clone();
+        let gate = self.publication_gate.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            let _gate = gate
+                .lock()
+                .map_err(|_| invalid("native publication worker failed"))?;
+            let request = Publication {
+                principal: &principal,
+                key: &key,
+                name: &name,
+                revision,
+                expected,
+            };
+            project.open(true)?.receive_publication(file, &request)
+        })
+        .await;
+        match result {
+            Ok(Ok(reply)) => send_json(&mut respond, &ResultWire::from(Some(reply))),
+            Ok(Err(Error::RequestKeyReuse(_))) => send_error(&mut respond, StatusCode::CONFLICT),
+            Ok(Err(Error::DurabilityPending)) => {
+                send_error(&mut respond, StatusCode::SERVICE_UNAVAILABLE)
+            }
+            _ => send_error(&mut respond, StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    }
+
+    async fn history(
+        &self,
+        request: Request<h2::RecvStream>,
+        mut respond: Responder,
+        slot: Arc<OwnedSemaphorePermit>,
+    ) -> Result<()> {
+        let (name, revision) = match read_query(request).await {
+            Ok(query) => query,
+            Err(_) => return send_error(&mut respond, StatusCode::BAD_REQUEST),
+        };
+        let project = self.project.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            let failed = |_| StatusCode::INTERNAL_SERVER_ERROR;
+            let repo = project.open(false).map_err(failed)?;
+            let pin = repo
+                .reference(&name)
+                .map_err(failed)?
+                .ok_or(StatusCode::NOT_FOUND)?;
+            if revision.is_some_and(|id| id != pin.revision) {
+                return Err(StatusCode::CONFLICT);
+            }
+            let mut file = tempfile::tempfile().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let mut limited = LimitedWriter {
+                file: &mut file,
+                left: MAX_HISTORY,
+                exceeded: false,
+            };
+            if repo.write_named_history(&name, pin, &mut limited).is_err() {
+                return Err(if limited.exceeded {
+                    StatusCode::PAYLOAD_TOO_LARGE
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                });
+            }
+            project.check().map_err(failed)?;
+            let length = MAX_HISTORY - limited.left;
+            file.rewind()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            Ok((pin, file, length))
+        })
+        .await;
+        let (pin, file, length) = match result {
+            Ok(Ok(history)) => history,
+            Ok(Err(status)) => return send_error(&mut respond, status),
+            Err(_) => return send_error(&mut respond, StatusCode::INTERNAL_SERVER_ERROR),
+        };
+        let response = Response::builder()
+            .header(header::CONTENT_TYPE, HISTORY)
+            .header(header::CONTENT_LENGTH, length)
+            .header("avc-revision", pin.revision.to_string())
+            .header("avc-generation", pin.generation)
+            .body(())
+            .map_err(|_| invalid("invalid native peer response"))?;
+        let stream = respond.send_response(response, false).map_err(h2_error)?;
+        send_file(stream, file, length).await
+    }
+}
+
+type Responder = h2::server::SendResponse<Bytes>;
+
+fn send_error(respond: &mut Responder, status: StatusCode) -> Result<()> {
+    let mut response = Response::new(());
+    *response.status_mut() = status;
+    respond
+        .send_response(response, true)
+        .map(drop)
+        .map_err(h2_error)
+}
+
+fn send_json(respond: &mut Responder, value: &impl Serialize) -> Result<()> {
+    let bytes = encode(value)?;
+    let response = Response::builder()
+        .header(header::CONTENT_TYPE, CONTROL)
+        .header(header::CONTENT_LENGTH, bytes.len())
+        .body(())
+        .map_err(|_| invalid("invalid native control response"))?;
+    respond
+        .send_response(response, false)
+        .map_err(h2_error)?
+        .send_data(Bytes::from(bytes), true)
+        .map_err(h2_error)
+}

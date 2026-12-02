@@ -154,7 +154,7 @@ impl RefLease {
         }
     }
 
-    fn matches(&self, before: Option<RefValue>) -> bool {
+    pub(super) fn matches(&self, before: Option<RefValue>) -> bool {
         match self {
             Self::Generation(expected) => before.map_or(0, |v| v.generation) == *expected,
             Self::Exact(expected) => before == Some(*expected),
@@ -375,8 +375,18 @@ impl Repository {
             durability_fence(&self.connection)?;
             return Ok(prior);
         }
-        let (before, next) = update.check_before(&tx)?;
-        let revision = admit(&tx)?;
+        let result = Self::insert_reference(&tx, update, admit)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub(super) fn insert_reference(
+        tx: &Connection,
+        update: RefUpdate<'_>,
+        admit: impl FnOnce(&Connection) -> Result<Id>,
+    ) -> Result<RefReceipt> {
+        let (before, next) = update.check_before(tx)?;
+        let revision = admit(tx)?;
         let (kind, oid, upstream) = match &update.operation {
             RefOperation::Set { .. } => ("ref-set", None, None),
             RefOperation::ReceiveHistory { .. } => ("receive-history", None, None),
@@ -391,7 +401,6 @@ impl Repository {
             "INSERT INTO operations (request_key, kind, ref_name, before_ref_generation, after_ref_generation, after_ref_revision, git_commit, git_remote, git_branch) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![update.key, kind, update.name.as_str(), before.map(|value| value.generation as i64), next, revision.to_bytes()?.as_slice(), oid.as_ref().map(|bytes| bytes.as_slice()), upstream.map(GitUpstream::remote), upstream.map(GitUpstream::branch)],
         )?;
-        tx.commit()?;
         Ok(RefReceipt {
             request_key: update.key.to_owned(),
             name: update.name.clone(),
@@ -426,7 +435,7 @@ pub(super) fn read_upstream(connection: &Connection, name: &RefName) -> Result<O
     .transpose()
 }
 
-fn decode_value(revision: Vec<u8>, generation: i64) -> Result<RefValue> {
+pub(super) fn decode_value(revision: Vec<u8>, generation: i64) -> Result<RefValue> {
     let revision = Id::from_bytes(&revision)?;
     if revision.kind != crate::REVISION_KIND || generation <= 0 {
         return Err(invalid("reference value"));
@@ -437,7 +446,7 @@ fn decode_value(revision: Vec<u8>, generation: i64) -> Result<RefValue> {
     })
 }
 
-fn current(connection: &Connection, name: &RefName) -> Result<Option<(RefValue, bool)>> {
+pub(super) fn current(connection: &Connection, name: &RefName) -> Result<Option<(RefValue, bool)>> {
     let row = connection.query_row(
         "SELECT after_ref_revision, after_ref_generation, kind FROM operations WHERE ref_name = ?1 ORDER BY after_ref_generation DESC LIMIT 1",
         [name.as_str()], |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?)),

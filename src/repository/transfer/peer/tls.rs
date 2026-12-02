@@ -1,5 +1,7 @@
-//! One-repository, authenticated complete-history reads. No peer-supplied paths.
+//! One-repository authenticated native sync. No peer-supplied paths.
+use super::super::publication::{Outcome, Publication};
 use super::*;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode, Uri, header};
 use rustls::{
@@ -8,7 +10,12 @@ use rustls::{
     server::WebPkiClientVerifier,
 };
 use serde::{Deserialize, Serialize};
-use std::{future::poll_fn, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    future::poll_fn,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -19,6 +26,9 @@ use tokio::{
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 const ROUTE: &str = "/v1/history";
+const REF: &str = "/v1/ref";
+const PUSH: &str = "/v1/publish";
+const STATUS: &str = "/v1/publication";
 const CONTROL: &str = "application/json";
 const HISTORY: &str = "application/octet-stream";
 const MAX_CONTROL: usize = 8192;
@@ -43,7 +53,10 @@ struct Identity {
 struct ServiceConfig {
     listen: SocketAddr,
     tls: Identity,
+    #[serde(default)]
     readers: Vec<PathBuf>,
+    #[serde(default)]
+    writers: Vec<PathBuf>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -51,6 +64,151 @@ struct ServiceConfig {
 struct HistoryQuery {
     name: String,
     revision: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct LeaseWire {
+    revision: String,
+    generation: u64,
+}
+
+impl From<RefValue> for LeaseWire {
+    fn from(value: RefValue) -> Self {
+        Self {
+            revision: value.revision.to_string(),
+            generation: value.generation,
+        }
+    }
+}
+
+impl TryFrom<LeaseWire> for RefValue {
+    type Error = Error;
+    fn try_from(value: LeaseWire) -> Result<Self> {
+        let revision = value.revision.parse::<Id>()?;
+        if revision.kind != crate::REVISION_KIND
+            || value.generation == 0
+            || value.generation > i64::MAX as u64
+        {
+            return Err(invalid("invalid native peer lease"));
+        }
+        Ok(Self {
+            revision,
+            generation: value.generation,
+        })
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RefReply {
+    store: String,
+    tip: Option<LeaseWire>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StatusQuery {
+    store: String,
+    key: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PublishQuery {
+    store: String,
+    key: String,
+    name: String,
+    revision: String,
+    expected: Option<LeaseWire>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields, tag = "outcome", rename_all = "kebab-case")]
+enum ResultWire {
+    Published {
+        name: String,
+        before: Option<LeaseWire>,
+        after: LeaseWire,
+    },
+    Stale {
+        name: String,
+        observed: Option<LeaseWire>,
+    },
+    NotRecorded,
+}
+
+impl From<Option<Outcome>> for ResultWire {
+    fn from(outcome: Option<Outcome>) -> Self {
+        match outcome {
+            Some(Outcome::Published(r)) => Self::Published {
+                name: r.name.as_str().into(),
+                before: r.before.map(Into::into),
+                after: r.after.into(),
+            },
+            Some(Outcome::Stale { name, observed }) => Self::Stale {
+                name: name.as_str().into(),
+                observed: observed.map(Into::into),
+            },
+            None => Self::NotRecorded,
+        }
+    }
+}
+
+/// A checked outcome returned by the authenticated peer.
+#[derive(Debug)]
+pub enum NativePublication {
+    Published(RefReceipt),
+    Stale {
+        name: RefName,
+        observed: Option<RefValue>,
+    },
+    NotRecorded,
+}
+
+impl ResultWire {
+    fn decode(self, key: &str) -> Result<NativePublication> {
+        Ok(match self {
+            Self::Published {
+                name,
+                before,
+                after,
+            } => {
+                let before: Option<RefValue> = before.map(TryInto::try_into).transpose()?;
+                let after: RefValue = after.try_into()?;
+                if before.map_or(0, |v| v.generation).checked_add(1) != Some(after.generation) {
+                    return Err(invalid("invalid native publication generation"));
+                }
+                NativePublication::Published(RefReceipt {
+                    request_key: key.into(),
+                    name: name.parse()?,
+                    before,
+                    after,
+                    operation: RefOperation::SyncHistory {
+                        revision: after.revision,
+                    },
+                })
+            }
+            Self::Stale { name, observed } => NativePublication::Stale {
+                name: name.parse()?,
+                observed: observed.map(TryInto::try_into).transpose()?,
+            },
+            Self::NotRecorded => NativePublication::NotRecorded,
+        })
+    }
+}
+
+fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
+    let bytes =
+        serde_json::to_vec(value).map_err(|_| invalid("invalid native peer control data"))?;
+    if bytes.len() > MAX_CONTROL {
+        return Err(invalid("native peer control size bound"));
+    }
+    Ok(bytes)
+}
+
+fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    serde_json::from_slice(bytes).map_err(|_| invalid("invalid native peer control data"))
 }
 
 fn bounded_file(path: &Path, max: u64) -> Result<Vec<u8>> {
@@ -167,13 +325,42 @@ fn runtime() -> Result<Runtime> {
 struct ProjectPin {
     project: PathBuf,
     database: [u8; 16],
+    store: String,
+}
+
+fn instance(repo: &Repository) -> Result<String> {
+    Ok(repo.connection.query_row(
+        "SELECT lower(hex(instance)) FROM repository WHERE singleton = 1",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+fn check_store(store: &str) -> Result<()> {
+    if store.len() != 32
+        || !store
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(invalid(
+            "native store ID must be 32 lowercase hexadecimal digits",
+        ));
+    }
+    Ok(())
 }
 
 impl ProjectPin {
     fn new(project: &Path) -> Result<Self> {
         let project = project.canonicalize()?;
         let database = Endpoints::identity(&project)?;
-        Ok(Self { project, database })
+        let store = instance(&Repository::open_for_inspection(&project)?)?;
+        let pin = Self {
+            project,
+            database,
+            store,
+        };
+        pin.check()?;
+        Ok(pin)
     }
 
     fn check(&self) -> Result<()> {
@@ -191,376 +378,46 @@ impl ProjectPin {
             Repository::open_for_inspection(&self.project)?
         };
         self.check()?;
+        if instance(&repo)? != self.store {
+            return Err(invalid("native store instance changed"));
+        }
         Ok(repo)
     }
 }
 
-/// The explicitly authenticated endpoint for one service, not a public URL or Git remote.
-pub struct TlsPeer {
-    address: http::uri::Authority,
-    server: ServerName<'static>,
-    tls: Arc<ClientConfig>,
-}
+mod client;
+mod server;
 
-impl TlsPeer {
-    pub fn new(endpoint: &str, tls_config: &Path) -> Result<Self> {
-        let authority = endpoint
-            .strip_prefix("avc+https://")
-            .filter(|authority| !authority.contains(['/', '?', '#', '@']))
-            .ok_or_else(|| invalid("expected avc+https://HOST:PORT"))?;
-        let address: http::uri::Authority = authority
-            .parse()
-            .map_err(|_| invalid("invalid native TLS authority"))?;
-        if address.port_u16().is_none_or(|port| port == 0) {
-            return Err(invalid("native TLS endpoint requires an explicit port"));
+pub use client::{NativeFetchTarget, TlsPeer};
+pub use server::serve_native;
+
+async fn receive_file(mut stream: h2::RecvStream, length: u64) -> Result<File> {
+    let mut file = tokio::fs::File::from_std(tempfile::tempfile()?);
+    let mut read = 0u64;
+    while let Some(chunk) = timeout(IO_WAIT, stream.data()).await? {
+        let chunk = chunk.map_err(h2_error)?;
+        read += chunk.len() as u64;
+        if read > length {
+            return Err(invalid("native peer sent surplus history bytes"));
         }
-        let host = address.host();
-        let host = host
-            .strip_prefix('[')
-            .and_then(|h| h.strip_suffix(']'))
-            .unwrap_or(host);
-        let server = ServerName::try_from(host.to_owned())
-            .map_err(|_| invalid("invalid native TLS server name"))?;
-        let (base, identity): (_, Identity) = config(tls_config)?;
-        let tls = Arc::new(identity.client(&base)?);
-        Ok(Self {
-            address,
-            server,
-            tls,
-        })
+        file.write_all(&chunk).await?;
+        stream
+            .flow_control()
+            .release_capacity(chunk.len())
+            .map_err(h2_error)?;
     }
-
-    /// Verify and materialize a pinned named tip before no-clobber publication.
-    pub fn clone_history(
-        &self,
-        name: &RefName,
-        revision: Option<Id>,
-        dest: &Path,
-    ) -> Result<Selection> {
-        let project = fresh_project::FreshProject::new(dest)?;
-        let (pin, file) = self.download(name, revision)?;
-        clone_pinned(project, name, pin, file)
-    }
-
-    pub fn download(&self, name: &RefName, revision: Option<Id>) -> Result<(RefValue, File)> {
-        let query = HistoryQuery {
-            name: name.as_str().into(),
-            revision: revision.map(|id| id.to_string()),
-        };
-        let body = serde_json::to_vec(&query).map_err(|_| invalid("invalid history query"))?;
-        runtime()?.block_on(async { timeout(SESSION, self.request(body, revision)).await? })
-    }
-
-    async fn request(&self, body: Vec<u8>, revision: Option<Id>) -> Result<(RefValue, File)> {
-        let tcp = timeout(IO_WAIT, TcpStream::connect(self.address.as_str())).await??;
-        let tls = timeout(
-            IO_WAIT,
-            TlsConnector::from(self.tls.clone()).connect(self.server.clone(), tcp),
-        )
-        .await??;
-        if tls.get_ref().1.alpn_protocol() != Some(b"h2") {
-            return Err(invalid("native peer did not negotiate HTTP/2"));
-        }
-        let (sender, connection) = timeout(
-            IO_WAIT,
-            h2::client::Builder::new()
-                .enable_push(false)
-                .max_header_list_size(MAX_CONTROL as u32)
-                .handshake(tls),
-        )
-        .await?
-        .map_err(h2_error)?;
-        let driver = tokio::spawn(connection);
-        let uri = Uri::builder()
-            .scheme("https")
-            .authority(self.address.clone())
-            .path_and_query(ROUTE)
-            .build()
-            .map_err(|_| invalid("invalid native peer HTTP authority"))?;
-        let request = Request::builder()
-            .method(Method::POST)
-            .uri(uri)
-            .header(header::CONTENT_TYPE, CONTROL)
-            .header(header::CONTENT_LENGTH, body.len())
-            .body(())
-            .map_err(|_| invalid("invalid native peer control request"))?;
-        let (response, mut request_body) = timeout(IO_WAIT, sender.ready())
+    if read != length
+        || timeout(IO_WAIT, stream.trailers())
             .await?
             .map_err(h2_error)?
-            .send_request(request, false)
-            .map_err(h2_error)?;
-        request_body
-            .send_data(Bytes::from(body), true)
-            .map_err(h2_error)?;
-        let response = response.await.map_err(h2_error)?;
-        if response.status() != StatusCode::OK {
-            return Err(invalid(match response.status() {
-                StatusCode::FORBIDDEN => "native peer access denied",
-                StatusCode::NOT_FOUND => "no such native reference on the peer",
-                StatusCode::CONFLICT => "peer reference does not match the requested pin",
-                StatusCode::PAYLOAD_TOO_LARGE => {
-                    "peer history exceeds the native TLS transfer bound"
-                }
-                _ => "native peer could not provide verified history",
-            }));
-        }
-        let headers = response.headers();
-        let pin = RefValue {
-            revision: header_str(headers, "avc-revision")?.parse::<Id>()?,
-            generation: header_str(headers, "avc-generation")?
-                .parse::<u64>()
-                .map_err(|_| invalid("invalid native peer generation"))?,
-        };
-        if pin.generation == 0
-            || pin.revision.kind != crate::REVISION_KIND
-            || revision.is_some_and(|id| id != pin.revision)
-        {
-            return Err(invalid("native peer responded with the wrong history pin"));
-        }
-        if header_str(headers, "content-type")? != HISTORY {
-            return Err(invalid("invalid native peer response type"));
-        }
-        let length = content_length(headers, MAX_HISTORY)?;
-        let mut file = tokio::fs::File::from_std(tempfile::tempfile()?);
-        let mut stream = response.into_body();
-        let mut read = 0u64;
-        while let Some(chunk) = timeout(IO_WAIT, stream.data()).await? {
-            let chunk = chunk.map_err(h2_error)?;
-            read += chunk.len() as u64;
-            if read > length {
-                return Err(invalid("native peer sent surplus history bytes"));
-            }
-            file.write_all(&chunk).await?;
-            stream
-                .flow_control()
-                .release_capacity(chunk.len())
-                .map_err(h2_error)?;
-        }
-        if read != length
-            || timeout(IO_WAIT, stream.trailers())
-                .await?
-                .map_err(h2_error)?
-                .is_some()
-        {
-            return Err(invalid("incomplete native peer history response"));
-        }
-        file.flush().await?;
-        let mut file = file.into_std().await;
-        file.rewind()?;
-        driver.abort();
-        Ok((pin, file))
+            .is_some()
+    {
+        return Err(invalid("incomplete native peer history response"));
     }
-}
-
-/// Keep the local receiver bound to the same store across a remote download.
-pub struct NativeFetchTarget(ProjectPin);
-
-impl NativeFetchTarget {
-    pub fn pin(project: &Path) -> Result<Self> {
-        let target = ProjectPin::new(project)?;
-        target.open(false)?;
-        Ok(Self(target))
-    }
-
-    pub fn reference(&self, name: &RefName) -> Result<Option<RefValue>> {
-        self.0.open(false)?.reference(name)
-    }
-
-    pub fn receive(
-        self,
-        body: impl Read,
-        name: &RefName,
-        pin: RefValue,
-        expected: Option<RefValue>,
-        key: &str,
-    ) -> Result<RefReceipt> {
-        self.0
-            .open(true)?
-            .receive_peer_history(body, name, pin.revision, expected, key)
-    }
-}
-
-/// Serve only native named history from one pinned local repository. This
-/// initial read endpoint cannot mutate the store or inspect its live files.
-pub fn serve_native(
-    project: &Path,
-    tls_config: &Path,
-    ready: impl FnOnce(SocketAddr) -> std::io::Result<()>,
-) -> Result<()> {
-    let (base, config): (_, ServiceConfig) = config(tls_config)?;
-    if config.readers.is_empty() || config.readers.len() > 128 {
-        return Err(invalid(
-            "native TLS service needs 1..=128 explicit reader certificates",
-        ));
-    }
-    let mut readers = BTreeSet::new();
-    for reader in config.readers {
-        let chain = certificates(&base.join(reader))?;
-        if !readers.insert(*blake3::hash(chain[0].as_ref()).as_bytes()) {
-            return Err(invalid("duplicate native TLS reader certificate"));
-        }
-    }
-    let primary = OpenTarget::resolve(project)?.primary;
-    let project = ProjectPin::new(&primary)?;
-    project.open(false)?;
-    let service = Arc::new(Service {
-        project,
-        readers,
-        tls: TlsAcceptor::from(Arc::new(config.tls.server(&base)?)),
-    });
-    runtime()?.block_on(async {
-        let listener = TcpListener::bind(config.listen).await?;
-        ready(listener.local_addr()?)?;
-        service.serve(listener).await
-    })
-}
-
-struct Service {
-    project: ProjectPin,
-    readers: BTreeSet<[u8; 32]>,
-    tls: TlsAcceptor,
-}
-
-impl Service {
-    async fn serve(self: Arc<Self>, listener: TcpListener) -> Result<()> {
-        let slots = Arc::new(Semaphore::new(MAX_SESSIONS));
-        loop {
-            let permit = slots
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|_| invalid("native service is stopped"))?;
-            let (tcp, _) = listener.accept().await?;
-            let service = self.clone();
-            tokio::spawn(async move {
-                // Session failures do not terminate the listener or return internal paths.
-                let _ = timeout(SESSION, service.session(tcp, Arc::new(permit))).await;
-            });
-        }
-    }
-
-    async fn session(&self, tcp: TcpStream, slot: Arc<OwnedSemaphorePermit>) -> Result<()> {
-        let tls = timeout(IO_WAIT, self.tls.accept(tcp)).await??;
-        let session = tls.get_ref().1;
-        if session.alpn_protocol() != Some(b"h2") {
-            return Err(invalid("native peer did not negotiate HTTP/2"));
-        }
-        let reader = session
-            .peer_certificates()
-            .and_then(|chain| chain.first())
-            .is_some_and(|leaf| {
-                self.readers
-                    .contains(blake3::hash(leaf.as_ref()).as_bytes())
-            });
-        let mut connection = timeout(
-            IO_WAIT,
-            h2::server::Builder::new()
-                .max_header_list_size(MAX_CONTROL as u32)
-                .max_concurrent_streams(1)
-                .max_send_buffer_size(CHUNK)
-                .handshake(tls),
-        )
-        .await?
-        .map_err(h2_error)?;
-        let Some((request, respond)) = timeout(IO_WAIT, connection.accept())
-            .await?
-            .transpose()
-            .map_err(h2_error)?
-        else {
-            return Ok(());
-        };
-        let work = self.respond(request, respond, reader, slot.clone());
-        tokio::pin!(work);
-        loop {
-            tokio::select! {
-                result = &mut work => { result?; break; }
-                stream = connection.accept() => match stream.transpose().map_err(h2_error)? {
-                    Some((_, mut respond)) => respond.send_reset(h2::Reason::REFUSED_STREAM),
-                    None => return Ok(()),
-                },
-            }
-        }
-        connection.graceful_shutdown();
-        timeout(IO_WAIT, poll_fn(|cx| connection.poll_closed(cx)))
-            .await?
-            .map_err(h2_error)
-    }
-
-    async fn respond(
-        &self,
-        request: Request<h2::RecvStream>,
-        mut respond: h2::server::SendResponse<Bytes>,
-        reader: bool,
-        slot: Arc<OwnedSemaphorePermit>,
-    ) -> Result<()> {
-        let send_error = |respond: &mut h2::server::SendResponse<Bytes>, status| {
-            let mut response = Response::new(());
-            *response.status_mut() = status;
-            respond
-                .send_response(response, true)
-                .map(drop)
-                .map_err(h2_error)
-        };
-        if !reader {
-            return send_error(&mut respond, StatusCode::FORBIDDEN);
-        }
-        if request.method() != Method::POST
-            || request.uri().scheme_str() != Some("https")
-            || request.uri().path_and_query().map(|p| p.as_str()) != Some(ROUTE)
-        {
-            return send_error(&mut respond, StatusCode::NOT_FOUND);
-        }
-        let (name, revision) = match read_query(request).await {
-            Ok(query) => query,
-            Err(_) => return send_error(&mut respond, StatusCode::BAD_REQUEST),
-        };
-        let project = self.project.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            let _slot = slot;
-            let failed = |_| StatusCode::INTERNAL_SERVER_ERROR;
-            let repo = project.open(false).map_err(failed)?;
-            let pin = repo
-                .reference(&name)
-                .map_err(failed)?
-                .ok_or(StatusCode::NOT_FOUND)?;
-            if revision.is_some_and(|id| id != pin.revision) {
-                return Err(StatusCode::CONFLICT);
-            }
-            let mut file = tempfile::tempfile().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            let mut limited = LimitedWriter {
-                file: &mut file,
-                left: MAX_HISTORY,
-                exceeded: false,
-            };
-            if repo.write_named_history(&name, pin, &mut limited).is_err() {
-                return Err(if limited.exceeded {
-                    StatusCode::PAYLOAD_TOO_LARGE
-                } else {
-                    StatusCode::INTERNAL_SERVER_ERROR
-                });
-            }
-            project.check().map_err(failed)?;
-            let length = MAX_HISTORY - limited.left;
-            file.rewind()
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            Ok((pin, file, length))
-        })
-        .await;
-        let (pin, file, length) = match result {
-            Ok(Ok(history)) => history,
-            Ok(Err(status)) => return send_error(&mut respond, status),
-            Err(_) => return send_error(&mut respond, StatusCode::INTERNAL_SERVER_ERROR),
-        };
-        let response = Response::builder()
-            .header(header::CONTENT_TYPE, HISTORY)
-            .header(header::CONTENT_LENGTH, length)
-            .header("avc-revision", pin.revision.to_string())
-            .header("avc-generation", pin.generation)
-            .body(())
-            .map_err(|_| invalid("invalid native peer response"))?;
-        let stream = respond.send_response(response, false).map_err(h2_error)?;
-        send_file(stream, file, length).await
-    }
+    file.flush().await?;
+    let mut file = file.into_std().await;
+    file.rewind()?;
+    Ok(file)
 }
 
 struct LimitedWriter<'a> {
@@ -629,12 +486,14 @@ fn content_length(headers: &http::HeaderMap, max: u64) -> Result<u64> {
     Ok(length)
 }
 
-async fn read_query(request: Request<h2::RecvStream>) -> Result<(RefName, Option<Id>)> {
-    if header_str(request.headers(), "content-type")? != CONTROL {
+async fn read_json<T: serde::de::DeserializeOwned>(
+    headers: &http::HeaderMap,
+    mut stream: h2::RecvStream,
+) -> Result<T> {
+    if header_str(headers, "content-type")? != CONTROL {
         return Err(invalid("invalid native peer control type"));
     }
-    let length = content_length(request.headers(), MAX_CONTROL as u64)? as usize;
-    let mut stream = request.into_body();
+    let length = content_length(headers, MAX_CONTROL as u64)? as usize;
     let mut body = Vec::with_capacity(length);
     while let Some(chunk) = timeout(IO_WAIT, stream.data()).await? {
         let chunk = chunk.map_err(h2_error)?;
@@ -655,8 +514,12 @@ async fn read_query(request: Request<h2::RecvStream>) -> Result<(RefName, Option
     {
         return Err(invalid("incomplete native control request"));
     }
-    let query: HistoryQuery =
-        serde_json::from_slice(&body).map_err(|_| invalid("invalid native history query"))?;
+    parse(&body)
+}
+
+async fn read_query(request: Request<h2::RecvStream>) -> Result<(RefName, Option<Id>)> {
+    let (parts, stream) = request.into_parts();
+    let query: HistoryQuery = read_json(&parts.headers, stream).await?;
     let name = query.name.parse()?;
     let revision = query
         .revision

@@ -1,6 +1,9 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-use avc::{Id, repository::Repository};
+use avc::{
+    Id,
+    repository::{NativePublication, Repository, TlsPeer},
+};
 use std::{
     fs,
     io::{BufRead, BufReader},
@@ -181,7 +184,7 @@ fn commit(path: &Path, data: &[u8], message: &str) -> Id {
 }
 
 #[test]
-fn real_mtls_read_clone_fetch_and_pull_without_git() {
+fn real_mtls_clone_fetch_pull_and_publish_without_git() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let holder = root.join("holder");
@@ -199,11 +202,15 @@ fn real_mtls_read_clone_fetch_and_pull_without_git() {
     generate_leaf(&root, "holder", "serverAuth", "2");
     generate_leaf(&root, "reader", "clientAuth", "3");
     generate_leaf(&root, "excluded", "clientAuth", "4");
-    fs::write(root.join("service.json"), r#"{"listen":"127.0.0.1:0","tls":{"ca":"ca.pem","certificate":"holder.pem","key":"holder.key"},"readers":["reader.pem"]}"#).unwrap();
+    generate_leaf(&root, "publisher", "clientAuth", "5");
+    generate_leaf(&root, "second", "clientAuth", "6");
+    fs::write(root.join("service.json"), r#"{"listen":"127.0.0.1:0","tls":{"ca":"ca.pem","certificate":"holder.pem","key":"holder.key"},"readers":["reader.pem"],"writers":["publisher.pem","second.pem"]}"#).unwrap();
     for (config, cert, ca) in [
         ("reader.json", "reader", "ca"),
         ("excluded.json", "excluded", "ca"),
         ("bad-ca.json", "reader", "wrong"),
+        ("publisher.json", "publisher", "ca"),
+        ("second.json", "second", "ca"),
     ] {
         fs::write(
             root.join(config),
@@ -211,7 +218,7 @@ fn real_mtls_read_clone_fetch_and_pull_without_git() {
         )
         .unwrap();
     }
-    let (_service, endpoint) = Server::start(&holder, &root.join("service.json"));
+    let (service, endpoint) = Server::start(&holder, &root.join("service.json"));
     let wrong_host = endpoint.replace("127.0.0.1", "localhost");
     for (endpoint, config, pin, detail) in [
         (&endpoint, "excluded.json", None, "access denied"),
@@ -294,4 +301,172 @@ fn real_mtls_read_clone_fetch_and_pull_without_git() {
         b"not in the repo"
     );
     assert_eq!(store.status().unwrap().revision, Some(b));
+
+    let c = commit(
+        &colleague,
+        b"published from the colleague's editor",
+        "third",
+    );
+    fs::write(colleague.join("tracked"), b"not authored").unwrap();
+    let reader = TlsPeer::new(&endpoint, &tls).unwrap();
+    let (id, lease) = reader.observe(&main).unwrap();
+    assert_eq!(lease.unwrap().revision, b);
+    let refusal = reader
+        .push_history(&colleague, &id, &main, c, lease, "shared-key")
+        .unwrap_err();
+    assert!(refusal.to_string().contains("access denied"), "{refusal}");
+    assert!(store.revision(c).is_err());
+    let publisher_config = root.join("publisher.json");
+    let publisher = TlsPeer::new(&endpoint, &publisher_config).unwrap();
+    let other_config = root.join("second.json");
+    let other = TlsPeer::new(&endpoint, &other_config).unwrap();
+    let wrong = publisher
+        .push_history(&colleague, &"0".repeat(32), &main, c, lease, "shared-key")
+        .unwrap_err();
+    assert!(
+        wrong.to_string().contains("store does not match"),
+        "{wrong}"
+    );
+    assert!(store.revision(c).is_err());
+
+    let lease_arg = format!("{}:{b}", lease.unwrap().generation);
+    let first_push = cli(&colleague)
+        .args([
+            "push",
+            &endpoint,
+            "--revision",
+            &c.to_string(),
+            "--expect",
+            &lease_arg,
+            "--request-key",
+            "shared-key",
+            "--store",
+            &id,
+            "--tls-config",
+        ])
+        .arg(&publisher_config)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let second = other
+        .push_history(&colleague, &id, &main, c, lease, "shared-key")
+        .unwrap();
+    let first_result = first_push.wait_with_output().unwrap();
+    let current = store.reference(&main).unwrap().unwrap();
+    assert_eq!(
+        (current.generation, current.revision),
+        (lease.unwrap().generation + 1, c)
+    );
+    assert_eq!(store.status().unwrap().revision, Some(b));
+    assert_eq!(
+        fs::read(holder.join("tracked")).unwrap(),
+        b"small immediate follow-up"
+    );
+    assert!(store.receipt("shared-key").unwrap().is_none());
+    match second {
+        NativePublication::Published(_) => assert!(
+            !first_result.status.success()
+                && String::from_utf8_lossy(&first_result.stderr).contains("stale reference lease"),
+            "{first_result:?}"
+        ),
+        NativePublication::Stale { observed, .. } => {
+            assert_eq!(observed, Some(current));
+            assert!(first_result.status.success(), "{first_result:?}");
+        }
+        NativePublication::NotRecorded => panic!("push never returns not-recorded"),
+    }
+    let first_is_winner = first_result.status.success();
+    assert!(matches!(
+        other.publication(&id, "unregistered").unwrap(),
+        NativePublication::NotRecorded
+    ));
+    let d = commit(&colleague, b"next authored change", "fourth");
+    let publish_next = cli(&colleague)
+        .args(["push", &endpoint, "--tls-config"])
+        .arg(&publisher_config)
+        .output()
+        .unwrap();
+    let printed = String::from_utf8_lossy(&publish_next.stderr);
+    assert!(printed.contains(&id) && printed.contains("--request-key"));
+    success(publish_next);
+    assert_eq!(store.reference(&main).unwrap().unwrap().revision, d);
+    let key = "publish-once";
+    let alt: avc::repository::RefName = "team/review".parse().unwrap();
+    // Drop the CLI acknowledgement pipe. The user never sees a successful
+    // response, but the authenticated result must be recoverable after restart.
+    let mut unacknowledged = cli(&colleague)
+        .args([
+            "push",
+            &endpoint,
+            "--ref",
+            alt.as_str(),
+            "--revision",
+            &d.to_string(),
+            "--expect",
+            "absent",
+            "--request-key",
+            key,
+            "--store",
+            &id,
+            "--tls-config",
+        ])
+        .arg(&publisher_config)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(unacknowledged.stdout.take());
+    let failed_ack = unacknowledged.wait_with_output().unwrap();
+    assert!(
+        !failed_ack.status.success()
+            && String::from_utf8_lossy(&failed_ack.stderr).contains("Broken pipe"),
+        "{failed_ack:?}"
+    );
+    assert_eq!(store.reference(&alt).unwrap().unwrap().revision, d);
+    // No status result exists for a different grant with the same key.
+    assert!(matches!(
+        other.publication(&id, key).unwrap(),
+        NativePublication::NotRecorded
+    ));
+    drop(service);
+
+    let (_service, endpoint) = Server::start(&holder, &root.join("service.json"));
+    let publisher = TlsPeer::new(&endpoint, &publisher_config).unwrap();
+    let other = TlsPeer::new(&endpoint, &other_config).unwrap();
+    assert!(
+        matches!(publisher.publication(&id, key).unwrap(), NativePublication::Published(r) if r.name == alt && r.after.revision == d)
+    );
+    let status = cli(&root)
+        .args([
+            "push-status",
+            &endpoint,
+            "--store",
+            &id,
+            "--request-key",
+            "shared-key",
+            "--tls-config",
+        ])
+        .arg(&publisher_config)
+        .output()
+        .unwrap();
+    assert_eq!(status.status.success(), first_is_winner);
+    assert!(String::from_utf8_lossy(&status.stdout).contains(&c.to_string()));
+    let winner = if first_is_winner { &publisher } else { &other };
+    let loser = if first_is_winner { &other } else { &publisher };
+    assert!(
+        matches!(winner.push_history(&colleague, &id, &main, c, lease, "shared-key").unwrap(), NativePublication::Published(r) if r.after == current)
+    );
+    assert!(
+        matches!(loser.push_history(&colleague, &id, &main, c, lease, "shared-key").unwrap(), NativePublication::Stale { observed: Some(v), .. } if v == current)
+    );
+    assert!(
+        winner
+            .push_history(&colleague, &id, &main, d, Some(current), "shared-key")
+            .unwrap_err()
+            .to_string()
+            .contains("key was reused")
+    );
+    let now = store.reference(&main).unwrap().unwrap();
+    assert_eq!((now.generation, now.revision), (current.generation + 1, d));
 }

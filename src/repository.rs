@@ -42,7 +42,7 @@ pub const MAX_OBJECTS: usize = 100_000;
 const MAX_REQUEST_BYTES: usize = 1024;
 const APPLICATION_ID: i64 = 0x41564331;
 // Native peer receipts do not change the portable history framing.
-const SCHEMA_VERSION: i64 = 37;
+const SCHEMA_VERSION: i64 = 38;
 const PRIMARY_WORKTREE: i64 = 1;
 
 mod backup;
@@ -86,7 +86,7 @@ pub use references::{
 mod transfer;
 pub use transfer::{FileReplacement, ForkPoint};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use transfer::{NativeFetchTarget, TlsPeer, serve_native};
+pub use transfer::{NativeFetchTarget, NativePublication, TlsPeer, serve_native};
 
 #[derive(Debug)]
 pub enum Error {
@@ -1535,6 +1535,26 @@ CREATE TRIGGER objects_no_update BEFORE UPDATE ON objects BEGIN SELECT RAISE(ABO
 CREATE TRIGGER objects_no_delete BEFORE DELETE ON objects BEGIN SELECT RAISE(ABORT, 'retained object'); END;
 CREATE TRIGGER operations_no_update BEFORE UPDATE ON operations BEGIN SELECT RAISE(ABORT, 'immutable receipt'); END;
 CREATE TRIGGER operations_no_delete BEFORE DELETE ON operations BEGIN SELECT RAISE(ABORT, 'retained receipt'); END;
+CREATE TABLE native_publications (
+    principal BLOB NOT NULL CHECK(length(principal) = 32),
+    client_key TEXT NOT NULL CHECK(length(CAST(client_key AS BLOB)) BETWEEN 1 AND 1024),
+    intent BLOB NOT NULL CHECK(length(intent) = 32),
+    name TEXT NOT NULL,
+    accepted_key TEXT UNIQUE REFERENCES operations(request_key),
+    stale_revision BLOB REFERENCES objects(id),
+    stale_generation INTEGER CHECK(stale_generation > 0),
+    PRIMARY KEY(principal, client_key),
+    CHECK((stale_revision IS NULL) = (stale_generation IS NULL)),
+    CHECK(accepted_key IS NULL OR stale_revision IS NULL)
+) STRICT;
+CREATE TRIGGER native_publication_scope BEFORE INSERT ON native_publications
+WHEN new.accepted_key IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM operations WHERE request_key = new.accepted_key AND kind = 'sync-history' AND ref_name = new.name
+) BEGIN SELECT RAISE(ABORT, 'invalid native publication receipt'); END;
+CREATE TRIGGER native_publications_no_update BEFORE UPDATE ON native_publications
+BEGIN SELECT RAISE(ABORT, 'immutable native publication result'); END;
+CREATE TRIGGER native_publications_no_delete BEFORE DELETE ON native_publications
+BEGIN SELECT RAISE(ABORT, 'retained native publication result'); END;
 ";
 
 fn check_request_key(key: &str) -> Result<()> {

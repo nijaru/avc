@@ -46,6 +46,10 @@ impl DecodedObject {
         &self.object
     }
 
+    pub(crate) fn encoded_len(&self) -> usize {
+        self.bytes
+    }
+
     pub(crate) fn into_object(self) -> Object {
         self.object
     }
@@ -127,6 +131,12 @@ pub struct Engine {
     roots: BTreeMap<Id, Bounds>,
     metrics: BTreeMap<Id, Metrics>,
 }
+enum InstallScope {
+    Import,
+    Exact,
+    ExtendExact,
+}
+
 impl Engine {
     pub fn new() -> Self {
         Self::default()
@@ -136,6 +146,9 @@ impl Engine {
             .get(&id)
             .map(DecodedObject::object)
             .ok_or(Error::NeedObjects(id))
+    }
+    pub(crate) fn admitted_object(&self, id: Id) -> Option<&DecodedObject> {
+        self.objects.get(&id)
     }
     pub fn objects(&self) -> impl Iterator<Item = (Id, &Object)> {
         self.objects.iter().map(|(id, o)| (*id, o.object()))
@@ -269,7 +282,7 @@ impl Engine {
                 }
             }
         }
-        self.install_objects(objects, roots, limits, false)
+        self.install_objects(objects, roots, limits, InstallScope::Import)
     }
 
     /// Check the context and exact membership of a decoded owning graph.
@@ -279,8 +292,19 @@ impl Engine {
         limits: Limits,
     ) -> Result<Self> {
         let mut engine = Self::new();
-        engine.install_objects(objects, roots, limits, true)?;
+        engine.install_objects(objects, roots, limits, InstallScope::Exact)?;
         Ok(engine)
+    }
+
+    /// Independently qualify the next root under the same limits, reusing
+    /// canonical identity witnesses but not the previous root's verification.
+    pub(crate) fn extend_decoded_closure(
+        &mut self,
+        objects: BTreeMap<Id, DecodedObject>,
+        root: Id,
+        limits: Limits,
+    ) -> Result<()> {
+        self.install_objects(objects, [root], limits, InstallScope::ExtendExact)
     }
 
     fn install_objects(
@@ -288,9 +312,15 @@ impl Engine {
         objects: BTreeMap<Id, DecodedObject>,
         roots: impl IntoIterator<Item = Id>,
         limits: Limits,
-        exact: bool,
+        scope: InstallScope,
     ) -> Result<()> {
-        let load = |id| objects.get(&id).ok_or(Error::NeedObjects(id));
+        let load = |id| match objects.get(&id) {
+            Some(decoded) => Ok(decoded),
+            None if matches!(scope, InstallScope::ExtendExact) => {
+                self.objects.get(&id).ok_or(Error::NeedObjects(id))
+            }
+            None => Err(Error::NeedObjects(id)),
+        };
         let mut verifier = Verifier::with_payload(load, limits, |id, decoded, bounds| {
             if decoded.id != id {
                 return Err(invalid("decoded object identity mismatch"));
@@ -300,7 +330,12 @@ impl Engine {
         for root in roots {
             verifier.verify(root)?;
         }
-        if exact && verifier.visited.len() != objects.len() {
+        let surplus = match scope {
+            InstallScope::Import => false,
+            InstallScope::Exact => verifier.visited.len() != objects.len(),
+            InstallScope::ExtendExact => objects.keys().any(|id| !verifier.visited.contains(id)),
+        };
+        if surplus {
             return Err(invalid("surplus objects in decoded closure"));
         }
         for (id, object) in &objects {
@@ -1675,6 +1710,78 @@ mod decoded_tests {
                 .unwrap_err();
             assert_eq!(candidate.to_string(), independent.to_string());
         }
+    }
+
+    #[test]
+    fn extending_a_verified_root_reuses_bytes_but_charges_the_second_root_in_full() {
+        let mut fixture = Engine::new();
+        let shared = fixture.blob(vec![0; 400]).unwrap();
+        let a = fixture.blob(vec![1; 400]).unwrap();
+        let b = fixture.blob(vec![2; 400]).unwrap();
+        let file = |blob| Entry::File {
+            blob,
+            executable: false,
+        };
+        let mut root = |blob| {
+            fixture
+                .directory(vec![
+                    (b"shared".to_vec(), file(shared)),
+                    (b"branch".to_vec(), file(blob)),
+                ])
+                .unwrap()
+        };
+        let left = root(a);
+        let right = root(b);
+        let decode =
+            |id| DecodedObject::decode(id, &fixture.object(id).unwrap().encode().unwrap()).unwrap();
+        let bytes = decode(right).encoded_len() + 800;
+        let limits = Limits {
+            bytes,
+            bindings: 2,
+            objects: 3,
+        };
+        let mut admitted = Engine::from_decoded_closure(
+            [left, shared, a]
+                .into_iter()
+                .map(|id| (id, decode(id)))
+                .collect(),
+            [left],
+            limits,
+        )
+        .unwrap();
+        let added = || [right, b].into_iter().map(|id| (id, decode(id))).collect();
+        assert!(matches!(
+            admitted.extend_decoded_closure(
+                added(),
+                right,
+                Limits {
+                    bytes: bytes - 1,
+                    ..limits
+                }
+            ),
+            Err(Error::Limit(_)),
+        ));
+        assert!(admitted.object(right).is_err());
+        let mut surplus = added();
+        let extra = DecodedObject::constructed(Object::Blob(vec![3; 400])).unwrap();
+        surplus.insert(extra.id, extra);
+        assert!(
+            admitted
+                .extend_decoded_closure(surplus, right, limits)
+                .unwrap_err()
+                .to_string()
+                .contains("surplus")
+        );
+        admitted
+            .extend_decoded_closure(added(), right, limits)
+            .unwrap();
+        assert_eq!(admitted.object_count(), 5);
+        assert_eq!(admitted.diff(left, right).unwrap().len(), 1);
+        assert!(
+            admitted
+                .verify_admitted_roots([left, right], limits, usize::MAX)
+                .is_err()
+        );
     }
 
     #[test]

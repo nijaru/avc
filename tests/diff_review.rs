@@ -164,6 +164,32 @@ fn reviews_exact_captured_lines_without_reading_later_edits_or_rendering_termina
         assert!(status.stdout.is_empty());
         assert!(String::from_utf8_lossy(&status.stderr).contains("object hash mismatch"));
     }
+    // Damage a right-only blob instead. Reviewing an unrelated path, or
+    // comparing that same source to itself, must still qualify the full root.
+    db.execute(
+        "UPDATE objects SET payload=?1 WHERE id=?2",
+        [b"private\0bytes".as_slice(), damaged.as_slice()],
+    )
+    .unwrap();
+    let added = Object::Blob(b"no ending".to_vec())
+        .id()
+        .unwrap()
+        .to_bytes()
+        .unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE objects SET payload=zeroblob(length) WHERE id=?1",
+            [added.as_slice()]
+        )
+        .unwrap(),
+        1
+    );
+    for left in [before, after.root] {
+        let status = diff(project, left, after.root, &["--text", "--path", "text"]);
+        assert!(!status.status.success());
+        assert!(status.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&status.stderr).contains("object hash mismatch"));
+    }
 }
 
 #[test]

@@ -897,6 +897,34 @@ impl Repository {
         self.load_roots([root])
     }
 
+    /// Load both exact sources for review. Every shared payload is decoded and
+    /// hashed once per command, but both roots must satisfy their own complete
+    /// closure and contextual limits. This is not a combined byte cap.
+    pub fn load_review_sources(&self, left: Id, right: Id) -> Result<Engine> {
+        let mut engine = self.load_root(left)?;
+        if left == right {
+            return Ok(engine);
+        }
+        let mut statement = self
+            .connection
+            .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
+        let mut added = BTreeMap::new();
+        walk_closure([right], |id| {
+            if let Some(cached) = engine.admitted_object(id) {
+                return Ok((cached.encoded_len(), owning_refs(cached.object())));
+            }
+            let decoded = query_payload(&mut statement, id, |raw| {
+                Ok(crate::engine::DecodedObject::decode(id, raw)?)
+            })?
+            .ok_or(Error::MissingObject(id))?;
+            let record = (decoded.encoded_len(), owning_refs(decoded.object()));
+            added.insert(id, decoded);
+            Ok(record)
+        })?;
+        engine.extend_decoded_closure(added, right, limits())?;
+        Ok(engine)
+    }
+
     /// Check every native owning object and its source context without retaining
     /// historical payloads. This verifies native custody, not adapter evidence
     /// or remote Git availability. Source-only verification retains its byte bound.
@@ -2670,18 +2698,30 @@ fn gather_closure<T>(
     mut fetch: impl FnMut(Id) -> Result<(usize, T)>,
     mut references: impl FnMut(Id, &T) -> Result<Vec<Id>>,
 ) -> Result<BTreeMap<Id, T>> {
+    let mut records = BTreeMap::new();
+    walk_closure(roots, |id| {
+        let (length, record) = fetch(id)?;
+        let refs = references(id, &record)?;
+        records.insert(id, record);
+        Ok((length, refs))
+    })?;
+    Ok(records)
+}
+
+fn walk_closure(
+    roots: impl IntoIterator<Item = Id>,
+    mut visit: impl FnMut(Id) -> Result<(usize, Vec<Id>)>,
+) -> Result<()> {
     let mut discovered: BTreeSet<_> = roots.into_iter().collect();
     if discovered.len() > MAX_OBJECTS {
         return Err(Error::Limit("closure objects"));
     }
     let mut pending: Vec<_> = discovered.iter().copied().collect();
-    let mut records = BTreeMap::new();
     let mut bytes = 0;
     while let Some(id) = pending.pop() {
-        let (length, record) = fetch(id)?;
-        bounded_length(length as u64)?;
-        budget(&mut bytes, length)?;
-        for child in references(id, &record)? {
+        let (length, children) = visit(id)?;
+        budget(&mut bytes, bounded_length(length as u64)?)?;
+        for child in children {
             if discovered.insert(child) {
                 if discovered.len() > MAX_OBJECTS {
                     return Err(Error::Limit("closure objects"));
@@ -2689,9 +2729,8 @@ fn gather_closure<T>(
                 pending.push(child);
             }
         }
-        records.insert(id, record);
     }
-    Ok(records)
+    Ok(())
 }
 
 fn entry_ref(entry: &Entry) -> Option<Id> {

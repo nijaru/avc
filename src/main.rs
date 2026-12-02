@@ -1623,7 +1623,7 @@ fn diff(location: &Project, args: Diff) -> Result<()> {
         (Some(left), Some(right), None, false) => {
             let repo = Repository::open(project)?;
             (
-                load_diff_sources(&repo, left, right)?,
+                repo.load_review_sources(left, right)?,
                 [left, right],
                 args.text,
             )
@@ -1637,7 +1637,7 @@ fn diff(location: &Project, args: Diff) -> Result<()> {
             };
             let right = captured.root;
             (
-                load_diff_sources(&repo, left, right)?,
+                repo.load_review_sources(left, right)?,
                 [left, right],
                 args.text,
             )
@@ -1723,20 +1723,6 @@ fn print_diff(engine: &Engine, changes: Vec<Difference>, text: bool) -> Result<(
         }
     }
     Ok(())
-}
-
-fn load_diff_sources(repo: &Repository, left: Id, right: Id) -> Result<Engine> {
-    let mut engine = repo.load_root(left)?;
-    let other = repo.load_root(right)?;
-    engine.import(
-        other
-            .objects()
-            .map(|(id, o)| Ok((id, o.encode()?)))
-            .collect::<avc::Result<Vec<_>>>()?,
-        right,
-        Limits::default(),
-    )?;
-    Ok(engine)
 }
 
 fn status(location: &Project, args: StatusArgs) -> Result<()> {

@@ -168,15 +168,20 @@ impl Repository {
         Ok(key)
     }
 
-    /// Restore one regular file from saved source without changing selection
-    /// or history. Retain the original bytes if present; never replace a file
-    /// created after observing absence. Returns false if no write was needed.
-    pub fn restore_file_here(project: &Path, path: &[Vec<u8>], key: &str) -> Result<bool> {
+    /// Restore one regular file from the exact revision or current saved source.
+    /// Selection and history stay unchanged. Retain any original bytes; never
+    /// replace a file created after observing absence. False means no write needed.
+    pub fn restore_file_here(
+        project: &Path,
+        path: &[Vec<u8>],
+        revision: Option<Id>,
+        key: &str,
+    ) -> Result<bool> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        return unix::restore::start(project, path, key);
+        return unix::restore::start(project, path, revision, key);
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            let _ = (project, path, key);
+            let _ = (project, path, revision, key);
             Err(invalid("file restore requires Linux or macOS"))
         }
     }

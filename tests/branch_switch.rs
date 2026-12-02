@@ -171,6 +171,100 @@ fn restore_a_deleted_tracked_file_without_creating_its_parents_or_changing_histo
 }
 
 #[test]
+fn restore_from_an_exact_revision_without_rewinding_the_branch_or_saved_source() {
+    const KEY: &str = "local-00000000000000000000000000002004";
+    let temp = tempfile::tempdir().unwrap();
+    let editor = temp.path().canonicalize().unwrap();
+    ok(&editor, &["--experimental", "init"]);
+    write(&editor, "a", "original authored");
+    commit(&editor, "first", &["a"]);
+    let repo = Repository::open(&editor).unwrap();
+    let old = repo.status().unwrap().revision.unwrap().to_string();
+    ok(&editor, &["--experimental", "branch", "new", "main"]);
+    write(&editor, "a", "current authored");
+    write(&editor, "new", "not in first revision");
+    commit(&editor, "second", &["a", "new"]);
+    let tip = repo.status().unwrap().revision.unwrap().to_string();
+    write(&editor, "a", "saved but uncommitted");
+    ok(&editor, &["--experimental", "capture", "a"]);
+    let saved = repo.status().unwrap();
+    write(&editor, "a", "live editor bytes");
+    refuse(
+        &editor,
+        &[
+            "--experimental",
+            "restore",
+            "--here",
+            "a",
+            "--revision",
+            &saved.root.to_string(),
+        ],
+        "expected a revision ID",
+    );
+    refuse(
+        &editor,
+        &[
+            "--experimental",
+            "restore",
+            "--here",
+            "new",
+            "--revision",
+            &old,
+        ],
+        "requires a regular file",
+    );
+    assert_eq!(read(&editor, "a"), "live editor bytes");
+    assert_eq!(read(&editor, "new"), "not in first revision");
+    let args = [
+        "--experimental",
+        "restore",
+        "--here",
+        "a",
+        "--revision",
+        &old,
+        "--request-key",
+        KEY,
+    ];
+    ok(&editor, &args);
+    assert_eq!(read(&editor, "a"), "original authored");
+    assert_eq!(
+        ok(&editor, &["recover", "before-restore", KEY]),
+        "live editor bytes"
+    );
+    assert_eq!(repo.status().unwrap(), saved);
+    write(&editor, "a", "later editor bytes");
+    refuse(
+        &editor,
+        &[
+            "--experimental",
+            "restore",
+            "--here",
+            "a",
+            "--revision",
+            &tip,
+            "--request-key",
+            KEY,
+        ],
+        "different identity",
+    );
+    refuse(
+        &editor,
+        &[
+            "--experimental",
+            "restore",
+            "--here",
+            "a",
+            "--request-key",
+            KEY,
+        ],
+        "different identity",
+    );
+    ok(&editor, &args);
+    assert_eq!(read(&editor, "a"), "later editor bytes");
+    assert_eq!(repo.status().unwrap(), saved);
+}
+
+#[test]
 fn receive_and_fast_forward_between_independent_native_projects() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();

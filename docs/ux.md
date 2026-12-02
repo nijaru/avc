@@ -328,6 +328,14 @@ avc --experimental restore --here src/parser.rs
 
 This restores one regular file from saved source, which can include uncommitted captured edits. The path is relative to the project root. The saved selection, authored head and other files stay unchanged. If the file is missing, AVC recreates it without overwriting a file that appears at the path mid-restore. This requires existing parent directories and an ASCII filename. You cannot restore directories, links or unresolved conflicts this way. AVC sees files on disk, not unsaved editor buffers; reload the restored file if your editor still shows old contents.
 
+To restore only that file from an older commit, pass its exact revision ID:
+
+```sh
+avc --experimental restore --here src/parser.rs --revision "$revision"
+```
+
+AVC checks the revision metadata and its source, not all earlier history. If the file wasn't in that revision, the command refuses rather than deleting it. To retry with the same request key, include the same revision.
+
 If a file was present, AVC stores its original bytes before the exchange. Use the printed request key to recover them without overwriting the restored file:
 
 ```sh

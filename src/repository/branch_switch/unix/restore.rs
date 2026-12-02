@@ -7,6 +7,7 @@ struct RestorePlan {
     path: Vec<Vec<u8>>,
     generation: u64,
     root: Id,
+    source_revision: Option<Id>,
     before: Option<Id>,
     physical: [u8; 64],
     witness: Witness,
@@ -16,16 +17,18 @@ impl RestorePlan {
     fn checksum(&self) -> Result<blake3::Hash> {
         let path = self.path.join(&b'/');
         let mut hash = blake3::Hasher::new();
-        hash.update(b"AVCRSTR02");
+        hash.update(b"AVCRSTR03");
         hash.update(self.key.as_bytes());
         hash.update(&self.worktree.to_le_bytes());
         hash.update(&(path.len() as u64).to_le_bytes());
         hash.update(&path);
         hash.update(&self.generation.to_le_bytes());
         hash.update(&self.root.to_bytes()?);
-        hash.update(&[u8::from(self.before.is_some())]);
-        if let Some(before) = self.before {
-            hash.update(&before.to_bytes()?);
+        for id in [self.source_revision, self.before] {
+            hash.update(&[u8::from(id.is_some())]);
+            if let Some(id) = id {
+                hash.update(&id.to_bytes()?);
+            }
         }
         hash.update(&self.physical);
         hash.update(&self.witness.encode());
@@ -35,11 +38,28 @@ impl RestorePlan {
     fn read(repo: &Repository, key: &str) -> Result<Option<(Self, i64)>> {
         check_key(key)?;
         let row = repo.connection.query_row(
-            "SELECT path, generation, root, before_blob, physical, witness, checksum, state FROM file_restores WHERE request_key = ?1 AND worktree = ?2",
+            "SELECT path, generation, root, source_revision, before_blob, physical, witness, checksum, state
+             FROM file_restores WHERE request_key = ?1 AND worktree = ?2",
             params![key, repo.worktree],
-            |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?, row.get::<_, [u8; 33]>(2)?, row.get::<_, Option<[u8; 33]>>(3)?, row.get::<_, [u8; 64]>(4)?, row.get::<_, [u8; FILE_WITNESS]>(5)?, row.get::<_, [u8; 32]>(6)?, row.get::<_, i64>(7)?)),
+            |row| Ok((
+                row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?, row.get::<_, [u8; 33]>(2)?,
+                row.get::<_, Option<[u8; 33]>>(3)?, row.get::<_, Option<[u8; 33]>>(4)?,
+                row.get::<_, [u8; 64]>(5)?, row.get::<_, [u8; FILE_WITNESS]>(6)?,
+                row.get::<_, [u8; 32]>(7)?, row.get::<_, i64>(8)?
+            )),
         ).optional()?;
-        let Some((path, generation, root, before, physical, witness, checksum, state)) = row else {
+        let Some((
+            path,
+            generation,
+            root,
+            source_revision,
+            before,
+            physical,
+            witness,
+            checksum,
+            state,
+        )) = row
+        else {
             return Ok(None);
         };
         let path = path
@@ -54,6 +74,10 @@ impl RestorePlan {
             generation: u64::try_from(generation)
                 .map_err(|_| invalid("invalid restore generation"))?,
             root: Id::from_bytes(&root)?,
+            source_revision: source_revision
+                .as_ref()
+                .map(|bytes| Id::from_bytes(bytes))
+                .transpose()?,
             before: before
                 .as_ref()
                 .map(|bytes| Id::from_bytes(bytes))
@@ -66,6 +90,9 @@ impl RestorePlan {
                 plan.root.kind,
                 crate::MAP_LEAF_KIND | crate::MAP_BRANCH_KIND
             )
+            || plan
+                .source_revision
+                .is_some_and(|id| id.kind != crate::REVISION_KIND)
             || plan.before.is_some_and(|id| id.kind != crate::BLOB_KIND)
             || plan.witness.before.is_some() != plan.before.is_some()
             || (state == 3) != plan.witness.after.is_none()
@@ -89,6 +116,7 @@ impl RestorePlan {
             Some((id, bytes)) => ctx.repo.prepare_objects(BTreeMap::from([(id, bytes)]))?,
             None => Vec::new(),
         };
+        let source_revision = self.source_revision.map(|id| id.to_bytes()).transpose()?;
         let before_blob = self.before.map(|id| id.to_bytes()).transpose()?;
         ctx.guard(&ctx.repo.connection)?;
         let tx = ctx
@@ -99,8 +127,14 @@ impl RestorePlan {
         self.require_basis(&tx)?;
         insert_objects(&tx, records)?;
         tx.execute(
-            "INSERT INTO file_restores (request_key, worktree, path, generation, root, before_blob, physical, witness, checksum, state) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![self.key, self.worktree, self.path.join(&b'/'), self.generation as i64, self.root.to_bytes()?.as_slice(), before_blob.as_ref().map(|id| id.as_slice()), self.physical.as_slice(), self.witness.encode().as_slice(), self.checksum()?.as_bytes().as_slice(), if self.witness.after.is_none() { 3 } else { 0 }],
+            "INSERT INTO file_restores (request_key, worktree, path, generation, root, source_revision, before_blob, physical, witness, checksum, state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![self.key, self.worktree, self.path.join(&b'/'), self.generation as i64,
+                self.root.to_bytes()?.as_slice(), source_revision.as_ref().map(|id| id.as_slice()),
+                before_blob.as_ref().map(|id| id.as_slice()), self.physical.as_slice(),
+                self.witness.encode().as_slice(), self.checksum()?.as_bytes().as_slice(),
+                if self.witness.after.is_none() { 3 } else { 0 }
+            ],
         )?;
         tx.commit()?;
         Ok(())
@@ -164,11 +198,18 @@ fn stage_name(key: &str) -> String {
     format!("restore-{key}")
 }
 
+fn source_root(repo: &Repository, saved_root: Id, revision: Option<Id>) -> Result<Id> {
+    match revision {
+        Some(id) => Ok(repo.revision(id)?.root),
+        None => Ok(saved_root),
+    }
+}
+
 fn after_entry(engine: &Engine, root: Id, path: &[Vec<u8>]) -> Result<Entry> {
     match engine.read(root, path)? {
         entry @ Entry::File { .. } => Ok(entry),
         _ => Err(invalid(
-            "file restore requires a regular file in saved source",
+            "file restore requires a regular file in the chosen source",
         )),
     }
 }
@@ -176,6 +217,7 @@ fn after_entry(engine: &Engine, root: Id, path: &[Vec<u8>]) -> Result<Entry> {
 pub(in crate::repository::branch_switch) fn start(
     project: &Path,
     path: &[Vec<u8>],
+    revision: Option<Id>,
     key: &str,
 ) -> Result<bool> {
     check_key(key)?;
@@ -185,7 +227,7 @@ pub(in crate::repository::branch_switch) fn start(
     crate::engine::validate_path(path)?;
     let mut ctx = Context::open(project)?;
     if let Some((prior, state)) = RestorePlan::read(&ctx.repo, key)? {
-        if prior.path != path {
+        if prior.path != path || prior.source_revision != revision {
             return Err(Error::RequestKeyReuse(key.to_owned()));
         }
         durability_fence(&ctx.repo.connection)?;
@@ -196,7 +238,7 @@ pub(in crate::repository::branch_switch) fn start(
             _ => Err(invalid("file restore was aborted; use a new request key")),
         };
     }
-    let prepared = prepare(&mut ctx, path, key)?;
+    let prepared = prepare(&mut ctx, path, revision, key)?;
     if let Some(stage) = &prepared.stage {
         apply(
             &mut ctx,
@@ -220,12 +262,18 @@ struct PreparedRestore {
     after: Entry,
 }
 
-fn prepare(ctx: &mut Context, path: &[Vec<u8>], key: &str) -> Result<PreparedRestore> {
+fn prepare(
+    ctx: &mut Context,
+    path: &[Vec<u8>],
+    revision: Option<Id>,
+    key: &str,
+) -> Result<PreparedRestore> {
     require_no_pending(&ctx.repo.connection, Some(ctx.repo.worktree))?;
     require_no_merge(&ctx.repo.connection, ctx.repo.worktree)?;
     let selection = ctx.repo.status()?;
-    let mut engine = ctx.repo.load_root(selection.root)?;
-    let after = after_entry(&engine, selection.root, path)?;
+    let root = source_root(&ctx.repo, selection.root, revision)?;
+    let mut engine = ctx.repo.load_root(root)?;
+    let after = after_entry(&engine, root, path)?;
     let dest = ctx.workspace.destination(path)?;
     let (before, before_binding, before_object) = match dest.snapshot_file()? {
         Some((binding, bytes)) => {
@@ -277,6 +325,7 @@ fn prepare(ctx: &mut Context, path: &[Vec<u8>], key: &str) -> Result<PreparedRes
         path: path.to_vec(),
         generation: selection.generation,
         root: selection.root,
+        source_revision: revision,
         before: before_object.as_ref().map(|(id, _)| *id),
         physical,
         witness: Witness {
@@ -327,8 +376,9 @@ pub(in crate::repository::branch_switch) fn resume(project: &Path) -> Result<Str
     if ctx.physical(&stage) != plan.physical {
         return Err(invalid("file restore escrow was replaced"));
     }
-    let mut engine = ctx.repo.load_root(plan.root)?;
-    let after = after_entry(&engine, plan.root, &plan.path)?;
+    let root = source_root(&ctx.repo, plan.root, plan.source_revision)?;
+    let mut engine = ctx.repo.load_root(root)?;
+    let after = after_entry(&engine, root, &plan.path)?;
     let before = if let Some(id) = plan.before {
         let blob = engine.blob(ctx.repo.read_object(id)?)?;
         if blob != id {
@@ -377,7 +427,10 @@ mod tests {
         };
         let root = Path::new(&worktree);
         let mut ctx = Context::open(root).unwrap();
-        let prepared = prepare(&mut ctx, &[b"file".to_vec()], KEY).unwrap();
+        let revision = std::env::var("AVC_RESTORE_TEST_REVISION")
+            .ok()
+            .map(|id| id.parse().unwrap());
+        let prepared = prepare(&mut ctx, &[b"file".to_vec()], revision, KEY).unwrap();
         let action = std::env::var("AVC_RESTORE_TEST_EFFECT").unwrap();
         if action != "stage" {
             let dest = ctx.workspace.destination(&prepared.plan.path).unwrap();
@@ -397,8 +450,12 @@ mod tests {
         std::process::exit(86);
     }
 
-    fn interrupt(root: &Path, action: &str) {
-        let status = Command::new(std::env::current_exe().unwrap())
+    fn interrupt(root: &Path, action: &str, revision: Option<Id>) {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        if let Some(id) = revision {
+            child.env("AVC_RESTORE_TEST_REVISION", id.to_string());
+        }
+        let status = child
             .args([
                 "--exact",
                 "repository::branch_switch::unix::restore::tests::exit_file_restore_child",
@@ -421,7 +478,7 @@ mod tests {
             let scope = CaptureScope::new(&root, vec![vec![b"file".to_vec()]]).unwrap();
             let saved = repo.capture(&scope, 0, "capture").unwrap().after;
             fs::remove_file(&file).unwrap();
-            interrupt(&root, action);
+            interrupt(&root, action, None);
             let slot = root.join(".avc").join(stage_name(KEY)).join("0");
             assert_eq!(repo.file_before_restore(KEY).unwrap(), None);
             assert_eq!(file.exists(), action != "stage");
@@ -444,6 +501,31 @@ mod tests {
     }
 
     #[test]
+    fn historical_restore_resumes_the_pinned_source_instead_of_the_saved_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let file = root.join("file");
+        fs::write(&file, b"historical").unwrap();
+        let mut repo = Repository::init(&root).unwrap();
+        let scope = CaptureScope::new(&root, vec![vec![b"file".to_vec()]]).unwrap();
+        let old = repo
+            .commit_worktree(&scope, "Ada", "first", 0, "commit")
+            .unwrap()
+            .after;
+        fs::write(&file, b"saved draft").unwrap();
+        let saved = repo
+            .capture(&scope, old.generation, "capture")
+            .unwrap()
+            .after;
+        fs::write(&file, b"live").unwrap();
+        interrupt(&root, "stage", old.revision);
+        assert_eq!(fs::read(&file).unwrap(), b"live");
+        assert_eq!(Repository::resume_file_restore(&root).unwrap(), KEY);
+        assert_eq!(fs::read(&file).unwrap(), b"historical");
+        assert_eq!(repo.status().unwrap(), saved);
+    }
+
+    #[test]
     fn process_exit_preserves_both_versions_and_exact_resume() {
         for point in ["staged", "exchanged", "raced-save"] {
             let temp = tempfile::tempdir().unwrap();
@@ -462,6 +544,7 @@ mod tests {
                 } else {
                     "install"
                 },
+                None,
             );
             assert_eq!(
                 Repository::pending_file_restore(&root).unwrap().as_deref(),

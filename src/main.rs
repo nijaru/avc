@@ -417,13 +417,13 @@ struct Restore {
     /// Exact source root. Defaults to selected source unless --revision is given.
     #[usage(long)]
     root: Option<Id>,
-    /// Materialize just this exact authored revision's source, without selecting it.
+    /// Use this exact authored revision as the source, without selecting it.
     #[usage(long, conflicts("--root"))]
     revision: Option<Id>,
     #[usage(long)]
     to: Option<PathBuf>,
-    /// Restore an existing regular file from saved source, relative to the project root.
-    #[usage(long, conflicts("--to", "--root", "--revision", "--resume", "--abort"))]
+    /// Restore one regular file relative to the project root; defaults to saved source.
+    #[usage(long, conflicts("--to", "--root", "--resume", "--abort"))]
     here: Option<PathBuf>,
     /// Finish an interrupted in-place restore in its original worktree.
     #[usage(long, conflicts("--to", "--root", "--revision", "--abort"))]
@@ -2939,7 +2939,7 @@ fn run(cli: CommandLine) -> Result<()> {
                 .collect::<Vec<_>>();
             let key = args.request_key.clone().map_or_else(new_request_key, Ok)?;
             errln!("File restore request: --request-key {key}")?;
-            if Repository::restore_file_here(project, &components, &key)? {
+            if Repository::restore_file_here(project, &components, args.revision, &key)? {
                 outln!(
                     "Restore {key} complete for {path:?}. To recover any original bytes: avc recover before-restore {key}"
                 )?;

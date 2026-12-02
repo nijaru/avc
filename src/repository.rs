@@ -42,7 +42,7 @@ pub const MAX_OBJECTS: usize = 100_000;
 const MAX_REQUEST_BYTES: usize = 1024;
 const APPLICATION_ID: i64 = 0x41564331;
 // Native peer receipts do not change the portable history framing.
-const SCHEMA_VERSION: i64 = 42;
+const SCHEMA_VERSION: i64 = 43;
 const PRIMARY_WORKTREE: i64 = 1;
 
 mod backup;
@@ -1301,6 +1301,7 @@ CREATE TABLE file_restores (
     path BLOB NOT NULL CHECK(length(path) BETWEEN 1 AND 4096),
     generation INTEGER NOT NULL CHECK(generation >= 0),
     root BLOB NOT NULL REFERENCES objects(id) CHECK(substr(root, 1, 1) IN (X'02', X'03')),
+    source_revision BLOB REFERENCES objects(id) CHECK(substr(source_revision, 1, 1) = X'05'),
     before_blob BLOB REFERENCES objects(id) CHECK(substr(before_blob, 1, 1) = X'01'),
     physical BLOB NOT NULL CHECK(length(physical) = 64),
     witness BLOB NOT NULL CHECK(length(witness) = 56),
@@ -1311,7 +1312,8 @@ CREATE UNIQUE INDEX restore_pending_worktree ON file_restores(worktree) WHERE st
 CREATE TRIGGER file_restore_state BEFORE UPDATE ON file_restores
 WHEN OLD.state != 0 OR NEW.state NOT IN (1, 2) OR NEW.request_key != OLD.request_key
     OR NEW.worktree != OLD.worktree OR NEW.path != OLD.path OR NEW.generation != OLD.generation
-    OR NEW.root != OLD.root OR NEW.before_blob IS NOT OLD.before_blob OR NEW.physical != OLD.physical
+    OR NEW.root != OLD.root OR NEW.source_revision IS NOT OLD.source_revision
+    OR NEW.before_blob IS NOT OLD.before_blob OR NEW.physical != OLD.physical
     OR NEW.witness != OLD.witness OR NEW.checksum != OLD.checksum
 BEGIN SELECT RAISE(ABORT, 'immutable file restore plan'); END;
 CREATE TRIGGER file_restore_no_delete BEFORE DELETE ON file_restores

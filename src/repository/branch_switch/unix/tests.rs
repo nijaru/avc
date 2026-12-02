@@ -133,6 +133,8 @@ fn switch_child() {
         shelf::prepare_shelf(&mut ctx, KEY, shelf::Request::Save(&scope)).unwrap()
     } else if point == "shelf-apply-exchanged" {
         shelf::prepare_shelf(&mut ctx, KEY, shelf::Request::Apply(DRAFT)).unwrap()
+    } else if point == "shelf-resolution-exchanged" {
+        shelf::prepare_shelf(&mut ctx, KEY, shelf::Request::Finish(DRAFT)).unwrap()
     } else if point == "pick-resolution-exchanged" {
         prepare_resolution(
             &mut ctx,
@@ -209,6 +211,7 @@ fn switch_child() {
         | "git-replay-exchanged"
         | "shelf-exchanged"
         | "shelf-apply-exchanged"
+        | "shelf-resolution-exchanged"
         | "native-exchanged"
         | "replacement-exchanged"
         | "merge-exchanged"
@@ -1308,6 +1311,61 @@ fn applying_a_shelf_after_advancing_resumes_the_checked_candidate() {
     assert_eq!(fs::read(seed.project.join("a")).unwrap(), b"shelved a");
     assert_eq!(fs::read(seed.project.join("b")).unwrap(), b"shelved b");
     assert_eq!(fs::read(seed.project.join("c")).unwrap(), b"later c");
+}
+
+#[test]
+fn interrupted_shelf_resolution_separates_saved_and_live_cas() {
+    const SAVE: &str = "local-00000000000000000000000000000133";
+    const CANCEL: &str = "local-00000000000000000000000000000134";
+    let seed = Seed::new();
+    fs::write(seed.project.join("a"), b"shelved a\0").unwrap();
+    fs::write(seed.project.join("b"), b"shelved b").unwrap();
+    Repository::save_shelf(&seed.project, SAVE).unwrap();
+    let shelf = Repository::list_shelves(&seed.project).unwrap().remove(0);
+    let mut repo = Repository::open(&seed.project).unwrap();
+    fs::write(seed.project.join("a"), b"authored a\0").unwrap();
+    let scope = CaptureScope::new(&seed.project, vec![vec![b"a".to_vec()]]).unwrap();
+    let authored = repo
+        .commit_worktree(
+            &scope,
+            "Ada",
+            "overlap",
+            repo.status().unwrap().generation,
+            "overlap",
+        )
+        .unwrap()
+        .after;
+    let draft = Repository::prepare_shelf_apply(&seed.project, SAVE, DRAFT).unwrap();
+    let engine = repo.load_root(shelf.root).unwrap();
+    let resolved = repo
+        .commit_source(&engine, shelf.root, draft.after.generation, "choose shelf")
+        .unwrap()
+        .after;
+    seed.simulate_exit("shelf-resolution-exchanged");
+    assert_eq!(repo.status().unwrap(), resolved);
+    assert!(repo.receipt(KEY).unwrap().is_none());
+    assert!(Repository::cancel_shelf_apply(&seed.project, DRAFT, CANCEL).is_err());
+    let (plan, state) = Plan::read(&repo.connection, KEY).unwrap();
+    assert_eq!(state, 0);
+    assert_eq!(plan.live_basis, authored.root);
+    assert_eq!(plan.from, resolved);
+    assert_eq!(plan.preparation.as_deref(), Some(DRAFT));
+    assert_eq!(fs::read(seed.project.join("a")).unwrap(), b"shelved a\0");
+    assert_eq!(fs::read(seed.project.join("b")).unwrap(), b"before b");
+    let receipt = Repository::resume_switch(&seed.project).unwrap();
+    assert_eq!(receipt.before, resolved);
+    assert_eq!(receipt.after.revision, authored.revision);
+    assert_eq!(receipt.after.root, authored.root);
+    assert_eq!(fs::read(seed.project.join("b")).unwrap(), b"shelved b");
+    assert_eq!(
+        fs::read(seed.project.join(".avc").join(stage_name(KEY)).join("0")).unwrap(),
+        b"authored a\0"
+    );
+    assert_eq!(
+        Repository::finish_shelf_apply(&seed.project, DRAFT, KEY).unwrap(),
+        receipt
+    );
+    assert_eq!(Repository::list_shelves(&seed.project).unwrap(), [shelf]);
 }
 
 #[test]

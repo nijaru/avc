@@ -465,6 +465,14 @@ pub(super) fn undo_selection(
     }
     if matches!(
         original.operation,
+        Operation::ShelfPrepare { .. } | Operation::ShelfCancel { .. }
+    ) {
+        return Err(invalid(
+            "undo cannot change shelf preparation state; use shelf cancel",
+        ));
+    }
+    if matches!(
+        original.operation,
         Operation::ShelfSave { .. } | Operation::ShelfApply { .. }
     ) {
         return Err(invalid(

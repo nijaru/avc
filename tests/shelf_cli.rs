@@ -278,6 +278,159 @@ fn pull_then_apply_keeps_incoming_history_and_unrelated_editor_bytes() {
 }
 
 #[test]
+fn a_conflicting_shelf_can_be_resolved_in_the_editor_without_authoring() {
+    const PREP: &str = "local-00000000000000000000000000003003";
+    const CANCEL: &str = "local-00000000000000000000000000003004";
+    const AGAIN: &str = "local-00000000000000000000000000003005";
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let editor = root.join("editor");
+    fs::create_dir(&editor).unwrap();
+    let inode = fs::metadata(&editor).unwrap().ino();
+    ok(&editor, &["--experimental", "init"]);
+    fs::write(editor.join("a"), b"original\0").unwrap();
+    fs::write(editor.join("b"), b"before b").unwrap();
+    let commit = |message| {
+        ok(
+            &editor,
+            &[
+                "--experimental",
+                "commit",
+                "--author",
+                "Ada",
+                "-m",
+                message,
+                "a",
+                "b",
+            ],
+        );
+    };
+    commit("base");
+    ok(&editor, &["--experimental", "branch", "new", "main"]);
+    fs::write(editor.join("a"), b"shelved\0").unwrap();
+    fs::write(editor.join("b"), b"shelved b").unwrap();
+    ok(
+        &editor,
+        &["--experimental", "shelf", "save", "--request-key", SAVE],
+    );
+    fs::write(editor.join("a"), b"intervening commit\0").unwrap();
+    commit("advance");
+    fs::write(editor.join("note"), b"unrelated work").unwrap();
+    let repo = Repository::open(&editor).unwrap();
+    let before = repo.status().unwrap();
+    let shelves = Repository::list_shelves(&editor).unwrap();
+    let apply = [
+        "--experimental",
+        "shelf",
+        "apply",
+        SAVE,
+        "--request-key",
+        APPLY,
+    ];
+    refused(&editor, &apply, "--prepare");
+    assert_eq!(repo.status().unwrap(), before);
+    assert!(repo.receipt(APPLY).unwrap().is_none());
+    let prepare = |key| {
+        [
+            "--experimental",
+            "shelf",
+            "apply",
+            SAVE,
+            "--prepare",
+            "--request-key",
+            key,
+        ]
+    };
+    let first = ok(&editor, &prepare(PREP));
+    assert_eq!(ok(&editor, &prepare(PREP)), first);
+    assert!(first.contains("operation=shelf-prepare"));
+    assert!(ok(&editor, &["status"]).contains(&format!("shelf finish {PREP}")));
+    assert_eq!(fs::read(editor.join("a")).unwrap(), b"intervening commit\0");
+    assert_eq!(fs::read(editor.join("b")).unwrap(), b"before b");
+    refused(
+        &editor,
+        &["--experimental", "history", "undo"],
+        "shelf cancel",
+    );
+    refused(
+        &editor,
+        &["--experimental", "revert", "--cancel", PREP],
+        "not the active revert preparation",
+    );
+    let cancel = [
+        "--experimental",
+        "shelf",
+        "cancel",
+        PREP,
+        "--request-key",
+        CANCEL,
+    ];
+    let cancelled = ok(&editor, &cancel);
+    assert_eq!(ok(&editor, &cancel), cancelled);
+    assert!(cancelled.contains("operation=shelf-cancel"));
+    assert_eq!(repo.status().unwrap().root, before.root);
+    assert_eq!(Repository::list_shelves(&editor).unwrap(), shelves);
+
+    ok(&editor, &prepare(AGAIN));
+    let finish = [
+        "--experimental",
+        "shelf",
+        "finish",
+        AGAIN,
+        "--request-key",
+        APPLY,
+    ];
+    refused(&editor, &finish, "resolve all saved shelf conflicts");
+    assert!(Repository::pending_switch(&editor).unwrap().is_none());
+    let (draft, engine) = repo.load().unwrap();
+    let avc::Entry::Conflict(conflict) = engine.read(draft.root, &[b"a".to_vec()]).unwrap() else {
+        panic!("expected typed saved conflict");
+    };
+    fs::write(root.join("resolved"), b"resolved\0").unwrap();
+    ok(
+        &editor,
+        &[
+            "--experimental",
+            "source",
+            "resolve",
+            "a",
+            "--expect",
+            &conflict.to_string(),
+            "--file",
+            "../resolved",
+        ],
+    );
+    let resolved = repo.status().unwrap();
+    assert_ne!(resolved.root, before.root);
+    fs::write(editor.join("a"), b"live overlapping edit").unwrap();
+    let failed = avc(&editor, &finish);
+    assert!(!failed.status.success(), "obstruction must refuse");
+    assert_eq!(repo.status().unwrap(), resolved);
+    assert!(Repository::pending_switch(&editor).unwrap().is_none());
+    assert_eq!(fs::read(editor.join("b")).unwrap(), b"before b");
+    fs::write(editor.join("a"), b"intervening commit\0").unwrap();
+    let applied = ok(&editor, &finish);
+    assert!(applied.contains(&format!("shelf={SAVE} preparation={AGAIN}")));
+    let after = repo.status().unwrap();
+    assert_eq!(after.generation, resolved.generation + 1);
+    assert_eq!(after.revision, before.revision);
+    assert_eq!(after.root, before.root);
+    assert_eq!(fs::read(editor.join("a")).unwrap(), b"resolved\0");
+    assert_eq!(fs::read(editor.join("b")).unwrap(), b"shelved b");
+    assert_eq!(fs::read(editor.join("note")).unwrap(), b"unrelated work");
+    assert_eq!(fs::metadata(&editor).unwrap().ino(), inode);
+    assert_eq!(Repository::list_shelves(&editor).unwrap(), shelves);
+    assert!(!ok(&editor, &["status"]).contains("is prepared"));
+    refused(&editor, &apply, "request key");
+    fs::write(editor.join("a"), b"edit after applying shelf").unwrap();
+    assert_eq!(ok(&editor, &finish), applied);
+    assert_eq!(
+        fs::read(editor.join("a")).unwrap(),
+        b"edit after applying shelf"
+    );
+}
+
+#[test]
 fn an_equal_tree_on_an_unrelated_revision_is_not_a_shelf_base() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();

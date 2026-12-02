@@ -81,7 +81,7 @@ pub(super) fn read_shelf(connection: &Connection, key: &str) -> Result<(ShelfEnt
     check_key(key)?;
     // Qualify the row as a save before following any plan references.
     let saved: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM branch_switches WHERE request_key = ?1 AND shelf_root IS NOT NULL AND shelf_source IS NULL)",
+        "SELECT EXISTS(SELECT 1 FROM branch_switches WHERE request_key = ?1 AND shelf_root IS NOT NULL AND shelf_source IS NULL AND preparation IS NULL)",
         [key], |row| row.get(0),
     )?;
     if !saved {
@@ -106,6 +106,26 @@ pub(super) fn read_shelf(connection: &Connection, key: &str) -> Result<(ShelfEnt
         },
         plan.from.root,
     ))
+}
+
+/// Qualify the retained save at a strictly later owning revision. An equal
+/// tree at an unrelated revision is not a valid base for conflict preparation.
+pub(in crate::repository) fn require_shelf_descendant(
+    connection: &Connection,
+    key: &str,
+    current: Selection,
+) -> Result<(ShelfEntry, Id)> {
+    let (entry, root) = read_shelf(connection, key)?;
+    if entry.state == ShelfState::Pending {
+        return Err(invalid("finish or abort the pending shelf save first"));
+    }
+    let head = switch_revision(current)?;
+    if entry.base == head || !history::owns_revision(connection, head, entry.base)? {
+        return Err(invalid(
+            "shelf preparation requires an exact descendant of the shelf's authored base",
+        ));
+    }
+    Ok((entry, root))
 }
 
 impl Repository {
@@ -152,6 +172,46 @@ impl Repository {
             let _ = (scope, key);
             Err(invalid("worktree shelves require Linux or macOS"))
         }
+    }
+
+    /// Prepare a conflicting shelf on a descendant without changing live files.
+    pub fn prepare_shelf_apply(
+        project: &Path,
+        source: &str,
+        key: &str,
+    ) -> Result<SelectionReceipt> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::shelf::draft(project, source, key);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (project, source, key);
+            Err(invalid("worktree shelves require Linux or macOS"))
+        }
+    }
+
+    /// Apply the resolved source using the authored live before-image; keep the
+    /// same revision, restore the authored selection, and retain the shelf.
+    pub fn finish_shelf_apply(
+        project: &Path,
+        preparation: &str,
+        key: &str,
+    ) -> Result<SelectionReceipt> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::shelf::run(project, key, unix::shelf::Request::Finish(preparation));
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (project, preparation, key);
+            Err(invalid("worktree shelves require Linux or macOS"))
+        }
+    }
+
+    /// End a pending shelf resolution without touching files or dropping the save.
+    pub fn cancel_shelf_apply(
+        project: &Path,
+        preparation: &str,
+        key: &str,
+    ) -> Result<SelectionReceipt> {
+        Self::cancel_draft(project, preparation, key, DraftKind::Shelf)
     }
 
     /// Apply at the shelf's base or a descendant without consuming it.

@@ -5,6 +5,7 @@ use super::*;
 
 mod shelf;
 use shelf::ShelfPlan;
+pub(super) use shelf::require_shelf_descendant;
 pub use shelf::{ShelfEntry, ShelfState};
 
 const FILE_WITNESS: usize = 56;
@@ -55,6 +56,7 @@ pub(super) enum DraftKind {
     Merge,
     Pick,
     Revert,
+    Shelf,
 }
 
 impl DraftKind {
@@ -63,6 +65,7 @@ impl DraftKind {
             Operation::MergePrepare { .. } => Some(Self::Merge),
             Operation::PickPrepare { .. } => Some(Self::Pick),
             Operation::RevertPrepare { .. } => Some(Self::Revert),
+            Operation::ShelfPrepare { .. } => Some(Self::Shelf),
             _ => None,
         }
     }
@@ -73,6 +76,7 @@ impl DraftKind {
             Self::Merge => Operation::MergeCancel { preparation },
             Self::Pick => Operation::PickCancel { preparation },
             Self::Revert => Operation::RevertCancel { preparation },
+            Self::Shelf => Operation::ShelfCancel { preparation },
         }
     }
 }
@@ -100,6 +104,9 @@ pub(super) fn require_no_draft(connection: &Connection, worktree: i64) -> Result
                 Some(DraftKind::Revert) => {
                     "a revert is active; run avc status, then finish or cancel it"
                 }
+                Some(DraftKind::Shelf) => {
+                    "a shelf application is active; run avc status, then finish or cancel it"
+                }
                 None => "an invalid integration preparation reserves this worktree",
             },
         ));
@@ -116,7 +123,7 @@ pub(super) fn read_preparation(
     // Check the kind before decoding; a malformed cancellation must not
     // recursively follow arbitrary operation links.
     let prepared: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM operations WHERE request_key = ?1 AND worktree = ?2 AND kind IN ('merge-prepare', 'pick-prepare', 'revert-prepare'))",
+        "SELECT EXISTS(SELECT 1 FROM operations WHERE request_key = ?1 AND worktree = ?2 AND kind IN ('merge-prepare', 'pick-prepare', 'revert-prepare', 'shelf-prepare'))",
         params![key, worktree], |row| row.get(0),
     )?;
     if !prepared {
@@ -140,6 +147,7 @@ pub(super) fn require_draft(
             Some(DraftKind::Merge) => "not the active merge preparation in this worktree",
             Some(DraftKind::Pick) => "not the active cherry-pick preparation in this worktree",
             Some(DraftKind::Revert) => "not the active revert preparation in this worktree",
+            Some(DraftKind::Shelf) => "not the active shelf preparation in this worktree",
             None => "not the active integration preparation in this worktree",
         })
     };
@@ -152,7 +160,8 @@ pub(super) fn require_draft(
     }
     let (Operation::MergePrepare { name, .. }
     | Operation::PickPrepare { name, .. }
-    | Operation::RevertPrepare { name, .. }) = &draft.operation
+    | Operation::RevertPrepare { name, .. }
+    | Operation::ShelfPrepare { name, .. }) = &draft.operation
     else {
         return Err(invalid("invalid integration preparation kind"));
     };
@@ -667,7 +676,7 @@ struct Plan {
 impl Plan {
     fn checksum(&self) -> Result<blake3::Hash> {
         let mut h = blake3::Hasher::new();
-        h.update(b"AVCSWITCH14");
+        h.update(b"AVCSWITCH15");
         h.update(self.key.as_bytes());
         h.update(&self.worktree.to_le_bytes());
         for name in [Some(&self.target), self.previous.as_ref()] {
@@ -852,6 +861,7 @@ impl Plan {
     }
 
     fn verify_draft(&self, draft: &SelectionReceipt) -> Result<()> {
+        let mut resolution = self.to.root;
         let matches = match &draft.operation {
             Operation::MergePrepare { name, parent, .. } => {
                 name == &self.target && Some(*parent) == self.merge_parent
@@ -862,13 +872,23 @@ impl Plan {
             Operation::RevertPrepare { name, reverted } => {
                 name == &self.target && Some(ChangeEdit::Revert(*reverted)) == self.change
             }
+            Operation::ShelfPrepare { name, source } => match &self.shelf {
+                Some(ShelfPlan::Apply {
+                    source: saved,
+                    root,
+                }) if saved == source => {
+                    resolution = *root;
+                    name == &self.target
+                }
+                _ => false,
+            },
             _ => false,
         };
         if !matches
             || draft.before.revision != self.from.revision
             || draft.before.root != self.live_basis
             || draft.after.generation > self.from.generation
-            || self.from.root != self.to.root
+            || self.from.root != resolution
         {
             return Err(invalid("workspace move does not match its preparation"));
         }
@@ -939,15 +959,18 @@ impl Plan {
         let Some(plan) = &self.shelf else {
             return Ok(());
         };
+        let source_matches = match self.preparation {
+            Some(_) => plan.source().is_some() && self.from.root == plan.root(),
+            None => self.from.root == self.live_basis,
+        };
         if self.switches_attachment()
             || self.from.revision != self.to.revision
-            || self.from.root != self.to.root
-            || self.from.root != self.live_basis
-            || self.preparation.is_some()
+            || self.to.root != self.live_basis
+            || !source_matches
             || self.merge_parent.is_some()
             || self.upstream.is_some()
             || self.replay.is_some()
-            || plan.root() == self.from.root
+            || plan.root() == self.live_basis
             || !matches!(
                 plan.root().kind,
                 crate::MAP_LEAF_KIND | crate::MAP_BRANCH_KIND
@@ -996,6 +1019,7 @@ impl Plan {
                 ShelfPlan::Apply { source, .. } => Operation::ShelfApply {
                     branch: self.target.clone(),
                     source: source.clone(),
+                    preparation: self.preparation.clone(),
                 },
             };
         }

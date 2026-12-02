@@ -452,6 +452,10 @@ enum ShelfCommand {
     Save(ShelfSave),
     /// Reapply a shelf at its original revision or a descendant. The shelf is retained.
     Apply(ShelfApply),
+    /// Write a resolved shelf into this folder without authoring a commit.
+    Finish(ShelfPreparation),
+    /// Cancel a shelf resolution without touching live files or dropping the shelf.
+    Cancel(ShelfPreparation),
     /// List recoverable shelves and their original authored revisions.
     List(ShelfList),
 }
@@ -467,7 +471,18 @@ struct ShelfSave {
 struct ShelfApply {
     /// Shelf key printed by save or list.
     source: String,
-    /// Recover a completed application without writing any files.
+    /// Save a conflicting application for resolution without changing live files.
+    #[usage(long)]
+    prepare: bool,
+    /// Recover a completed request without writing any files.
+    #[usage(long)]
+    request_key: Option<String>,
+}
+#[derive(Args)]
+struct ShelfPreparation {
+    /// Exact preparation key printed by apply --prepare or status.
+    preparation: String,
+    /// Recover a completed request without writing any files.
     #[usage(long)]
     request_key: Option<String>,
 }
@@ -1461,18 +1476,30 @@ fn status(location: &Project, args: StatusArgs) -> Result<()> {
     };
     let prepared_operation = if let Some(draft) = &report.preparation {
         use avc::repository::Operation;
-        let (title, command, revision) = match draft.operation {
-            Operation::MergePrepare { parent, .. } => ("Merge", "merge", parent),
-            Operation::PickPrepare { picked, .. } => ("Cherry-pick", "cherry-pick", picked),
-            Operation::RevertPrepare { reverted, .. } => ("Revert", "revert", reverted),
+        let (title, command, subject, shelf) = match &draft.operation {
+            Operation::MergePrepare { parent, .. } => ("Merge", "merge", parent.to_string(), false),
+            Operation::PickPrepare { picked, .. } => {
+                ("Cherry-pick", "cherry-pick", picked.to_string(), false)
+            }
+            Operation::RevertPrepare { reverted, .. } => {
+                ("Revert", "revert", reverted.to_string(), false)
+            }
+            Operation::ShelfPrepare { source, .. } => {
+                ("Application", "shelf", format!("shelf {source}"), true)
+            }
             _ => return Err("invalid active integration receipt".into()),
         };
-        outln!("{title} of {revision} is prepared ({}).", draft.request_key)?;
-        outln!(
-            "Resolve the saved source, then run `avc --experimental {command} --finish {} -m MESSAGE` or `avc --experimental {command} --cancel {}`.\n",
-            draft.request_key,
-            draft.request_key
-        )?;
+        let key = &draft.request_key;
+        outln!("{title} of {subject} is prepared ({key}).")?;
+        if shelf {
+            outln!(
+                "Resolve the saved source, then run `avc --experimental shelf finish {key}` or `avc --experimental shelf cancel {key}`.\n"
+            )?;
+        } else {
+            outln!(
+                "Resolve the saved source, then run `avc --experimental {command} --finish {key} -m MESSAGE` or `avc --experimental {command} --cancel {key}`.\n"
+            )?;
+        }
         Some(command)
     } else {
         None
@@ -2517,10 +2544,24 @@ fn print_receipt(receipt: &SelectionReceipt) -> Result<()> {
             " operation=shelf-save branch={} shelf-root={root}",
             branch.as_str().escape_debug()
         ),
-        avc::repository::Operation::ShelfApply { branch, source } => format!(
-            " operation=shelf-apply branch={} shelf={source}",
-            branch.as_str().escape_debug()
+        avc::repository::Operation::ShelfApply {
+            branch,
+            source,
+            preparation,
+        } => format!(
+            " operation=shelf-apply branch={} shelf={source}{}",
+            branch.as_str().escape_debug(),
+            preparation
+                .as_ref()
+                .map_or_else(String::new, |key| format!(" preparation={key}")),
         ),
+        avc::repository::Operation::ShelfPrepare { name, source } => format!(
+            " operation=shelf-prepare branch={} shelf={source}",
+            name.as_str().escape_debug(),
+        ),
+        avc::repository::Operation::ShelfCancel { preparation } => {
+            format!(" operation=shelf-cancel preparation={preparation}")
+        }
         avc::repository::Operation::GitBranchUpdate(update) => format!(
             " operation={} branch={} upstream={} upstream-generation={} previous={} target={} git-tip={} to={}",
             if update.arrival {
@@ -3024,7 +3065,10 @@ fn run(cli: CommandLine) -> Result<()> {
             | Command::Source(_)
             | Command::Restore(_)
             | Command::Shelf(Shelves {
-                command: ShelfCommand::Save(_) | ShelfCommand::Apply(_)
+                command: ShelfCommand::Save(_)
+                    | ShelfCommand::Apply(_)
+                    | ShelfCommand::Finish(_)
+                    | ShelfCommand::Cancel(_)
             })
             | Command::Recover(Recover {
                 command: RecoverCommand::Capture(_)
@@ -3220,7 +3264,7 @@ fn run(cli: CommandLine) -> Result<()> {
         _ => {}
     }
     if let Command::Shelf(args) = &cli.command {
-        use avc::repository::ShelfState;
+        use avc::repository::{Operation, ShelfState};
         let command = &args.command;
         let key = match command {
             ShelfCommand::List(_) => {
@@ -3242,6 +3286,7 @@ fn run(cli: CommandLine) -> Result<()> {
             }
             ShelfCommand::Save(args) => args.request_key.clone(),
             ShelfCommand::Apply(args) => args.request_key.clone(),
+            ShelfCommand::Finish(args) | ShelfCommand::Cancel(args) => args.request_key.clone(),
         };
         let key = key.map_or_else(new_request_key, Ok)?;
         errln!("Shelf request: --request-key {}", key.escape_debug())?;
@@ -3254,7 +3299,16 @@ fn run(cli: CommandLine) -> Result<()> {
                 location.scope_paths(None, args.paths.clone())?,
                 &key,
             ),
+            ShelfCommand::Apply(args) if args.prepare => {
+                Repository::prepare_shelf_apply(project, &args.source, &key)
+            }
             ShelfCommand::Apply(args) => Repository::apply_shelf(project, &args.source, &key),
+            ShelfCommand::Finish(args) => {
+                Repository::finish_shelf_apply(project, &args.preparation, &key)
+            }
+            ShelfCommand::Cancel(args) => {
+                Repository::cancel_shelf_apply(project, &args.preparation, &key)
+            }
             ShelfCommand::List(_) => unreachable!("shelf list returned above"),
         }
         .inspect_err(|_| {
@@ -3264,7 +3318,16 @@ fn run(cli: CommandLine) -> Result<()> {
                 );
             }
         })?;
-        return print_workspace_move(&receipt);
+        return match receipt.operation {
+            Operation::ShelfPrepare { .. } => {
+                outln!(
+                    "Saved conflicting shelf application; live files are unchanged. See `avc status`."
+                )?;
+                print_receipt(&receipt)
+            }
+            Operation::ShelfCancel { .. } => print_receipt(&receipt),
+            _ => print_workspace_move(&receipt),
+        };
     }
     if let Command::Worktree(Worktrees {
         command: WorktreeCommand::Add(args),

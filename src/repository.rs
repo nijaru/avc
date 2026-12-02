@@ -42,7 +42,7 @@ pub const MAX_OBJECTS: usize = 100_000;
 const MAX_REQUEST_BYTES: usize = 1024;
 const APPLICATION_ID: i64 = 0x41564331;
 // Native peer receipts do not change the portable history framing.
-const SCHEMA_VERSION: i64 = 52;
+const SCHEMA_VERSION: i64 = 53;
 const PRIMARY_WORKTREE: i64 = 1;
 
 mod backup;
@@ -403,6 +403,14 @@ pub enum Operation {
     ShelfApply {
         branch: BranchName,
         source: String,
+        preparation: Option<String>,
+    },
+    ShelfPrepare {
+        name: BranchName,
+        source: String,
+    },
+    ShelfCancel {
+        preparation: String,
     },
     ImportHistory,
     ImportGit {
@@ -442,6 +450,8 @@ impl Operation {
             Self::GitRebaseHere { .. } => "git-rebase-here",
             Self::ShelfSave { .. } => "shelf-save",
             Self::ShelfApply { .. } => "shelf-apply",
+            Self::ShelfPrepare { .. } => "shelf-prepare",
+            Self::ShelfCancel { .. } => "shelf-cancel",
             Self::GitBranchUpdate(update) => {
                 if update.arrival {
                     "git-update-arrive"
@@ -487,7 +497,8 @@ impl Operation {
             Self::Branch { name, .. }
             | Self::MergePrepare { name, .. }
             | Self::PickPrepare { name, .. }
-            | Self::RevertPrepare { name, .. } => Some(name.as_str()),
+            | Self::RevertPrepare { name, .. }
+            | Self::ShelfPrepare { name, .. } => Some(name.as_str()),
             _ => None,
         }
     }
@@ -496,7 +507,8 @@ impl Operation {
             Self::Undo { target } => Some(target),
             Self::MergeCancel { preparation }
             | Self::PickCancel { preparation }
-            | Self::RevertCancel { preparation } => Some(preparation),
+            | Self::RevertCancel { preparation }
+            | Self::ShelfCancel { preparation } => Some(preparation),
             _ => None,
         }
     }
@@ -578,6 +590,11 @@ enum Mutation<'a> {
         edit: branch_switch::ChangeEdit,
         root: Id,
     },
+    ShelfPrepare {
+        name: &'a BranchName,
+        source: &'a str,
+        root: Id,
+    },
     CancelDraft {
         preparation: &'a str,
         kind: branch_switch::DraftKind,
@@ -634,6 +651,10 @@ impl Mutation<'_> {
                 parent,
             },
             Self::ChangePrepare { name, edit, .. } => edit.preparation(name.clone()),
+            Self::ShelfPrepare { name, source, .. } => Operation::ShelfPrepare {
+                name: name.clone(),
+                source: source.to_owned(),
+            },
             Self::CancelDraft { preparation, kind } => kind.cancellation(preparation),
         }
     }
@@ -1030,7 +1051,8 @@ impl Repository {
         install(&tx)?;
         let after = match mutation {
             Mutation::MergePrepare { name, root, .. }
-            | Mutation::ChangePrepare { name, root, .. } => {
+            | Mutation::ChangePrepare { name, root, .. }
+            | Mutation::ShelfPrepare { name, root, .. } => {
                 if branch::attached(&tx, self.worktree)?.as_ref() != Some(name) {
                     return Err(invalid(
                         "integration preparation lost its branch attachment",
@@ -1044,6 +1066,9 @@ impl Repository {
                             .revision
                             .ok_or_else(|| invalid("missing integration head"))?,
                     )?;
+                }
+                if let Mutation::ShelfPrepare { source, .. } = mutation {
+                    branch_switch::require_shelf_descendant(&tx, source, before)?;
                 }
                 tx.execute(
                     "INSERT INTO integration_drafts (worktree, preparation) VALUES (?1, ?2)",
@@ -1204,7 +1229,7 @@ impl Repository {
         let git_commit = operation.git_commit().map(|oid| oid.to_bytes());
         let merge_parent = operation.merge_parent().map(Id::to_bytes).transpose()?;
         tx.execute(
-            "INSERT INTO operations (request_key, kind, before_root, before_generation, before_revision, after_root, after_generation, after_revision, undo_target, target_revision, git_commit, capture_scope, import_origins, merge_parent, restack_scope, worktree, branch_name) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            "INSERT INTO operations (request_key, kind, before_root, before_generation, before_revision, after_root, after_generation, after_revision, undo_target, target_revision, git_commit, capture_scope, import_origins, merge_parent, restack_scope, worktree, branch_name, shelf_donor) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
                 request_key,
                 operation.as_str(),
@@ -1223,6 +1248,7 @@ impl Repository {
                 match mutation { Mutation::Restack { scope, .. } => Some(scope.bytes()), _ => None },
                 self.worktree,
                 operation.branch_name(),
+                match mutation { Mutation::ShelfPrepare { source, .. } => Some(source), _ => None },
             ],
         )?;
         tx.commit()?;
@@ -1406,7 +1432,7 @@ CREATE TABLE branch_switches (
     before_revision BLOB NOT NULL REFERENCES objects(id),
     after_revision BLOB NOT NULL REFERENCES objects(id),
     before_root BLOB NOT NULL REFERENCES objects(id),
-    preparation TEXT REFERENCES operations(request_key) CHECK(preparation IS NULL OR merge_parent IS NOT NULL OR change_revision IS NOT NULL),
+    preparation TEXT REFERENCES operations(request_key) CHECK(preparation IS NULL OR merge_parent IS NOT NULL OR change_revision IS NOT NULL OR shelf_source IS NOT NULL),
     physical BLOB NOT NULL CHECK(length(physical) = 64),
     files BLOB NOT NULL CHECK(length(files) <= 28672 AND length(files) % 56 = 0),
     checksum BLOB NOT NULL CHECK(length(checksum) = 32),
@@ -1416,7 +1442,7 @@ CREATE TABLE branch_switches (
     upstream_revision BLOB REFERENCES objects(id),
     replay_scope BLOB CHECK(replay_scope IS NULL OR (upstream IS NOT NULL AND length(replay_scope) BETWEEN 176 AND 4334)),
     replay_git_base BLOB CHECK(replay_git_base IS NULL OR (replay_scope IS NOT NULL AND length(replay_git_base) = 21 AND substr(replay_git_base, 1, 1) = X'01')),
-    shelf_root BLOB REFERENCES objects(id) CHECK(shelf_root IS NULL OR (shelf_root != before_root AND length(shelf_root) = 33 AND substr(shelf_root, 1, 1) IN (X'02', X'03') AND previous IS target AND before_revision = after_revision AND upstream IS NULL AND merge_parent IS NULL AND length(files) > 0)),
+    shelf_root BLOB REFERENCES objects(id) CHECK(shelf_root IS NULL OR (((preparation IS NULL AND shelf_root != before_root) OR (preparation IS NOT NULL AND shelf_root = before_root AND shelf_source IS NOT NULL)) AND length(shelf_root) = 33 AND substr(shelf_root, 1, 1) IN (X'02', X'03') AND previous IS target AND before_revision = after_revision AND upstream IS NULL AND merge_parent IS NULL AND length(files) > 0)),
     shelf_source TEXT REFERENCES branch_switches(request_key) CHECK(shelf_source IS NULL OR shelf_root IS NOT NULL),
     shelf_scope BLOB CHECK((shelf_scope IS NOT NULL) = (shelf_root IS NOT NULL AND shelf_source IS NULL) AND (shelf_scope IS NULL OR length(shelf_scope) = 32)),
     merge_parent BLOB REFERENCES objects(id) CHECK(merge_parent IS NULL OR (upstream IS NULL AND previous IS target AND before_revision != merge_parent AND before_revision != after_revision AND length(merge_parent) = 33 AND substr(merge_parent, 1, 1) = X'05')),
@@ -1517,7 +1543,7 @@ CREATE TABLE git_exports (
 ) STRICT;
 CREATE TABLE operations (
     request_key TEXT PRIMARY KEY CHECK(length(CAST(request_key AS BLOB)) BETWEEN 1 AND 1024),
-    kind TEXT NOT NULL CHECK(kind IN ('source', 'capture', 'commit', 'commit-worktree', 'commit-hunks', 'merge-commit', 'amend', 'rebase', 'revert-source', 'restack', 'import-history', 'import-git', 'undo', 'select', 'branch-new', 'branch-attach', 'branch-detach', 'branch-switch', 'branch-advance', 'branch-merge', 'branch-pick', 'branch-revert', 'merge-prepare', 'merge-cancel', 'pick-prepare', 'revert-prepare', 'pick-cancel', 'revert-cancel', 'git-advance-here', 'git-rebase-here', 'shelf-save', 'shelf-apply', 'git-update-arrive', 'git-update-depart', 'ref-set', 'receive-history', 'sync-history', 'fetch-git', 'track-git', 'refresh-git', 'push-git')),
+    kind TEXT NOT NULL CHECK(kind IN ('source', 'capture', 'commit', 'commit-worktree', 'commit-hunks', 'merge-commit', 'amend', 'rebase', 'revert-source', 'restack', 'import-history', 'import-git', 'undo', 'select', 'branch-new', 'branch-attach', 'branch-detach', 'branch-switch', 'branch-advance', 'branch-merge', 'branch-pick', 'branch-revert', 'merge-prepare', 'merge-cancel', 'pick-prepare', 'revert-prepare', 'shelf-prepare', 'pick-cancel', 'revert-cancel', 'shelf-cancel', 'git-advance-here', 'git-rebase-here', 'shelf-save', 'shelf-apply', 'git-update-arrive', 'git-update-depart', 'ref-set', 'receive-history', 'sync-history', 'fetch-git', 'track-git', 'refresh-git', 'push-git')),
     before_root BLOB REFERENCES objects(id),
     before_generation INTEGER CHECK(before_generation >= 0),
     before_revision BLOB REFERENCES objects(id),
@@ -1543,7 +1569,8 @@ CREATE TABLE operations (
     push_oid BLOB CHECK(length(push_oid) = 21 AND substr(push_oid, 1, 1) = X'01'),
     worktree INTEGER REFERENCES worktrees(worktree),
     branch_name TEXT COLLATE BINARY CHECK(length(CAST(branch_name AS BLOB)) BETWEEN 1 AND 1024),
-    CHECK((kind IN ('branch-new', 'branch-attach', 'branch-detach', 'branch-switch', 'branch-advance', 'branch-merge', 'branch-pick', 'branch-revert', 'merge-prepare', 'pick-prepare', 'revert-prepare', 'git-advance-here', 'git-rebase-here', 'shelf-save', 'shelf-apply', 'git-update-arrive', 'git-update-depart')) = (branch_name IS NOT NULL)),
+    shelf_donor TEXT REFERENCES branch_switches(request_key) CHECK((kind = 'shelf-prepare') = (shelf_donor IS NOT NULL)),
+    CHECK((kind IN ('branch-new', 'branch-attach', 'branch-detach', 'branch-switch', 'branch-advance', 'branch-merge', 'branch-pick', 'branch-revert', 'merge-prepare', 'pick-prepare', 'revert-prepare', 'shelf-prepare', 'git-advance-here', 'git-rebase-here', 'shelf-save', 'shelf-apply', 'git-update-arrive', 'git-update-depart')) = (branch_name IS NOT NULL)),
     UNIQUE(worktree, request_key),
     FOREIGN KEY(worktree, undo_target) REFERENCES operations(worktree, request_key),
     CHECK((worktree IS NOT NULL) = (after_generation IS NOT NULL)),
@@ -1564,7 +1591,7 @@ CREATE TABLE operations (
     CHECK((kind IN ('capture', 'commit-worktree')) = (capture_scope IS NOT NULL)),
     CHECK((kind IN ('import-git', 'fetch-git', 'track-git', 'refresh-git') AND git_commit IS NOT NULL) OR (kind NOT IN ('import-git', 'fetch-git', 'track-git', 'refresh-git') AND git_commit IS NULL)),
     CHECK((kind IN ('rebase', 'revert-source', 'merge-prepare', 'pick-prepare', 'revert-prepare')) = (target_revision IS NOT NULL)),
-    CHECK((kind IN ('undo', 'merge-cancel', 'pick-cancel', 'revert-cancel')) = (undo_target IS NOT NULL)),
+    CHECK((kind IN ('undo', 'merge-cancel', 'pick-cancel', 'revert-cancel', 'shelf-cancel')) = (undo_target IS NOT NULL)),
     CHECK((kind IN ('source', 'capture') AND before_revision IS after_revision) OR
           (kind = 'commit' AND before_root = after_root AND after_revision IS NOT NULL AND before_revision IS NOT after_revision) OR
           (kind = 'commit-worktree' AND before_root != after_root AND after_revision IS NOT NULL AND before_revision IS NOT after_revision) OR
@@ -1577,13 +1604,13 @@ CREATE TABLE operations (
           (kind = 'revert-source' AND before_root != after_root AND before_revision IS NOT NULL AND before_revision IS after_revision) OR
           (kind = 'select' AND after_revision IS NOT NULL) OR
           (kind IN ('branch-switch', 'branch-advance', 'branch-merge', 'branch-pick', 'branch-revert', 'git-advance-here', 'git-rebase-here') AND before_revision IS NOT NULL AND after_revision IS NOT NULL) OR
-          (kind IN ('shelf-save', 'shelf-apply') AND before_revision IS NOT NULL AND before_revision IS after_revision AND before_root = after_root) OR
-          (kind IN ('merge-prepare', 'merge-cancel', 'pick-prepare', 'revert-prepare', 'pick-cancel', 'revert-cancel') AND before_revision IS NOT NULL AND before_revision IS after_revision) OR
-          (branch_name IS NOT NULL AND kind NOT IN ('branch-switch', 'branch-advance', 'branch-merge', 'branch-pick', 'branch-revert', 'merge-prepare', 'pick-prepare', 'revert-prepare', 'git-advance-here', 'git-rebase-here', 'shelf-save', 'shelf-apply') AND before_root = after_root AND before_revision IS NOT NULL AND before_revision IS after_revision) OR
+          (kind IN ('shelf-save', 'shelf-apply') AND before_revision IS NOT NULL AND before_revision IS after_revision AND (kind = 'shelf-apply' OR before_root = after_root)) OR
+          (kind IN ('merge-prepare', 'merge-cancel', 'pick-prepare', 'revert-prepare', 'shelf-prepare', 'pick-cancel', 'revert-cancel', 'shelf-cancel') AND before_revision IS NOT NULL AND before_revision IS after_revision) OR
+          (branch_name IS NOT NULL AND kind NOT IN ('branch-switch', 'branch-advance', 'branch-merge', 'branch-pick', 'branch-revert', 'merge-prepare', 'pick-prepare', 'revert-prepare', 'shelf-prepare', 'git-advance-here', 'git-rebase-here', 'shelf-save', 'shelf-apply') AND before_root = after_root AND before_revision IS NOT NULL AND before_revision IS after_revision) OR
           kind IN ('undo', 'ref-set', 'receive-history', 'sync-history', 'fetch-git', 'track-git', 'refresh-git', 'push-git'))
 ) STRICT;
 CREATE TRIGGER integration_prepare_scope BEFORE INSERT ON operations
-WHEN NEW.kind IN ('merge-prepare', 'pick-prepare', 'revert-prepare') AND NOT EXISTS (
+WHEN NEW.kind IN ('merge-prepare', 'pick-prepare', 'revert-prepare', 'shelf-prepare') AND NOT EXISTS (
     SELECT 1 FROM integration_drafts m JOIN branches b ON b.worktree = m.worktree
     WHERE m.worktree = NEW.worktree AND m.preparation = NEW.request_key AND b.name = NEW.branch_name
 ) BEGIN SELECT RAISE(ABORT, 'integration preparation requires its active worktree'); END;
@@ -1595,6 +1622,7 @@ OR (NEW.kind IN ('branch-switch', 'branch-advance', 'branch-merge', 'branch-pick
     SELECT 1 FROM branch_switches WHERE request_key = NEW.request_key AND state = 1
         AND worktree = NEW.worktree AND generation = NEW.before_generation AND target = NEW.branch_name
         AND before_root = NEW.before_root AND before_revision = NEW.before_revision AND after_revision = NEW.after_revision
+        AND (shelf_root IS NULL OR ((preparation IS NULL) = (NEW.before_root = NEW.after_root)))
         AND NEW.kind = CASE WHEN shelf_source IS NOT NULL THEN 'shelf-apply'
                             WHEN shelf_root IS NOT NULL THEN 'shelf-save'
                             WHEN replay_scope IS NOT NULL THEN 'git-rebase-here'
@@ -1899,7 +1927,7 @@ fn selection(connection: &Connection, worktree: i64) -> Result<Selection> {
 // collides with this request, but never supplies a selection or its evidence.
 fn receipt(connection: &Connection, key: &str, worktree: Option<i64>) -> Result<Option<Receipt>> {
     let mut statement = connection.prepare(
-        "SELECT kind, before_root, before_generation, before_revision, after_root, after_generation, after_revision, undo_target, target_revision, git_commit, capture_scope, import_origins, ref_name, before_ref_generation, after_ref_generation, after_ref_revision, merge_parent, restack_scope, git_remote, git_branch, worktree, branch_name FROM operations WHERE request_key = ?1",
+        "SELECT kind, before_root, before_generation, before_revision, after_root, after_generation, after_revision, undo_target, target_revision, git_commit, capture_scope, import_origins, ref_name, before_ref_generation, after_ref_generation, after_ref_revision, merge_parent, restack_scope, git_remote, git_branch, worktree, branch_name, shelf_donor FROM operations WHERE request_key = ?1",
     )?;
     let mut rows = statement.query([key])?;
     let Some(row) = rows.next()? else {
@@ -1926,6 +1954,10 @@ fn receipt(connection: &Connection, key: &str, worktree: Option<i64>) -> Result<
     let branch_action = BranchAction::from_journal(&kind);
     let git_update = matches!(kind.as_str(), "git-update-arrive" | "git-update-depart");
     let branch_name: Option<String> = row.get(21)?;
+    let shelf_donor: Option<String> = row.get(22)?;
+    if (kind == "shelf-prepare") != shelf_donor.is_some() {
+        return Err(invalid("receipt shelf preparation source"));
+    }
     let workspace_move = matches!(
         kind.as_str(),
         "branch-switch"
@@ -1943,7 +1975,7 @@ fn receipt(connection: &Connection, key: &str, worktree: Option<i64>) -> Result<
         || workspace_move
         || matches!(
             kind.as_str(),
-            "merge-prepare" | "pick-prepare" | "revert-prepare"
+            "merge-prepare" | "pick-prepare" | "revert-prepare" | "shelf-prepare"
         ))
         != branch_name.is_some()
     {
@@ -2002,7 +2034,7 @@ fn receipt(connection: &Connection, key: &str, worktree: Option<i64>) -> Result<
     }
     if matches!(
         kind.as_str(),
-        "undo" | "merge-cancel" | "pick-cancel" | "revert-cancel"
+        "undo" | "merge-cancel" | "pick-cancel" | "revert-cancel" | "shelf-cancel"
     ) != target.is_some()
     {
         return Err(invalid("receipt selection operation target"));
@@ -2043,6 +2075,24 @@ fn receipt(connection: &Connection, key: &str, worktree: Option<i64>) -> Result<
         return Ok(Some(Receipt::Selection(SelectionReceipt {
             request_key: key.to_owned(),
             operation,
+            before,
+            after,
+        })));
+    }
+    if let Some(source) = shelf_donor {
+        let name = branch_name
+            .ok_or_else(|| invalid("missing shelf preparation branch"))?
+            .parse()?;
+        branch_switch::require_shelf_descendant(connection, &source, before)?;
+        if before.revision != after.revision
+            || before.root == after.root
+            || before.root != history::authored_root(connection, before.revision)?
+        {
+            return Err(invalid("invalid shelf preparation receipt"));
+        }
+        return Ok(Some(Receipt::Selection(SelectionReceipt {
+            request_key: key.to_owned(),
+            operation: Operation::ShelfPrepare { name, source },
             before,
             after,
         })));
@@ -2230,7 +2280,7 @@ fn receipt(connection: &Connection, key: &str, worktree: Option<i64>) -> Result<
                 .ok_or_else(|| invalid("selection receipt has no target revision"))?;
             Operation::Select { revision }
         }
-        ("merge-cancel" | "pick-cancel" | "revert-cancel", None)
+        ("merge-cancel" | "pick-cancel" | "revert-cancel" | "shelf-cancel", None)
             if before.revision.is_some() && before.revision == after.revision =>
         {
             let preparation =
@@ -2243,7 +2293,8 @@ fn receipt(connection: &Connection, key: &str, worktree: Option<i64>) -> Result<
             let expected = match kind.as_str() {
                 "merge-cancel" => branch_switch::DraftKind::Merge,
                 "pick-cancel" => branch_switch::DraftKind::Pick,
-                _ => branch_switch::DraftKind::Revert,
+                "revert-cancel" => branch_switch::DraftKind::Revert,
+                _ => branch_switch::DraftKind::Shelf,
             };
             if branch_switch::DraftKind::of(&draft.operation) != Some(expected)
                 || draft.before.root != after.root

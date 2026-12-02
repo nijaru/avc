@@ -42,7 +42,7 @@ pub const MAX_OBJECTS: usize = 100_000;
 const MAX_REQUEST_BYTES: usize = 1024;
 const APPLICATION_ID: i64 = 0x41564331;
 // Native peer receipts do not change the portable history framing.
-const SCHEMA_VERSION: i64 = 61;
+const SCHEMA_VERSION: i64 = 62;
 const PRIMARY_WORKTREE: i64 = 1;
 
 mod backup;
@@ -1886,7 +1886,7 @@ CREATE TRIGGER objects_no_delete BEFORE DELETE ON objects BEGIN SELECT RAISE(ABO
 CREATE TRIGGER operations_no_update BEFORE UPDATE ON operations BEGIN SELECT RAISE(ABORT, 'immutable receipt'); END;
 CREATE TRIGGER operations_no_delete BEFORE DELETE ON operations BEGIN SELECT RAISE(ABORT, 'retained receipt'); END;
 CREATE TABLE native_peer (
-    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+    local_branch TEXT PRIMARY KEY COLLATE BINARY REFERENCES branches(name) ON UPDATE CASCADE ON DELETE CASCADE,
     endpoint TEXT NOT NULL CHECK(length(endpoint) BETWEEN 1 AND 1024),
     config TEXT NOT NULL CHECK(length(config) BETWEEN 1 AND 4096),
     store TEXT NOT NULL CHECK(length(store) = 32 AND store NOT GLOB '*[^0123456789abcdef]*'),

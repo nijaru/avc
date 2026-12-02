@@ -541,14 +541,22 @@ impl NativeFetchTarget {
     }
 
     pub fn peer_binding(&self) -> Result<Option<NativePeerBinding>> {
-        self.0.peer_binding()
+        Ok(self.configured_peer(None)?.map(|(_, binding)| binding))
+    }
+
+    /// Pin the attached branch's route and the authored head in one snapshot.
+    pub fn configured_peer(
+        &self,
+        pull: Option<&BranchAdvanceBasis>,
+    ) -> Result<Option<(Selection, NativePeerBinding)>> {
+        self.0.configured_peer(pull)
     }
 
     pub fn add_peer(
         &self,
         endpoint: &str,
         config: &Path,
-        name: &RefName,
+        name: Option<&RefName>,
     ) -> Result<NativePeerBinding> {
         self.0.add_peer(endpoint, config, name)
     }

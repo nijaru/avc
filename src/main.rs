@@ -178,7 +178,7 @@ struct NativePush {
     #[usage(long)]
     delta: bool,
 }
-/// Configure the repository-wide default native TLS peer.
+/// Configure the native TLS peer for the branch you're working on.
 #[derive(Args)]
 struct NativePeerCommands {
     #[usage(subcommand)]
@@ -187,17 +187,18 @@ struct NativePeerCommands {
 #[derive(Subcommands)]
 enum NativePeerCommand {
     Add(NativePeerAdd),
-    /// Show the configured peer without contacting it.
+    /// Show this branch's configured peer without contacting it.
     Show,
-    /// Forget the configured peer, preserving all refs and history.
+    /// Forget this branch's peer, preserving all refs and history.
     Remove,
 }
 /// Authenticate an endpoint and remember its exact store and ref.
 #[derive(Args)]
 struct NativePeerAdd {
     endpoint: String,
-    #[usage(long, name = "ref", default = "main")]
-    name: RefName,
+    /// Remote ref (defaults to the current local branch name).
+    #[usage(long, name = "ref")]
+    name: Option<RefName>,
     #[usage(long)]
     tls_config: PathBuf,
 }
@@ -1917,7 +1918,7 @@ impl NativeSyncPin {
 struct NativeRoute {
     peer: PathBuf,
     name: RefName,
-    incoming: Option<RefName>,
+    bound: Option<(RefName, Id)>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     tls: Option<(NativeFetchTarget, TlsPeer)>,
 }
@@ -1929,6 +1930,7 @@ impl NativeRoute {
         name: Option<&RefName>,
         config: Option<&Path>,
         explicit: bool,
+        pull: Option<&BranchAdvanceBasis>,
     ) -> Result<Self> {
         if let Some(peer) = peer {
             check_tls_peer(peer, config)?;
@@ -1939,7 +1941,7 @@ impl NativeRoute {
             return Ok(Self {
                 peer: peer.into(),
                 name: name.cloned().unwrap_or("main".parse()?),
-                incoming: None,
+                bound: None,
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 tls: if let Some(config) = config {
                     Some((
@@ -1960,12 +1962,16 @@ impl NativeRoute {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let target = NativeFetchTarget::pin(project)?;
-            let binding = target
-                .peer_binding()?
-                .ok_or("no native peer configured; run `avc peer --help` or pass PEER")?;
+            let (from, binding) = target.configured_peer(pull)?.ok_or(
+                "no native peer configured for this branch; run `avc peer --help` or pass PEER",
+            )?;
             let remote = binding.connect()?;
             Ok(Self {
-                incoming: Some(binding.incoming()),
+                bound: Some((
+                    binding.incoming(),
+                    from.revision
+                        .ok_or("configured branch has no authored revision")?,
+                )),
                 peer: binding.endpoint.into(),
                 name: binding.reference,
                 tls: Some((target, remote)),
@@ -1973,17 +1979,13 @@ impl NativeRoute {
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            let _ = project;
+            let _ = (project, pull);
             Err("configured peers require Linux or macOS".into())
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn require_bound_branch(&self, branch: Option<&BranchName>) -> Result<()> {
-        if self.incoming.is_some() && branch.map(BranchName::as_str) != Some(self.name.as_str()) {
-            return Err(format!("the configured peer is for branch {:?}; switch to that branch or pass an explicit peer and destination ref", self.name.as_str()).into());
-        }
-        Ok(())
+    fn incoming(&self) -> Option<RefName> {
+        self.bound.as_ref().map(|(incoming, _)| incoming.clone())
     }
 }
 
@@ -1993,21 +1995,22 @@ fn native_peer(project: &Path, command: &NativePeerCommand) -> Result<()> {
         let target = NativeFetchTarget::pin(project)?;
         let binding = match command {
             NativePeerCommand::Add(args) => {
-                target.add_peer(&args.endpoint, &args.tls_config, &args.name)?
+                target.add_peer(&args.endpoint, &args.tls_config, args.name.as_ref())?
             }
-            NativePeerCommand::Show => target.peer_binding()?.ok_or("no native peer configured")?,
+            NativePeerCommand::Show => target
+                .peer_binding()?
+                .ok_or("no native peer configured for this branch")?,
             NativePeerCommand::Remove => {
                 if !target.remove_peer()? {
-                    return Err("no native peer configured".into());
+                    return Err("no native peer configured for this branch".into());
                 }
-                outln!(
-                    "Removed the configured native peer. History and references are unchanged."
-                )?;
+                outln!("Removed this branch's native peer. History and references are unchanged.")?;
                 return Ok(());
             }
         };
         outln!(
-            "peer={:?} store={} ref={:?} incoming={:?} tls-config={:?}",
+            "branch={:?} peer={:?} store={} ref={:?} incoming={:?} tls-config={:?}",
+            binding.branch.as_str(),
             binding.endpoint,
             binding.store,
             binding.reference.as_str(),
@@ -2124,11 +2127,14 @@ fn native_push(project: &Path, args: &NativePush) -> Result<()> {
         args.name.as_ref(),
         args.tls_config.as_deref(),
         args.delta || args.store.is_some() || args.pin.is_explicit(),
+        None,
     )?;
     let (destination, name) = (&route.peer, &route.name);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some((ref target, ref peer)) = route.tls {
-        let authored = if args.pin.revision.is_some() {
+        let authored = if let Some((_, head)) = &route.bound {
+            Some(*head)
+        } else if args.pin.revision.is_some() {
             None
         } else if name.is_tag() {
             Some(
@@ -2138,9 +2144,7 @@ fn native_push(project: &Path, args: &NativePush) -> Result<()> {
                     .revision,
             )
         } else {
-            let (selected, branch) = target.branch_context()?;
-            route.require_bound_branch(branch.as_ref())?;
-            selected.revision
+            target.branch_context()?.0.revision
         };
         if args.delta && args.pin.request_key.is_none() {
             return Err("--delta is only for replaying an exact network push".into());
@@ -2259,10 +2263,9 @@ fn native_pull(project: &Path, args: &NativePull) -> Result<()> {
         args.name.as_ref(),
         args.tls_config.as_deref(),
         args.into.is_some(),
+        Some(&basis),
     )?;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    route.require_bound_branch(Some(basis.branch()))?;
-    let into = match args.into.clone().or_else(|| route.incoming.clone()) {
+    let into = match args.into.clone().or_else(|| route.incoming()) {
         Some(name) => name,
         None => format!("incoming/{}", route.name.as_str()).parse()?,
     };
@@ -3688,11 +3691,12 @@ fn run(cli: CommandLine) -> Result<()> {
                 args.name.as_ref(),
                 args.tls_config.as_deref(),
                 args.into.is_some() || args.pin.is_explicit(),
+                None,
             )?;
             let into = args
                 .into
                 .clone()
-                .or_else(|| route.incoming.clone())
+                .or_else(|| route.incoming())
                 .ok_or("fetch with an explicit peer requires --into")?;
             return print_ref_receipt(&native_fetch(project, route, &into, &args.pin, None)?);
         }

@@ -1016,16 +1016,9 @@ fn configured_peer_streamlines_daily_sync_and_refuses_a_replacement_store() {
         );
     };
     refuse(&["fetch"], "no native peer configured");
-    let add = [
-        "peer",
-        "add",
-        &endpoint,
-        "--ref",
-        "release",
-        "--tls-config",
-        "../client.json",
-    ];
+    let add = ["peer", "add", &endpoint, "--tls-config", "../client.json"];
     let configured = success(run(&add));
+    assert!(configured.contains("branch=\"release\"") && configured.contains("ref=\"release\""));
     assert_eq!(success(run(&["peer", "show"])), configured);
     refuse(&add, "already configured");
     refuse(&["pull", "--ref", "main"], "explicit PEER");
@@ -1044,10 +1037,86 @@ fn configured_peer_streamlines_daily_sync_and_refuses_a_replacement_store() {
     success(run(&["pull"]));
     assert_eq!(fs::read(editor.join("tracked")).unwrap(), b"second");
     assert_eq!(fs::read(editor.join("notes")).unwrap(), b"open notes");
-    success(run(&["branch", "new", "topic"]));
-    refuse(&["push"], "configured peer is for branch");
-    refuse(&["pull"], "configured peer is for branch");
-    success(run(&["branch", "switch", "release"]));
+    // Changing only the attachment generation at the same revision still
+    // invalidates a prior pull pin before configured ref reception.
+    let basis = Repository::pin_branch_advance(&editor).unwrap();
+    success(run(&["branch", "detach"]));
+    refuse(&["peer", "show"], "no native peer configured");
+    success(run(&["branch", "attach", "release"]));
+    assert!(target.configured_peer(Some(&basis)).is_err());
+
+    // Two linked directories share objects, not their branch's default route.
+    let topic = root.join("topic-editor");
+    success(run(&["branch", "create", "topic", &b.to_string()]));
+    success(run(&[
+        "worktree",
+        "add",
+        topic.to_str().unwrap(),
+        "--branch",
+        "topic",
+    ]));
+    let topic_run = |args: &[&str]| cli(&topic).args(args).output().unwrap();
+    for action in ["fetch", "pull", "push"] {
+        let result = topic_run(&[action]);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("no native peer configured"));
+    }
+    let topic_config = success(topic_run(&[
+        "peer",
+        "add",
+        &endpoint,
+        "--ref",
+        "staging",
+        "--tls-config",
+        "../client.json",
+    ]));
+    assert!(topic_config.contains("branch=\"topic\"") && topic_config.contains("ref=\"staging\""));
+    let topic_target = NativeFetchTarget::pin(&topic).unwrap();
+    let topic_incoming = topic_target.peer_binding().unwrap().unwrap().incoming();
+    assert_ne!(topic_incoming, incoming);
+    success(topic_run(&["push"]));
+    assert_eq!(
+        repo.reference(&"staging".parse().unwrap())
+            .unwrap()
+            .unwrap()
+            .revision,
+        b
+    );
+    assert_eq!(repo.reference(&name).unwrap().unwrap().revision, b);
+    success(topic_run(&["fetch"]));
+    assert_eq!(
+        topic_target
+            .reference(&topic_incoming)
+            .unwrap()
+            .unwrap()
+            .revision,
+        b
+    );
+    assert_eq!(success(run(&["peer", "show"])), configured);
+
+    success(topic_run(&["branch", "detach"]));
+    success(run(&["branch", "rename", "topic", "renamed"]));
+    success(topic_run(&["branch", "attach", "renamed"]));
+    let renamed = success(topic_run(&["peer", "show"]));
+    assert_eq!(
+        renamed,
+        topic_config.replace("branch=\"topic\"", "branch=\"renamed\"")
+    );
+    assert!(success(topic_run(&["pull"])).contains("already contains"));
+    success(topic_run(&["branch", "detach"]));
+    success(run(&["branch", "delete", "renamed"]));
+    success(topic_run(&["branch", "new", "renamed"]));
+    assert!(topic_target.peer_binding().unwrap().is_none());
+    assert_eq!(
+        topic_target
+            .reference(&topic_incoming)
+            .unwrap()
+            .unwrap()
+            .revision,
+        b
+    );
+    assert_eq!(success(run(&["peer", "show"])), configured);
+
     let c = commit(&editor, b"third", "third");
     fs::write(editor.join("tracked"), b"not authored").unwrap();
     success(run(&["push"]));

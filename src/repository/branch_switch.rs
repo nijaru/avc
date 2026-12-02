@@ -234,6 +234,27 @@ impl BranchAdvanceBasis {
         &self.branch
     }
 
+    /// Fence configured ref reception against the checkout pinned for application.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn require_receiver(
+        &self,
+        database: [u8; 16],
+        worktree: i64,
+        from: Selection,
+        branch: &BranchName,
+    ) -> Result<()> {
+        if self.physical[32..] != database
+            || self.worktree != worktree
+            || self.from != from
+            || &self.branch != branch
+        {
+            return Err(invalid(
+                "the branch, selection or store changed while starting pull",
+            ));
+        }
+        Ok(())
+    }
+
     /// Authored revision in the exact checkout pinned for this pull.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn authored_revision(&self) -> Option<Id> {

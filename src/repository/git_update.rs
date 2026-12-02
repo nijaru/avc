@@ -2,7 +2,7 @@
 use super::*;
 
 // Bounds both the native range walk and the remote ancestry probes.
-const MAX_REPLAY: usize = 64;
+use restack::{MAX_WORKSPACE_REPLAY as MAX_REPLAY, MAX_WORKSPACE_SCOPE as MAX_REPLAY_SCOPE};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GitUpdateMode<'a> {
@@ -102,7 +102,7 @@ pub(super) fn read_update(
                         "Git update merge-and-replay does not match its receipt",
                     ));
                 }
-                verify_replay_lineage(connection, &scope, Id::from_bytes(&root)?)?;
+                restack::verify_replay_lineage(connection, &scope, Id::from_bytes(&root)?)?;
             }
             (
                 Some(Box::new(GitUpdateReplay {
@@ -143,41 +143,6 @@ pub(super) fn read_update(
         merge_parent,
         destination_argument,
     })
-}
-
-pub(super) fn verify_replay_lineage(
-    connection: &Connection,
-    scope: &RestackScope,
-    root: Id,
-) -> Result<()> {
-    let mut previous = scope.base();
-    let mut rewritten = scope.onto();
-    let mut arrived = None;
-    for pair in scope.rewrites() {
-        let before = history::read_revision(connection, pair.before)?;
-        let after = history::read_revision(connection, pair.after)?;
-        if before.parents != [previous]
-            || after.parents != [rewritten]
-            || before.git_origin.is_some()
-            || after.git_origin.is_some()
-            || before.change != after.change
-            || before.author != after.author
-            || before.message != after.message
-            || before.time_ns != after.time_ns
-            || before.timezone_minutes != after.timezone_minutes
-        {
-            return Err(invalid(
-                "Git update replay lineage does not match its receipt",
-            ));
-        }
-        previous = pair.before;
-        rewritten = pair.after;
-        arrived = Some(after.root);
-    }
-    if arrived != Some(root) {
-        return Err(invalid("Git update replay root does not match its receipt"));
-    }
-    Ok(())
 }
 
 /// Check the retained linear Git corridor against the exact pinned snapshot.
@@ -714,7 +679,7 @@ pub(super) fn prepare_rebase_here(
                 Some(projected),
             )
         };
-        let mut replay = repo.prepare_restack_with(previous, base, onto, true, objects)?;
+        let mut replay = repo.prepare_git_restack_with(previous, base, onto, objects)?;
         repo.plan_git_replay(store, replay.tip, &mut replay.objects, &mut origins)?;
         Ok(PreparedReplayHere {
             replay,
@@ -764,8 +729,6 @@ fn shared_replay_base(
     }
     Err(Error::Limit("git update unpublished commits (64)"))
 }
-
-pub(super) const MAX_REPLAY_SCOPE: usize = 110 + 66 * MAX_REPLAY;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn prepare_advance(

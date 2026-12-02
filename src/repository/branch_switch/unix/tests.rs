@@ -183,6 +183,17 @@ fn switch_child() {
             KEY,
         )
         .unwrap()
+    } else if point == "restack-exchanged" {
+        let onto = ctx
+            .repo
+            .frozen_branch_tip(&"topic".parse().unwrap())
+            .unwrap();
+        let base = ctx
+            .repo
+            .revision(ctx.repo.status().unwrap().revision.unwrap())
+            .unwrap()
+            .parents[0];
+        prepare_restack(&mut ctx, base, onto, None, KEY).unwrap()
     } else if point == "replacement-exchanged" {
         let tip = ctx
             .repo
@@ -213,6 +224,7 @@ fn switch_child() {
         | "shelf-apply-exchanged"
         | "shelf-resolution-exchanged"
         | "native-exchanged"
+        | "restack-exchanged"
         | "replacement-exchanged"
         | "merge-exchanged"
         | "pick-exchanged"
@@ -1311,6 +1323,47 @@ fn applying_a_shelf_after_advancing_resumes_the_checked_candidate() {
     assert_eq!(fs::read(seed.project.join("a")).unwrap(), b"shelved a");
     assert_eq!(fs::read(seed.project.join("b")).unwrap(), b"shelved b");
     assert_eq!(fs::read(seed.project.join("c")).unwrap(), b"later c");
+}
+
+#[test]
+fn interrupted_native_restack_keeps_the_old_tip_until_resume() {
+    let seed = Seed::new();
+    let mut repo = Repository::open(&seed.project).unwrap();
+    fs::write(seed.project.join("local"), b"local").unwrap();
+    let scope = CaptureScope::new(&seed.project, vec![vec![b"local".to_vec()]]).unwrap();
+    let before = repo
+        .commit_worktree(&scope, "Ada", "local", seed.from.generation, "local")
+        .unwrap()
+        .after;
+    let (base, onto) = (seed.from.revision.unwrap(), seed.to.revision.unwrap());
+    seed.simulate_exit("restack-exchanged");
+    assert_eq!(repo.status().unwrap(), before);
+    assert!(repo.receipt(KEY).unwrap().is_none());
+    let (plan, state) = Plan::read(&repo.connection, KEY).unwrap();
+    assert_eq!(state, 0);
+    assert!(plan.upstream.is_none());
+    assert_eq!(plan.replay.as_ref().unwrap().onto(), onto);
+    assert_eq!(fs::read(seed.project.join("a")).unwrap(), b"after a");
+    assert_eq!(fs::read(seed.project.join("b")).unwrap(), b"before b");
+    let receipt = Repository::resume_switch(&seed.project).unwrap();
+    assert_eq!(receipt.before, before);
+    assert_eq!(receipt.after, plan.to);
+    assert_eq!(
+        repo.revision(receipt.after.revision.unwrap())
+            .unwrap()
+            .parents,
+        [onto]
+    );
+    assert_eq!(fs::read(seed.project.join("b")).unwrap(), b"after b");
+    assert_eq!(fs::read(seed.project.join("local")).unwrap(), b"local");
+    assert_eq!(
+        fs::read(seed.project.join(".avc").join(stage_name(KEY)).join("0")).unwrap(),
+        b"before a"
+    );
+    assert_eq!(
+        Repository::restack_here(&seed.project, base, onto, Some(before.generation), KEY).unwrap(),
+        receipt
+    );
 }
 
 #[test]

@@ -339,6 +339,24 @@ impl Repository {
         }
     }
 
+    /// Replay a clean, linear native range into the attached branch and its
+    /// current folder. Conflicts and obstructing edits stop before file moves.
+    pub fn restack_here(
+        project: &Path,
+        base: Id,
+        onto: Id,
+        expected_generation: Option<u64>,
+        key: &str,
+    ) -> Result<SelectionReceipt> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::restack_native(project, base, onto, expected_generation, key);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (project, base, onto, expected_generation, key);
+            Err(invalid("same-directory restack requires Linux or macOS"))
+        }
+    }
+
     /// Pin a clean attached worktree before fetching for a pull.
     pub fn pin_branch_advance(project: &Path) -> Result<BranchAdvanceBasis> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -676,7 +694,7 @@ struct Plan {
 impl Plan {
     fn checksum(&self) -> Result<blake3::Hash> {
         let mut h = blake3::Hasher::new();
-        h.update(b"AVCSWITCH15");
+        h.update(b"AVCSWITCH16");
         h.update(self.key.as_bytes());
         h.update(&self.worktree.to_le_bytes());
         for name in [Some(&self.target), self.previous.as_ref()] {
@@ -802,7 +820,7 @@ impl Plan {
         let before_root = Id::from_bytes(&before_root)?;
         let replay = replay
             .map(|bytes| {
-                if bytes.len() > git_update::MAX_REPLAY_SCOPE {
+                if bytes.len() > restack::MAX_WORKSPACE_SCOPE {
                     return Err(invalid("workspace replay scope exceeds its limit"));
                 }
                 RestackScope::decode(bytes)
@@ -930,29 +948,33 @@ impl Plan {
             }
             return Ok(());
         };
-        let (_, pin) = self
-            .upstream
-            .as_ref()
-            .ok_or_else(|| invalid("workspace replay has no Git observation"))?;
         if scope.base() == scope.onto()
-            || scope.bytes().len() > git_update::MAX_REPLAY_SCOPE
+            || scope.bytes().len() > restack::MAX_WORKSPACE_SCOPE
             || scope
                 .rewrites()
                 .iter()
                 .any(|pair| pair.before == pair.after)
+            || self.switches_attachment()
+            || self.from.root != self.live_basis
+            || self.merge_parent.is_some()
+            || self.change.is_some()
+            || self.shelf.is_some()
+            || self.preparation.is_some()
         {
-            return Err(invalid(
-                "workspace replay does not match its Git observation",
-            ));
+            return Err(invalid("invalid workspace replay scope"));
         }
         scope.check_endpoints(self.from, self.to)?;
-        git_update::verify_replay_observation(
-            connection,
-            scope,
-            pin.revision,
-            self.replay_git_base,
-        )?;
-        git_update::verify_replay_lineage(connection, scope, self.to.root)
+        if let Some((_, pin)) = &self.upstream {
+            git_update::verify_replay_observation(
+                connection,
+                scope,
+                pin.revision,
+                self.replay_git_base,
+            )?;
+        } else if self.replay_git_base.is_some() {
+            return Err(invalid("native replay cannot claim a Git observation"));
+        }
+        restack::verify_replay_lineage(connection, scope, self.to.root)
     }
 
     fn verify_shelf(&self, connection: &Connection) -> Result<()> {
@@ -1038,6 +1060,12 @@ impl Plan {
                 branch: self.target.clone(),
                 upstream: name.clone(),
                 generation: pin.generation,
+            },
+            None if let Some(scope) = &self.replay => Operation::RestackHere {
+                branch: self.target.clone(),
+                base: scope.base(),
+                onto: scope.onto(),
+                rewrites: scope.rewrites().to_vec(),
             },
             None if self.switches_attachment() => Operation::BranchSwitch {
                 name: self.target.clone(),

@@ -494,6 +494,11 @@ pub(super) fn undo_selection(
             "undo cannot reverse a workspace advance, merge or cherry-pick",
         ));
     }
+    if matches!(original.operation, Operation::RestackHere { .. }) {
+        return Err(invalid(
+            "undo cannot reverse the file effects of restack --here",
+        ));
+    }
     if matches!(
         original.operation,
         Operation::Branch { .. }

@@ -305,6 +305,14 @@ Replay uses each revision's **original** comparison-parent source, the previous 
 
 The entire range publishes under one source/head generation and receipt. Output includes `base=ID onto=ID rewrites=N` followed by oldest-first `Rewrite: OLD -> NEW` lines, also available from `receipt KEY`. A valid no-op onto the old base keeps exact IDs but still advances generation. Kind, base, new parent and expected generation bind retry identity; an exact retry returns the original complete mapping before current-state or graph-health checks. The checksummed local mapping is accepted-operation metadata, not a new health certificate, and history export omits it. Undo restores the exact whole before-selection under a new generation. No files or named refs move, and independent ref updates do not stale this source-generation operation.
 
+To put the replayed changes into the folder already open in your editor, add `--here`:
+
+```sh
+avc --experimental restack --here --base OLD_REVISION --onto NEW_PARENT
+```
+
+Use this to replay unpublished work after a divergent pull. Choose the exact common revision to exclude and the exact incoming revision to replay onto. It requires an attached branch and accepts up to 64 native revisions. It stops before writing if any replay conflicts, the new parent equals the old base, or a changed path has an obstructing local edit. Paths outside the resulting file delta stay untouched. The branch moves only when the workspace update completes, and nothing is pushed. If interrupted, use `avc branch resume` or `avc branch abort` in the same folder; abort doesn't undo file effects. The receipt retains the old and new revisions, but `history undo` does not reverse this workspace update.
+
 ### Local named revision references
 
 **Available:** `avc ref show NAME`, `avc ref list [--after NAME] [--limit N]` and `avc --experimental ref set NAME --revision ID --expected-generation N --request-key KEY`. A name aliases an already-stored NativeRevision, including an imported Git anchor; a source-root ID is not a revision target.

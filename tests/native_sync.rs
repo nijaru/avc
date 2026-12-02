@@ -44,6 +44,7 @@ fn commit(path: &Path, content: &str) -> Id {
 
 fn commit_file(path: &Path, file: &str, content: &str) -> Id {
     fs::write(path.join(file), content).unwrap();
+    let message = content.replace('\0', "\\0");
     ok(
         path,
         &[
@@ -52,7 +53,7 @@ fn commit_file(path: &Path, file: &str, content: &str) -> Id {
             "--author",
             "Ada",
             "-m",
-            content,
+            &message,
             file,
         ],
     );
@@ -450,6 +451,199 @@ fn resolve_and_publish_a_conflicted_native_merge_without_git() {
             .revision,
         merged.revision.unwrap()
     );
+}
+
+#[test]
+fn restack_unpublished_history_in_the_editor_after_a_diverged_pull() {
+    use avc::repository::{Operation, Receipt, RevisionRewrite};
+    use std::os::unix::fs::MetadataExt as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let holder = root.join("holder");
+    let editor = root.join("editor");
+    let colleague = root.join("colleague");
+    for path in [&holder, &editor] {
+        fs::create_dir(path).unwrap();
+        ok(path, &["--experimental", "init"]);
+    }
+    commit(&editor, "base a");
+    let base = commit_file(&editor, "b", "base b");
+    ok(&editor, &["--experimental", "branch", "new", "main"]);
+    ok(&editor, &["--experimental", "push", "../holder"]);
+    ok(&root, &["--experimental", "clone", "holder", "colleague"]);
+    let inode = fs::metadata(&colleague).unwrap().ino();
+    let first = commit_file(&colleague, "feature", "first unpublished");
+    let last = commit_file(&colleague, "b", "last unpublished\0");
+    let incoming = commit(&editor, "incoming a");
+    let conflict = commit_file(&editor, "b", "conflicting b\0");
+    ok(&editor, &["--experimental", "push", "../holder"]);
+    refuse(
+        &colleague,
+        &["--experimental", "pull", "../holder"],
+        "not a fast-forward",
+    );
+
+    let repo = Repository::open(&colleague).unwrap();
+    let before = repo.branch_context().unwrap();
+    let retained = repo
+        .reference(&"incoming/main".parse().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.revision, conflict);
+    let generation = before.0.generation.to_string();
+    let key = "local-00000000000000000000000000000025";
+    let base_arg = base.to_string();
+    let onto = incoming.to_string();
+    let changed = conflict.to_string();
+    let args = [
+        "--experimental",
+        "restack",
+        "--here",
+        "--base",
+        &base_arg,
+        "--onto",
+        &onto,
+        "--expected-generation",
+        &generation,
+        "--request-key",
+        key,
+    ];
+    let mut conflicting = args;
+    conflicting[6] = &changed;
+    refuse(
+        &colleague,
+        &conflicting,
+        &format!("would conflict when replaying {last}"),
+    );
+    let stale_generation = (before.0.generation - 1).to_string();
+    let mut stale = args;
+    stale[8] = &stale_generation;
+    refuse(&colleague, &stale, "stale");
+    fs::write(colleague.join("a"), b"obstructing local bytes").unwrap();
+    refuse(&colleague, &args, "file size differs");
+    assert_eq!(repo.branch_context().unwrap(), before);
+    assert!(repo.receipt(key).unwrap().is_none());
+    assert!(Repository::pending_switch(&colleague).unwrap().is_none());
+    assert_eq!(
+        fs::read(colleague.join("a")).unwrap(),
+        b"obstructing local bytes"
+    );
+    fs::write(colleague.join("a"), b"base a").unwrap();
+    fs::write(colleague.join("b"), b"unrelated live edit to b").unwrap();
+
+    let output = ok(&colleague, &args);
+    assert!(output.contains("operation=restack-here") && output.contains("Replayed 2 revisions"));
+    let Receipt::Selection(receipt) = repo.receipt(key).unwrap().unwrap() else {
+        panic!("expected workspace receipt");
+    };
+    let (after, branch) = repo.branch_context().unwrap();
+    assert_eq!(receipt.before, before.0);
+    assert_eq!(receipt.after, after);
+    assert_eq!(branch, before.1);
+    let Operation::RestackHere { rewrites, .. } = &receipt.operation else {
+        panic!()
+    };
+    let [
+        RevisionRewrite {
+            before: old_first,
+            after: new_first,
+        },
+        RevisionRewrite {
+            before: old_last,
+            after: new_last,
+        },
+    ] = rewrites[..]
+    else {
+        panic!()
+    };
+    assert_eq!([old_first, old_last], [first, last]);
+    assert_eq!(after.revision, Some(new_last));
+    for (prior, successor, parent) in [(first, new_first, incoming), (last, new_last, new_first)] {
+        let old = repo.revision(prior).unwrap();
+        let new = repo.revision(successor).unwrap();
+        assert_eq!(new.parents, [parent]);
+        assert_eq!(
+            (
+                new.change,
+                new.author,
+                new.message,
+                new.time_ns,
+                new.timezone_minutes
+            ),
+            (
+                old.change,
+                old.author,
+                old.message,
+                old.time_ns,
+                old.timezone_minutes
+            )
+        );
+    }
+    assert_eq!(fs::metadata(&colleague).unwrap().ino(), inode);
+    assert_eq!(fs::read(colleague.join("a")).unwrap(), b"incoming a");
+    assert_eq!(
+        fs::read(colleague.join("b")).unwrap(),
+        b"unrelated live edit to b"
+    );
+    assert_eq!(
+        fs::read(colleague.join("feature")).unwrap(),
+        b"first unpublished"
+    );
+    fs::write(colleague.join("a"), b"later live edit").unwrap();
+    assert!(ok(&colleague, &args).contains(&new_last.to_string()));
+    refuse(&colleague, &conflicting, "request key");
+    refuse(&colleague, &stale, "request key");
+    refuse(
+        &colleague,
+        &["--experimental", "history", "undo"],
+        "file effects",
+    );
+    assert_eq!(fs::read(colleague.join("a")).unwrap(), b"later live edit");
+    assert_eq!(repo.status().unwrap(), after);
+    assert_eq!(
+        repo.reference(&"incoming/main".parse().unwrap()).unwrap(),
+        Some(retained)
+    );
+
+    // Publish only if the remote still has the exact target; discarding its
+    // later conflicting commit must not be implicit in native restack.
+    refuse(
+        &colleague,
+        &["--experimental", "push", "../holder"],
+        "not a fast-forward",
+    );
+    let second = root.join("at-incoming");
+    fs::create_dir(&second).unwrap();
+    ok(&second, &["--experimental", "init"]);
+    ok(
+        &editor,
+        &[
+            "--experimental",
+            "push",
+            "../at-incoming",
+            "--revision",
+            &onto,
+            "--expect",
+            "absent",
+            "--request-key",
+            "publish-incoming-boundary",
+        ],
+    );
+    ok(&colleague, &["--experimental", "push", "../at-incoming"]);
+    let shared = Repository::open(&second).unwrap();
+    assert_eq!(
+        shared
+            .reference(&"main".parse().unwrap())
+            .unwrap()
+            .unwrap()
+            .revision,
+        new_last
+    );
+    let fresh = root.join("fresh");
+    ok(&root, &["--experimental", "clone", "at-incoming", "fresh"]);
+    assert_eq!(fs::read(fresh.join("b")).unwrap(), b"last unpublished\0");
+    assert_eq!(fs::read(fresh.join("a")).unwrap(), b"incoming a");
 }
 
 #[test]

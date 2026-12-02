@@ -1,6 +1,16 @@
 //! Atomic replay of an explicit nonempty linear descendant range.
 use super::*;
 
+pub(super) const MAX_WORKSPACE_REPLAY: usize = 64;
+pub(super) const MAX_WORKSPACE_SCOPE: usize = 110 + 66 * MAX_WORKSPACE_REPLAY;
+
+#[derive(Clone, Copy)]
+enum ReplayMode {
+    Saved,
+    Git,
+    Here,
+}
+
 pub(super) struct PreparedRestack {
     pub root: Id,
     pub tip: Id,
@@ -76,15 +86,49 @@ impl Repository {
             Object::decode(*id, payload)?;
             objects.stage(&self.connection, *id, payload)?;
         }
-        self.prepare_restack_with(head, base, onto, require_resolved, objects)
+        self.prepare_restack_with_mode(
+            head,
+            base,
+            onto,
+            if require_resolved {
+                ReplayMode::Git
+            } else {
+                ReplayMode::Saved
+            },
+            objects,
+        )
     }
 
-    pub(super) fn prepare_restack_with(
+    pub(super) fn prepare_git_restack_with(
         &self,
         head: Id,
         base: Id,
         onto: Id,
-        require_resolved: bool,
+        objects: StagedObjects,
+    ) -> Result<PreparedRestack> {
+        self.prepare_restack_with_mode(head, base, onto, ReplayMode::Git, objects)
+    }
+
+    pub(super) fn prepare_restack_here(
+        &self,
+        head: Id,
+        base: Id,
+        onto: Id,
+    ) -> Result<PreparedRestack> {
+        if base == onto {
+            return Err(invalid(
+                "restack --here requires a different replacement parent",
+            ));
+        }
+        self.prepare_restack_with_mode(head, base, onto, ReplayMode::Here, StagedObjects::default())
+    }
+
+    fn prepare_restack_with_mode(
+        &self,
+        head: Id,
+        base: Id,
+        onto: Id,
+        mode: ReplayMode,
         mut objects: StagedObjects,
     ) -> Result<PreparedRestack> {
         if base.kind != crate::REVISION_KIND || onto.kind != crate::REVISION_KIND {
@@ -120,6 +164,14 @@ impl Repository {
         // is a valid boundary, but must never be flattened inside the range.
         while cursor != base {
             let revision = self.revision(cursor)?;
+            if matches!(mode, ReplayMode::Here) {
+                if range.len() == MAX_WORKSPACE_REPLAY {
+                    return Err(Error::Limit("restack --here revisions (64)"));
+                }
+                if revision.git_origin.is_some() {
+                    return Err(invalid("restack --here cannot replay an exact Git import"));
+                }
+            }
             let [parent] = revision.parents.as_slice() else {
                 return Err(invalid(
                     "restack requires a linear range reaching its exact base",
@@ -160,10 +212,20 @@ impl Repository {
             let mut scratch = self.load_roots_with(roots, |id| objects.read(id))?;
             let (rewritten, unresolved) =
                 rebase::replay(&mut scratch, original, comparison, tip, root)?;
-            if require_resolved && unresolved {
-                return Err(invalid(&format!(
-                    "git update would conflict when replaying {before}; no working directory installed"
-                )));
+            if unresolved {
+                match mode {
+                    ReplayMode::Saved => (),
+                    ReplayMode::Git => {
+                        return Err(invalid(&format!(
+                            "git update would conflict when replaying {before}; no working directory installed"
+                        )));
+                    }
+                    ReplayMode::Here => {
+                        return Err(invalid(&format!(
+                            "restack --here would conflict when replaying {before}; no live files or branch changed"
+                        )));
+                    }
+                }
             }
             let next_root = rewritten.root;
             let object = Object::Revision(rewritten);
@@ -190,6 +252,41 @@ impl Repository {
             objects,
         })
     }
+}
+
+pub(super) fn verify_replay_lineage(
+    connection: &Connection,
+    scope: &RestackScope,
+    root: Id,
+) -> Result<()> {
+    let mut previous = scope.base();
+    let mut rewritten = scope.onto();
+    let mut arrived = None;
+    for pair in scope.rewrites() {
+        let before = history::read_revision(connection, pair.before)?;
+        let after = history::read_revision(connection, pair.after)?;
+        if before.parents != [previous]
+            || after.parents != [rewritten]
+            || before.git_origin.is_some()
+            || after.git_origin.is_some()
+            || before.change != after.change
+            || before.author != after.author
+            || before.message != after.message
+            || before.time_ns != after.time_ns
+            || before.timezone_minutes != after.timezone_minutes
+        {
+            return Err(invalid(
+                "workspace replay lineage does not match its receipt",
+            ));
+        }
+        previous = pair.before;
+        rewritten = pair.after;
+        arrived = Some(after.root);
+    }
+    if arrived != Some(root) {
+        return Err(invalid("Git update replay root does not match its receipt"));
+    }
+    Ok(())
 }
 
 pub(super) fn reconcile(

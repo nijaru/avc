@@ -238,6 +238,67 @@ fn prepare_native(
     .map(Some)
 }
 
+pub(super) fn restack_native(
+    project: &Path,
+    base: Id,
+    onto: Id,
+    expected_generation: Option<u64>,
+    key: &str,
+) -> Result<SelectionReceipt> {
+    check_key(key)?;
+    let mut ctx = Context::open(project)?;
+    if let Some(prior) = ctx.repo.selection_receipt(key)? {
+        if expected_generation.is_none_or(|expected| expected == prior.before.generation)
+            && matches!(&prior.operation, Operation::RestackHere {
+                base: old, onto: new, ..
+            } if *old == base && *new == onto)
+        {
+            return Ok(prior);
+        }
+        return Err(Error::RequestKeyReuse(key.to_owned()));
+    }
+    prepare_restack(&mut ctx, base, onto, expected_generation, key)?.apply(&mut ctx)
+}
+
+fn prepare_restack(
+    ctx: &mut Context,
+    base: Id,
+    onto: Id,
+    expected_generation: Option<u64>,
+    key: &str,
+) -> Result<Prepared> {
+    require_no_pending(&ctx.repo.connection, Some(ctx.repo.worktree))?;
+    let (from, attached) = ctx.repo.branch_context()?;
+    require_no_draft(&ctx.repo.connection, ctx.repo.worktree)?;
+    if let Some(expected) = expected_generation
+        && from.generation != expected
+    {
+        return Err(Error::Stale {
+            expected,
+            actual: from.generation,
+        });
+    }
+    let target = attached.ok_or_else(|| invalid("attach a branch before restacking it"))?;
+    history::require_clean_selection(&ctx.repo.connection, from)?;
+    let replay = ctx
+        .repo
+        .prepare_restack_here(switch_revision(from)?, base, onto)?;
+    let to = next(from, replay.tip, replay.root)?;
+    prepare_move(
+        ctx,
+        key,
+        MoveSpec {
+            from,
+            to,
+            previous: Some(target.clone()),
+            target,
+            upstream: None,
+            preparation: None,
+        },
+        Admission::NativeReplay(replay),
+    )
+}
+
 pub(super) fn merge_native(
     project: &Path,
     parent: Id,
@@ -805,6 +866,7 @@ enum Admission {
     Retained,
     Git(git_update::AdvanceHere),
     GitRebase(git_update::PreparedReplayHere),
+    NativeReplay(restack::PreparedRestack),
     Shelf {
         engine: Engine,
         plan: ShelfPlan,
@@ -958,6 +1020,15 @@ fn prepare_move(
             projected_base,
             None,
             Install::Replay(replay.objects, origins),
+        ),
+        Admission::NativeReplay(mut replay) => (
+            ctx.repo
+                .load_roots_with([from.root, to.root], |id| replay.objects.read(id))?,
+            None,
+            Some(replay.scope),
+            None,
+            None,
+            Install::Replay(replay.objects, None),
         ),
         Admission::Retained => (
             ctx.repo.load_roots([from.root, to.root])?,

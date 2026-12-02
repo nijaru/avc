@@ -706,9 +706,12 @@ struct Rebase {
     #[usage(long)]
     request_key: Option<String>,
 }
-/// Replay BASE's selected linear descendants onto ONTO without changing files.
+/// Replay an explicit linear range onto a new parent.
 #[derive(Args)]
 struct Restack {
+    /// Also move the attached branch and update affected live paths in this folder.
+    #[usage(long)]
+    here: bool,
     /// Exact revision boundary, excluded from the nonempty linear range.
     #[usage(long)]
     base: String,
@@ -2408,6 +2411,13 @@ fn print_workspace_move(receipt: &SelectionReceipt) -> Result<()> {
             upstream.as_str().escape_debug(),
             branch.as_str().escape_debug()
         )?,
+        Operation::RestackHere {
+            branch, rewrites, ..
+        } => outln!(
+            "Replayed {} revisions on {} in this directory.",
+            rewrites.len(),
+            branch.as_str().escape_debug()
+        )?,
         Operation::ShelfSave { .. } => outln!(
             "Saved unfinished tracked work to shelf {}. Authored revision unchanged.",
             receipt.request_key
@@ -2540,6 +2550,12 @@ fn print_receipt(receipt: &SelectionReceipt) -> Result<()> {
             branch.as_str().escape_debug(),
             upstream.as_str().escape_debug(),
         ),
+        avc::repository::Operation::RestackHere {
+            branch, base, onto, ..
+        } => format!(
+            " operation=restack-here branch={} base={base} onto={onto}",
+            branch.as_str().escape_debug(),
+        ),
         avc::repository::Operation::ShelfSave { branch, root, .. } => format!(
             " operation=shelf-save branch={} shelf-root={root}",
             branch.as_str().escape_debug()
@@ -2591,7 +2607,9 @@ fn print_receipt(receipt: &SelectionReceipt) -> Result<()> {
         revision,
         target
     )?;
-    if let avc::repository::Operation::Restack { rewrites, .. } = &receipt.operation {
+    if let avc::repository::Operation::Restack { rewrites, .. }
+    | avc::repository::Operation::RestackHere { rewrites, .. } = &receipt.operation
+    {
         for pair in rewrites {
             outln!("Rewrite: {} -> {}", pair.before, pair.after)?;
         }
@@ -3990,11 +4008,26 @@ fn run(cli: CommandLine) -> Result<()> {
             }
         }
         Command::Restack(args) => {
-            let (generation, key) =
-                selection_operation(&repo, args.expected_generation, args.request_key)?;
-            let receipt = repo.restack(args.base.parse()?, args.onto.parse()?, generation, &key)?;
-            print_receipt(&receipt)?;
-            errln!("Replayed saved history only; working files unchanged.")?;
+            let base = args.base.parse()?;
+            let onto = args.onto.parse()?;
+            if args.here {
+                let key = match args.request_key {
+                    Some(key) => key,
+                    None if args.expected_generation.is_some() => {
+                        return Err("use --expected-generation with --request-key".into());
+                    }
+                    None => new_request_key()?,
+                };
+                drop(repo);
+                let receipt =
+                    Repository::restack_here(project, base, onto, args.expected_generation, &key)?;
+                print_workspace_move(&receipt)?;
+            } else {
+                let (generation, key) =
+                    selection_operation(&repo, args.expected_generation, args.request_key)?;
+                print_receipt(&repo.restack(base, onto, generation, &key)?)?;
+                errln!("Replayed saved history only; working files unchanged.")?;
+            }
         }
         Command::History(args) => match args.command {
             HistoryCommand::Select(args) => {

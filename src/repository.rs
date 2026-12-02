@@ -85,6 +85,8 @@ pub use references::{
 };
 mod transfer;
 pub use transfer::{FileReplacement, ForkPoint};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use transfer::{NativeFetchTarget, TlsPeer, serve_native};
 
 #[derive(Debug)]
 pub enum Error {

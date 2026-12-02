@@ -1,6 +1,6 @@
 # AVC native synchronization and partial repositories
 
-**Target contract (2026-11-04, scope reviewed 2026-12-01).** Demonstrate the complete local [conditional collaboration workflow](roadmap.md#design-and-release-gates) before committing to a native service or wire format. This document owns native object availability, remote requests and publication. Canonical source and proof rules live in [format](format.md), durable local ownership in [storage](storage.md), and [foreign Git interoperability](git.md) has its own adapter boundary. Native source control does **not** require a server.
+This document owns native object availability, remote requests and publication. The partial-clone and remote publication sections describe targets; the local and authenticated read workflows below are implemented. Canonical source and proof rules live in [format](format.md), durable local ownership in [storage](storage.md), and [foreign Git interoperability](git.md) has its own adapter boundary. Native source control does **not** require a server.
 
 **Available offline:** `history receive` admits a complete, pinned native history bundle into an explicit name under its local generation. It requires shared native ancestry and commits the objects and receipt together without moving selection or writing files. See the [independent return workflow](ux.md#return-a-finished-native-revision). It does not implement remote authentication, promise-aware reads or transfer negotiation; the remote protocol below is still a target.
 
@@ -33,7 +33,39 @@ Push and fetch print the exact request before moving a ref. After an uncertain r
 
 `pull` records the fetched tip in `incoming/<ref>` by default, then fast-forwards the branch you were working on when the fetch started. It keeps the same folder. If you are already at or ahead of the fetched revision, it does not move the branch. If the branches diverged, the original branch changed during fetch, or incoming files overlap your edits, the fetched ref remains available for review. Pull does not auto-merge or roll back a successful fetch. For divergence, use [native merge](ux.md#merge-in-the-current-directory) with the fetched revision. If file moves were interrupted, use the same [resume or abort commands as branch switch](ux.md#switch-branches-in-this-directory).
 
-This is complete local transfer, not a network service or a partial clone. It reuses the existing portable history bytes and stores no endpoint or credentials.
+This is complete local transfer, not a partial clone. It reuses the existing portable history bytes and stores no endpoint or credentials.
+
+## Read from another machine
+
+`avc --experimental serve` serves one repository for native `clone`, `fetch`, and `pull`. It does not provide network push yet. Use a trusted filesystem on the server; clients do not open the server's database or working files. The service authenticates both ends with TLS 1.3 and HTTP/2. It uses only the specified CA files, and the server also requires the exact client leaf certificate in its reader list. Each allowed reader can read any named native ref and its owning ancestry, not just the latest tree. No Git, system credentials, redirects, or HTTP/1 fallback are involved.
+
+Supply JSON configuration files explicitly. PEM paths are absolute or relative to the configuration file, and certificates are leaf-first if a chain is needed. Use provisioned certificates with `serverAuth` or `clientAuth` as appropriate; the endpoint's hostname or IP must match the server certificate. Bind only an address intended for the service. For example, this service config binds to loopback:
+
+```json
+{
+  "listen": "127.0.0.1:8742",
+  "tls": {"ca": "team-ca.pem", "certificate": "server.pem", "key": "server.key"},
+  "readers": ["colleague.pem"]
+}
+```
+
+The client config contains its own TLS identity and the CA it trusts for the server:
+
+```json
+{"ca": "team-ca.pem", "certificate": "colleague.pem", "key": "colleague.key"}
+```
+
+```sh
+avc --repository /path/to/server/project --experimental serve --tls-config service.json
+avc --experimental clone avc+https://127.0.0.1:8742 colleague --tls-config client.json
+cd colleague
+avc --experimental fetch avc+https://127.0.0.1:8742 --into incoming/main --tls-config ../client.json
+avc --experimental pull avc+https://127.0.0.1:8742 --tls-config ../client.json
+```
+
+The listener pins its repository when it starts. A history request observes and pins the named revision and generation, then exports that immutable revision. Clients verify the complete archive and require an exact clean authored source before clone or ref publication. Failed reads do not create a checkout or change a ref. Pull can retain an incoming ref when workspace advancement fails, as with local pull. No Git origin evidence is discarded.
+
+This read protocol sends a complete portable archive, including on subsequent pulls. It limits archives to 1 GiB, admits four sessions (and their export workers) at once, and uses anonymous scratch and flow-controlled transfer. Allow space for one export per server session, and separate download and verification scratch on the client. Network handshake and stream I/O have 15-second wait bounds and each network session has a five-minute deadline. A timed-out export worker keeps its slot until it stops. Edit the reader list and restart the process to change access. This is not incremental clone, a path-restricted service, or a network publication/receipt API.
 
 ## 1. The four independent axes of a clone
 
@@ -73,7 +105,9 @@ The local gate uses a complete SQLite holder to replay and verify the replacemen
 
 ## 3. Native transport
 
-**Initial protocol:** TLS-authenticated HTTP/2, versioned control requests, bounded JSON control schema and streamed binary object records. HTTP/3, gRPC or other transports can be added behind the same semantics. The transport does not determine canonical source identities. A record includes protocol version, exact typed ObjectId, canonical uncompressed length, transfer codec, encoded length, checksum and payload; physical batching/packaging is not identity. Verify final decompressed bytes against the ID before admitting them. Partial ranges are not independently whole-Blob-verified unless an authorized proof or complete stream establishes that fact.
+**Implemented read protocol:** TLS-authenticated HTTP/2 `POST /v1/history` with bounded JSON `{name, revision}` (`revision` is optional) and an exact ref revision/generation in the response headers. The body is an unchanged `AVCHIS01` or `AVCHIS03` archive; the client checks the length, completion and owning graph before using it.
+
+**Target object protocol:** TLS-authenticated HTTP/2, versioned control requests, bounded JSON control schema and streamed binary object records. HTTP/3, gRPC or other transports can be added behind the same semantics. The transport does not determine canonical source identities. A record includes protocol version, exact typed ObjectId, canonical uncompressed length, transfer codec, encoded length, checksum and payload; physical batching/packaging is not identity. Verify final decompressed bytes against the ID before admitting them. Partial ranges are not independently whole-Blob-verified unless an authorized proof or complete stream establishes that fact.
 
 Proposed semantic endpoints:
 

@@ -4,6 +4,11 @@ use super::*;
 use std::io::Seek;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod tls;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use tls::{NativeFetchTarget, TlsPeer, serve_native};
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn spool(write: impl FnOnce(&mut File) -> Result<()>) -> Result<File> {
     let mut file = tempfile::tempfile()?;
     write(&mut file)?;

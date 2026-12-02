@@ -76,7 +76,9 @@ A linked worktree starts at the current commit. It shares history and refs, but 
 
 ## Share with another native project
 
-On Linux and macOS, `avc push PEER`, `avc clone PEER DESTINATION`, and `avc pull PEER` exchange complete history with a trusted local project. Pull fast-forwards the branch you're working on in the same folder. Use `avc fetch PEER --into incoming/main` to inspect incoming commits without moving your branch or files. [See the native collaboration commands and limits.](docs/sync.md#share-between-independent-local-projects)
+On Linux and macOS, `avc push PEER`, `avc clone PEER DESTINATION`, and `avc pull PEER` exchange complete history with a trusted local project. Pull fast-forwards the branch you're working on in the same folder. Use `avc fetch PEER --into incoming/main` to inspect incoming commits without moving your branch or files. [See the local collaboration commands and limits.](docs/sync.md#share-between-independent-local-projects)
+
+For remote reads, [serve a repository over mutual TLS](docs/sync.md#read-from-another-machine). Clone, fetch, and pull accept an `avc+https://` endpoint and explicit TLS config. Network push is not implemented yet.
 
 If the branches have diverged, copy the incoming revision from the pull receipt or `avc ref show incoming/main`, then use `avc --experimental merge REVISION -m 'Merge incoming work'`. A clean merge records both parents and updates the same editor folder, keeping unrelated edits. If there are conflicts, use `merge --prepare REVISION` to save the typed alternatives without writing files. Resolve them, then `merge --finish PREPARATION -m MESSAGE` to record both parents and update the folder. See [native merge and conflict resolution](docs/ux.md#merge-in-the-current-directory).
 

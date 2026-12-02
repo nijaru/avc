@@ -9,6 +9,8 @@ use avc::repository::{
     GitPushResult, GitUpdateMode, HunkSelection, RefName, RefOperation, RefReceipt, RefValue,
     Repository, Selection, SelectionReceipt,
 };
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use avc::repository::{NativeFetchTarget, TlsPeer, serve_native};
 use avc::{Entry, Id, Object};
 use std::{
     io::{Read, Write},
@@ -50,6 +52,7 @@ enum Command {
     Fetch(NativeFetch),
     Pull(NativePull),
     Push(NativePush),
+    Serve(NativeServe),
     Status(StatusArgs),
     Show(Show),
     Diff(Diff),
@@ -78,7 +81,7 @@ enum Command {
 /// Initialize without reading or changing existing project files.
 #[derive(Args)]
 struct InitArgs;
-/// Clone one complete native reference from a trusted local project.
+/// Clone one complete native reference from a local project or authenticated peer.
 #[derive(Args)]
 struct NativeClone {
     peer: PathBuf,
@@ -89,8 +92,11 @@ struct NativeClone {
     /// Require the source reference to point to this exact revision.
     #[usage(long)]
     revision: Option<Id>,
+    /// Client certificate, key and CA config for an avc+https:// peer.
+    #[usage(long)]
+    tls_config: Option<PathBuf>,
 }
-/// Fetch a native reference from an independent local project, without touching files.
+/// Fetch a native reference without touching working files.
 #[derive(Args)]
 struct NativeFetch {
     peer: PathBuf,
@@ -101,8 +107,11 @@ struct NativeFetch {
     into: RefName,
     #[usage(flatten)]
     pin: NativeSyncPin,
+    /// Client certificate, key and CA config for an avc+https:// peer.
+    #[usage(long)]
+    tls_config: Option<PathBuf>,
 }
-/// Fetch and fast-forward the branch you're working on from a trusted local project.
+/// Fetch and fast-forward the branch you're working on.
 #[derive(Args)]
 struct NativePull {
     peer: PathBuf,
@@ -111,6 +120,16 @@ struct NativePull {
     /// Local ref to record the fetched tip (default: incoming/<ref>).
     #[usage(long)]
     into: Option<RefName>,
+    /// Client certificate, key and CA config for an avc+https:// peer.
+    #[usage(long)]
+    tls_config: Option<PathBuf>,
+}
+/// Serve a single native repository for authenticated read-only clone, fetch, and pull.
+#[derive(Args)]
+struct NativeServe {
+    /// Listener address, TLS identity, trusted client CA and reader allowlist.
+    #[usage(long)]
+    tls_config: PathBuf,
 }
 /// Push an authored revision to an independent local project's native reference.
 #[derive(Args)]
@@ -1389,15 +1408,12 @@ fn print_ref_receipt(receipt: &RefReceipt) -> Result<()> {
 fn native_sync_scope(
     pin: &NativeSyncPin,
     candidate: impl FnOnce() -> Result<Id>,
+    lease: impl FnOnce() -> Result<Option<RefValue>>,
     target: &Path,
     reference: &RefName,
 ) -> Result<(Id, Option<RefValue>, String)> {
     let (revision, expected, key) = match (&pin.revision, &pin.expect, &pin.request_key) {
-        (None, None, None) => (
-            candidate()?,
-            Repository::observe_native_ref(target, reference)?,
-            new_request_key()?,
-        ),
+        (None, None, None) => (candidate()?, lease()?, new_request_key()?),
         (Some(revision), Some(expect), Some(key)) => {
             let expected = if expect == "absent" {
                 None
@@ -1431,13 +1447,45 @@ fn native_sync_scope(
     Ok((revision, expected, key))
 }
 
+fn tls_endpoint(peer: &Path) -> bool {
+    peer.as_os_str()
+        .as_encoded_bytes()
+        .starts_with(b"avc+https://")
+}
+
+fn check_tls_peer(peer: &Path, config: Option<&Path>) -> Result<()> {
+    if tls_endpoint(peer) != config.is_some() {
+        return Err("avc+https:// peers require --tls-config; local paths do not accept it".into());
+    }
+    Ok(())
+}
+
 fn native_fetch(
     project: &Path,
     peer: &Path,
     name: &RefName,
     into: &RefName,
     pin: &NativeSyncPin,
+    tls: Option<&Path>,
 ) -> Result<RefReceipt> {
+    check_tls_peer(peer, tls)?;
+    if let Some(tls) = tls {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let target = NativeFetchTarget::pin(project)?;
+            let lease = target.reference(into)?;
+            let remote = TlsPeer::new(peer.to_str().ok_or("native endpoint must be UTF-8")?, tls)?;
+            let (source, body) = remote.download(name, pin.revision)?;
+            let (_, expected, key) =
+                native_sync_scope(pin, || Ok(source.revision), || Ok(lease), project, into)?;
+            return Ok(target.receive(body, into, source, expected, &key)?);
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = tls;
+            return Err("native TLS exchange requires Linux or macOS".into());
+        }
+    }
     let source = Repository::observe_native_ref(peer, name)?
         .ok_or("no such native reference on the peer")?;
     if pin
@@ -1446,7 +1494,13 @@ fn native_fetch(
     {
         return Err("peer reference does not match the pinned revision".into());
     }
-    let (_, expected, key) = native_sync_scope(pin, || Ok(source.revision), project, into)?;
+    let (_, expected, key) = native_sync_scope(
+        pin,
+        || Ok(source.revision),
+        || Ok(Repository::observe_native_ref(project, into)?),
+        project,
+        into,
+    )?;
     Ok(Repository::fetch_native(
         project, peer, name, into, source, expected, &key,
     )?)
@@ -1468,6 +1522,7 @@ fn native_pull(project: &Path, args: &NativePull) -> Result<()> {
             expect: None,
             request_key: None,
         },
+        args.tls_config.as_deref(),
     )?;
     print_ref_receipt(&fetched)?;
 
@@ -2370,8 +2425,24 @@ fn run(cli: CommandLine) -> Result<()> {
                 "clone creates a fresh project at DESTINATION; do not pass --repository".into(),
             );
         }
-        let selected =
-            Repository::clone_native(&args.peer, &args.name, args.revision, &args.destination)?;
+        check_tls_peer(&args.peer, args.tls_config.as_deref())?;
+        let selected = if let Some(config) = &args.tls_config {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                TlsPeer::new(
+                    args.peer.to_str().ok_or("native endpoint must be UTF-8")?,
+                    config,
+                )?
+                .clone_history(&args.name, args.revision, &args.destination)?
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            {
+                let _ = config;
+                return Err("native TLS exchange requires Linux or macOS".into());
+            }
+        } else {
+            Repository::clone_native(&args.peer, &args.name, args.revision, &args.destination)?
+        };
         outln!(
             "Cloned native reference {} into {:?}.",
             args.name.as_str().escape_debug(),
@@ -2425,13 +2496,40 @@ fn run(cli: CommandLine) -> Result<()> {
     let location = Project::locate(cli.repository)?;
     let project = &location.root;
     match &cli.command {
+        Command::Serve(args) => {
+            if !cli.experimental {
+                return Err("native TLS service requires --experimental".into());
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            serve_native(project, &args.tls_config, |address| {
+                outln!("Serving native history on {address}")
+            })?;
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            {
+                let _ = args;
+                return Err("native TLS exchange requires Linux or macOS".into());
+            }
+            return Ok(());
+        }
         Command::Fetch(args) => {
-            let received = native_fetch(project, &args.peer, &args.name, &args.into, &args.pin)?;
+            let received = native_fetch(
+                project,
+                &args.peer,
+                &args.name,
+                &args.into,
+                &args.pin,
+                args.tls_config.as_deref(),
+            )?;
             return print_ref_receipt(&received);
         }
         Command::Pull(args) => return native_pull(project, args),
         Command::Merge(args) => return native_merge(project, args),
         Command::Push(args) => {
+            if tls_endpoint(&args.peer) {
+                return Err(
+                    "native TLS service currently supports clone, fetch and pull only".into(),
+                );
+            }
             let (revision, expected, key) = native_sync_scope(
                 &args.pin,
                 || {
@@ -2440,6 +2538,7 @@ fn run(cli: CommandLine) -> Result<()> {
                         .revision
                         .ok_or("commit before pushing")?)
                 },
+                || Ok(Repository::observe_native_ref(&args.peer, &args.name)?),
                 &args.peer,
                 &args.name,
             )?;
@@ -2639,6 +2738,7 @@ fn run(cli: CommandLine) -> Result<()> {
         | Command::Pull(_)
         | Command::Merge(_)
         | Command::Push(_)
+        | Command::Serve(_)
         | Command::Backup(_)
         | Command::Status(_)
         | Command::Diff(_)

@@ -178,7 +178,9 @@ Network publication of foreign candidates, additional hash algorithms and merge 
 
 ## Stage 5 — native partial-clone and checkout-free agent API
 
-**Implemented local peer transfer:** [native clone, fetch and push](sync.md#share-between-independent-local-projects) move exact complete history between independent trusted local stores without Git or manual archives. Checkout-free ref publication requires an exact fast-forward lease; clone and branch advance bring a verified tip into ordinary working files. Authentication, network transport and partial availability remain unimplemented.
+**Implemented local peer transfer:** [native clone, fetch and push](sync.md#share-between-independent-local-projects) move exact complete history between independent trusted local stores without Git or manual archives. Checkout-free ref publication requires an exact fast-forward lease; clone and branch advance bring a verified tip into ordinary working files.
+
+**Implemented authenticated native reads:** [serve one repository over mutual TLS](sync.md#read-from-another-machine) for complete-history clone, fetch, and pull on Linux and macOS. The next daily team workflow needs authenticated network push with durable, principal-scoped results and exact ref leases. Incremental transfer and partial availability are separate.
 
 **Implemented offline first:** [return a finished native revision](ux.md#return-a-finished-native-revision) after independent resume. The original repository verifies the full bundle and shared native ancestry, then atomically admits its exact authored tip into a generation-checked name. CLI coverage returns to a dirty repository, refuses stale or corrupt input without changes, and reviews and authors an explicit two-parent merge. This does not choose a hosted protocol or introduce linked workspace authority.
 

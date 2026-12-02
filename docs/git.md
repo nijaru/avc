@@ -194,6 +194,8 @@ A later check repeated that loop against `7fa492a` to measure borrowing retained
 
 The same loop against `7ac0f57` measured importing a verified Git snapshot without copying its blobs into a second object store in memory. On the 64 MiB fixture, median clone time went from 1.993 s (1.959–2.175) to 1.941 s (1.905–2.534); the second commit, fetch, and replay went from 3.101 s (3.073–3.128) to 3.010 s (2.996–3.089). Total editor time went from 6.450 s (6.357–6.618) to 6.282 s (6.207–6.861), with overlapping ranges. Stock Git took 0.495 s (0.461–0.576). The 64 KiB results did not show a clear gain.
 
+A follow-up compared the two-command fetch/update workflow (`c998d2c`), one-command `git pull --rebase` (`72da75b`), and a build that reuses the canonical decode during Git graph checks. With the same checks and seven warm trials, the 64 MiB loop took 6.220 s (6.153–6.226), 6.223 s (6.164–6.273), and 6.068 s (6.033–6.094), respectively. Pull saves a command, not time on its own. Reusing the decode cut the second commit plus pull from 3.007 s (2.985–3.019) to 2.927 s (2.918–2.939); it still checks every owning object and the exact Git origins. Stock Git's `pull --rebase` loop took 0.470 s (0.346–0.487). On the 64 KiB fixture the AVC ranges overlapped (medians 1.006, 1.003, and 0.981 s); stock Git took 0.195 s (0.190–0.213). These are local bare-repository timings, not transport or durability parity.
+
 ### Keep native history after a teammate advances Git
 
 Use plain `git update` for a linear advance. If a teammate lands a Git merge and its history already contains the branch you're working on, integrate the fetched snapshot in the same editor folder:

@@ -6,6 +6,7 @@ use super::{
 };
 use crate::{
     Revision,
+    engine::DecodedObject,
     git::{BareTag, GitCommit, GitHttpsOptions, GitOid, GitPlan, GitStore, GitUpstream, StagedGit},
 };
 
@@ -448,7 +449,7 @@ impl Repository {
             git,
             revision,
             |id| {
-                query_payload(&mut row, id, |raw| Ok(Object::decode(id, raw)?))?
+                query_payload(&mut row, id, |raw| Ok(DecodedObject::decode(id, raw)?))?
                     .ok_or(Error::MissingObject(id))
             },
             |_| Ok(None),
@@ -467,7 +468,7 @@ impl Repository {
         self.project_git_history(
             git,
             revision,
-            |id| Ok(Object::decode(id, &read(id)?)?),
+            |id| Ok(DecodedObject::decode(id, &read(id)?)?),
             |_| Ok(None),
             check_tip_parents,
         )
@@ -488,12 +489,12 @@ impl Repository {
             git,
             revision,
             |id| match objects.read(id)? {
-                Some(bytes) => Ok(Object::decode(id, &bytes)?),
+                Some(bytes) => Ok(DecodedObject::decode(id, &bytes)?),
                 None => query_payload(&mut row, id, |raw| {
-                    let object = Object::decode(id, raw)?;
+                    let object = DecodedObject::decode(id, raw)?;
                     // A staged dependency cannot stand in for a missing
                     // dependency of a retained object.
-                    check_object_dependencies(&self.connection, &object)?;
+                    check_object_dependencies(&self.connection, object.object())?;
                     Ok(object)
                 })?
                 .ok_or(Error::MissingObject(id)),
@@ -510,7 +511,7 @@ impl Repository {
         &self,
         git: &GitStore,
         revision: Id,
-        mut load: impl FnMut(Id) -> Result<Object>,
+        mut load: impl FnMut(Id) -> Result<DecodedObject>,
         mut staged_origin: impl FnMut(Id) -> Result<Option<GitCommit>>,
         mut check_tip_parents: impl FnMut(&[GitOid]) -> Result<()>,
     ) -> Result<PreparedExport> {
@@ -520,7 +521,7 @@ impl Repository {
         // The exact same immutable loader (including any provisional overlay)
         // must serve both contextual verification and projection. A cached
         // Git OID proves neither native custody nor Git object admission.
-        crate::engine::verify_loaded(
+        crate::engine::verify_decoded(
             [revision],
             Limits {
                 bytes: usize::MAX,
@@ -529,6 +530,7 @@ impl Repository {
             MAX_OBJECT_BYTES,
             &mut load,
         )?;
+        let mut load = |id| load(id).map(DecodedObject::into_object);
         let scope = OriginScope::load(&self.connection)?;
         let mut plan = GitPlan::history();
         let mut mapped = BTreeMap::new();

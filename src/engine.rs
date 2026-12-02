@@ -30,6 +30,16 @@ impl DecodedObject {
     pub(crate) fn object(&self) -> &Object {
         &self.object
     }
+
+    pub(crate) fn into_object(self) -> Object {
+        self.object
+    }
+}
+
+impl Borrow<Object> for DecodedObject {
+    fn borrow(&self) -> &Object {
+        self.object()
+    }
 }
 
 impl Borrow<Object> for &DecodedObject {
@@ -1155,6 +1165,33 @@ pub(crate) fn verify_loaded<O: Borrow<Object>, E: From<Error>>(
     Ok(verifier.visited)
 }
 
+/// Same contextual checks as `verify_loaded`, but without rehashing or
+/// re-encoding records already checked by the canonical decoder.
+pub(crate) fn verify_decoded<E: From<Error>>(
+    roots: impl IntoIterator<Item = Id>,
+    limits: Limits,
+    max_object_bytes: usize,
+    mut load: impl FnMut(Id) -> std::result::Result<DecodedObject, E>,
+) -> std::result::Result<BTreeSet<Id>, E> {
+    let checked = |id| -> VerifyResult<_, E> {
+        let object = load(id)?;
+        if object.id != id {
+            return Err(invalid("decoded object identity mismatch").into());
+        }
+        Ok(object)
+    };
+    let mut verifier = Verifier {
+        max_object_bytes,
+        ..Verifier::with_payload(checked, limits, |_, object, bounds| {
+            bounds.check(object.bytes)
+        })
+    };
+    for root in roots {
+        verifier.verify(root)?;
+    }
+    Ok(verifier.visited)
+}
+
 type VerifyResult<T, E> = std::result::Result<T, E>;
 
 struct PayloadBudget {
@@ -1545,5 +1582,20 @@ mod decoded_tests {
                 .to_string()
                 .contains("decoded object identity mismatch")
         );
+        let error = verify_decoded([wrong], Limits::default(), usize::MAX, |_| {
+            DecodedObject::decode(id, &payload)
+        })
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("decoded object identity mismatch")
+        );
+        assert!(matches!(
+            verify_decoded([id], Limits::default(), 0, |_| DecodedObject::decode(
+                id, &payload
+            )),
+            Err(Error::Limit("object payload bytes"))
+        ));
     }
 }

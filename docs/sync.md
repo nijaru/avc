@@ -218,3 +218,14 @@ For the push comparison, the cloned editor authored the text edit and then chang
 | 4 × 4 KiB | 48 ms | 44 ms | 20,373 → 2,599 |
 
 These are local measurements, not WAN or Git comparisons. Deltas remove the transfer and staging of retained objects; both peers still verify history.
+
+### Local editor workflow
+
+On the same machine, seven rotated warm release trials timed clone to usable files, a small commit and push, then a second small commit, fetch and replay over two peer commits, and a final push. The native editor ran without Git on `PATH` and used `restack --here`. The mixed editor used AVC against a local bare Git peer. Every trial retained its editor directory and unrelated note and checked the published graph and files. Peer setup, peer edits and those checks were outside the timer.
+
+| Unchanged assets | Native AVC | Mixed AVC/Git | Stock Git 2.56.1 |
+| --- | ---: | ---: | ---: |
+| 16 × 4 KiB | 496 ms (469–505) | 1,032 ms (991–1,041) | 187 ms (185–200) |
+| 16 × 4 MiB | 2.642 s (2.623–2.740) | 6.167 s (6.149–6.201) | 0.463 s (0.451–0.465) |
+
+These are medians (min–max) with complete-history transfers between native local stores. Stock Git used its usual local clone path, which can hard-link objects. The table does not compare equivalent durability guarantees or predict network performance.

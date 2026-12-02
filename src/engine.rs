@@ -318,6 +318,31 @@ impl Engine {
         self.verify_bounded_roots([root], limits, max_object_bytes)
     }
 
+    /// Consume a constructed snapshot after independently verifying that its
+    /// entire inventory is exactly the owning closure. Blob encoding is
+    /// identity, so the verified payload buffers can go directly to admission.
+    pub(crate) fn into_verified_records(
+        self,
+        root: Id,
+        limits: Limits,
+        max_object_bytes: usize,
+    ) -> Result<BTreeMap<Id, Vec<u8>>> {
+        let reached = self.verify_bounded_closure(root, limits, max_object_bytes)?;
+        if reached.len() != self.objects.len() {
+            return Err(invalid("surplus objects in constructed closure"));
+        }
+        self.objects
+            .into_iter()
+            .map(|(id, object)| {
+                let bytes = match object {
+                    Object::Blob(bytes) => bytes,
+                    other => other.encode()?,
+                };
+                Ok((id, bytes))
+            })
+            .collect()
+    }
+
     pub(crate) fn verify_bounded_roots<const N: usize>(
         &self,
         roots: [Id; N],
@@ -1461,6 +1486,47 @@ where
 #[cfg(test)]
 mod decoded_tests {
     use super::*;
+
+    #[test]
+    fn consuming_a_snapshot_requires_its_exact_bounded_inventory() {
+        let snapshot = || {
+            let mut engine = Engine::new();
+            let blob = engine.blob(vec![42; 256]).unwrap();
+            let root = engine
+                .directory(vec![(
+                    b"file".to_vec(),
+                    Entry::File {
+                        blob,
+                        executable: true,
+                    },
+                )])
+                .unwrap();
+            (engine, root, blob)
+        };
+        let (mut engine, root, _) = snapshot();
+        engine.blob(b"unused".to_vec()).unwrap();
+        assert!(
+            engine
+                .into_verified_records(root, Limits::default(), 256)
+                .unwrap_err()
+                .to_string()
+                .contains("surplus objects")
+        );
+        let (engine, root, _) = snapshot();
+        assert!(matches!(
+            engine.into_verified_records(root, Limits::default(), 255),
+            Err(Error::Limit(_)),
+        ));
+        let (engine, root, blob) = snapshot();
+        let records = engine
+            .into_verified_records(root, Limits::default(), 256)
+            .unwrap();
+        assert_eq!(records[&blob], vec![42; 256]);
+        assert_eq!(records.len(), 2);
+        for (id, bytes) in records {
+            assert_eq!(Object::decode(id, &bytes).unwrap().id().unwrap(), id);
+        }
+    }
 
     #[test]
     fn decoded_record_must_match_its_requested_identity() {

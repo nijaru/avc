@@ -1010,11 +1010,14 @@ impl Repository {
     fn prepare_objects(&self, records: BTreeMap<Id, Vec<u8>>) -> Result<Vec<(Id, Vec<u8>)>> {
         let mut prepared = Vec::new();
         for (id, payload) in records {
-            if let Some(stored) = read_object_optional(&self.connection, id)? {
+            if with_verified_object_payload(&self.connection, id, |stored| {
                 if stored != payload {
                     return Err(invalid("object collision"));
                 }
-            } else {
+                Ok(())
+            })?
+            .is_none()
+            {
                 prepared.push((id, payload));
             }
         }

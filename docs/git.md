@@ -189,6 +189,8 @@ Numbers are medians (min–max) from seven measured runs per tool and size, with
 
 A later check repeated that loop against `7fa492a` to measure borrowing retained SQLite payloads during replay instead of copying them. With 64 MiB of unchanged assets, the median for the second commit, fetch, and replay went from 3.151 s (3.145–3.166) to 3.084 s (3.079–3.111). Total editor time went from 6.432 s (6.409–6.478) to 6.364 s (6.335–6.402); stock Git took 0.460 s (0.348–0.824). The 64 KiB results overlapped. This removes some replay overhead, but the large mixed workflow remains about 14 times slower than stock Git on this fixture.
 
+The same loop against `7ac0f57` measured importing a verified Git snapshot without copying its blobs into a second object store in memory. On the 64 MiB fixture, median clone time went from 1.993 s (1.959–2.175) to 1.941 s (1.905–2.534); the second commit, fetch, and replay went from 3.101 s (3.073–3.128) to 3.010 s (2.996–3.089). Total editor time went from 6.450 s (6.357–6.618) to 6.282 s (6.207–6.861), with overlapping ranges. Stock Git took 0.495 s (0.461–0.576). The 64 KiB results did not show a clear gain.
+
 ### Keep native history after a teammate advances Git
 
 Use plain `git update` for a linear advance. If a teammate lands a Git merge and its history already contains the branch you're working on, integrate the fetched snapshot in the same editor folder:

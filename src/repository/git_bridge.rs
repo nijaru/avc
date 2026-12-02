@@ -333,8 +333,7 @@ impl Repository {
 
     fn prepare_git_anchor(&self, git: &GitStore, commit: GitOid) -> Result<PreparedAnchor> {
         let foreign = git.read_commit(commit)?;
-        let mut engine = Engine::new();
-        let root = git.import_source(foreign.tree, &mut engine)?;
+        let (root, mut engine) = git.read_source(foreign.tree)?;
         let revision = engine.store(Object::Revision(anchor(&foreign, root)))?;
         let origin = GitOrigin {
             revision,
@@ -343,8 +342,7 @@ impl Repository {
             parents: foreign.parents,
             raw_commit: foreign.raw,
         };
-        let records = collect_closure([revision], |id| encode_bounded(engine.object(id)?))?;
-        engine.verify(revision, limits())?;
+        let records = engine.into_verified_records(revision, limits(), MAX_OBJECT_BYTES)?;
         Ok(PreparedAnchor {
             root,
             origin,

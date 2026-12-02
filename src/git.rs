@@ -480,13 +480,19 @@ impl GitStore {
     }
 
     pub fn import_source(&self, tree: GitOid, engine: &mut Engine) -> Result<Id> {
-        let (root, native) = self.import_batch(|import| {
+        let (root, native) = self.read_source(tree)?;
+        engine.import(import_records(native)?, root, limits())?;
+        Ok(root)
+    }
+
+    /// Decode a Git snapshot into an isolated native engine. The complete
+    /// plumbing exchange and structured Git syntax checks precede return.
+    pub(crate) fn read_source(&self, tree: GitOid) -> Result<(Id, Engine)> {
+        self.import_batch(|import| {
             Ok(import
                 .tree(tree, 0, &mut |id| Err(Error::MissingObject(id)))?
                 .0)
-        })?;
-        engine.import(import_records(native)?, root, limits())?;
-        Ok(root)
+        })
     }
 
     // The tip source is already retained and verified by the caller. Stage

@@ -115,12 +115,13 @@ Push prints a request key before attempting publication. If the reply is lost, r
 ### Fast-forward in your current working directory
 
 ```sh
-avc --experimental git fetch --upstream origin/main
-avc --experimental git update --upstream origin/main
+avc --experimental git pull --upstream origin/main
 avc status
 ```
 
-Run `git update` from the attached branch you want to advance, with no pending saved changes. The last fetched tip must still match the named upstream branch when checked. HTTPS uses the same per-command credentials and CA options as `fetch`.
+Run this from the attached branch you want to advance, with no pending saved changes. Pull records a fresh Git snapshot, then tries to apply it to the branch and folder you started in. If the attachment or fetched observation changes in the meantime, it stops rather than using the newer state. If an edit blocks the update, the fetch still stands. When the branch already represents the exact fetched Git tip, pull records the fetch but leaves the branch and files alone. HTTPS uses the same per-command credentials and CA options as `fetch`.
+
+To review before moving any files, run `git fetch --upstream origin/main`, inspect the observation, and then run `git update --upstream origin/main`. The last fetched tip must still match the named upstream branch when checked.
 
 - If the branch is at a Git import anchor, AVC retains the existing snapshot fast-forward: it checks the reachable commit hashes (up to 100,000 commits and 256 MiB of commit payloads) and separately checks Git connectivity.
 - If the branch is at a native-authored commit or a previously imported continuation, AVC checks the exact Git projection of that head and imports up to 64 verified successors along a single-parent path. It keeps each representable commit's source and its owning native parent. Import buffers one intermediate source at a time and stages new native objects and raw commit evidence in private scratch. The 256 MiB source limit applies to each snapshot, not to their combined history. Rewrite, merge, unsupported intermediate snapshots and gaps refuse; the command neither replays unpublished commits nor adds a merge. The path check doesn't certify Git objects older than the preserved native head. HTTPS still stages complete Git history under the current transport policy.
@@ -129,7 +130,7 @@ The default leaves your editor in the same folder and uses the same file checks 
 
 ### Fast-forward into a fresh working directory
 
-For a snapshot fast-forward, add `--to ../project-updated` to leave the old files untouched and move the updated branch to an unused directory. Use this form to keep all live files unchanged, or if you need `--merge`. Linear continuation from a native commit currently runs only in the same folder.
+For a snapshot fast-forward, add `--to ../project-updated` to leave the old files untouched and move the updated branch to an unused directory. Use this form to keep all live files unchanged. The combined `--merge --rebase` mode also requires `--to`. Linear continuation from a native commit currently runs only in the same folder.
 
 AVC first publishes a complete detached worktree at the unused destination. Then it moves the branch there in one database transaction if both selections, attachment, and upstream observation are still current. The old worktree stays at its previous revision, detached, with all live files unchanged. Keep the primary directory: the new worktree shares its store. Older Git history stays foreign, and nothing is sent to the remote.
 

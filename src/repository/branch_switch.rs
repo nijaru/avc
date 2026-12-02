@@ -241,6 +241,20 @@ impl BranchAdvanceBasis {
     }
 }
 
+/// One recorded Git fetch and the exact editor checkout it may update.
+/// Fetching does not move the branch; applying may still decline the move.
+pub struct GitPullObservation {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    basis: BranchAdvanceBasis,
+    receipt: RefReceipt,
+}
+
+impl GitPullObservation {
+    pub fn receipt(&self) -> &RefReceipt {
+        &self.receipt
+    }
+}
+
 impl Repository {
     /// Inspect a pending file restore without opening live source or escrow.
     pub fn pending_file_restore(project: &Path) -> Result<Option<String>> {
@@ -448,6 +462,39 @@ impl Repository {
         {
             let _ = (project, revision, key, basis);
             Err(invalid("native pull requires Linux or macOS"))
+        }
+    }
+
+    /// Pin the editor checkout and fetch a bound Git branch without moving it.
+    /// The workspace lock is released during the fetch.
+    pub fn fetch_git_for_pull(
+        project: &Path,
+        upstream: &RefName,
+        key: &str,
+        https: &crate::git::GitHttpsOptions,
+    ) -> Result<GitPullObservation> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::fetch_git_for_pull(project, upstream, key, https);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (project, upstream, key, https);
+            Err(invalid("git pull requires Linux or macOS"))
+        }
+    }
+
+    /// Fast-forward only the originally pinned checkout to the exact Git observation.
+    pub fn advance_git_pull(
+        project: &Path,
+        observation: GitPullObservation,
+        key: &str,
+        https: &crate::git::GitHttpsOptions,
+    ) -> Result<Option<SelectionReceipt>> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::advance_git_pull(project, observation, key, https);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (project, observation, key, https);
+            Err(invalid("git pull requires Linux or macOS"))
         }
     }
 

@@ -778,6 +778,7 @@ impl Git {
                 &self.command,
                 GitCommand::Clone(_)
                     | GitCommand::Fetch(GitFetch { git_dir: None, .. })
+                    | GitCommand::Pull(_)
                     | GitCommand::Update(_)
                     | GitCommand::Upstream(UpstreamCommands {
                         command: UpstreamCommand::Add(_)
@@ -786,7 +787,7 @@ impl Git {
             )
         {
             return Err(
-                "HTTPS options require git clone, fetch, update, upstream add, or push over HTTPS"
+                "HTTPS options require git clone, fetch, pull, update, upstream add, or push over HTTPS"
                     .into(),
             );
         }
@@ -816,6 +817,7 @@ enum GitCommand {
     ExportTag(GitTag),
     /// Record a Git branch observation without changing your working files.
     Fetch(GitFetch),
+    Pull(GitPull),
     Update(GitUpdate),
     /// Bind and inspect named upstream snapshots.
     Upstream(UpstreamCommands),
@@ -880,6 +882,14 @@ struct GitFetch {
     #[usage(long)]
     request_key: Option<String>,
 }
+/// Fetch a bound upstream and fast-forward in the current editor folder.
+#[derive(Args)]
+struct GitPull {
+    /// Configured Git upstream (for example origin/main).
+    #[usage(long)]
+    upstream: RefName,
+}
+
 /// Update the attached branch here, or into a new linked worktree with --to.
 #[derive(Args)]
 struct GitUpdate {
@@ -3162,6 +3172,32 @@ fn fetch_git(repo: &mut Repository, args: GitFetch, https: &GitHttpsOptions) -> 
     Ok(receipt)
 }
 
+fn git_pull(project: &Path, upstream: &RefName, https: &GitHttpsOptions) -> Result<()> {
+    let fetch_key = new_request_key()?;
+    let update_key = new_request_key()?;
+    errln!("Git fetch request: {fetch_key}")?;
+    let fetched = Repository::fetch_git_for_pull(project, upstream, &fetch_key, https)?;
+    print_ref_receipt(fetched.receipt())?;
+    errln!("Git update request: {update_key}")?;
+    match Repository::advance_git_pull(project, fetched, &update_key, https) {
+        Ok(Some(receipt)) => print_workspace_move(&receipt),
+        Ok(None) => {
+            outln!("The branch you're working on is already at the fetched Git tip.")?;
+            Ok(())
+        }
+        Err(error) => {
+            errln!(
+                "Fetch is recorded under {} (request {fetch_key}).",
+                upstream.as_str().escape_debug()
+            )?;
+            if matches!(Repository::pending_switch(project), Ok(Some(_))) {
+                errln!("An update is pending. Run `avc status` for recovery steps.")?;
+            }
+            Err(error.into())
+        }
+    }
+}
+
 fn foreign_path(path: Option<&Path>) -> Result<Vec<&[u8]>> {
     let Some(path) = path else {
         return Ok(Vec::new());
@@ -3333,6 +3369,7 @@ fn run(cli: CommandLine) -> Result<()> {
                     | GitCommand::ImportTag(_)
                     | GitCommand::ExportTag(_)
                     | GitCommand::Fetch(_)
+                    | GitCommand::Pull(_)
                     | GitCommand::Update(_)
                     | GitCommand::Upstream(UpstreamCommands {
                         command: UpstreamCommand::Add(_)
@@ -3857,6 +3894,10 @@ fn run(cli: CommandLine) -> Result<()> {
                     )?;
                 }
                 GitCommand::Fetch(args) => print_ref_receipt(&fetch_git(&mut repo, args, &https)?)?,
+                GitCommand::Pull(args) => {
+                    drop(repo);
+                    git_pull(project, &args.upstream, &https)?;
+                }
                 GitCommand::Update(args) => {
                     let key = args.request_key.map_or_else(new_request_key, Ok)?;
                     errln!("Git update request: {}", key.escape_debug())?;

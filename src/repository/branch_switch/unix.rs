@@ -135,7 +135,10 @@ pub(super) fn start(
 }
 
 pub(super) fn pin_native(project: &Path) -> Result<BranchAdvanceBasis> {
-    let ctx = Context::open(project)?;
+    pin_pull(&Context::open(project)?)
+}
+
+fn pin_pull(ctx: &Context) -> Result<BranchAdvanceBasis> {
     require_no_pending(&ctx.repo.connection, Some(ctx.repo.worktree))?;
     let (from, branch) = ctx.repo.branch_context()?;
     require_no_draft(&ctx.repo.connection, ctx.repo.worktree)?;
@@ -151,6 +154,24 @@ pub(super) fn pin_native(project: &Path) -> Result<BranchAdvanceBasis> {
         from,
         branch,
     })
+}
+
+fn require_pull_basis(
+    ctx: &Context,
+    pin: &BranchAdvanceBasis,
+    from: Selection,
+    branch: Option<&BranchName>,
+) -> Result<()> {
+    if ctx.physical_scope().as_flattened() != pin.physical
+        || ctx.repo.worktree != pin.worktree
+        || branch != Some(&pin.branch)
+        || from != pin.from
+    {
+        return Err(invalid(
+            "the branch or working directory changed during fetch; no branch advance was attempted",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn advance_native(
@@ -184,15 +205,8 @@ fn prepare_native(
     require_no_pending(&ctx.repo.connection, Some(ctx.repo.worktree))?;
     let (from, branch) = ctx.repo.branch_context()?;
     require_no_draft(&ctx.repo.connection, ctx.repo.worktree)?;
-    if let Some(pin) = basis
-        && (ctx.physical_scope().as_flattened() != pin.physical
-            || ctx.repo.worktree != pin.worktree
-            || branch.as_ref() != Some(&pin.branch)
-            || from != pin.from)
-    {
-        return Err(invalid(
-            "the branch or working directory changed during fetch; no branch advance was attempted",
-        ));
+    if let Some(pin) = basis {
+        require_pull_basis(ctx, pin, from, branch.as_ref())?;
     }
     let target = branch.ok_or_else(|| invalid("attach a branch before advancing it"))?;
     if revision.kind != crate::REVISION_KIND {
@@ -828,6 +842,59 @@ fn prepare_authored_move(
     )
 }
 
+pub(super) fn fetch_git_for_pull(
+    project: &Path,
+    upstream: &RefName,
+    key: &str,
+    https: &crate::git::GitHttpsOptions,
+) -> Result<GitPullObservation> {
+    let (basis, mut repo) = {
+        let ctx = Context::open(project)?;
+        let basis = pin_pull(&ctx)?;
+        // Keep this open repository, not a second resolution of the path.
+        // The workspace lock and descriptors drop before contacting Git.
+        (basis, ctx.repo)
+    };
+    switch_revision(basis.from)?;
+    let receipt = repo.observe_git_upstream(upstream, key, https)?;
+    Ok(GitPullObservation { basis, receipt })
+}
+
+pub(super) fn advance_git_pull(
+    project: &Path,
+    observation: GitPullObservation,
+    key: &str,
+    https: &crate::git::GitHttpsOptions,
+) -> Result<Option<SelectionReceipt>> {
+    check_key(key)?;
+    let mut ctx = Context::open(project)?;
+    require_no_pending(&ctx.repo.connection, Some(ctx.repo.worktree))?;
+    let GitPullObservation { basis, receipt } = observation;
+    let read = |ctx: &Context| {
+        let (from, target, observed) = git_update::read_basis(&ctx.repo, &receipt.name)?;
+        require_pull_basis(ctx, &basis, from, Some(&target))?;
+        if receipt.after != observed.tip
+            || receipt.operation
+                != (RefOperation::RefreshGit {
+                    commit: observed.commit,
+                })
+        {
+            return Err(invalid(
+                "Git upstream changed after fetch; no branch advance was attempted",
+            ));
+        }
+        Ok((from, target, observed))
+    };
+    let pinned = read(&ctx)?;
+    match prepare_git_for_basis(&mut ctx, &receipt.name, key, https, false, pinned)? {
+        Some(prepared) => prepared.apply(&mut ctx).map(Some),
+        None => {
+            read(&ctx)?;
+            Ok(None)
+        }
+    }
+}
+
 pub(super) fn update_git(
     project: &Path,
     upstream: &RefName,
@@ -1164,7 +1231,20 @@ fn prepare_git(
     rebase: bool,
 ) -> Result<Prepared> {
     require_no_pending(&ctx.repo.connection, Some(ctx.repo.worktree))?;
-    let (from, target, observed) = git_update::read_basis(&ctx.repo, upstream)?;
+    let basis = git_update::read_basis(&ctx.repo, upstream)?;
+    prepare_git_for_basis(ctx, upstream, key, https, rebase, basis)?.ok_or_else(|| invalid(
+        "branch is already based on the observed Git snapshot; fetch first to see newer commits",
+    ))
+}
+
+fn prepare_git_for_basis(
+    ctx: &mut Context,
+    upstream: &RefName,
+    key: &str,
+    https: &crate::git::GitHttpsOptions,
+    rebase: bool,
+    (from, target, observed): (Selection, BranchName, TrackedGit),
+) -> Result<Option<Prepared>> {
     let previous = switch_revision(from)?;
     let (revision, root, admission) = if rebase {
         let replay = git_update::prepare_rebase_here(&ctx.repo, previous, &observed, https)?;
@@ -1174,7 +1254,11 @@ fn prepare_git(
             Admission::GitRebase(replay),
         )
     } else {
-        let continuation = git_update::prepare_advance_here(&ctx.repo, previous, &observed, https)?;
+        let Some(continuation) =
+            git_update::prepare_advance_here(&ctx.repo, previous, &observed, https)?
+        else {
+            return Ok(None);
+        };
         (
             continuation.revision,
             continuation.root,
@@ -1189,7 +1273,7 @@ fn prepare_git(
         upstream: Some((upstream.clone(), observed.tip)),
         preparation: None,
     };
-    prepare_move(ctx, key, spec, admission)
+    prepare_move(ctx, key, spec, admission).map(Some)
 }
 
 struct MoveSpec {

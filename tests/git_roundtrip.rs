@@ -2008,6 +2008,154 @@ fn clone_opens_a_native_branch_and_binds_the_same_snapshot_for_push() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
+fn git_pull_applies_only_its_exact_observation_to_the_pinned_editor() {
+    let f = Fixture::with_raw_name(false);
+    let root = f._temp.path().canonicalize().unwrap();
+    let native = root.join("pull-editor");
+    let upstream = "origin/main".parse().unwrap();
+    let https = avc::git::GitHttpsOptions::default();
+    success(
+        Command::new(env!("CARGO_BIN_EXE_avc"))
+            .current_dir(&root)
+            .args([
+                "--experimental",
+                "git",
+                "clone",
+                f.git.canonicalize().unwrap().to_str().unwrap(),
+                native.to_str().unwrap(),
+                "--branch",
+                "main",
+            ])
+            .output()
+            .unwrap(),
+    );
+    let pull = || {
+        cli(
+            &native,
+            &["--experimental", "git", "pull", "--upstream", "origin/main"],
+        )
+    };
+    let mut repo = Repository::open(&native).unwrap();
+    let before = repo.status().unwrap();
+    let inode = fs::metadata(&native).unwrap().ino();
+    fs::write(native.join("editor-note"), b"unrelated live file").unwrap();
+    let unchanged = pull();
+    assert!(unchanged.status.success(), "{unchanged:?}");
+    assert!(text(unchanged.stdout).contains("already at the fetched Git tip"));
+    assert_eq!(repo.status().unwrap(), before);
+
+    let tip = f.advance();
+    let observed =
+        Repository::fetch_git_for_pull(&native, &upstream, "pull-observation", &https).unwrap();
+    let anchor = observed.receipt().after.revision;
+    let repeated = repo
+        .observe_git_upstream(&upstream, "same-oid-new-generation", &https)
+        .unwrap();
+    assert_eq!(repeated.after.revision, anchor);
+    assert_ne!(
+        repeated.after.generation,
+        observed.receipt().after.generation
+    );
+    let stale = Repository::advance_git_pull(
+        &native,
+        observed,
+        "local-00000000000000000000000000000011",
+        &https,
+    )
+    .unwrap_err();
+    assert!(
+        stale.to_string().contains("upstream changed after fetch"),
+        "{stale}"
+    );
+    assert_eq!(repo.status().unwrap(), before);
+    assert!(!native.join("upstream").exists());
+
+    let observed =
+        Repository::fetch_git_for_pull(&native, &upstream, "different-branch-observation", &https)
+            .unwrap();
+    let other = "other".parse().unwrap();
+    repo.change_branch(
+        avc::repository::BranchAction::New,
+        &other,
+        before.generation,
+        "attach-different-branch",
+    )
+    .unwrap();
+    let pinned = repo.branch_context().unwrap();
+    assert_eq!(pinned.0.revision, before.revision);
+    let key = "local-00000000000000000000000000000012";
+    let stale = Repository::advance_git_pull(&native, observed, key, &https).unwrap_err();
+    assert!(
+        stale.to_string().contains("changed during fetch"),
+        "{stale}"
+    );
+    assert_eq!(repo.branch_context().unwrap(), pinned);
+    assert!(repo.receipt(key).unwrap().is_none());
+
+    fs::write(native.join("upstream"), b"do not replace my draft").unwrap();
+    let blocked = pull();
+    assert!(!blocked.status.success(), "{blocked:?}");
+    assert!(text(blocked.stderr).contains("Fetch is recorded"));
+    assert_eq!(repo.branch_context().unwrap(), pinned);
+    assert_eq!(
+        fs::read(native.join("upstream")).unwrap(),
+        b"do not replace my draft"
+    );
+    let kept = repo.git_upstream(&upstream).unwrap().unwrap();
+    assert_eq!((kept.tip.revision, kept.commit), (anchor, tip));
+
+    fs::rename(native.join("upstream"), native.join("draft-saved")).unwrap();
+    let applied = pull();
+    assert!(applied.status.success(), "{applied:?}");
+    assert!(text(applied.stdout).contains("operation=git-advance-here"));
+    let (selected, branch) = repo.branch_context().unwrap();
+    assert_eq!(branch, Some(other));
+    assert_eq!(selected.revision, Some(anchor));
+    assert_eq!(fs::metadata(&native).unwrap().ino(), inode);
+    assert_eq!(
+        fs::read(native.join("editor-note")).unwrap(),
+        b"unrelated live file"
+    );
+    assert_eq!(
+        fs::read(native.join("draft-saved")).unwrap(),
+        b"do not replace my draft"
+    );
+    assert_eq!(
+        fs::read(native.join("upstream")).unwrap(),
+        git(&f.git, &["show", "refs/heads/main:upstream"], b"")
+    );
+
+    // A native commit also represents the exact Git tip after publication;
+    // fetching it again must not replace its ID with the import anchor.
+    fs::write(native.join("authored"), b"native authored bytes\n").unwrap();
+    success(cli(
+        &native,
+        &[
+            "--experimental",
+            "commit",
+            "--author",
+            "Ada <ada@example.test>",
+            "-m",
+            "Native edit",
+            "authored",
+        ],
+    ));
+    let authored = repo.status().unwrap();
+    success(cli(
+        &native,
+        &["--experimental", "git", "push", "--upstream", "origin/main"],
+    ));
+    let same = pull();
+    assert!(same.status.success(), "{same:?}");
+    assert!(text(same.stdout).contains("already at the fetched Git tip"));
+    assert_eq!(repo.status().unwrap(), authored);
+    assert_ne!(
+        repo.git_upstream(&upstream).unwrap().unwrap().tip.revision,
+        authored.revision.unwrap()
+    );
+}
+
+#[test]
 fn git_update_moves_the_branch_only_after_a_verified_worktree_is_visible() {
     let f = Fixture::with_raw_name(false);
     let root = f._temp.path().canonicalize().unwrap();

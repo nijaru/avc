@@ -490,23 +490,37 @@ pub(super) fn prepare_advance_here(
     previous: Id,
     observed: &TrackedGit,
     https: &crate::git::GitHttpsOptions,
-) -> Result<AdvanceHere> {
+) -> Result<Option<AdvanceHere>> {
     let before = repo.revision(previous)?;
+    if before.git_origin.is_some()
+        && repo
+            .git_origin(previous)?
+            .is_some_and(|origin| origin.commit == observed.commit)
+    {
+        // The same original commit may have distinct native IDs as an anchor
+        // and a sealed continuation. Verify both source and parent custody.
+        checked_observation(repo, observed)?;
+        repo.verify_authored_history(previous)?;
+        return Ok(None);
+    }
     // Keep the existing snapshot-only fast-forward for zero-parent anchors.
     if before.git_origin.is_some() && before.parents.is_empty() {
         let (revision, root, _) = prepare_advance(repo, previous, observed, https, false)?;
-        return Ok(AdvanceHere {
+        return Ok(Some(AdvanceHere {
             revision,
             root,
             objects: StagedObjects::default(),
             origins: None,
-        });
+        }));
     }
     let (root, original) = checked_observation(repo, observed)?;
     crate::git::with_upstream_store(&observed.upstream, observed.commit, https, |store| {
         // Never infer the projection from a trailer, cache, or branch mapping.
         let base = repo.prepare_git_export(store, previous)?.commit;
-        stage_continuation(repo, store, previous, base, original, root)
+        if base == original.oid {
+            return Ok(None);
+        }
+        stage_continuation(repo, store, previous, base, original, root).map(Some)
     })
 }
 

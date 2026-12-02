@@ -1,6 +1,7 @@
 //! Selected-history streams with on-demand owning graph verification.
 use super::super::staged_objects::read_at;
 use super::*;
+use crate::engine::{DecodedObject, verify_decoded};
 use crate::git::GitOid;
 use std::io::BufWriter;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -14,9 +15,9 @@ mod tests;
 fn verify_graph(
     root: Id,
     revision: Option<Id>,
-    load: impl FnMut(Id) -> Result<Object>,
+    load: impl FnMut(Id) -> Result<DecodedObject>,
 ) -> Result<BTreeSet<Id>> {
-    crate::engine::verify_loaded(
+    verify_decoded(
         revision.into_iter().chain([root]),
         Limits {
             bytes: usize::MAX,
@@ -77,25 +78,27 @@ impl Export {
             .connection
             .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
         let mut load = |id| {
-            query_payload(&mut row, id, |raw| Ok(Object::decode(id, raw)?))?
+            query_payload(&mut row, id, |raw| Ok(DecodedObject::decode(id, raw)?))?
                 .ok_or(Error::MissingObject(id))
         };
         let mut origin_ids = BTreeSet::new();
         let ids = verify_graph(root, revision, |id| {
-            let object = load(id)?;
-            if matches!(&object, Object::Revision(r) if r.git_origin.is_some()) {
+            let record = load(id)?;
+            if matches!(record.object(), Object::Revision(r) if r.git_origin.is_some()) {
                 origin_ids.insert(id);
             }
-            Ok(object)
+            Ok(record)
         })?;
         let scope = if revision.is_some() {
             OriginScope::load(&repo.connection)?
         } else {
             None
         };
-        let claims = origins::qualify(&origin_ids, load, |id, value| {
-            origins::decoded(&repo.connection, id, value, scope.as_ref())
-        })?;
+        let claims = origins::qualify(
+            &origin_ids,
+            |id| Ok(load(id)?.into_object()),
+            |id, value| origins::decoded(&repo.connection, id, value, scope.as_ref()),
+        )?;
         Ok(Self {
             root,
             revision,
@@ -253,8 +256,8 @@ impl Import {
         };
         let mut origin_ids = BTreeSet::new();
         let visited = verify_graph(header.root, header.revision, |id| -> Result<_> {
-            let object = Object::decode(id, &scratch.payload(id)?)?;
-            if let Object::Revision(value) = &object {
+            let record = DecodedObject::decode_owned(id, scratch.payload(id)?)?;
+            if let Object::Revision(value) = record.object() {
                 if value.git_origin.is_some() {
                     origin_ids.insert(id);
                 }
@@ -265,7 +268,7 @@ impl Import {
                     scratch.native_roots.insert(id);
                 }
             }
-            Ok(object)
+            Ok(record)
         })?;
         if visited.len() != scratch.index.len() {
             return Err(invalid("export contains non-owning objects"));

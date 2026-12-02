@@ -581,7 +581,16 @@ impl Object {
         Self::decode_with_limits(id, payload, DecodeLimits::default())
     }
 
-    pub fn decode_with_limits(id: Id, payload: &[u8], limits: DecodeLimits) -> Result<Self> {
+    pub(crate) fn decode_owned(id: Id, payload: Vec<u8>) -> Result<Self> {
+        if id.kind == BLOB_KIND {
+            Self::check_payload(id, &payload, DecodeLimits::default())?;
+            Ok(Self::Blob(payload))
+        } else {
+            Self::decode(id, &payload)
+        }
+    }
+
+    fn check_payload(id: Id, payload: &[u8], limits: DecodeLimits) -> Result<()> {
         validate_kind(id.kind)?;
         if payload.len() > limits.max_payload_bytes {
             return Err(Error::Limit("object payload bytes"));
@@ -589,7 +598,12 @@ impl Object {
         if Id::hash(id.kind, payload)? != id {
             return Err(invalid("object hash mismatch"));
         }
-        // Blob re-encoding is the identity, so avoid an extra full-sized copy.
+        Ok(())
+    }
+
+    pub fn decode_with_limits(id: Id, payload: &[u8], limits: DecodeLimits) -> Result<Self> {
+        Self::check_payload(id, payload, limits)?;
+        // Blobs have no additional grammar and re-encode verbatim.
         if id.kind == BLOB_KIND {
             return Ok(Self::Blob(payload.to_vec()));
         }

@@ -250,6 +250,8 @@ For the push comparison, the cloned editor authored the text edit and then chang
 
 These are local measurements, not WAN or Git comparisons. Deltas remove the transfer and staging of retained objects; both peers still verify history.
 
+A follow-up reused each canonical decode's identity check during graph traversal and kept already-owned blob buffers from the staging file. In five paired warm release runs with four distinct 16 MiB asset versions, median one-edit pull fell from 454 ms (440–477) at `f145a5b` to 320 ms (317–636); unchanged pull fell from 236 ms (218–392) to 172 ms (160–217). The retained bytes and graph context were still verified, and each pull used one connection with about 1.8 KB or 1.4 KB from the server, respectively. Clone and the smaller fixture did not show a clear improvement.
+
 ### Local editor workflow
 
 On the same machine, seven rotated warm release trials timed clone to usable files, a small commit and push, then a second small commit, fetch and replay over two peer commits, and a final push. The native editor ran without Git on `PATH` and used `restack --here`. The mixed editor used AVC against a local bare Git peer. Every trial retained its editor directory and unrelated note and checked the published graph and files. Peer setup, peer edits and those checks were outside the timer.

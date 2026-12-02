@@ -962,15 +962,18 @@ impl Repository {
         let mut statement = self
             .connection
             .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
-        crate::engine::verify_loaded(roots, limits, MAX_OBJECT_BYTES, |id| -> Result<_> {
-            let object = match staged(id)? {
-                Some(object) => object,
-                None => query_payload(&mut statement, id, |raw| Ok(Object::decode(id, raw)?))?
-                    .map(Cow::Owned)
-                    .ok_or(Error::MissingObject(id))?,
+        use crate::engine::{DecodedObject, verify_decoded};
+        verify_decoded(roots, limits, MAX_OBJECT_BYTES, |id| -> Result<_> {
+            let record = match staged(id)? {
+                Some(object) => DecodedObject::constructed(object)?,
+                None => query_payload(&mut statement, id, |raw| {
+                    Ok(DecodedObject::decode(id, raw)?)
+                })?
+                .ok_or(Error::MissingObject(id))?
+                .into_overlay(),
             };
-            visit(id, &object);
-            Ok(object)
+            visit(id, record.object());
+            Ok(record)
         })
     }
 

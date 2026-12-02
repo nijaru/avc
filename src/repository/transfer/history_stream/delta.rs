@@ -233,9 +233,12 @@ impl Delta {
         // No arbitrary local rows may fill holes left by the sender.
         let mut load = |id| {
             if let Some(&(offset, length)) = index.get(&id) {
-                Ok(Object::decode(id, &read_at(file, offset, length)?)?)
+                Ok(DecodedObject::decode_owned(
+                    id,
+                    read_at(file, offset, length)?,
+                )?)
             } else if base.ids.contains(&id) {
-                query_payload(&mut row, id, |raw| Ok(Object::decode(id, raw)?))?
+                query_payload(&mut row, id, |raw| Ok(DecodedObject::decode(id, raw)?))?
                     .ok_or(Error::MissingObject(id))
             } else {
                 Err(Error::MissingObject(id))
@@ -243,8 +246,8 @@ impl Delta {
         };
         let mut origin_ids = BTreeSet::new();
         let visited = verify_graph(*root, Some(*revision), |id| {
-            let object = load(id)?;
-            if let Object::Revision(r) = &object {
+            let record = load(id)?;
+            if let Object::Revision(r) = record.object() {
                 if id == *revision && r.root != *root {
                     return Err(invalid("history delta requires clean authored source"));
                 }
@@ -252,7 +255,7 @@ impl Delta {
                     origin_ids.insert(id);
                 }
             }
-            Ok(object)
+            Ok(record)
         })?;
         if !visited.contains(&self.base) {
             return Err(invalid("history delta tip does not own the exact base"));
@@ -262,7 +265,11 @@ impl Delta {
         }
         if let Some(evidence) = origins {
             evidence.require_exact(&origin_ids)?;
-            let combined = super::origins::qualify(&origin_ids, load, |id, _| evidence.commit(id))?;
+            let combined = super::origins::qualify(
+                &origin_ids,
+                |id| Ok(load(id)?.into_object()),
+                |id, _| evidence.commit(id),
+            )?;
             if base
                 .claims
                 .iter()

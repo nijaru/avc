@@ -1,6 +1,6 @@
 //! In-memory canonical source authority. No filesystem or durable-custody claims.
 use crate::codec::{Entry, Error, Id, Node, Object, Result};
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::collections::{BTreeMap, BTreeSet};
 mod merge;
 mod proof;
@@ -13,10 +13,10 @@ pub type Path = Vec<Vec<u8>>;
 /// Immutable record bound to its exact canonical bytes. Edges and source
 /// bounds still need verification in context.
 #[derive(Debug)]
-pub(crate) struct DecodedObject {
+pub(crate) struct DecodedObject<T = Object> {
     id: Id,
     bytes: usize,
-    object: Object,
+    object: T,
 }
 
 impl DecodedObject {
@@ -28,40 +28,58 @@ impl DecodedObject {
         })
     }
 
-    fn constructed(object: Object) -> Result<Self> {
-        let encoded;
-        let payload = match &object {
-            Object::Blob(bytes) => bytes.as_slice(),
-            _ => {
-                encoded = object.encode()?;
-                encoded.as_slice()
-            }
-        };
-        let id = Id::hash(object.kind(), payload)?;
-        let bytes = payload.len();
-        Ok(Self { id, bytes, object })
-    }
-
-    pub(crate) fn object(&self) -> &Object {
-        &self.object
-    }
-
-    pub(crate) fn encoded_len(&self) -> usize {
-        self.bytes
+    pub(crate) fn decode_owned(id: Id, payload: Vec<u8>) -> Result<Self> {
+        Ok(Self {
+            id,
+            bytes: payload.len(),
+            object: Object::decode_owned(id, payload)?,
+        })
     }
 
     pub(crate) fn into_object(self) -> Object {
         self.object
     }
+
+    pub(crate) fn into_overlay<'a>(self) -> DecodedObject<Cow<'a, Object>> {
+        DecodedObject {
+            id: self.id,
+            bytes: self.bytes,
+            object: Cow::Owned(self.object),
+        }
+    }
 }
 
-impl Borrow<Object> for DecodedObject {
+impl<T: Borrow<Object>> DecodedObject<T> {
+    pub(crate) fn constructed(object: T) -> Result<Self> {
+        let encoded;
+        let payload = match object.borrow() {
+            Object::Blob(bytes) => bytes.as_slice(),
+            value => {
+                encoded = value.encode()?;
+                encoded.as_slice()
+            }
+        };
+        let id = Id::hash(object.borrow().kind(), payload)?;
+        let bytes = payload.len();
+        Ok(Self { id, bytes, object })
+    }
+
+    pub(crate) fn object(&self) -> &Object {
+        self.object.borrow()
+    }
+
+    pub(crate) fn encoded_len(&self) -> usize {
+        self.bytes
+    }
+}
+
+impl<T: Borrow<Object>> Borrow<Object> for DecodedObject<T> {
     fn borrow(&self) -> &Object {
         self.object()
     }
 }
 
-impl Borrow<Object> for &DecodedObject {
+impl<T: Borrow<Object>> Borrow<Object> for &DecodedObject<T> {
     fn borrow(&self) -> &Object {
         self.object()
     }
@@ -1213,33 +1231,20 @@ pub(crate) fn visit_bindings<O: Borrow<Object>, E: From<Error>>(
 /// Verify an exact graph without materializing it. The caller loads decoded
 /// records on demand and supplies storage errors; the same verifier owns
 /// both in-memory and stored graph checks.
-pub(crate) fn verify_loaded<O: Borrow<Object>, E: From<Error>>(
-    roots: impl IntoIterator<Item = Id>,
-    limits: Limits,
-    max_object_bytes: usize,
-    load: impl FnMut(Id) -> std::result::Result<O, E>,
-) -> std::result::Result<BTreeSet<Id>, E> {
-    let mut verifier = Verifier {
-        max_object_bytes,
-        ..Verifier::new(load, limits)
-    };
-    for root in roots {
-        verifier.verify(root)?;
-    }
-    Ok(verifier.visited)
-}
-
-/// Same contextual checks as `verify_loaded`, but without rehashing or
-/// re-encoding records already checked by the canonical decoder.
-pub(crate) fn verify_decoded<O: Borrow<Object> + Borrow<DecodedObject>, E: From<Error>>(
+pub(crate) fn verify_decoded<T, O, E>(
     roots: impl IntoIterator<Item = Id>,
     limits: Limits,
     max_object_bytes: usize,
     mut load: impl FnMut(Id) -> std::result::Result<O, E>,
-) -> std::result::Result<BTreeSet<Id>, E> {
+) -> std::result::Result<BTreeSet<Id>, E>
+where
+    T: Borrow<Object>,
+    O: Borrow<Object> + Borrow<DecodedObject<T>>,
+    E: From<Error>,
+{
     let checked = |id| -> VerifyResult<_, E> {
         let object = load(id)?;
-        if Borrow::<DecodedObject>::borrow(&object).id != id {
+        if Borrow::<DecodedObject<T>>::borrow(&object).id != id {
             return Err(invalid("decoded object identity mismatch").into());
         }
         Ok(object)
@@ -1247,7 +1252,7 @@ pub(crate) fn verify_decoded<O: Borrow<Object> + Borrow<DecodedObject>, E: From<
     let mut verifier = Verifier {
         max_object_bytes,
         ..Verifier::with_payload(checked, limits, |_, object, bounds| {
-            bounds.check(Borrow::<DecodedObject>::borrow(object).bytes)
+            bounds.check(Borrow::<DecodedObject<T>>::borrow(object).bytes)
         })
     };
     for root in roots {

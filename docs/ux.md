@@ -55,6 +55,19 @@ A shelf saves modified tracked paths and tracked deletions, then resets just tho
 
 If a save or application is interrupted, use `avc status`, then `avc --experimental branch resume` or `avc --experimental branch abort`. Abort does not roll back file effects. A save that reached its lease appears in `shelf list` even if interrupted or aborted. To inspect or recover the exact tracked snapshot in another folder, use `avc --experimental restore --root ROOT_FROM_LIST --to UNUSED_DIR`. Use the printed request key with `avc receipt KEY` to check a lost reply. Exact retries do not touch files again. Same-schema database backups retain the snapshot but not later writes to displaced inodes in escrow.
 
+#### Local editor round-trip measurement
+
+A release CLI benchmark timed four commands in one directory: save tracked edits, switch to another branch, switch back, then apply without dropping the shelf. Git 2.56.1 used `stash push`, two `switch` commands, and `stash apply`. The fixture changed a small file and deleted another. Only a third small file changed between branches. Each run verified the restored edits, the retained shelf, the unchanged authored tip and directory, and the unrelated files, including an untracked note.
+
+Median elapsed time in milliseconds, with min–max in parentheses. Nine warm trials per implementation in rotated order, on an Apple M3 Max, with independently initialized local projects and no Git in AVC's `PATH`. Setup and final verification were untimed.
+
+| Unchanged tracked assets | AVC before single-pass shelf verification (`616d85d`) | AVC with single-pass shelf verification | Git 2.56.1 |
+| --- | ---: | ---: | ---: |
+| 16 × 4 KiB | 204 (180–234) | 196 (191–244) | 50 (48–53) |
+| 16 × 4 MiB | 576 (571–579) | 537 (529–561) | 47 (47–55) |
+
+In the larger fixture, removing a redundant closure verification pass reduced the median save from 222 to 189 ms. The smaller runs do not show a clear improvement. Git was substantially faster in both workloads. These commands produce the same checked working files, not the same recovery guarantees: AVC checks the owning source closure and retains a resumable lease and displaced files. This benchmark does not test concurrent edits, crash recovery, or remote operations.
+
 ### Open a linked working directory
 
 After the first commit, run `avc --experimental worktree add ../task` on Linux or macOS. The destination must be unused, with an existing parent outside any AVC project. It starts at the current authored revision, or the one specified by `--revision ID`. Saved changes and live edits in the original stay there.

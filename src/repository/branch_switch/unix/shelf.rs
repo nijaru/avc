@@ -65,8 +65,12 @@ pub(super) fn prepare_shelf(
                     "the current revision already contains the shelved changes",
                 ));
             }
-            let records =
-                prepare_shelf_objects(&ctx.repo, &engine, &retained, [from.root, merged.root])?;
+            let owning = engine.verify_bounded_roots(
+                [from.root, merged.root],
+                limits(),
+                MAX_OBJECT_BYTES,
+            )?;
+            let records = prepare_shelf_objects(&ctx.repo, &engine, &retained, owning)?;
             (engine, merged.root, records)
         };
         (
@@ -81,7 +85,7 @@ pub(super) fn prepare_shelf(
         let mut engine = ctx.repo.load_root(from.root)?;
         let retained: BTreeSet<_> = engine.objects().map(|(id, _)| id).collect();
         let scope = CaptureScope::tracked(&ctx.directory)?;
-        let (observed, _) = crate::capture::observe_verified(
+        let (observed, owning) = crate::capture::observe_reversible(
             &mut engine,
             from.root,
             &ctx.directory,
@@ -91,8 +95,7 @@ pub(super) fn prepare_shelf(
         if observed.root == from.root {
             return Err(invalid("no modified tracked paths to shelve"));
         }
-        let records =
-            prepare_shelf_objects(&ctx.repo, &engine, &retained, [from.root, observed.root])?;
+        let records = prepare_shelf_objects(&ctx.repo, &engine, &retained, owning)?;
         (engine, ShelfPlan::Save(observed.root), records)
     };
     prepare_move(
@@ -118,9 +121,8 @@ fn prepare_shelf_objects(
     repo: &Repository,
     engine: &Engine,
     retained: &BTreeSet<Id>,
-    roots: [Id; 2],
+    owning: BTreeSet<Id>,
 ) -> Result<Vec<(Id, Vec<u8>)>> {
-    let owning = engine.verify_bounded_roots(roots, limits(), MAX_OBJECT_BYTES)?;
     if owning.iter().any(|id| id.kind == crate::CONFLICT_KIND) {
         return Err(invalid("shelf source contains unresolved conflicts"));
     }

@@ -124,6 +124,53 @@ fn restore_one_file_from_saved_source_keeps_the_editor_and_a_before_image() {
 }
 
 #[test]
+fn restore_a_deleted_tracked_file_without_creating_its_parents_or_changing_history() {
+    const KEY: &str = "local-00000000000000000000000000002003";
+    let temp = tempfile::tempdir().unwrap();
+    let editor = temp.path().canonicalize().unwrap();
+    ok(&editor, &["--experimental", "init"]);
+    fs::create_dir(editor.join("src")).unwrap();
+    write(&editor, "src/run", "saved executable");
+    fs::set_permissions(editor.join("src/run"), fs::Permissions::from_mode(0o755)).unwrap();
+    commit(&editor, "base", &["src/run"]);
+    write(&editor, "notes", "untracked editor work");
+    let repo = Repository::open(&editor).unwrap();
+    let saved = repo.status().unwrap();
+    fs::remove_dir_all(editor.join("src")).unwrap();
+    let args = [
+        "--experimental",
+        "restore",
+        "--here",
+        "src/run",
+        "--request-key",
+        KEY,
+    ];
+    refuse(&editor, &args, "src");
+    assert!(!editor.join("src").exists());
+    assert!(!editor.join(format!(".avc/restore-{KEY}")).exists());
+    fs::create_dir(editor.join("src")).unwrap();
+    ok(&editor, &args);
+    assert_eq!(read(&editor, "src/run"), "saved executable");
+    assert_ne!(
+        fs::metadata(editor.join("src/run")).unwrap().mode() & 0o100,
+        0
+    );
+    refuse(
+        &editor,
+        &["recover", "before-restore", KEY],
+        "path was absent",
+    );
+    fs::remove_file(editor.join("src/run")).unwrap();
+    ok(&editor, &args);
+    assert!(
+        !editor.join("src/run").exists(),
+        "retry must not undo a later deletion"
+    );
+    assert_eq!(read(&editor, "notes"), "untracked editor work");
+    assert_eq!(repo.status().unwrap(), saved);
+}
+
+#[test]
 fn receive_and_fast_forward_between_independent_native_projects() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();

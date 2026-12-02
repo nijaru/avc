@@ -267,12 +267,12 @@ impl Destination<'_> {
         self.guard()
     }
 
-    /// Read the current bytes of one existing regular file for a new move
-    /// plan. Neither the pathname nor the size from the first stat is trusted.
-    pub(crate) fn snapshot_file(&self) -> Result<(Binding, Vec<u8>)> {
-        let before = self
-            .binding()?
-            .ok_or_else(|| refused(&self.context, "expected an existing regular file"))?;
+    /// Observe absence or read one regular file for a move plan. Neither
+    /// the pathname nor the size from the first stat is trusted.
+    pub(crate) fn snapshot_file(&self) -> Result<Option<(Binding, Vec<u8>)>> {
+        let Some(before) = self.binding()? else {
+            return Ok(None);
+        };
         let (bytes, symlink, _, stat) = leaf(
             &self.parent().fd,
             self.name,
@@ -290,7 +290,7 @@ impl Destination<'_> {
                 "regular file binding changed during observation",
             ));
         }
-        Ok((before, bytes))
+        Ok(Some((before, bytes)))
     }
 
     pub(crate) fn effect(

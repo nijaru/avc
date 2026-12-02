@@ -1350,7 +1350,7 @@ fn status(location: &Project, args: StatusArgs) -> Result<()> {
         outln!(
             "Use `avc --experimental restore --resume` or `avc --experimental restore --abort`."
         )?;
-        outln!("Original bytes: `avc recover before-restore {key}`\n")?;
+        outln!("Recover any original bytes: `avc recover before-restore {key}`\n")?;
     }
     let directory = args.from.as_deref().unwrap_or(project);
     let tracked = args.tracked || !args.worktree;
@@ -2941,7 +2941,7 @@ fn run(cli: CommandLine) -> Result<()> {
             errln!("File restore request: --request-key {key}")?;
             if Repository::restore_file_here(project, &components, &key)? {
                 outln!(
-                    "Restore {key} complete for {path:?}. Original bytes: avc recover before-restore {key}"
+                    "Restore {key} complete for {path:?}. To recover any original bytes: avc recover before-restore {key}"
                 )?;
             } else {
                 outln!("No file exchange needed for restore {key}.")?;
@@ -3492,9 +3492,11 @@ fn run(cli: CommandLine) -> Result<()> {
                 }
             }
             RecoverCommand::BeforeRestore(args) => {
-                std::io::stdout()
-                    .lock()
-                    .write_all(&repo.file_before_restore(&args.request_key)?)?;
+                std::io::stdout().lock().write_all(
+                    &repo
+                        .file_before_restore(&args.request_key)?
+                        .ok_or("the path was absent before restore; there are no original bytes")?,
+                )?;
             }
             RecoverCommand::Capture(capture) => {
                 let after = if capture.linked {

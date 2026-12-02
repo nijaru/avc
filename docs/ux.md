@@ -326,9 +326,9 @@ The operation uses the same escrow and [resume or abort commands as branch switc
 avc --experimental restore --here src/parser.rs
 ```
 
-This replaces one existing regular file with its saved version, which can include uncommitted captured edits. The path is relative to the project root. The command keeps the saved selection, authored head and other files unchanged. It does not work on missing files, directories, links or unresolved conflicts. AVC sees files on disk, not unsaved editor buffers; reload the restored file if your editor still shows old contents.
+This restores one regular file from saved source, which can include uncommitted captured edits. The path is relative to the project root. The saved selection, authored head and other files stay unchanged. If the file is missing, AVC recreates it without overwriting a file that appears at the path mid-restore. This requires existing parent directories and an ASCII filename. You cannot restore directories, links or unresolved conflicts this way. AVC sees files on disk, not unsaved editor buffers; reload the restored file if your editor still shows old contents.
 
-AVC stores the original bytes before the exchange. Use the printed request key to recover them without overwriting the restored file:
+If a file was present, AVC stores its original bytes before the exchange. Use the printed request key to recover them without overwriting the restored file:
 
 ```sh
 (set -C; avc recover before-restore KEY > ../parser-before-restore.rs)

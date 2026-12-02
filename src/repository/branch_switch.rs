@@ -168,9 +168,9 @@ impl Repository {
         Ok(key)
     }
 
-    /// Restore one existing regular file from saved source without changing
-    /// selection or history. Its before-image is retained before live effects.
-    /// Returns false if the file already matched and no exchange was needed.
+    /// Restore one regular file from saved source without changing selection
+    /// or history. Retain the original bytes if present; never replace a file
+    /// created after observing absence. Returns false if no write was needed.
     pub fn restore_file_here(project: &Path, path: &[Vec<u8>], key: &str) -> Result<bool> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         return unix::restore::start(project, path, key);
@@ -204,7 +204,8 @@ impl Repository {
     }
 
     /// Return the checked bytes authorized for displacement by this worktree.
-    pub fn file_before_restore(&self, key: &str) -> Result<Vec<u8>> {
+    /// Returns None if the original path was absent (not an empty file).
+    pub fn file_before_restore(&self, key: &str) -> Result<Option<Vec<u8>>> {
         self.ensure_idle()?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         return unix::restore::before(self, key);

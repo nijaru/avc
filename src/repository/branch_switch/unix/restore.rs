@@ -7,7 +7,7 @@ struct RestorePlan {
     path: Vec<Vec<u8>>,
     generation: u64,
     root: Id,
-    before: Id,
+    before: Option<Id>,
     physical: [u8; 64],
     witness: Witness,
 }
@@ -16,14 +16,17 @@ impl RestorePlan {
     fn checksum(&self) -> Result<blake3::Hash> {
         let path = self.path.join(&b'/');
         let mut hash = blake3::Hasher::new();
-        hash.update(b"AVCRSTR01");
+        hash.update(b"AVCRSTR02");
         hash.update(self.key.as_bytes());
         hash.update(&self.worktree.to_le_bytes());
         hash.update(&(path.len() as u64).to_le_bytes());
         hash.update(&path);
         hash.update(&self.generation.to_le_bytes());
         hash.update(&self.root.to_bytes()?);
-        hash.update(&self.before.to_bytes()?);
+        hash.update(&[u8::from(self.before.is_some())]);
+        if let Some(before) = self.before {
+            hash.update(&before.to_bytes()?);
+        }
         hash.update(&self.physical);
         hash.update(&self.witness.encode());
         Ok(hash.finalize())
@@ -34,7 +37,7 @@ impl RestorePlan {
         let row = repo.connection.query_row(
             "SELECT path, generation, root, before_blob, physical, witness, checksum, state FROM file_restores WHERE request_key = ?1 AND worktree = ?2",
             params![key, repo.worktree],
-            |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?, row.get::<_, [u8; 33]>(2)?, row.get::<_, [u8; 33]>(3)?, row.get::<_, [u8; 64]>(4)?, row.get::<_, [u8; FILE_WITNESS]>(5)?, row.get::<_, [u8; 32]>(6)?, row.get::<_, i64>(7)?)),
+            |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?, row.get::<_, [u8; 33]>(2)?, row.get::<_, Option<[u8; 33]>>(3)?, row.get::<_, [u8; 64]>(4)?, row.get::<_, [u8; FILE_WITNESS]>(5)?, row.get::<_, [u8; 32]>(6)?, row.get::<_, i64>(7)?)),
         ).optional()?;
         let Some((path, generation, root, before, physical, witness, checksum, state)) = row else {
             return Ok(None);
@@ -51,7 +54,10 @@ impl RestorePlan {
             generation: u64::try_from(generation)
                 .map_err(|_| invalid("invalid restore generation"))?,
             root: Id::from_bytes(&root)?,
-            before: Id::from_bytes(&before)?,
+            before: before
+                .as_ref()
+                .map(|bytes| Id::from_bytes(bytes))
+                .transpose()?,
             physical,
             witness: Witness::decode(&witness)?,
         };
@@ -60,8 +66,8 @@ impl RestorePlan {
                 plan.root.kind,
                 crate::MAP_LEAF_KIND | crate::MAP_BRANCH_KIND
             )
-            || plan.before.kind != crate::BLOB_KIND
-            || plan.witness.before.is_none()
+            || plan.before.is_some_and(|id| id.kind != crate::BLOB_KIND)
+            || plan.witness.before.is_some() != plan.before.is_some()
             || (state == 3) != plan.witness.after.is_none()
             || plan.witness.before == plan.witness.after
         {
@@ -78,10 +84,12 @@ impl RestorePlan {
         require_no_merge(connection, self.worktree)
     }
 
-    fn acquire(&self, ctx: &mut Context, bytes: Vec<u8>) -> Result<()> {
-        let records = ctx
-            .repo
-            .prepare_objects(BTreeMap::from([(self.before, bytes)]))?;
+    fn acquire(&self, ctx: &mut Context, before: Option<(Id, Vec<u8>)>) -> Result<()> {
+        let records = match before {
+            Some((id, bytes)) => ctx.repo.prepare_objects(BTreeMap::from([(id, bytes)]))?,
+            None => Vec::new(),
+        };
+        let before_blob = self.before.map(|id| id.to_bytes()).transpose()?;
         ctx.guard(&ctx.repo.connection)?;
         let tx = ctx
             .repo
@@ -92,7 +100,7 @@ impl RestorePlan {
         insert_objects(&tx, records)?;
         tx.execute(
             "INSERT INTO file_restores (request_key, worktree, path, generation, root, before_blob, physical, witness, checksum, state) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![self.key, self.worktree, self.path.join(&b'/'), self.generation as i64, self.root.to_bytes()?.as_slice(), self.before.to_bytes()?.as_slice(), self.physical.as_slice(), self.witness.encode().as_slice(), self.checksum()?.as_bytes().as_slice(), if self.witness.after.is_none() { 3 } else { 0 }],
+            params![self.key, self.worktree, self.path.join(&b'/'), self.generation as i64, self.root.to_bytes()?.as_slice(), before_blob.as_ref().map(|id| id.as_slice()), self.physical.as_slice(), self.witness.encode().as_slice(), self.checksum()?.as_bytes().as_slice(), if self.witness.after.is_none() { 3 } else { 0 }],
         )?;
         tx.commit()?;
         Ok(())
@@ -219,13 +227,25 @@ fn prepare(ctx: &mut Context, path: &[Vec<u8>], key: &str) -> Result<PreparedRes
     let mut engine = ctx.repo.load_root(selection.root)?;
     let after = after_entry(&engine, selection.root, path)?;
     let dest = ctx.workspace.destination(path)?;
-    let (before_binding, bytes) = dest.snapshot_file()?;
-    let before_blob = engine.blob(bytes.clone())?;
-    let before = Entry::File {
-        blob: before_blob,
-        executable: before_binding.mode & 0o100 != 0,
+    let (before, before_binding, before_object) = match dest.snapshot_file()? {
+        Some((binding, bytes)) => {
+            let blob = engine.blob(bytes.clone())?;
+            let entry = Entry::File {
+                blob,
+                executable: binding.mode & 0o100 != 0,
+            };
+            dest.verify(binding, &engine, &entry)?;
+            (entry, Some(binding), Some((blob, bytes)))
+        }
+        None => {
+            if !path.last().expect("validated path").is_ascii() {
+                return Err(invalid(
+                    "restore cannot safely create a file with this spelling",
+                ));
+            }
+            (Entry::Absent, None, None)
+        }
     };
-    dest.verify(before_binding, &engine, &before)?;
     let mut physical = [0; 64];
     physical[..48].copy_from_slice(ctx.physical_scope().as_flattened());
     let (stage, after_binding) = if before == after {
@@ -240,12 +260,8 @@ fn prepare(ctx: &mut Context, path: &[Vec<u8>], key: &str) -> Result<PreparedRes
                 ..
             }
         );
-        let after_binding = stage.write_entry(
-            "0",
-            &engine,
-            &after,
-            staged_mode(Some(before_binding), exec),
-        )?;
+        let after_binding =
+            stage.write_entry("0", &engine, &after, staged_mode(before_binding, exec))?;
         stage.write(
             "paths.txt",
             format!("File restore {key}\n\n0: {}\n", display_path(path)).as_bytes(),
@@ -261,15 +277,15 @@ fn prepare(ctx: &mut Context, path: &[Vec<u8>], key: &str) -> Result<PreparedRes
         path: path.to_vec(),
         generation: selection.generation,
         root: selection.root,
-        before: before_blob,
+        before: before_object.as_ref().map(|(id, _)| *id),
         physical,
         witness: Witness {
             parent: dest.parent_id(),
-            before: Some(before_binding),
+            before: before_binding,
             after: after_binding,
         },
     };
-    plan.acquire(ctx, bytes)?;
+    plan.acquire(ctx, before_object)?;
     Ok(PreparedRestore {
         plan,
         stage,
@@ -295,7 +311,7 @@ fn apply(
     let dest = ctx.workspace.destination(&plan.path)?;
     if !orientation(&dest, stage, "0", &plan.witness, engine, &change)? {
         ctx.guard(&ctx.repo.connection)?;
-        dest.effect(stage, "0", true, true)?;
+        dest.effect(stage, "0", plan.witness.before.is_some(), true)?;
     }
     dest.sync(stage)?;
     if !orientation(&dest, stage, "0", &plan.witness, engine, &change)? {
@@ -313,13 +329,17 @@ pub(in crate::repository::branch_switch) fn resume(project: &Path) -> Result<Str
     }
     let mut engine = ctx.repo.load_root(plan.root)?;
     let after = after_entry(&engine, plan.root, &plan.path)?;
-    let before_blob = engine.blob(ctx.repo.read_object(plan.before)?)?;
-    if before_blob != plan.before {
-        return Err(invalid("invalid retained file restore bytes"));
-    }
-    let before = Entry::File {
-        blob: before_blob,
-        executable: plan.witness.before.expect("checked witness").mode & 0o100 != 0,
+    let before = if let Some(id) = plan.before {
+        let blob = engine.blob(ctx.repo.read_object(id)?)?;
+        if blob != id {
+            return Err(invalid("invalid retained file restore bytes"));
+        }
+        Entry::File {
+            blob,
+            executable: plan.witness.before.expect("checked witness").mode & 0o100 != 0,
+        }
+    } else {
+        Entry::Absent
     };
     apply(&mut ctx, &plan, &stage, &engine, before, after)?;
     Ok(plan.key)
@@ -335,10 +355,10 @@ pub(in crate::repository::branch_switch) fn abort(project: &Path) -> Result<Stri
 pub(in crate::repository::branch_switch) fn before(
     repo: &Repository,
     key: &str,
-) -> Result<Vec<u8>> {
+) -> Result<Option<Vec<u8>>> {
     let (plan, _) = RestorePlan::read(repo, key)?
         .ok_or_else(|| invalid("no such file restore in this worktree"))?;
-    let bytes = repo.read_object(plan.before)?;
+    let bytes = plan.before.map(|id| repo.read_object(id)).transpose()?;
     durability_fence(&repo.connection)?;
     Ok(bytes)
 }
@@ -358,15 +378,69 @@ mod tests {
         let root = Path::new(&worktree);
         let mut ctx = Context::open(root).unwrap();
         let prepared = prepare(&mut ctx, &[b"file".to_vec()], KEY).unwrap();
-        if std::env::var_os("AVC_RESTORE_TEST_EXCHANGE").is_some() {
-            ctx.workspace
-                .destination(&prepared.plan.path)
-                .unwrap()
-                .effect(prepared.stage.as_ref().unwrap(), "0", true, true)
-                .unwrap();
+        let action = std::env::var("AVC_RESTORE_TEST_EFFECT").unwrap();
+        if action != "stage" {
+            let dest = ctx.workspace.destination(&prepared.plan.path).unwrap();
+            let stage = prepared.stage.as_ref().unwrap();
+            let before = prepared.plan.witness.before.is_some();
+            if action == "raced-create" {
+                assert!(!before);
+                // Model a new file arriving after the last pre-effect lookup.
+                // Even identical contents are not the inode authorized by the plan.
+                fs::write(root.join("file"), b"saved").unwrap();
+                assert!(dest.effect(stage, "0", false, true).is_err());
+            } else {
+                dest.effect(stage, "0", before, true).unwrap();
+            }
         }
         // No Rust drops, directory sync, post-effect check or result update.
         std::process::exit(86);
+    }
+
+    fn interrupt(root: &Path, action: &str) {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "repository::branch_switch::unix::restore::tests::exit_file_restore_child",
+            ])
+            .env("AVC_RESTORE_TEST_WORKTREE", root)
+            .env("AVC_RESTORE_TEST_EFFECT", action)
+            .output()
+            .unwrap();
+        assert_eq!(status.status.code(), Some(86), "{status:?}");
+    }
+
+    #[test]
+    fn restore_missing_file_recovers_both_orientations_and_never_replaces_a_creation() {
+        for action in ["stage", "install", "raced-create"] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let file = root.join("file");
+            fs::write(&file, b"saved").unwrap();
+            let mut repo = Repository::init(&root).unwrap();
+            let scope = CaptureScope::new(&root, vec![vec![b"file".to_vec()]]).unwrap();
+            let saved = repo.capture(&scope, 0, "capture").unwrap().after;
+            fs::remove_file(&file).unwrap();
+            interrupt(&root, action);
+            let slot = root.join(".avc").join(stage_name(KEY)).join("0");
+            assert_eq!(repo.file_before_restore(KEY).unwrap(), None);
+            assert_eq!(file.exists(), action != "stage");
+            if action == "raced-create" {
+                assert!(Repository::resume_file_restore(&root).is_err());
+                assert_eq!(fs::read(&slot).unwrap(), b"saved");
+                assert_ne!(
+                    std::os::unix::fs::MetadataExt::ino(&fs::metadata(&slot).unwrap()),
+                    std::os::unix::fs::MetadataExt::ino(&fs::metadata(&file).unwrap())
+                );
+                assert_eq!(Repository::abort_file_restore(&root).unwrap(), KEY);
+                assert!(slot.exists());
+            } else {
+                assert_eq!(Repository::resume_file_restore(&root).unwrap(), KEY);
+                assert!(!slot.exists());
+            }
+            assert_eq!(fs::read(&file).unwrap(), b"saved");
+            assert_eq!(repo.status().unwrap(), saved);
+        }
     }
 
     #[test]
@@ -381,23 +455,22 @@ mod tests {
             let saved = repo.capture(&scope, 0, "capture").unwrap().after;
             fs::write(&file, b"live before").unwrap();
             let mut editor = fs::OpenOptions::new().append(true).open(&file).unwrap();
-            let mut child = Command::new(std::env::current_exe().unwrap());
-            child
-                .args([
-                    "--exact",
-                    "repository::branch_switch::unix::restore::tests::exit_file_restore_child",
-                ])
-                .env("AVC_RESTORE_TEST_WORKTREE", &root);
-            if point != "staged" {
-                child.env("AVC_RESTORE_TEST_EXCHANGE", "1");
-            }
-            let status = child.output().unwrap();
-            assert_eq!(status.status.code(), Some(86), "{status:?}");
+            interrupt(
+                &root,
+                if point == "staged" {
+                    "stage"
+                } else {
+                    "install"
+                },
+            );
             assert_eq!(
                 Repository::pending_file_restore(&root).unwrap().as_deref(),
                 Some(KEY)
             );
-            assert_eq!(repo.file_before_restore(KEY).unwrap(), b"live before");
+            assert_eq!(
+                repo.file_before_restore(KEY).unwrap().as_deref(),
+                Some(b"live before".as_slice())
+            );
             assert!(matches!(
                 repo.capture(&scope, saved.generation, "blocked"),
                 Err(Error::RestorePending)
@@ -427,7 +500,10 @@ mod tests {
                 );
             }
             assert_eq!(fs::read(&file).unwrap(), b"saved");
-            assert_eq!(repo.file_before_restore(KEY).unwrap(), b"live before");
+            assert_eq!(
+                repo.file_before_restore(KEY).unwrap().as_deref(),
+                Some(b"live before".as_slice())
+            );
             assert_eq!(repo.status().unwrap(), saved);
             assert!(Repository::pending_file_restore(&root).unwrap().is_none());
             if point == "raced-save" {
@@ -438,8 +514,9 @@ mod tests {
                     Repository::open(&recovered)
                         .unwrap()
                         .file_before_restore(KEY)
-                        .unwrap(),
-                    b"live before"
+                        .unwrap()
+                        .as_deref(),
+                    Some(b"live before".as_slice())
                 );
                 assert!(!recovered.join("file").exists());
             }

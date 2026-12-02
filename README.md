@@ -97,7 +97,7 @@ To back out a published commit without rewriting the branch, save its inverse wi
 
 ## Recover work
 
-- [`avc --experimental restore --here PATH`](docs/ux.md#restore-one-file-in-the-editor-folder) restores one existing regular file from saved source in the current folder. The original bytes are available with `avc recover before-restore KEY`.
+- [`avc --experimental restore --here PATH`](docs/ux.md#restore-one-file-in-the-editor-folder) restores one regular file from saved source in the current folder, even if you deleted the file. If it was present, the original bytes are available with `avc recover before-restore KEY`.
 
 - `avc history operations` lists recent local changes. `avc --experimental history undo` restores the most recent saved source and commit without rewriting files or remotes.
 - [`avc recover list` and `recover capture`](docs/ux.md#recover-captured-work-into-a-fresh-directory) recover saved files after later edits or undo. From the primary worktree, add `--linked` to recover a capture even if its linked directory was lost. Use `history fork --capture KEY --to NEW_DIR` to open one of the current worktree’s captures as a separate writable project.

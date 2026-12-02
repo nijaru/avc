@@ -84,7 +84,7 @@ test -z "$(git --git-dir "$demo/target.git" show -s --format=%P "$oid")"
 git --git-dir "$demo/target.git" show "$oid:hello"
 ```
 
-The export in this example leaves its candidate unreferenced and creates no Git branch. If Git later advances, run `avc --experimental git fetch` with the new exact OID and use the receipt's `revision=` as `avc rebase --onto` for a single native child (or `avc restack --base OLD_ANCHOR --onto NEW_ANCHOR` for an explicit linear range), with the usual selection generation and request key. Review the result before export. The comparison uses each change's native original parent; AVC does not infer a Git merge base or validate the upstream move. [Foreign Git reads, edits and local bare publication](#b-foreign-git-partial-view) are separate from this workflow. Native hosting remains unimplemented. Local native revision aliases are independent of Git refs ([UX](ux.md#local-named-revision-references)).
+The export in this example leaves its candidate unreferenced and creates no Git branch. If Git later advances, run `avc --experimental git fetch` with the new exact OID and use the receipt's `revision=` as `avc rebase --onto` for a single native child (or `avc restack --base OLD_ANCHOR --onto NEW_ANCHOR` for an explicit linear range), with the usual selection generation and request key. Review the result before export. The comparison uses each change's native original parent; AVC does not infer a Git merge base or validate the upstream move. [Foreign Git reads, edits and local bare publication](#b-foreign-git-partial-view) are separate from this workflow. [Native sync](sync.md#share-across-machines) uses a separate AVC peer service. Local native revision aliases are independent of Git refs ([UX](ux.md#local-named-revision-references)).
 
 ## Clone one Git branch
 
@@ -169,6 +169,17 @@ avc --experimental rebase --onto NEW_ANCHOR_REVISION
 Use the native `revision=` from `upstream show`, not the Git OID. This replays **one native commit**. For multiple commits, [restack](ux.md#atomic-linear-restacking) the exact range that has not already integrated. `rebase` and `restack` do not infer that range or prove ancestry across a foreign boundary. Do not replay a commit already present upstream or use this as a shortcut for an unknown or rewritten history.
 
 Replay changes the local commit and saved source, not the working files. If it produces a conflict, [inspect the variants and resolve it](ux.md#resolve-one-exact-conflict), then run `avc --experimental amend` to record the saved resolution. Push still checks that the exact new Git parent is current. Before resuming edits, open the rewritten tip with `avc --experimental worktree add ../updated`; committing live paths from the old directory can put the old bytes back. To keep a named branch when moving, detach it first, then open the tip with `worktree add ../updated --branch NAME`.
+
+### Local mixed-team timing baseline
+
+On an Apple M3 Max, a release build at `e64543e` and Git 2.56.1 ran the same developer loop against separate disposable local bare Git repositories: clone into an editor folder, commit and publish a small edit, then make another small edit, fetch and rebase onto two new Git peer commits, and publish again. The table sums actor time; peer commands and verification were outside the timed region. Both tools kept the same editor folder and its unrelated note. In every trial the final branch contained both peers' changes, retained the exact shared Git commits, and passed `git fsck --strict`.
+
+| Unchanged assets | AVC median (min–max) | Git median (min–max) |
+| --- | ---: | ---: |
+| 16 × 4 KiB | 995 ms (967–1,017) | 174 ms (172–175) |
+| 16 × 4 MiB | 12.70 s (12.63–12.76) | 0.46 s (0.33–0.71) |
+
+Seven warm paired runs alternated order after an untimed warmup for each size. Stock Git used its default local clone path (which can hard-link objects); AVC fetched a depth-one snapshot into private staging before materializing it. The Git rebase used a separate fetch, as AVC did. This is a local workflow comparison, not an HTTPS benchmark or a comparison of equal durability guarantees. On the 64 MiB fixture AVC spent medians of 5.12 s on clone and 6.30 s on the second commit plus fetch/rebase. The mixed-team workflow works on this fixture, but it is not yet competitive with Git.
 
 ### Keep native history after a teammate advances Git
 

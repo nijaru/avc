@@ -843,18 +843,18 @@ impl Repository {
         let mut statement = self
             .connection
             .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
+        use crate::engine::DecodedObject;
+        let decode = |id, payload: &[u8]| Ok((payload.len(), DecodedObject::decode(id, payload)?));
         let objects = gather_closure(
             roots,
             |id| {
                 if let Some(payload) = staged(id)? {
-                    return Ok((payload.len(), Object::decode(id, &payload)?));
+                    return decode(id, &payload);
                 }
-                query_payload(&mut statement, id, |payload| {
-                    Ok((payload.len(), Object::decode(id, payload)?))
-                })?
-                .ok_or(Error::MissingObject(id))
+                query_payload(&mut statement, id, |payload| decode(id, payload))?
+                    .ok_or(Error::MissingObject(id))
             },
-            |_, object| Ok(owning_refs(object)),
+            |_, decoded| Ok(owning_refs(decoded.object())),
         )?;
         Engine::from_decoded_closure(objects, roots, limits()).map_err(Error::from)
     }

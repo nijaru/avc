@@ -10,6 +10,34 @@ pub(crate) use proof::{decode_path_node, read_path_scoped};
 
 pub type Path = Vec<Vec<u8>>;
 
+/// Immutable result of checking one record's exact canonical bytes. Edges and
+/// source bounds still need verification in context before installing it.
+pub(crate) struct DecodedObject {
+    id: Id,
+    bytes: usize,
+    object: Object,
+}
+
+impl DecodedObject {
+    pub(crate) fn decode(id: Id, payload: &[u8]) -> Result<Self> {
+        Ok(Self {
+            id,
+            bytes: payload.len(),
+            object: Object::decode(id, payload)?,
+        })
+    }
+
+    pub(crate) fn object(&self) -> &Object {
+        &self.object
+    }
+}
+
+impl Borrow<Object> for &DecodedObject {
+    fn borrow(&self) -> &Object {
+        self.object()
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Edit {
     pub path: Path,
@@ -191,7 +219,7 @@ impl Engine {
         roots: impl IntoIterator<Item = Id>,
         limits: Limits,
     ) -> Result<()> {
-        let mut objects = BTreeMap::new();
+        let mut objects = BTreeMap::<Id, DecodedObject>::new();
         let mut total = 0usize;
         for (id, payload) in records {
             total = total
@@ -200,10 +228,10 @@ impl Engine {
             if total > limits.bytes || objects.len() >= limits.objects {
                 return Err(Error::Limit("import budget"));
             }
-            let object = Object::decode(id, &payload)?;
+            let object = DecodedObject::decode(id, &payload)?;
             match objects.entry(id) {
                 std::collections::btree_map::Entry::Occupied(prior) => {
-                    if prior.get() != &object {
+                    if prior.get().object() != object.object() {
                         return Err(invalid("duplicate object collision"));
                     }
                 }
@@ -215,10 +243,9 @@ impl Engine {
         self.install_objects(objects, roots, limits, false)
     }
 
-    /// Build an engine from decoded owning graphs. Recheck identity and
-    /// context inside the engine and refuse surplus objects.
+    /// Check the context and exact membership of a decoded owning graph.
     pub(crate) fn from_decoded_closure(
-        objects: BTreeMap<Id, Object>,
+        objects: BTreeMap<Id, DecodedObject>,
         roots: impl IntoIterator<Item = Id>,
         limits: Limits,
     ) -> Result<Self> {
@@ -229,13 +256,18 @@ impl Engine {
 
     fn install_objects(
         &mut self,
-        objects: BTreeMap<Id, Object>,
+        objects: BTreeMap<Id, DecodedObject>,
         roots: impl IntoIterator<Item = Id>,
         limits: Limits,
         exact: bool,
     ) -> Result<()> {
-        let mut verifier =
-            Verifier::new(|id| objects.get(&id).ok_or(Error::NeedObjects(id)), limits);
+        let load = |id| objects.get(&id).ok_or(Error::NeedObjects(id));
+        let mut verifier = Verifier::with_payload(load, limits, |id, decoded, bounds| {
+            if decoded.id != id {
+                return Err(invalid("decoded object identity mismatch"));
+            }
+            bounds.check(decoded.bytes)
+        });
         for root in roots {
             verifier.verify(root)?;
         }
@@ -244,14 +276,18 @@ impl Engine {
         }
         for (id, object) in &objects {
             if let Some(prior) = self.objects.get(id)
-                && prior != object
+                && prior != object.object()
             {
                 return Err(invalid("object collision"));
             }
         }
         self.counts.extend(verifier.counts);
         self.roots.extend(verifier.roots);
-        self.objects.extend(objects);
+        self.objects.extend(
+            objects
+                .into_values()
+                .map(|decoded| (decoded.id, decoded.object)),
+        );
         let maps: Vec<_> = self
             .roots
             .keys()
@@ -1096,8 +1132,26 @@ pub(crate) fn verify_loaded<O: Borrow<Object>, E: From<Error>>(
 
 type VerifyResult<T, E> = std::result::Result<T, E>;
 
-struct Verifier<L> {
+struct PayloadBudget {
+    object: usize,
+    remaining: usize,
+}
+
+impl PayloadBudget {
+    fn check(&self, bytes: usize) -> Result<usize> {
+        if bytes > self.object {
+            return Err(Error::Limit("object payload bytes"));
+        }
+        if bytes > self.remaining {
+            return Err(Error::Limit("verification bytes"));
+        }
+        Ok(bytes)
+    }
+}
+
+struct Verifier<L, O> {
     load: L,
+    payload: fn(Id, &O, PayloadBudget) -> Result<usize>,
     limits: Limits,
     max_object_bytes: usize,
     visited: BTreeSet<Id>,
@@ -1107,15 +1161,39 @@ struct Verifier<L> {
     bindings: usize,
     bytes: usize,
 }
-impl<L, O, E> Verifier<L>
+impl<L, O, E> Verifier<L, O>
 where
     L: FnMut(Id) -> VerifyResult<O, E>,
     O: Borrow<Object>,
     E: From<Error>,
 {
     fn new(load: L, limits: Limits) -> Self {
+        Self::with_payload(load, limits, |id, loaded, bounds| {
+            let object = loaded.borrow();
+            let encoded;
+            let bytes = match object {
+                Object::Blob(bytes) => bytes.as_slice(),
+                _ => {
+                    encoded = object.encode()?;
+                    encoded.as_slice()
+                }
+            };
+            let length = bounds.check(bytes.len())?;
+            if Id::hash(object.kind(), bytes)? != id {
+                return Err(invalid("object identity mismatch"));
+            }
+            Ok(length)
+        })
+    }
+
+    fn with_payload(
+        load: L,
+        limits: Limits,
+        payload: fn(Id, &O, PayloadBudget) -> Result<usize>,
+    ) -> Self {
         Self {
             load,
+            payload,
             limits,
             max_object_bytes: usize::MAX,
             visited: BTreeSet::new(),
@@ -1129,31 +1207,15 @@ where
     fn object(&mut self, id: Id) -> VerifyResult<O, E> {
         let loaded = (self.load)(id)?;
         if self.visited.insert(id) {
-            let object = loaded.borrow();
             if self.visited.len() > self.limits.objects {
                 return Err(Error::Limit("verification objects").into());
             }
-            let encoded;
-            let payload = match object {
-                Object::Blob(bytes) => bytes.as_slice(),
-                _ => {
-                    encoded = object.encode()?;
-                    encoded.as_slice()
-                }
+            let bounds = PayloadBudget {
+                object: self.max_object_bytes,
+                remaining: self.limits.bytes - self.bytes,
             };
-            if payload.len() > self.max_object_bytes {
-                return Err(Error::Limit("object payload bytes").into());
-            }
-            self.bytes = self
-                .bytes
-                .checked_add(payload.len())
-                .ok_or(Error::Limit("verification bytes"))?;
-            if self.bytes > self.limits.bytes {
-                return Err(Error::Limit("verification bytes").into());
-            }
-            if Id::hash(object.kind(), payload)? != id {
-                return Err(invalid("object identity mismatch").into());
-            }
+            let bytes = (self.payload)(id, &loaded, bounds)?;
+            self.bytes += bytes;
         }
         Ok(loaded)
     }
@@ -1393,5 +1455,29 @@ where
         }
         output.push((name, entry.clone()));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod decoded_tests {
+    use super::*;
+
+    #[test]
+    fn decoded_record_must_match_its_requested_identity() {
+        let payload = Object::Map(Node::Leaf(Vec::new())).encode().unwrap();
+        let id = Id::hash(crate::MAP_LEAF_KIND, &payload).unwrap();
+        let wrong = Id::hash(crate::MAP_LEAF_KIND, b"another map").unwrap();
+        let error = Engine::from_decoded_closure(
+            BTreeMap::from([(wrong, DecodedObject::decode(id, &payload).unwrap())]),
+            [wrong],
+            Limits::default(),
+        )
+        .err()
+        .expect("reject misindexed decoded object");
+        assert!(
+            error
+                .to_string()
+                .contains("decoded object identity mismatch")
+        );
     }
 }

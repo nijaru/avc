@@ -66,7 +66,14 @@ Median elapsed time in milliseconds, with min–max in parentheses. Nine warm tr
 | 16 × 4 KiB | 204 (180–234) | 196 (191–244) | 50 (48–53) |
 | 16 × 4 MiB | 576 (571–579) | 537 (529–561) | 47 (47–55) |
 
-In the larger fixture, removing a redundant closure verification pass reduced the median save from 222 to 189 ms. The smaller runs do not show a clear improvement. Git was substantially faster in both workloads. These commands produce the same checked working files, not the same recovery guarantees: AVC checks the owning source closure and retains a resumable lease and displaced files. This benchmark does not test concurrent edits, crash recovery, or remote operations.
+In the larger fixture, removing a redundant closure verification pass reduced the median save from 222 to 189 ms. A second run with the same method compared `96e3f8f` against a build that verifies each stored record's identity during decoding, then checks its place in the source graph without hashing it again:
+
+| Unchanged tracked assets | AVC `96e3f8f` | AVC with checked decoding | Git 2.56.1 |
+| --- | ---: | ---: | ---: |
+| 16 × 4 KiB | 196 (156–227) | 197 (159–216) | 49 (49–60) |
+| 16 × 4 MiB | 544 (537–552) | 415 (406–428) | 47 (46–54) |
+
+The smaller runs do not show a clear improvement. Git was substantially faster in both workloads. These commands produce the same checked working files, not the same recovery guarantees: AVC checks the owning source closure and retains a resumable lease and displaced files. These benchmarks do not test concurrent edits, crash recovery, or remote operations.
 
 ### Open a linked working directory
 

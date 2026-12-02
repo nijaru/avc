@@ -1,6 +1,6 @@
 use super::*;
 use crate::engine::{DecodedObject, GraphRecord, Limits, diff_verified_maps, verify_graph_records};
-use std::collections::btree_map::Entry as Slot;
+use std::{borrow::Borrow, collections::btree_map::Entry as Slot};
 
 /// Check the full retained union before trusting an equal tree or blob ID.
 /// Then load owning bytes only for the entries that will move. This engine
@@ -15,19 +15,61 @@ pub(super) fn retained_delta(
     let mut statement = repo
         .connection
         .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
-    let records = verify_retained_roots(&mut statement, roots, limits())?;
-    let mut changes = diff_verified_maps(before, after, MAX_FILES, |id| {
-        match records
+    let changes = verified_diff(roots, |id| read_record(&mut statement, id))?;
+    // Recheck even these bytes when reloading. A metadata proof is not a
+    // substitute for authenticating data handed to workspace materialization.
+    materialize(changes, |id| {
+        query_payload(&mut statement, id, |raw| {
+            Ok(DecodedObject::decode(id, raw)?)
+        })?
+        .ok_or(Error::MissingObject(id))
+    })
+}
+
+/// A shelf save has a checked base and an observed candidate in memory, but
+/// no durable rows for new objects yet. Use the same workspace bounds as
+/// resume, transferring the checked affected records without another copy.
+pub(super) fn captured_delta(
+    engine: Engine,
+    before: Id,
+    after: Id,
+) -> Result<(Engine, Vec<Difference>)> {
+    let changes = verified_diff([before, after], |id| {
+        engine
+            .admitted_object(id)
+            .map(GraphRecord::from)
+            .ok_or(Error::MissingObject(id))
+    })?;
+    let mut objects = engine.into_decoded_objects();
+    materialize(changes, |id| {
+        objects.remove(&id).ok_or(Error::MissingObject(id))
+    })
+}
+
+fn verified_diff<T: Borrow<Object>>(
+    [before, after]: [Id; 2],
+    read: impl FnMut(Id) -> Result<GraphRecord<T>>,
+) -> Result<Vec<Difference>> {
+    let records = verify_workspace_roots([before, after], limits(), read)?;
+    Ok(diff_verified_maps(
+        before,
+        after,
+        MAX_FILES,
+        |id| match records
             .get(&id)
             .ok_or(crate::Error::NeedObjects(id))?
             .object()
         {
             Some(Object::Map(node)) => Ok(node),
             _ => Err(crate::Error::Invalid("expected directory map".to_owned())),
-        }
-    })?;
-    drop(records);
+        },
+    )?)
+}
 
+fn materialize(
+    mut changes: Vec<Difference>,
+    mut read: impl FnMut(Id) -> Result<DecodedObject>,
+) -> Result<(Engine, Vec<Difference>)> {
     let entries = || {
         changes
             .iter()
@@ -36,15 +78,11 @@ pub(super) fn retained_delta(
     if entries().any(|entry| matches!(entry, Entry::Conflict(_))) {
         return Err(invalid("branch switch cannot move unresolved source"));
     }
-    // Recheck even these bytes when reloading. A metadata proof is not a
-    // substitute for authenticating data handed to workspace materialization.
     let affected = gather_closure(
         entries().filter_map(entry_ref),
         |id| {
-            query_payload(&mut statement, id, |raw| {
-                Ok((raw.len(), DecodedObject::decode(id, raw)?))
-            })?
-            .ok_or(Error::MissingObject(id))
+            let row = read(id)?;
+            Ok((row.encoded_len(), row))
         },
         |_, row| Ok(owning_refs(row.object())),
     )?;
@@ -53,12 +91,23 @@ pub(super) fn retained_delta(
     Ok((engine, changes))
 }
 
-fn verify_retained_roots(
-    statement: &mut rusqlite::Statement<'_>,
+fn read_record(statement: &mut rusqlite::Statement<'_>, id: Id) -> Result<GraphRecord<Object>> {
+    query_payload(statement, id, |raw| {
+        if id.kind == crate::BLOB_KIND {
+            Ok(GraphRecord::blob(id, raw)?)
+        } else {
+            Ok(DecodedObject::decode(id, raw)?.into())
+        }
+    })?
+    .ok_or(Error::MissingObject(id))
+}
+
+fn verify_workspace_roots<T: Borrow<Object>>(
     [before, after]: [Id; 2],
     bounds: Limits,
-) -> Result<BTreeMap<Id, GraphRecord<Object>>> {
-    let mut records = BTreeMap::<Id, GraphRecord<Object>>::new();
+    mut read: impl FnMut(Id) -> Result<GraphRecord<T>>,
+) -> Result<BTreeMap<Id, GraphRecord<T>>> {
+    let mut records = BTreeMap::<Id, GraphRecord<T>>::new();
     let mut metadata_remaining = bounds.bytes;
     // Each root pays for every owning record it reaches. Sharing saves row
     // reads and hashing, not either root's budget. The union can exceed one
@@ -69,19 +118,15 @@ fn verify_retained_roots(
             let row = match records.entry(id) {
                 Slot::Occupied(slot) => slot.into_mut(),
                 Slot::Vacant(_) if full => return Err(Error::Limit("closure objects")),
-                Slot::Vacant(slot) => slot.insert(
-                    query_payload(statement, id, |raw| {
-                        if id.kind == crate::BLOB_KIND {
-                            Ok(GraphRecord::blob(id, raw)?)
-                        } else {
-                            metadata_remaining = metadata_remaining
-                                .checked_sub(raw.len())
-                                .ok_or(Error::Limit("closure metadata bytes"))?;
-                            Ok(DecodedObject::decode(id, raw)?.into())
-                        }
-                    })?
-                    .ok_or(Error::MissingObject(id))?,
-                ),
+                Slot::Vacant(slot) => {
+                    let row = read(id)?;
+                    if id.kind != crate::BLOB_KIND {
+                        metadata_remaining = metadata_remaining
+                            .checked_sub(row.encoded_len())
+                            .ok_or(Error::Limit("closure metadata bytes"))?;
+                    }
+                    slot.insert(row)
+                }
             };
             Ok((
                 row.encoded_len(),
@@ -160,7 +205,9 @@ mod tests {
             objects: 5,
             bindings: 4,
         };
-        let mut verify = |roots, bounds| verify_retained_roots(&mut statement, roots, bounds);
+        let mut verify = |roots, bounds| {
+            verify_workspace_roots(roots, bounds, |id| read_record(&mut statement, id))
+        };
         let rows = verify([before, after], bounds).unwrap();
         assert!(union_bytes > bounds.bytes);
         assert_eq!(rows.len(), 5);
@@ -213,5 +260,21 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("verification bindings"), "{err}");
+
+        // Admission sees captured records not yet in the store. The same
+        // owning budgets apply to that view as to recovery's stored rows.
+        let admitted = verify_workspace_roots([after, before], bounds, |id| {
+            engine
+                .admitted_object(id)
+                .map(GraphRecord::from)
+                .ok_or(Error::MissingObject(id))
+        })
+        .unwrap();
+        assert!(admitted.keys().eq(rows.keys()));
+        let (captured, save) = captured_delta(engine, after, before).unwrap();
+        let (retained, resumed) = retained_delta(&repo, after, before).unwrap();
+        assert_eq!(save, resumed);
+        assert_eq!(captured.object_count(), 2);
+        assert!(captured.objects().eq(retained.objects()));
     }
 }

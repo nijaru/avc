@@ -216,44 +216,18 @@ pub(crate) fn observe_verified(
     paths: &[Vec<Vec<u8>>],
     mode: CaptureMode,
 ) -> Result<(Observation, BTreeSet<Id>)> {
-    observe_with_roots(engine, base, directory, paths, mode, |observed| [observed])
-}
-
-/// Observe a reversible move. Both orientations must fit the shared closure
-/// budget, so qualify the base and observation together in one pass.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn observe_reversible(
-    engine: &mut Engine,
-    base: Id,
-    directory: &Path,
-    paths: &[Vec<Vec<u8>>],
-    mode: CaptureMode,
-) -> Result<(Observation, BTreeSet<Id>)> {
-    observe_with_roots(engine, base, directory, paths, mode, |observed| {
-        [base, observed]
-    })
-}
-
-fn observe_with_roots<const N: usize>(
-    engine: &mut Engine,
-    base: Id,
-    directory: &Path,
-    paths: &[Vec<Vec<u8>>],
-    mode: CaptureMode,
-    roots: impl FnOnce(Id) -> [Id; N],
-) -> Result<(Observation, BTreeSet<Id>)> {
     validate_paths(paths, mode)?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use crate::repository::{MAX_OBJECT_BYTES, limits};
         let (observation, _) = unix::observe(engine, base, directory, paths, mode, false)?;
         let owning =
-            engine.verify_admitted_roots(roots(observation.root), limits(), MAX_OBJECT_BYTES)?;
+            engine.verify_admitted_roots([observation.root], limits(), MAX_OBJECT_BYTES)?;
         Ok((observation, owning))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = (engine, base, directory, paths, mode, roots);
+        let _ = (engine, base, directory, paths, mode);
         Err(crate::repository::Error::Invalid(
             "observation refused: unsupported platform (requires Linux or macOS dirfds)".into(),
         ))

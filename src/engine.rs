@@ -346,6 +346,10 @@ impl Engine {
         Ok(engine)
     }
 
+    pub(crate) fn into_decoded_objects(self) -> BTreeMap<Id, DecodedObject> {
+        self.objects
+    }
+
     /// Independently qualify the next root under the same limits, reusing
     /// canonical identity witnesses but not the previous root's verification.
     pub(crate) fn extend_decoded_closure(
@@ -1309,6 +1313,16 @@ impl<T: Borrow<Object>> From<DecodedObject<T>> for GraphRecord<T> {
             id: record.id,
             bytes: record.bytes,
             object: Some(record.object),
+        }
+    }
+}
+
+impl<'a, T: Borrow<Object>> From<&'a DecodedObject<T>> for GraphRecord<&'a Object> {
+    fn from(record: &'a DecodedObject<T>) -> Self {
+        Self {
+            id: record.id,
+            bytes: record.bytes,
+            object: Some(record.object()),
         }
     }
 }

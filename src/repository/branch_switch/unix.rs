@@ -1742,6 +1742,9 @@ fn prepare_move(
         .as_ref()
         .map_or([live_basis, to.root], |plan| plan.file_roots(live_basis));
     let (engine, changes) = match engine {
+        Some(engine) if matches!(shelf, Some(ShelfPlan::Save { .. })) => {
+            delta::captured_delta(engine, before_root, after_root)?
+        }
         Some(engine) => {
             let mut changes = engine.diff_with_limit(before_root, after_root, MAX_FILES)?;
             check_changes(&engine, &mut changes)?;

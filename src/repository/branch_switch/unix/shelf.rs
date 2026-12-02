@@ -106,7 +106,7 @@ pub(super) fn prepare_shelf(
         Request::Save(scope) => {
             let mut engine = ctx.repo.load_root(from.root)?;
             let retained: BTreeSet<_> = engine.objects().map(|(id, _)| id).collect();
-            let (observed, owning) = crate::capture::observe_reversible(
+            let (observed, owning) = crate::capture::observe_verified(
                 &mut engine,
                 from.root,
                 &ctx.directory,

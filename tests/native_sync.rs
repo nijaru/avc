@@ -681,6 +681,128 @@ fn explicit_pull_merge_uses_the_pinned_branch_and_keeps_the_editor_open() {
 }
 
 #[test]
+fn explicit_pull_rebase_replays_the_pinned_linear_suffix_in_place() {
+    use avc::repository::{Operation, Receipt};
+    use std::os::unix::fs::MetadataExt as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let holder = root.join("holder");
+    let peer = root.join("peer");
+    let editor = root.join("editor");
+    for path in [&holder, &peer] {
+        fs::create_dir(path).unwrap();
+        ok(path, &["--experimental", "init"]);
+    }
+    let base = commit(&peer, "base a");
+    ok(&peer, &["--experimental", "branch", "new", "main"]);
+    ok(&peer, &["--experimental", "push", "../holder"]);
+    ok(&root, &["--experimental", "clone", "holder", "editor"]);
+    let inode = fs::metadata(&editor).unwrap().ino();
+    let first = commit_file(&editor, "b", "first edit");
+    let last = commit_file(&editor, "b", "second edit");
+    let right = commit(&peer, "peer a");
+    ok(&peer, &["--experimental", "push", "../holder"]);
+    let repo = Repository::open(&editor).unwrap();
+    let incoming = "incoming/main".parse().unwrap();
+    refuse(
+        &editor,
+        &[
+            "--experimental",
+            "pull",
+            "../holder",
+            "--rebase",
+            "--merge",
+            "-m",
+            "both",
+        ],
+        "cannot be used with",
+    );
+    assert!(repo.reference(&incoming).unwrap().is_none());
+    let basis = Repository::pin_branch_advance(&editor).unwrap();
+    let flags = ["--experimental", "pull", "../holder", "--rebase"];
+    fs::write(editor.join("a"), b"overlapping edit").unwrap();
+    refuse(&editor, &flags, "differs");
+    assert_eq!(repo.reference(&incoming).unwrap().unwrap().revision, right);
+    assert_eq!(repo.status().unwrap().revision, Some(last));
+    assert!(Repository::pending_switch(&editor).unwrap().is_none());
+    assert_eq!(fs::read(editor.join("a")).unwrap(), b"overlapping edit");
+    fs::write(editor.join("a"), b"base a").unwrap();
+    fs::write(editor.join("b"), b"uncommitted tracked edit").unwrap();
+    ok(&editor, &["--experimental", "branch", "new", "other"]);
+    let wrong_key = "local-00000000000000000000000000000027";
+    assert!(
+        Repository::replay_pinned_branch(&editor, right, wrong_key, &basis)
+            .unwrap_err()
+            .to_string()
+            .contains("changed during fetch")
+    );
+    assert_eq!(repo.status().unwrap().revision, Some(last));
+    assert!(repo.receipt(wrong_key).unwrap().is_none());
+    ok(&editor, &["--experimental", "branch", "switch", "main"]);
+    let basis = Repository::pin_branch_advance(&editor).unwrap();
+    let output = ok(&editor, &flags);
+    let key = output
+        .lines()
+        .find(|line| line.contains("operation=restack-here"))
+        .unwrap()
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("request="))
+        .unwrap();
+    let Receipt::Selection(receipt) = repo.receipt(key).unwrap().unwrap() else {
+        panic!()
+    };
+    let Operation::RestackHere {
+        base: old_base,
+        onto,
+        rewrites,
+        preparation: None,
+        ..
+    } = &receipt.operation
+    else {
+        panic!()
+    };
+    assert_eq!((*old_base, *onto), (base, right));
+    assert_eq!(
+        rewrites.iter().map(|pair| pair.before).collect::<Vec<_>>(),
+        [first, last]
+    );
+    let mut parent = right;
+    for pair in rewrites {
+        let old = repo.revision(pair.before).unwrap();
+        let mut new = repo.revision(pair.after).unwrap();
+        assert_eq!(new.parents, [parent]);
+        parent = pair.after;
+        new.root = old.root;
+        new.parents.clone_from(&old.parents);
+        assert_eq!(old, new);
+    }
+    assert_eq!(repo.status().unwrap().revision, Some(parent));
+    assert_eq!(
+        Repository::replay_pinned_branch(&editor, right, key, &basis).unwrap(),
+        Some(receipt)
+    );
+    assert!(matches!(
+        Repository::replay_pinned_branch(&editor, base, key, &basis),
+        Err(avc::repository::Error::RequestKeyReuse(_))
+    ));
+    assert_eq!(fs::metadata(&editor).unwrap().ino(), inode);
+    assert_eq!(fs::read(editor.join("a")).unwrap(), b"peer a");
+    assert_eq!(
+        fs::read(editor.join("b")).unwrap(),
+        b"uncommitted tracked edit"
+    );
+    assert!(ok(&editor, &flags).contains("already contains"));
+    ok(&editor, &["--experimental", "push", "../holder"]);
+    assert!(ok(&peer, &flags).contains("operation=branch-advance"));
+    assert_eq!(fs::read(peer.join("b")).unwrap(), b"second edit");
+    assert_eq!(
+        Repository::open(&peer).unwrap().status().unwrap().revision,
+        Some(parent)
+    );
+}
+
+#[test]
 fn restack_unpublished_history_in_the_editor_after_a_diverged_pull() {
     use avc::repository::{Operation, Receipt, RevisionRewrite};
     use std::os::unix::fs::MetadataExt as _;
@@ -744,7 +866,25 @@ fn restack_unpublished_history_in_the_editor_after_a_diverged_pull() {
         .unwrap();
     assert_eq!(fetched_again.revision, retained.revision);
     assert_eq!(fetched_again.generation, retained.generation + 1);
-    let retained = fetched_again;
+    refuse(
+        &colleague,
+        &["--experimental", "pull", "../holder", "--rebase"],
+        &format!(
+            "would conflict when replaying {last}; use avc --experimental restack --here --prepare --base {base} --onto {conflict}"
+        ),
+    );
+    assert_eq!(repo.branch_context().unwrap(), before);
+    assert!(Repository::pending_switch(&colleague).unwrap().is_none());
+    assert_eq!(
+        fs::read(colleague.join("b")).unwrap(),
+        b"last unpublished\0"
+    );
+    let retained = repo
+        .reference(&"incoming/main".parse().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.revision, conflict);
+    assert_eq!(retained.generation, fetched_again.generation + 1);
     let generation = before.0.generation.to_string();
     let key = "local-00000000000000000000000000000025";
     let base_arg = base.to_string();

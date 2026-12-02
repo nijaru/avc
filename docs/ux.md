@@ -326,6 +326,8 @@ avc --experimental restack --here --base OLD_REVISION --onto NEW_PARENT
 
 Use this to replay unpublished work after a divergent pull. Choose the exact common revision to exclude and the exact incoming revision to replay onto. It requires an attached branch and accepts up to 64 native revisions. It stops before writing if the new parent equals the old base or a changed path has an obstructing live edit. Paths outside the resulting file changes stay untouched. The branch moves only when the workspace update completes, and nothing is pushed.
 
+If you want to fetch and replay in one command, use `avc --experimental pull --rebase`. It finds the unique common ancestor of the exact fetched and local tips. It does not replay anything if the local branch can fast-forward or already contains the incoming revision. Use it only for unpublished work; AVC cannot check copies on other peers.
+
 If the replay reports a conflict, save the first unresolved step without touching live files:
 
 ```sh

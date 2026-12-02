@@ -228,12 +228,10 @@ fn switch_child() {
             .repo
             .frozen_branch_tip(&"topic".parse().unwrap())
             .unwrap();
-        let base = ctx
-            .repo
-            .revision(ctx.repo.status().unwrap().revision.unwrap())
+        let pin = pin_pull(&ctx).unwrap();
+        prepare_integration(&mut ctx, onto, KEY, Integration::Replay(&pin))
             .unwrap()
-            .parents[0];
-        prepare_restack(&mut ctx, base, onto, None, KEY).unwrap()
+            .unwrap()
     } else if point == "replacement-exchanged" {
         let tip = ctx
             .repo
@@ -1468,7 +1466,7 @@ fn applying_a_shelf_after_advancing_resumes_the_checked_candidate() {
 }
 
 #[test]
-fn interrupted_native_restack_keeps_the_old_tip_until_resume() {
+fn interrupted_native_pull_replay_keeps_the_old_tip_until_resume() {
     let seed = Seed::new();
     let mut repo = Repository::open(&seed.project).unwrap();
     fs::write(seed.project.join("local"), b"local").unwrap();
@@ -1478,6 +1476,7 @@ fn interrupted_native_restack_keeps_the_old_tip_until_resume() {
         .unwrap()
         .after;
     let (base, onto) = (seed.from.revision.unwrap(), seed.to.revision.unwrap());
+    let pin = Repository::pin_branch_advance(&seed.project).unwrap();
     seed.simulate_exit("restack-exchanged");
     assert_eq!(repo.status().unwrap(), before);
     assert!(repo.receipt(KEY).unwrap().is_none());
@@ -1505,6 +1504,10 @@ fn interrupted_native_restack_keeps_the_old_tip_until_resume() {
     assert_eq!(
         Repository::restack_here(&seed.project, base, onto, Some(before.generation), KEY).unwrap(),
         receipt
+    );
+    assert_eq!(
+        Repository::replay_pinned_branch(&seed.project, onto, KEY, &pin).unwrap(),
+        Some(receipt)
     );
 }
 

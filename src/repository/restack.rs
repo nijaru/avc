@@ -398,7 +398,7 @@ impl Repository {
                     }
                     ReplayMode::Here => {
                         return Err(invalid(&format!(
-                            "restack --here would conflict when replaying {before}; add --prepare to resolve it without changing live files"
+                            "would conflict when replaying {before}; use avc --experimental restack --here --prepare --base {base} --onto {onto} to resolve it without changing live files"
                         )));
                     }
                     ReplayMode::Checkpoint(_) => {

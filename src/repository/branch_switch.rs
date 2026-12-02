@@ -421,7 +421,7 @@ impl Repository {
         key: &str,
     ) -> Result<Option<SelectionReceipt>> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        return unix::advance_native(project, revision, key, None, None);
+        return unix::advance_native(project, revision, key, unix::Integration::FastForward(None));
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (project, revision, key);
@@ -510,7 +510,12 @@ impl Repository {
         basis: &BranchAdvanceBasis,
     ) -> Result<Option<SelectionReceipt>> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        return unix::advance_native(project, revision, key, Some(basis), None);
+        return unix::advance_native(
+            project,
+            revision,
+            key,
+            unix::Integration::FastForward(Some(basis)),
+        );
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (project, revision, key, basis);
@@ -529,11 +534,37 @@ impl Repository {
         basis: &BranchAdvanceBasis,
     ) -> Result<Option<SelectionReceipt>> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        return unix::advance_native(project, revision, key, Some(basis), Some((author, message)));
+        return unix::advance_native(
+            project,
+            revision,
+            key,
+            unix::Integration::Merge {
+                basis,
+                author,
+                message,
+            },
+        );
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (project, revision, author, message, key, basis);
             Err(invalid("pull with merge requires Linux or macOS"))
+        }
+    }
+
+    /// Fast-forward the pinned branch, or replay its linear suffix on the
+    /// exact fetched revision. The caller must not use this to rewrite shared work.
+    pub fn replay_pinned_branch(
+        project: &Path,
+        revision: Id,
+        key: &str,
+        basis: &BranchAdvanceBasis,
+    ) -> Result<Option<SelectionReceipt>> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::advance_native(project, revision, key, unix::Integration::Replay(basis));
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (project, revision, key, basis);
+            Err(invalid("pull with rebase requires Linux or macOS"))
         }
     }
 

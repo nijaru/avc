@@ -125,7 +125,7 @@ struct NativeFetch {
     #[usage(long)]
     tls_config: Option<PathBuf>,
 }
-/// Fetch and fast-forward the branch you're working on, or merge explicitly.
+/// Fetch and fast-forward the branch you're working on, or integrate explicitly.
 #[derive(Args)]
 struct NativePull {
     /// Explicit peer path or endpoint. Omit to use the configured peer.
@@ -141,6 +141,9 @@ struct NativePull {
     /// Merge cleanly divergent history instead of stopping after fetch.
     #[usage(long, requires("--message"))]
     merge: bool,
+    /// Replay your unpublished linear commits on the fetched tip if histories diverged.
+    #[usage(long, conflicts("--merge"))]
+    rebase: bool,
     /// Message to use if a merge revision is needed.
     #[usage(short, long, requires("--merge"))]
     message: Option<String>,
@@ -2268,6 +2271,8 @@ fn native_pull(project: &Path, args: &NativePull) -> Result<()> {
     let revision = fetched.after.revision;
     let moved = if let Some((author, message)) = &merge {
         Repository::merge_pinned_branch(project, revision, author, message, &key, &basis)
+    } else if args.rebase {
+        Repository::replay_pinned_branch(project, revision, &key, &basis)
     } else {
         Repository::advance_pinned_branch(project, revision, &key, &basis)
     };

@@ -180,11 +180,8 @@ fn require_pull_basis(
     from: Selection,
     branch: Option<&BranchName>,
 ) -> Result<()> {
-    if ctx.physical_scope().as_flattened() != pin.physical
-        || ctx.repo.worktree != pin.worktree
-        || branch != Some(&pin.branch)
-        || from != pin.from
-    {
+    require_pull_worktree(ctx, pin)?;
+    if branch != Some(&pin.branch) || from != pin.from {
         return Err(invalid(
             "the branch or working directory changed during fetch; no branch advance was attempted",
         ));
@@ -192,18 +189,51 @@ fn require_pull_basis(
     Ok(())
 }
 
+fn require_pull_worktree(ctx: &Context, pin: &BranchAdvanceBasis) -> Result<()> {
+    if ctx.physical_scope().as_flattened() != pin.physical || ctx.repo.worktree != pin.worktree {
+        return Err(invalid("the working directory changed during fetch"));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Integration<'a> {
+    FastForward(Option<&'a BranchAdvanceBasis>),
+    Merge {
+        basis: &'a BranchAdvanceBasis,
+        author: &'a str,
+        message: &'a str,
+    },
+    Replay(&'a BranchAdvanceBasis),
+}
+
+impl<'a> Integration<'a> {
+    fn basis(self) -> Option<&'a BranchAdvanceBasis> {
+        match self {
+            Self::FastForward(basis) => basis,
+            Self::Merge { basis, .. } | Self::Replay(basis) => Some(basis),
+        }
+    }
+}
+
 pub(super) fn advance_native(
     project: &Path,
     revision: Id,
     key: &str,
-    basis: Option<&BranchAdvanceBasis>,
-    merge: Option<(&str, &str)>,
+    integration: Integration<'_>,
 ) -> Result<Option<SelectionReceipt>> {
     check_key(key)?;
-    if let Some((author, message)) = merge {
+    if let Integration::Merge {
+        author, message, ..
+    } = integration
+    {
         history::validate_authoring(author, message)?;
     }
+    let basis = integration.basis();
     let mut ctx = Context::open(project)?;
+    if let Some(pin) = basis {
+        require_pull_worktree(&ctx, pin)?;
+    }
     if let Some(prior) = ctx.repo.selection_receipt(key)? {
         if matches!(&prior.operation, Operation::BranchAdvance { name }
             if basis.is_none_or(|pin| pin.branch == *name && pin.from == prior.before))
@@ -211,22 +241,67 @@ pub(super) fn advance_native(
         {
             return Ok(Some(prior));
         }
-        if let Some((author, message)) = merge
-            && matches_merge_receipt(&ctx, &prior, revision, author, message, basis)?
-        {
+        let matches = match integration {
+            Integration::FastForward(_) => false,
+            Integration::Merge {
+                author, message, ..
+            } => matches_merge_receipt(&ctx, &prior, revision, author, message, basis)?,
+            Integration::Replay(pin) => match &prior.operation {
+                Operation::RestackHere {
+                    branch,
+                    base,
+                    onto,
+                    preparation: None,
+                    ..
+                } if pin.branch == *branch && pin.from == prior.before && *onto == revision => {
+                    *base
+                        == ctx
+                            .repo
+                            .merge_base(switch_revision(pin.from)?, revision)?
+                            .revision
+                }
+                _ => false,
+            },
+        };
+        if matches {
             return Ok(Some(prior));
         }
         return Err(Error::RequestKeyReuse(key.to_owned()));
     }
-    let prepared = match (prepare_native(&mut ctx, revision, key, basis), merge) {
-        (Err(Error::NotFastForward), Some((author, message))) => {
-            prepare_merge(&mut ctx, revision, author, message, key, basis)?
-        }
-        (result, _) => result?,
-    };
-    prepared
+    prepare_integration(&mut ctx, revision, key, integration)?
         .map(|prepared| prepared.apply(&mut ctx))
         .transpose()
+}
+
+fn prepare_integration(
+    ctx: &mut Context,
+    revision: Id,
+    key: &str,
+    integration: Integration<'_>,
+) -> Result<Option<Prepared>> {
+    match (
+        prepare_native(ctx, revision, key, integration.basis()),
+        integration,
+    ) {
+        (
+            Err(Error::NotFastForward),
+            Integration::Merge {
+                basis,
+                author,
+                message,
+            },
+        ) => prepare_merge(ctx, revision, author, message, key, Some(basis)),
+        (Err(Error::NotFastForward), Integration::Replay(pin)) => {
+            let (from, target) = restack_basis(&ctx.repo, None)?;
+            require_pull_basis(ctx, pin, from, Some(&target))?;
+            let base = ctx
+                .repo
+                .merge_base(switch_revision(from)?, revision)?
+                .revision;
+            restack_at(ctx, from, target, base, revision, key).map(Some)
+        }
+        (result, _) => result,
+    }
 }
 
 fn prepare_native(
@@ -313,6 +388,17 @@ fn prepare_restack(
     key: &str,
 ) -> Result<Prepared> {
     let (from, target) = restack_basis(&ctx.repo, expected_generation)?;
+    restack_at(ctx, from, target, base, onto, key)
+}
+
+fn restack_at(
+    ctx: &mut Context,
+    from: Selection,
+    target: BranchName,
+    base: Id,
+    onto: Id,
+    key: &str,
+) -> Result<Prepared> {
     let replay = ctx
         .repo
         .prepare_restack_here(switch_revision(from)?, base, onto)?;

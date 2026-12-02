@@ -1,5 +1,8 @@
 use super::*;
-use crate::engine::{DecodedObject, GraphRecord, Limits, diff_verified_maps, verify_graph_records};
+use crate::engine::{
+    DecodedObject, GraphRecord, Limits, MergeBudget, Merged, diff_verified_maps,
+    merge_graph_records, verify_graph_records,
+};
 use std::{borrow::Borrow, collections::btree_map::Entry as Slot};
 
 /// Check the full retained union before trusting an equal tree or blob ID.
@@ -18,12 +21,99 @@ pub(super) fn retained_delta(
     let changes = verified_diff(roots, |id| read_graph_record(&mut statement, id))?;
     // Recheck even these bytes when reloading. A metadata proof is not a
     // substitute for authenticating data handed to workspace materialization.
-    materialize(changes, |id| {
-        query_payload(&mut statement, id, |raw| {
-            Ok(DecodedObject::decode(id, raw)?)
-        })?
+    materialize(changes, |id| read_decoded(&mut statement, id))
+}
+
+fn read_decoded(statement: &mut rusqlite::Statement<'_>, id: Id) -> Result<DecodedObject> {
+    query_payload(statement, id, |raw| Ok(DecodedObject::decode(id, raw)?))?
         .ok_or(Error::MissingObject(id))
+}
+
+pub(super) struct ComposedShelf {
+    pub merged: Merged,
+    before: Id,
+    bounds: Limits,
+    retained: BTreeMap<Id, GraphRecord<Object>>,
+    generated: BTreeMap<Id, DecodedObject>,
+}
+
+pub(super) fn compose_shelf(
+    repo: &Repository,
+    roots: [Id; 3],
+    bounds: Limits,
+) -> Result<ComposedShelf> {
+    repo.ensure_idle()?;
+    let mut statement = repo
+        .connection
+        .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
+    let retained = workspace_inventory(roots, bounds, |id| read_graph_record(&mut statement, id))?;
+    // No generated overlay is available while authenticating retained inputs.
+    let (merged, generated) = merge_graph_records(
+        roots,
+        &retained,
+        bounds,
+        MAX_OBJECT_BYTES,
+        MergeBudget::default(),
+        |id| read_decoded(&mut statement, id),
+    )?;
+    Ok(ComposedShelf {
+        merged,
+        before: roots[1],
+        bounds,
+        retained,
+        generated,
     })
+}
+
+pub(super) struct ShelfMove {
+    pub root: Id,
+    pub engine: Engine,
+    pub changes: Vec<Difference>,
+    pub records: Vec<(Id, Vec<u8>)>,
+}
+
+impl ComposedShelf {
+    pub(super) fn for_move(self, repo: &Repository) -> Result<ShelfMove> {
+        let Self {
+            merged: Merged { root: after, .. },
+            before,
+            bounds,
+            retained,
+            mut generated,
+        } = self;
+        let records = verify_workspace_roots([before, after], bounds, |id| {
+            retained
+                .get(&id)
+                .map(GraphRecord::as_ref)
+                .or_else(|| generated.get(&id).map(GraphRecord::from))
+                .ok_or(Error::MissingObject(id))
+        })?;
+        if records.keys().any(|id| id.kind == crate::CONFLICT_KIND) {
+            return Err(invalid("shelf source contains unresolved conflicts"));
+        }
+        let changes = diff_inventory(before, after, &records)?;
+        let new_records = generated
+            .iter()
+            .filter(|(id, _)| records.contains_key(id))
+            .map(|(&id, row)| Ok((id, encode_bounded(row.object())?)))
+            .collect::<Result<_>>()?;
+        drop(records);
+        drop(retained);
+        let records = repo.prepare_objects(new_records)?;
+        let mut statement = repo
+            .connection
+            .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
+        let (engine, changes) = materialize(changes, |id| match generated.remove(&id) {
+            Some(row) => Ok(row),
+            None => read_decoded(&mut statement, id),
+        })?;
+        Ok(ShelfMove {
+            root: after,
+            engine,
+            changes,
+            records,
+        })
+    }
 }
 
 /// A shelf save has a checked base and an observed candidate in memory, but
@@ -51,6 +141,14 @@ fn verified_diff<T: Borrow<Object>>(
     read: impl FnMut(Id) -> Result<GraphRecord<T>>,
 ) -> Result<Vec<Difference>> {
     let records = verify_workspace_roots([before, after], limits(), read)?;
+    diff_inventory(before, after, &records)
+}
+
+fn diff_inventory<T: Borrow<Object>>(
+    before: Id,
+    after: Id,
+    records: &BTreeMap<Id, GraphRecord<T>>,
+) -> Result<Vec<Difference>> {
     Ok(diff_verified_maps(
         before,
         after,
@@ -92,7 +190,34 @@ fn materialize(
 }
 
 fn verify_workspace_roots<T: Borrow<Object>>(
-    [before, after]: [Id; 2],
+    roots: [Id; 2],
+    bounds: Limits,
+    read: impl FnMut(Id) -> Result<GraphRecord<T>>,
+) -> Result<BTreeMap<Id, GraphRecord<T>>> {
+    let records = workspace_inventory(roots, bounds, read)?;
+    // Contextual verification charges one aggregate binding and object budget.
+    // Per-root accounting already bounded the distinct bytes by their sum.
+    let union_bounds = Limits {
+        bytes: bounds
+            .bytes
+            .checked_mul(2)
+            .ok_or(Error::Limit("closure bytes"))?,
+        ..bounds
+    };
+    let reached = verify_graph_records(roots, union_bounds, MAX_OBJECT_BYTES, |id| {
+        records
+            .get(&id)
+            .map(GraphRecord::as_ref)
+            .ok_or(Error::MissingObject(id))
+    })?;
+    if reached.len() != records.len() {
+        return Err(invalid("surplus objects in decoded closure"));
+    }
+    Ok(records)
+}
+
+fn workspace_inventory<T: Borrow<Object>, const N: usize>(
+    roots: [Id; N],
     bounds: Limits,
     mut read: impl FnMut(Id) -> Result<GraphRecord<T>>,
 ) -> Result<BTreeMap<Id, GraphRecord<T>>> {
@@ -101,7 +226,10 @@ fn verify_workspace_roots<T: Borrow<Object>>(
     // Each root pays for every owning record it reaches. Sharing saves row
     // reads and hashing, not either root's budget. The union can exceed one
     // root's byte cap because we retain no blob payloads in this inventory.
-    for root in std::iter::once(before).chain((before != after).then_some(after)) {
+    for (i, &root) in roots.iter().enumerate() {
+        if roots[..i].contains(&root) {
+            continue;
+        }
         walk_closure([root], bounds.bytes, |id| {
             let full = records.len() == bounds.objects;
             let row = match records.entry(id) {
@@ -123,30 +251,162 @@ fn verify_workspace_roots<T: Borrow<Object>>(
             ))
         })?;
     }
-    // Contextual verification still charges one aggregate binding and object
-    // budget. Per-root accounting already bounded the distinct bytes by sum.
-    let union_bounds = Limits {
-        bytes: bounds
-            .bytes
-            .checked_mul(2)
-            .ok_or(Error::Limit("closure bytes"))?,
-        ..bounds
-    };
-    let reached = verify_graph_records([before, after], union_bounds, MAX_OBJECT_BYTES, |id| {
-        records
-            .get(&id)
-            .map(GraphRecord::as_ref)
-            .ok_or(Error::MissingObject(id))
-    })?;
-    if reached.len() != records.len() {
-        return Err(invalid("surplus objects in decoded closure"));
-    }
     Ok(records)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn files(engine: &mut Engine, values: &[(&[u8], Id)]) -> Id {
+        engine
+            .directory(
+                values
+                    .iter()
+                    .map(|&(name, blob)| {
+                        (
+                            name.to_vec(),
+                            Entry::File {
+                                blob,
+                                executable: false,
+                            },
+                        )
+                    })
+                    .collect(),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn descendant_shelf_charges_each_input_and_candidate_separately() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut repo = Repository::init(dir.path()).unwrap();
+        let mut engine = Engine::new();
+        let kept = engine.blob(vec![1; 512]).unwrap();
+        let a = engine.blob(vec![2; 256]).unwrap();
+        let b = engine.blob(vec![3; 256]).unwrap();
+        let new_a = engine.blob(vec![4; 384]).unwrap();
+        let new_b = engine.blob(vec![5; 384]).unwrap();
+        let base = files(&mut engine, &[(b"kept", kept), (b"a", a), (b"b", b)]);
+        let left = files(&mut engine, &[(b"kept", kept), (b"a", a), (b"b", new_b)]);
+        let shelf = files(&mut engine, &[(b"kept", kept), (b"a", new_a), (b"b", b)]);
+        let expected = engine
+            .merge(base, left, shelf, MergeBudget::default())
+            .unwrap();
+        let size = |id| engine.admitted_object(id).unwrap().encoded_len();
+        let inputs_bytes = 512 + 256 + 384 + size(left);
+        let candidate_bytes = 512 + 384 + 384 + size(expected.root);
+        let union_bytes = 512 + 256 + 256 + 384 + 384 + size(base) + size(left) + size(shelf);
+        assert!(inputs_bytes < candidate_bytes && candidate_bytes < union_bytes);
+        let mut generation = 0;
+        for root in [base, left, shelf] {
+            generation = repo
+                .commit_source(&engine, root, generation, &format!("fixture-{generation}"))
+                .unwrap()
+                .after
+                .generation;
+        }
+        let bounds = Limits {
+            bytes: inputs_bytes,
+            ..limits()
+        };
+        let roots = [base, left, shelf];
+        let smaller = compose_shelf(&repo, roots, bounds).unwrap();
+        assert_eq!(smaller.merged, expected);
+        assert!(matches!(
+            smaller.for_move(&repo),
+            Err(Error::Limit("closure bytes"))
+        ));
+        assert!(matches!(
+            compose_shelf(
+                &repo,
+                roots,
+                Limits {
+                    bytes: inputs_bytes - 1,
+                    ..bounds
+                }
+            ),
+            Err(Error::Limit("closure bytes"))
+        ));
+        let composed = compose_shelf(
+            &repo,
+            roots,
+            Limits {
+                bytes: candidate_bytes,
+                ..bounds
+            },
+        )
+        .unwrap();
+        let prepared = composed.for_move(&repo).unwrap();
+        assert_eq!(prepared.root, expected.root);
+        assert_eq!(prepared.changes, engine.diff(left, expected.root).unwrap());
+        assert_eq!(prepared.engine.object_count(), 2);
+        assert_eq!(prepared.records.len(), 1);
+        assert_eq!(prepared.records[0].0, expected.root);
+    }
+
+    #[test]
+    fn metadata_merge_reloads_only_overlapping_blob_inputs_and_matches_eager_merge() {
+        let mut engine = Engine::new();
+        let kept = engine.blob(vec![0; 512]).unwrap();
+        let a = engine.blob(b"first\nsecond\nthird\n".to_vec()).unwrap();
+        let l = engine.blob(b"FIRST\nsecond\nthird\n".to_vec()).unwrap();
+        let right_clean = engine.blob(b"first\nsecond\nTHIRD\n".to_vec()).unwrap();
+        let right_conflict = engine.blob(b"First\nsecond\nthird\n".to_vec()).unwrap();
+        let base = files(&mut engine, &[(b"kept", kept), (b"a", a)]);
+        let left = files(&mut engine, &[(b"kept", kept), (b"a", l)]);
+        for (r, conflict) in [(right_clean, false), (right_conflict, true)] {
+            let right = files(&mut engine, &[(b"kept", kept), (b"a", r)]);
+            let roots = [base, left, right];
+            let expected = engine
+                .merge(base, left, right, MergeBudget::default())
+                .unwrap();
+            let retained = workspace_inventory(roots, limits(), |id| match engine.object(id)? {
+                Object::Blob(bytes) => Ok(GraphRecord::blob(id, bytes)?),
+                _ => Ok(engine.admitted_object(id).unwrap().into()),
+            })
+            .unwrap();
+            let mut reads = Vec::new();
+            let (merged, staged) = merge_graph_records(
+                roots,
+                &retained,
+                limits(),
+                MAX_OBJECT_BYTES,
+                MergeBudget::default(),
+                |id| {
+                    reads.push(id);
+                    Ok::<_, Error>(DecodedObject::decode(id, &engine.object(id)?.encode()?)?)
+                },
+            )
+            .unwrap();
+            assert_eq!(reads, [a, l, r]);
+            assert_eq!(merged, expected);
+            assert_eq!(merged.unresolved, conflict);
+            assert!(
+                staged
+                    .iter()
+                    .all(|(&id, row)| row.object() == engine.object(id).unwrap())
+            );
+            let error = merge_graph_records(
+                roots,
+                &retained,
+                limits(),
+                MAX_OBJECT_BYTES,
+                MergeBudget::default(),
+                |_| {
+                    Ok::<_, Error>(DecodedObject::decode(
+                        kept,
+                        &engine.object(kept)?.encode()?,
+                    )?)
+                },
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("merge blob does not match"),
+                "{error}"
+            );
+        }
+    }
 
     #[test]
     fn retained_inventory_limits_each_root_and_keeps_shared_work_bounded() {

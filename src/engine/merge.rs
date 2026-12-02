@@ -107,13 +107,51 @@ impl Engine {
 
     /// Pure source composition. Limit/missing-object failures return no root;
     /// callers must separately retain input roots in their durability domain.
-    pub fn merge(
+    pub fn merge(&mut self, base: Id, left: Id, right: Id, budget: MergeBudget) -> Result<Merged> {
+        self.merge_source(base, left, right, budget)
+    }
+}
+
+fn blob_bytes(object: &Object) -> Result<&[u8]> {
+    match object {
+        Object::Blob(bytes) => Ok(bytes),
+        _ => Err(invalid("file blob kind")),
+    }
+}
+
+impl MergeSource<Error> for Engine {
+    fn merge_text(
+        &mut self,
+        [base, left, right]: [Id; 3],
+        budget: text::Budget,
+    ) -> Result<text::Outcome> {
+        Ok(text::merge(
+            blob_bytes(self.object(base)?)?,
+            blob_bytes(self.object(left)?)?,
+            blob_bytes(self.object(right)?)?,
+            budget,
+        ))
+    }
+}
+
+trait MergeSource<E: From<Error>>: Structure {
+    fn store_merged_blob(&mut self, bytes: Vec<u8>) -> std::result::Result<Id, E> {
+        Ok(self.store(Object::Blob(bytes))?)
+    }
+
+    fn merge_text(
+        &mut self,
+        ids: [Id; 3],
+        budget: text::Budget,
+    ) -> std::result::Result<text::Outcome, E>;
+
+    fn merge_source(
         &mut self,
         base: Id,
         left: Id,
         right: Id,
         mut budget: MergeBudget,
-    ) -> Result<Merged> {
+    ) -> std::result::Result<Merged, E> {
         self.root(base)?;
         self.root(left)?;
         self.root(right)?;
@@ -126,7 +164,7 @@ impl Engine {
         )?;
         let root = match value {
             Entry::Directory(id) | Entry::Conflict(id) => id,
-            _ => return Err(invalid("merge produced non-source root")),
+            _ => return Err(invalid("merge produced non-source root").into()),
         };
         Ok(Merged {
             root,
@@ -141,7 +179,7 @@ impl Engine {
         right: Entry,
         root: bool,
         budget: &mut MergeBudget,
-    ) -> Result<Entry> {
+    ) -> std::result::Result<Entry, E> {
         if left == right {
             return Ok(left);
         }
@@ -152,10 +190,10 @@ impl Engine {
             return Ok(left);
         }
         if let Entry::Conflict(id) = base {
-            return Err(Error::UnresolvedBase(id));
+            return Err(Error::UnresolvedBase(id).into());
         }
         if budget.paths == 0 {
-            return Err(Error::Limit("merge paths"));
+            return Err(Error::Limit("merge paths").into());
         }
         budget.paths -= 1;
         if let (Entry::Directory(left_id), Entry::Directory(right_id)) = (&left, &right)
@@ -164,7 +202,7 @@ impl Engine {
             let base_id = if let Entry::Directory(id) = base {
                 id
             } else {
-                self.empty()?
+                self.empty_map()?
             };
             let mut changed = Vec::new();
             self.diff_views(
@@ -183,7 +221,7 @@ impl Engine {
             )?;
             let keys: BTreeSet<_> = changed.into_iter().map(|(key, _, _)| key).collect();
             if keys.len() > budget.paths {
-                return Err(Error::Limit("merge changed paths"));
+                return Err(Error::Limit("merge changed paths").into());
             }
             budget.paths -= keys.len();
             let mut merged = base_id;
@@ -220,19 +258,10 @@ impl Engine {
             } else if l == b {
                 Some(*r)
             } else {
-                let Object::Blob(b) = self.object(*b)? else {
-                    return Err(invalid("file blob kind"));
-                };
-                let Object::Blob(l) = self.object(*l)? else {
-                    return Err(invalid("file blob kind"));
-                };
-                let Object::Blob(r) = self.object(*r)? else {
-                    return Err(invalid("file blob kind"));
-                };
-                match text::merge(b, l, r, budget.text) {
-                    text::Outcome::Clean(bytes) => Some(self.blob(bytes)?),
+                match self.merge_text([*b, *l, *r], budget.text)? {
+                    text::Outcome::Clean(bytes) => Some(self.store_merged_blob(bytes)?),
                     text::Outcome::Conflict => None,
-                    text::Outcome::Pending(reason) => return Err(Error::Limit(reason)),
+                    text::Outcome::Pending(reason) => return Err(Error::Limit(reason).into()),
                 }
             };
             if let Some(blob) = blob {
@@ -240,7 +269,7 @@ impl Engine {
             }
             // The boolean mode is already resolved. Preserve exact content
             // alternatives with that same resolved mode on every signed term.
-            return self.signed_value(
+            return Ok(self.signed_value(
                 &[
                     (
                         Entry::File {
@@ -265,9 +294,9 @@ impl Engine {
                     ),
                 ],
                 root,
-            );
+            )?);
         }
-        self.signed_value(&[(left, 1), (right, 1), (base, -1)], root)
+        Ok(self.signed_value(&[(left, 1), (right, 1), (base, -1)], root)?)
     }
 
     /// Normalize only exact signed terms. This is not the lossy same-change
@@ -326,10 +355,174 @@ impl Engine {
             positive,
             negative,
         }))?;
-        self.roots.insert(id, bounds);
+        self.summaries_mut().roots.insert(id, bounds);
         Ok(Entry::Conflict(id))
     }
 }
+/// Merge a fully verified metadata inventory. Unchanged blobs never enter the
+/// scratch graph; at most three input payloads are read for one text merge.
+/// The caller still needs to qualify the result's owning closure before use.
+#[cfg(unix)]
+pub(crate) fn merge_graph_records<T: Borrow<Object>, E: From<Error>>(
+    [base, left, right]: [Id; 3],
+    records: &BTreeMap<Id, GraphRecord<T>>,
+    limits: Limits,
+    max_object_bytes: usize,
+    budget: MergeBudget,
+    read_blob: impl FnMut(Id) -> VerifyResult<DecodedObject, E>,
+) -> VerifyResult<(Merged, BTreeMap<Id, DecodedObject>), E> {
+    let union = Limits {
+        bytes: limits
+            .bytes
+            .checked_mul(3)
+            .ok_or(Error::Limit("closure bytes"))?,
+        ..limits
+    };
+    let (visited, summaries) =
+        check_graph_records([base, left, right], union, max_object_bytes, |id| {
+            records
+                .get(&id)
+                .map(GraphRecord::as_ref)
+                .ok_or(Error::NeedObjects(id))
+        })?;
+    if visited.len() != records.len() {
+        return Err(invalid("surplus objects in merge inventory").into());
+    }
+    let mut view = MergeView {
+        records,
+        summaries,
+        generated: BTreeMap::new(),
+        remaining_bytes: limits.bytes,
+        max_generated: limits.objects,
+        max_object_bytes,
+        read_blob,
+    };
+    let merged = view.merge_source(base, left, right, budget)?;
+    Ok((merged, view.generated))
+}
+
+#[cfg(unix)]
+struct MergeView<'a, T, F> {
+    records: &'a BTreeMap<Id, GraphRecord<T>>,
+    summaries: Summaries,
+    generated: BTreeMap<Id, DecodedObject>,
+    remaining_bytes: usize,
+    max_generated: usize,
+    max_object_bytes: usize,
+    read_blob: F,
+}
+
+#[cfg(unix)]
+impl<T: Borrow<Object>, F> MergeView<'_, T, F> {
+    fn insert(&mut self, row: DecodedObject) -> Result<Id> {
+        let id = row.id;
+        if let Some(prior) = self.generated.get(&id) {
+            if prior.object() != row.object() {
+                return Err(invalid("object hash collision"));
+            }
+        } else {
+            if row.bytes > self.max_object_bytes {
+                return Err(Error::Limit("object payload bytes"));
+            }
+            if self.generated.len() == self.max_generated {
+                return Err(Error::Limit("merge generated objects"));
+            }
+            self.remaining_bytes = self
+                .remaining_bytes
+                .checked_sub(row.bytes)
+                .ok_or(Error::Limit("merge generated bytes"))?;
+            self.generated.insert(id, row);
+        }
+        Ok(id)
+    }
+
+    fn load_blob<E: From<Error>>(&mut self, id: Id) -> VerifyResult<DecodedObject, E>
+    where
+        F: FnMut(Id) -> VerifyResult<DecodedObject, E>,
+    {
+        let prior = self.records.get(&id).ok_or(Error::NeedObjects(id))?;
+        let row = (self.read_blob)(id)?;
+        if row.id != id || row.bytes != prior.bytes {
+            return Err(invalid("merge blob does not match verified record").into());
+        }
+        Ok(row)
+    }
+}
+
+#[cfg(unix)]
+impl<T: Borrow<Object>, F> Structure for MergeView<'_, T, F> {
+    fn object(&self, id: Id) -> Result<&Object> {
+        self.generated
+            .get(&id)
+            .map(DecodedObject::object)
+            .or_else(|| self.records.get(&id).and_then(GraphRecord::object))
+            .ok_or(Error::NeedObjects(id))
+    }
+
+    fn require_blob(&self, id: Id) -> Result<()> {
+        if id.kind != crate::BLOB_KIND {
+            return Err(invalid("expected blob"));
+        }
+        if !self.records.contains_key(&id) && !self.generated.contains_key(&id) {
+            return Err(Error::NeedObjects(id));
+        }
+        Ok(())
+    }
+
+    fn store(&mut self, object: Object) -> Result<Id> {
+        let row = DecodedObject::constructed(object)?;
+        if let Some(prior) = self.records.get(&row.id) {
+            if prior.object() != Some(row.object()) {
+                return Err(invalid("object hash collision"));
+            }
+            Ok(row.id)
+        } else {
+            self.insert(row)
+        }
+    }
+
+    fn summaries(&self) -> &Summaries {
+        &self.summaries
+    }
+
+    fn summaries_mut(&mut self) -> &mut Summaries {
+        &mut self.summaries
+    }
+}
+
+#[cfg(unix)]
+impl<T: Borrow<Object>, E: From<Error>, F: FnMut(Id) -> VerifyResult<DecodedObject, E>>
+    MergeSource<E> for MergeView<'_, T, F>
+{
+    fn store_merged_blob(&mut self, bytes: Vec<u8>) -> VerifyResult<Id, E> {
+        let row = DecodedObject::constructed(Object::Blob(bytes))?;
+        if self.records.contains_key(&row.id) {
+            if self.load_blob(row.id)?.object() != row.object() {
+                return Err(invalid("object hash collision").into());
+            }
+            Ok(row.id)
+        } else {
+            Ok(self.insert(row)?)
+        }
+    }
+
+    fn merge_text(
+        &mut self,
+        [base, left, right]: [Id; 3],
+        budget: text::Budget,
+    ) -> VerifyResult<text::Outcome, E> {
+        let b = self.load_blob(base)?;
+        let l = self.load_blob(left)?;
+        let r = self.load_blob(right)?;
+        Ok(text::merge(
+            blob_bytes(b.object())?,
+            blob_bytes(l.object())?,
+            blob_bytes(r.object())?,
+            budget,
+        ))
+    }
+}
+
 fn add(terms: &mut BTreeMap<Vec<u8>, (Entry, i16)>, entry: &Entry, count: i16) -> Result<()> {
     let item = terms
         .entry(entry.encode()?)

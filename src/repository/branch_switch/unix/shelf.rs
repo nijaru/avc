@@ -75,7 +75,9 @@ pub(super) fn prepare_shelf(
                         "the current revision does not descend from the shelf's exact authored base",
                     ));
                 }
-                let (engine, retained, merged) = compose(&ctx.repo, from, base_root, saved.root)?;
+                let composition =
+                    delta::compose_shelf(&ctx.repo, [base_root, from.root, saved.root], limits())?;
+                let merged = composition.merged;
                 if merged.unresolved {
                     return Err(invalid(
                         "shelf conflicts with changes committed since it was saved; use shelf apply KEY --prepare (no files changed)",
@@ -86,19 +88,9 @@ pub(super) fn prepare_shelf(
                         "the current revision already contains the shelved changes",
                     ));
                 }
-                let owning = engine.verify_bounded_roots(
-                    [from.root, merged.root],
-                    limits(),
-                    MAX_OBJECT_BYTES,
-                )?;
-                let records = prepare_shelf_objects(&ctx.repo, &engine, &retained, owning)?;
-                Admission::Shelf {
-                    engine,
-                    plan: ShelfPlan::Apply {
-                        source: saved.key,
-                        root: merged.root,
-                    },
-                    records,
+                Admission::ComposedShelfApply {
+                    files: composition.for_move(&ctx.repo)?,
+                    source: saved.key,
                 }
             }
         }

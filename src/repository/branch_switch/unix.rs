@@ -1709,6 +1709,10 @@ enum Admission {
         source: String,
         root: Id,
     },
+    ComposedShelfApply {
+        source: String,
+        files: delta::ShelfMove,
+    },
     Git(git_update::AdvanceHere),
     GitRebase(git_update::PreparedReplayHere),
     NativeReplay(restack::PreparedRestack),
@@ -1722,6 +1726,12 @@ enum Admission {
         engine: Engine,
         records: Vec<(Id, Vec<u8>)>,
     },
+}
+
+enum MoveSource {
+    Roots(Engine),
+    Affected(Engine, Vec<Difference>),
+    Retained,
 }
 
 enum Install {
@@ -1820,13 +1830,13 @@ fn prepare_move(
     if preparation.is_none() && from.root != live_basis {
         return Err(invalid("workspace move requires the authored selection"));
     }
-    let (engine, history, replay, replay_git_base, shelf, install) = match admission {
+    let (source, history, replay, replay_git_base, shelf, install) = match admission {
         Admission::Authored {
             history,
             engine,
             records,
         } => (
-            Some(engine),
+            MoveSource::Roots(engine),
             Some(history),
             None,
             None,
@@ -1838,7 +1848,7 @@ fn prepare_move(
             plan,
             records,
         } => (
-            Some(engine),
+            MoveSource::Roots(engine),
             None,
             None,
             None,
@@ -1846,7 +1856,7 @@ fn prepare_move(
             Install::Records(records),
         ),
         Admission::Git(continuation) => (
-            Some(ctx.repo.load_roots([from.root, to.root])?),
+            MoveSource::Roots(ctx.repo.load_roots([from.root, to.root])?),
             None,
             None,
             None,
@@ -1858,7 +1868,7 @@ fn prepare_move(
             origins,
             git_base,
         }) => (
-            Some(
+            MoveSource::Roots(
                 ctx.repo
                     .load_roots_with([live_basis, to.root], |id| replay.objects.read(id))?,
             ),
@@ -1869,7 +1879,7 @@ fn prepare_move(
             Install::Replay(replay.objects, origins),
         ),
         Admission::NativeReplay(mut replay) => (
-            Some(
+            MoveSource::Roots(
                 ctx.repo
                     .load_roots_with([live_basis, to.root], |id| replay.objects.read(id))?,
             ),
@@ -1879,29 +1889,47 @@ fn prepare_move(
             None,
             Install::Replay(replay.objects, None),
         ),
-        Admission::Retained => (None, None, None, None, None, Install::None),
+        Admission::Retained => (MoveSource::Retained, None, None, None, None, Install::None),
         Admission::RetainedShelfApply { source, root } => (
-            None,
+            MoveSource::Retained,
             None,
             None,
             None,
             Some(ShelfPlan::Apply { source, root }),
             Install::None,
         ),
+        Admission::ComposedShelfApply {
+            source,
+            files:
+                delta::ShelfMove {
+                    root,
+                    engine,
+                    changes,
+                    records,
+                },
+        } => (
+            MoveSource::Affected(engine, changes),
+            None,
+            None,
+            None,
+            Some(ShelfPlan::Apply { source, root }),
+            Install::Records(records),
+        ),
     };
     let [before_root, after_root] = shelf
         .as_ref()
         .map_or([live_basis, to.root], |plan| plan.file_roots(live_basis));
-    let (engine, changes) = match engine {
-        Some(engine) if matches!(shelf, Some(ShelfPlan::Save { .. })) => {
+    let (engine, changes) = match source {
+        MoveSource::Roots(engine) if matches!(shelf, Some(ShelfPlan::Save { .. })) => {
             delta::captured_delta(engine, before_root, after_root)?
         }
-        Some(engine) => {
+        MoveSource::Roots(engine) => {
             let mut changes = engine.diff_with_limit(before_root, after_root, MAX_FILES)?;
             check_changes(&engine, &mut changes)?;
             (engine, changes)
         }
-        None => delta::retained_delta(&ctx.repo, before_root, after_root)?,
+        MoveSource::Affected(engine, changes) => (engine, changes),
+        MoveSource::Retained => delta::retained_delta(&ctx.repo, before_root, after_root)?,
     };
     // Verify every affected path before creating the lease or doing any live
     // effects. The later post-rename checks remain essential, not redundant.

@@ -1,5 +1,7 @@
 //! Shape-preserving proofs do not put partial objects in the complete Engine.
-use super::{Engine, Entry, Error, Id, Node, Object, Result, invalid, nibbles, validate_nonempty};
+use super::{
+    Engine, Entry, Error, Id, Node, Object, Result, Structure, invalid, nibbles, validate_nonempty,
+};
 use crate::{BLOB_KIND, CONFLICT_KIND, DecodeLimits, MAP_BRANCH_KIND, MAP_LEAF_KIND};
 
 // A v1 map leaf bounds the size of either map kind: count plus at most 32

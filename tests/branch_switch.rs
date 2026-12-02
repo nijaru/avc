@@ -969,6 +969,7 @@ fn switching_entry_types_keeps_the_old_inode_and_checks_each_directory() {
         recovered.to_str().unwrap(),
     ];
     let current = repo.branch_context().unwrap();
+    assert!(ok(&editor, &["recover", "workspace"]).contains("No workspace move is pending"));
     ok(&editor, &copy);
     assert_eq!(read(&recovered, "a"), "original file plus a late save");
     assert_eq!(repo.branch_context().unwrap(), current);

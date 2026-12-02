@@ -9,6 +9,7 @@ use avc::repository::{
     BranchAction, BranchLocation, BranchName, BranchNameChange, BranchNameReceipt, CaptureScope,
     GitPushObservation, GitPushReceipt, GitPushResult, GitUpdateMode, HunkSelection, RefName,
     RefOperation, RefReceipt, RefValue, Repository, Selection, SelectionReceipt,
+    WorkspacePathState,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use avc::repository::{NativeFetchTarget, NativePublication, TlsPeer, serve_native};
@@ -504,9 +505,14 @@ enum RecoverCommand {
     Capture(RecoverCapture),
     /// Write the original bytes recorded by a file restore to stdout.
     BeforeRestore(ReceiptArgs),
+    /// Show already applied, ready, and blocked paths of the pending workspace move.
+    Workspace(RecoveryWorkspace),
     /// Copy one file displaced by a workspace move into a fresh directory.
     Displaced(RecoverDisplaced),
 }
+
+#[derive(Args)]
+struct RecoveryWorkspace;
 
 #[derive(Args)]
 struct RecoverDisplaced {
@@ -1551,6 +1557,7 @@ fn status(location: &Project, args: StatusArgs) -> Result<()> {
             target.as_str().escape_debug()
         )?;
         outln!("Use `avc --experimental branch resume` or `avc --experimental branch abort`.")?;
+        outln!("Check individual paths: `avc recover workspace`")?;
         outln!("File slot map: .avc/switch-{key}/paths.txt")?;
         outln!(
             "Copy a displaced regular file: `avc --experimental recover displaced {key} PATH --to NEW_DIR`\n"
@@ -4223,6 +4230,37 @@ fn run(cli: CommandLine) -> Result<()> {
                     &repo
                         .file_before_restore(&args.request_key)?
                         .ok_or("the path was absent before restore; there are no original bytes")?,
+                )?;
+            }
+            RecoverCommand::Workspace(_) => {
+                drop(repo);
+                let Some(report) = Repository::inspect_pending_move(project)? else {
+                    outln!("No workspace move is pending in this directory.")?;
+                    return Ok(());
+                };
+                outln!(
+                    "Pending workspace move {} to {}",
+                    report.request_key,
+                    report.target.as_str().escape_debug()
+                )?;
+                for path in report.paths {
+                    let (state, reason) = match &path.state {
+                        WorkspacePathState::Ready => ("ready", None),
+                        WorkspacePathState::Applied => ("applied", None),
+                        WorkspacePathState::Blocked(reason) => ("blocked", Some(reason)),
+                    };
+                    let displaced = if path.displaced_file {
+                        " (displaced file in escrow)"
+                    } else {
+                        ""
+                    };
+                    outln!("{state}: {}{displaced}", display_path(&path.path))?;
+                    if let Some(reason) = reason {
+                        outln!("  {}", reason.escape_debug())?;
+                    }
+                }
+                outln!(
+                    "Paths were checked individually; resume checks them again before moving files."
                 )?;
             }
             RecoverCommand::Displaced(args) => {

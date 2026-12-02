@@ -255,7 +255,43 @@ impl GitPullObservation {
     }
 }
 
+/// Checked path states for the pending move in this physical worktree.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkspaceMoveReport {
+    pub request_key: String,
+    pub target: BranchName,
+    pub paths: Vec<WorkspaceMovePath>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkspaceMovePath {
+    pub path: Vec<Vec<u8>>,
+    pub state: WorkspacePathState,
+    /// A regular file with the recorded before-inode is present in escrow.
+    /// This does not promise that its current bytes can be read stably.
+    pub displaced_file: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WorkspacePathState {
+    Ready,
+    Applied,
+    Blocked(String),
+}
+
 impl Repository {
+    /// Check the pending move's paths without changing files, escrow or lease.
+    /// Individual observations can become stale; resume still checks them all.
+    pub fn inspect_pending_move(project: &Path) -> Result<Option<WorkspaceMoveReport>> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::inspect_pending(project);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = project;
+            Err(invalid("workspace move inspection requires Linux or macOS"))
+        }
+    }
+
     /// Observe one displaced regular file from an exact workspace move.
     /// Returns its present escrow bytes and executable bit, not a historical
     /// blob or the staged replacement. Selection, live files and escrow stay put.

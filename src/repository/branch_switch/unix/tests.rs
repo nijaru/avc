@@ -1625,7 +1625,29 @@ fn late_open_fd_bytes_survive_interruption_and_prevent_automatic_resume() {
         .unwrap();
     seed.simulate_exit("exchanged");
     let stage = seed.project.join(".avc").join(stage_name(KEY));
+    let inspect = || {
+        Repository::inspect_pending_move(&seed.project)
+            .unwrap()
+            .unwrap()
+    };
+    let initial = inspect();
+    assert_eq!(initial.request_key, KEY);
+    assert_eq!(initial.target.as_str(), "topic");
+    assert!(matches!(
+        initial.paths[0].state,
+        WorkspacePathState::Applied
+    ));
+    assert!(initial.paths[0].displaced_file);
+    assert!(matches!(initial.paths[1].state, WorkspacePathState::Ready));
+    assert!(!initial.paths[1].displaced_file);
     editor.write_all(b" editor added bytes").unwrap();
+    let changed = inspect();
+    assert_eq!(changed.paths[0].path, vec![b"a".to_vec()]);
+    assert!(
+        matches!(&changed.paths[0].state, WorkspacePathState::Blocked(reason) if reason.contains("size differs"))
+    );
+    assert!(changed.paths[0].displaced_file);
+    assert_eq!(changed.paths[1], initial.paths[1]);
     assert!(Repository::resume_switch(&seed.project).is_err());
     assert_eq!(fs::read(seed.project.join("b")).unwrap(), b"before b");
     assert_eq!(
@@ -1663,6 +1685,11 @@ fn late_open_fd_bytes_survive_interruption_and_prevent_automatic_resume() {
         KEY
     );
     assert_eq!(Repository::abort_switch(&seed.project).unwrap(), KEY);
+    assert!(
+        Repository::inspect_pending_move(&seed.project)
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(recover(&seed.project, b"a").unwrap(), recovered);
     assert_eq!(
         fs::read(stage.join("0")).unwrap(),

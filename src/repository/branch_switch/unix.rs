@@ -62,8 +62,8 @@ impl Context {
             .expect("four identities")
     }
 
-    fn pending(&self) -> Result<Plan> {
-        let plan = match self
+    fn pending_plan(&self) -> Result<Option<Plan>> {
+        let Some(key) = self
             .repo
             .connection
             .query_row(
@@ -72,18 +72,36 @@ impl Context {
                 |row| row.get::<_, String>(0),
             )
             .optional()?
-        {
-            Some(key) => Plan::read(&self.repo.connection, &key)?.0,
-            None => return Err(invalid("no pending branch switch in this directory")),
+        else {
+            return Ok(None);
         };
+        let (plan, state) = Plan::read(&self.repo.connection, &key)?;
+        if state != 0 {
+            return Err(invalid("workspace move is no longer pending"));
+        }
         if &plan.physical[..48] != self.physical_scope().as_flattened() {
             return Err(invalid(
                 "pending switch belongs to a different physical worktree or store",
             ));
         }
         plan.require_context(&self.repo.connection)?;
+        Ok(Some(plan))
+    }
+
+    fn pending(&self) -> Result<Plan> {
+        let plan = self
+            .pending_plan()?
+            .ok_or_else(|| invalid("no pending branch switch in this directory"))?;
         durability_fence(&self.repo.connection)?;
         Ok(plan)
+    }
+
+    fn open_plan_stage(&self, plan: &Plan) -> Result<Stage> {
+        let stage = self.workspace.open_stage(&stage_name(&plan.key))?;
+        if plan.physical != self.physical(&stage) {
+            return Err(invalid("switch escrow was replaced"));
+        }
+        Ok(stage)
     }
 }
 
@@ -1570,10 +1588,7 @@ fn prepare_move(
 pub(super) fn resume(project: &Path) -> Result<SelectionReceipt> {
     let mut ctx = Context::open(project)?;
     let plan = ctx.pending()?;
-    let stage = ctx.workspace.open_stage(&stage_name(&plan.key))?;
-    if plan.physical != ctx.physical(&stage) {
-        return Err(invalid("pending switch escrow was replaced"));
-    }
+    let stage = ctx.open_plan_stage(&plan)?;
     let (engine, changes, files) = checked_delta(&ctx.repo, &plan)?;
     apply(&mut ctx, &plan, &stage, &engine, &changes, &files)
 }
@@ -1600,6 +1615,43 @@ fn checked_delta(
     Ok((engine, changes, files))
 }
 
+pub(super) fn inspect_pending(project: &Path) -> Result<Option<WorkspaceMoveReport>> {
+    let ctx = Context::open(project)?;
+    let Some(plan) = ctx.pending_plan()? else {
+        return Ok(None);
+    };
+    let stage = ctx.open_plan_stage(&plan)?;
+    let (engine, changes, files) = checked_delta(&ctx.repo, &plan)?;
+    let mut paths = Vec::with_capacity(changes.len());
+    for (index, (change, witness)) in changes.into_iter().zip(files).enumerate() {
+        let slot = index.to_string();
+        let state = match ctx
+            .workspace
+            .destination(&change.path)
+            .and_then(|dest| orientation(&dest, &stage, &slot, &witness, &engine, &change))
+        {
+            Ok(false) => WorkspacePathState::Ready,
+            Ok(true) => WorkspacePathState::Applied,
+            Err(error) => WorkspacePathState::Blocked(error.to_string()),
+        };
+        let displaced_file = matches!(change.before, Entry::File { .. })
+            && matches!((stage.binding(&slot), witness.before), (Ok(Some(found)), Some(before)) if found.id == before.id);
+        paths.push(WorkspaceMovePath {
+            path: change.path,
+            state,
+            displaced_file,
+        });
+    }
+    ctx.workspace.guard_stage(&stage)?;
+    ctx.guard(&ctx.repo.connection)?;
+    plan.require_context(&ctx.repo.connection)?;
+    Ok(Some(WorkspaceMoveReport {
+        request_key: plan.key,
+        target: plan.target,
+        paths,
+    }))
+}
+
 pub(super) fn displaced_file(
     project: &Path,
     key: &str,
@@ -1618,10 +1670,7 @@ pub(super) fn displaced_file(
             "move belongs to a different physical worktree or store",
         ));
     }
-    let stage = ctx.workspace.open_stage(&stage_name(key))?;
-    if plan.physical != ctx.physical(&stage) {
-        return Err(invalid("switch escrow was replaced"));
-    }
+    let stage = ctx.open_plan_stage(&plan)?;
     // Re-derive the path mapping from the checked plan, not paths.txt in the
     // live folder. A pending, completed or aborted move can all retain bytes.
     let (_, changes, files) = checked_delta(&ctx.repo, &plan)?;

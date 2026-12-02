@@ -51,7 +51,10 @@ pub use branch::{
     BranchAction, BranchInfo, BranchLocation, BranchName, BranchNameChange, BranchNameReceipt,
 };
 mod branch_switch;
-pub use branch_switch::{BranchAdvanceBasis, GitPullObservation, ShelfEntry, ShelfState};
+pub use branch_switch::{
+    BranchAdvanceBasis, GitPullObservation, ShelfEntry, ShelfState, WorkspaceMovePath,
+    WorkspaceMoveReport, WorkspacePathState,
+};
 mod capture;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod fresh_project;

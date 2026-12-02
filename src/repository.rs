@@ -86,6 +86,7 @@ mod restack_scope;
 pub use replay_draft::{ReplayDraft, ReplayGitPin};
 pub use restack::ReplayCheckpoint;
 mod revert;
+mod source_inventory;
 mod source_view;
 pub use source_view::SourceAt;
 mod staged_objects;

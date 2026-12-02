@@ -956,6 +956,20 @@ impl<'a, T: Borrow<Object>> From<&'a DecodedObject<T>> for GraphRecord<&'a Objec
     }
 }
 
+impl GraphRecord<Object> {
+    /// Reuse an authenticated in-memory row without copying file contents.
+    pub(crate) fn metadata(row: &DecodedObject) -> Self {
+        Self {
+            id: row.id,
+            bytes: row.bytes,
+            object: match row.object() {
+                Object::Blob(_) => None,
+                metadata => Some(metadata.clone()),
+            },
+        }
+    }
+}
+
 impl<T: Borrow<Object>> GraphRecord<T> {
     pub(crate) fn blob(id: Id, bytes: &[u8]) -> Result<Self> {
         Object::verify_blob(id, bytes)?;
@@ -994,7 +1008,6 @@ pub(crate) fn verify_graph_records<T: Borrow<Object>, E: From<Error>>(
 
 /// Check a set of source roots together and report unresolved status for each
 /// root, without treating conflicts owned only by another root as live.
-#[cfg(unix)]
 pub(crate) fn verify_source_records<T: Borrow<Object>, E: From<Error>, const N: usize>(
     roots: [Id; N],
     limits: Limits,

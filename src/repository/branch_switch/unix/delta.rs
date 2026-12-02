@@ -1,9 +1,10 @@
 use super::*;
 use crate::engine::{
     DecodedObject, GraphRecord, Limits, MergeBudget, Merged, diff_verified_maps,
-    merge_graph_records, verify_source_records,
+    merge_graph_records,
 };
-use std::{borrow::Borrow, collections::btree_map::Entry as Slot};
+use crate::repository::source_inventory::{CheckedSources, source_inventory, verify_sources};
+use std::borrow::Borrow;
 
 /// Check the full retained union before trusting an equal tree or blob ID.
 /// Then load owning bytes only for the entries that will move. This engine
@@ -46,7 +47,7 @@ pub(super) fn compose_shelf(
     let mut statement = repo
         .connection
         .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
-    let retained = workspace_inventory(roots, bounds, |id| read_graph_record(&mut statement, id))?;
+    let retained = source_inventory(roots, bounds, |id| read_graph_record(&mut statement, id))?;
     // No generated overlay is available while authenticating retained inputs.
     let (merged, generated) = merge_graph_records(
         roots,
@@ -74,8 +75,8 @@ pub(super) struct ShelfMove {
 }
 
 impl ComposedShelf {
-    fn qualify(&self) -> Result<WorkspaceInventory<&Object, 2>> {
-        let checked = verify_workspace_roots([self.before, self.merged.root], self.bounds, |id| {
+    fn qualify(&self) -> Result<CheckedSources<&Object, 2>> {
+        let checked = verify_sources([self.before, self.merged.root], self.bounds, |id| {
             self.retained
                 .get(&id)
                 .map(GraphRecord::as_ref)
@@ -91,7 +92,7 @@ impl ComposedShelf {
     fn prepare_records(
         &self,
         repo: &Repository,
-        checked: &WorkspaceInventory<&Object, 2>,
+        checked: &CheckedSources<&Object, 2>,
     ) -> Result<Vec<(Id, Vec<u8>)>> {
         let new_records = self
             .generated
@@ -146,7 +147,7 @@ pub(super) fn finish_shelf(
         .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
     // The resolution may no longer reference the conflict or any of its
     // alternatives. Prove all retained inputs anyway, without an overlay.
-    let checked = verify_workspace_roots([basis, root, base, shelf, draft], bounds, |id| {
+    let checked = verify_sources([basis, root, base, shelf, draft], bounds, |id| {
         read_graph_record(&mut statement, id)
     })?;
     if checked.unresolved[0] || checked.unresolved[1] {
@@ -190,7 +191,7 @@ fn verified_diff<T: Borrow<Object>>(
     [before, after]: [Id; 2],
     read: impl FnMut(Id) -> Result<GraphRecord<T>>,
 ) -> Result<Vec<Difference>> {
-    let checked = verify_workspace_roots([before, after], limits(), read)?;
+    let checked = verify_sources([before, after], limits(), read)?;
     diff_inventory(before, after, &checked.records)
 }
 
@@ -237,81 +238,6 @@ fn materialize(
     let engine = Engine::from_decoded_entries(affected, entries(), limits())?;
     check_changes(&engine, &mut changes)?;
     Ok((engine, changes))
-}
-
-#[derive(Debug)]
-struct WorkspaceInventory<T, const N: usize> {
-    records: BTreeMap<Id, GraphRecord<T>>,
-    unresolved: [bool; N],
-}
-
-fn verify_workspace_roots<T: Borrow<Object>, const N: usize>(
-    roots: [Id; N],
-    bounds: Limits,
-    read: impl FnMut(Id) -> Result<GraphRecord<T>>,
-) -> Result<WorkspaceInventory<T, N>> {
-    let records = workspace_inventory(roots, bounds, read)?;
-    // Contextual verification charges one aggregate binding and object budget.
-    // Per-root accounting already bounded the distinct bytes by their sum.
-    let union_bounds = Limits {
-        bytes: bounds
-            .bytes
-            .checked_mul(N)
-            .ok_or(Error::Limit("closure bytes"))?,
-        ..bounds
-    };
-    let (reached, unresolved) =
-        verify_source_records(roots, union_bounds, MAX_OBJECT_BYTES, |id| {
-            records
-                .get(&id)
-                .map(GraphRecord::as_ref)
-                .ok_or(Error::MissingObject(id))
-        })?;
-    if reached.len() != records.len() {
-        return Err(invalid("surplus objects in decoded closure"));
-    }
-    Ok(WorkspaceInventory {
-        records,
-        unresolved,
-    })
-}
-
-fn workspace_inventory<T: Borrow<Object>, const N: usize>(
-    roots: [Id; N],
-    bounds: Limits,
-    mut read: impl FnMut(Id) -> Result<GraphRecord<T>>,
-) -> Result<BTreeMap<Id, GraphRecord<T>>> {
-    let mut records = BTreeMap::<Id, GraphRecord<T>>::new();
-    let mut metadata_remaining = bounds.bytes;
-    // Each root pays for every owning record it reaches. Sharing saves row
-    // reads and hashing, not either root's budget. The union can exceed one
-    // root's byte cap because we retain no blob payloads in this inventory.
-    for (i, &root) in roots.iter().enumerate() {
-        if roots[..i].contains(&root) {
-            continue;
-        }
-        walk_closure([root], bounds.bytes, |id| {
-            let full = records.len() == bounds.objects;
-            let row = match records.entry(id) {
-                Slot::Occupied(slot) => slot.into_mut(),
-                Slot::Vacant(_) if full => return Err(Error::Limit("closure objects")),
-                Slot::Vacant(slot) => {
-                    let row = read(id)?;
-                    if id.kind != crate::BLOB_KIND {
-                        metadata_remaining = metadata_remaining
-                            .checked_sub(row.encoded_len())
-                            .ok_or(Error::Limit("closure metadata bytes"))?;
-                    }
-                    slot.insert(row)
-                }
-            };
-            Ok((
-                row.encoded_len(),
-                row.object().map_or_else(Vec::new, owning_refs),
-            ))
-        })?;
-    }
-    Ok(records)
 }
 
 #[cfg(test)]
@@ -530,7 +456,7 @@ mod tests {
             let expected = engine
                 .merge(base, left, right, MergeBudget::default())
                 .unwrap();
-            let retained = workspace_inventory(roots, limits(), |id| match engine.object(id)? {
+            let retained = source_inventory(roots, limits(), |id| match engine.object(id)? {
                 Object::Blob(bytes) => Ok(GraphRecord::blob(id, bytes)?),
                 _ => Ok(engine.admitted_object(id).unwrap().into()),
             })
@@ -624,7 +550,7 @@ mod tests {
             bindings: 4,
         };
         let mut verify = |roots, bounds| {
-            verify_workspace_roots(roots, bounds, |id| read_graph_record(&mut statement, id))
+            verify_sources(roots, bounds, |id| read_graph_record(&mut statement, id))
         };
         let rows = verify([before, after], bounds).unwrap().records;
         assert!(union_bytes > bounds.bytes);
@@ -681,7 +607,7 @@ mod tests {
 
         // Admission sees captured records not yet in the store. The same
         // owning budgets apply to that view as to recovery's stored rows.
-        let admitted = verify_workspace_roots([after, before], bounds, |id| {
+        let admitted = verify_sources([after, before], bounds, |id| {
             engine
                 .admitted_object(id)
                 .map(GraphRecord::from)

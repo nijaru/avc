@@ -150,7 +150,7 @@ The default leaves your editor in the same folder and uses the same file checks 
 
 ### Fast-forward into a fresh working directory
 
-For a snapshot fast-forward, add `--to ../project-updated` to leave the old files untouched and move the updated branch to an unused directory. Use this form to keep all live files unchanged. The combined `--merge --rebase` mode also requires `--to`. Linear continuation from a native commit currently runs only in the same folder.
+For a snapshot fast-forward, add `--to ../project-updated` to leave the old files untouched and move the updated branch to an unused directory. Linear continuation from a native commit currently runs only in the same folder. A combined `--merge --rebase` defaults to the current folder; add `--to NEW_DIR` to that `git update` command to leave the current folder's live files unchanged.
 
 AVC first publishes a complete detached worktree at the unused destination. Then it moves the branch there in one database transaction if both selections, attachment, and upstream observation are still current. The old worktree stays at its previous revision, detached, with all live files unchanged. Keep the primary directory: the new worktree shares its store. Older Git history stays foreign, and nothing is sent to the remote.
 

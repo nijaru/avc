@@ -130,29 +130,64 @@ pub(super) fn start(
         .map(Some)
 }
 
+pub(super) fn pin_native(project: &Path) -> Result<BranchAdvanceBasis> {
+    let ctx = Context::open(project)?;
+    require_no_pending(&ctx.repo.connection, Some(ctx.repo.worktree))?;
+    let (from, branch) = ctx.repo.branch_context()?;
+    let branch = branch.ok_or_else(|| invalid("attach a branch before pulling"))?;
+    history::require_clean_selection(&ctx.repo.connection, from)?;
+    Ok(BranchAdvanceBasis {
+        physical: *ctx
+            .physical_scope()
+            .as_flattened()
+            .first_chunk::<48>()
+            .expect("three identities"),
+        worktree: ctx.repo.worktree,
+        from,
+        branch,
+    })
+}
+
 pub(super) fn advance_native(
     project: &Path,
     revision: Id,
     key: &str,
+    basis: Option<&BranchAdvanceBasis>,
 ) -> Result<Option<SelectionReceipt>> {
     check_key(key)?;
     let mut ctx = Context::open(project)?;
     if let Some(prior) = ctx.repo.selection_receipt(key)? {
-        if matches!(prior.operation, Operation::BranchAdvance { .. })
+        if matches!(&prior.operation, Operation::BranchAdvance { name }
+            if basis.is_none_or(|pin| pin.branch == *name && pin.from == prior.before))
             && prior.after.revision == Some(revision)
         {
             return Ok(Some(prior));
         }
         return Err(Error::RequestKeyReuse(key.to_owned()));
     }
-    prepare_native(&mut ctx, revision, key)?
+    prepare_native(&mut ctx, revision, key, basis)?
         .map(|prepared| prepared.apply(&mut ctx))
         .transpose()
 }
 
-fn prepare_native(ctx: &mut Context, revision: Id, key: &str) -> Result<Option<Prepared>> {
+fn prepare_native(
+    ctx: &mut Context,
+    revision: Id,
+    key: &str,
+    basis: Option<&BranchAdvanceBasis>,
+) -> Result<Option<Prepared>> {
     require_no_pending(&ctx.repo.connection, Some(ctx.repo.worktree))?;
     let (from, branch) = ctx.repo.branch_context()?;
+    if let Some(pin) = basis
+        && (ctx.physical_scope().as_flattened() != pin.physical
+            || ctx.repo.worktree != pin.worktree
+            || branch.as_ref() != Some(&pin.branch)
+            || from != pin.from)
+    {
+        return Err(invalid(
+            "the branch or working directory changed during fetch; no branch advance was attempted",
+        ));
+    }
     let target = branch.ok_or_else(|| invalid("attach a branch before advancing it"))?;
     if revision.kind != crate::REVISION_KIND {
         return Err(invalid("branch advance requires an exact revision ID"));
@@ -168,6 +203,14 @@ fn prepare_native(ctx: &mut Context, revision: Id, key: &str) -> Result<Option<P
         .repo
         .verify_graph([revision], graph_limits, |_| Ok(None))?;
     if !graph.contains(&current) {
+        if basis.is_some()
+            && ctx
+                .repo
+                .verify_graph([current], graph_limits, |_| Ok(None))?
+                .contains(&revision)
+        {
+            return Ok(None);
+        }
         return Err(invalid(
             "not a fast-forward: the requested revision does not descend from the current branch tip",
         ));

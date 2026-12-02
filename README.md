@@ -76,7 +76,7 @@ A linked worktree starts at the current commit. It shares history and refs, but 
 
 ## Share with another native project
 
-On Linux and macOS, `avc push PEER`, `avc clone PEER DESTINATION`, and `avc fetch PEER --into incoming/main` exchange complete history with a trusted local project. Fetch leaves your files untouched; use `branch advance REVISION` to update the branch you're working on. [See the native collaboration commands and limits.](docs/sync.md#share-between-independent-local-projects)
+On Linux and macOS, `avc push PEER`, `avc clone PEER DESTINATION`, and `avc pull PEER` exchange complete history with a trusted local project. Pull fast-forwards the branch you're working on in the same folder. Use `avc fetch PEER --into incoming/main` to inspect incoming commits without moving your branch or files. [See the native collaboration commands and limits.](docs/sync.md#share-between-independent-local-projects)
 
 ## Share with a Git team
 

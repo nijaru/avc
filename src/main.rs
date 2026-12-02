@@ -48,6 +48,7 @@ enum Command {
     Init(InitArgs),
     Clone(NativeClone),
     Fetch(NativeFetch),
+    Pull(NativePull),
     Push(NativePush),
     Status(StatusArgs),
     Show(Show),
@@ -99,6 +100,16 @@ struct NativeFetch {
     into: RefName,
     #[usage(flatten)]
     pin: NativeSyncPin,
+}
+/// Fetch and fast-forward the branch you're working on from a trusted local project.
+#[derive(Args)]
+struct NativePull {
+    peer: PathBuf,
+    #[usage(long, name = "ref", default = "main")]
+    name: RefName,
+    /// Local ref to record the fetched tip (default: incoming/<ref>).
+    #[usage(long)]
+    into: Option<RefName>,
 }
 /// Push an authored revision to an independent local project's native reference.
 #[derive(Args)]
@@ -1375,6 +1386,72 @@ fn native_sync_scope(
     Ok((revision, expected, key))
 }
 
+fn native_fetch(
+    project: &Path,
+    peer: &Path,
+    name: &RefName,
+    into: &RefName,
+    pin: &NativeSyncPin,
+) -> Result<RefReceipt> {
+    let (revision, expected, key) = native_sync_scope(
+        pin,
+        || {
+            Ok(Repository::observe_native_ref(peer, name)?
+                .ok_or("no such native reference on the peer")?
+                .revision)
+        },
+        project,
+        into,
+    )?;
+    Ok(Repository::fetch_native(
+        project, peer, name, into, revision, expected, &key,
+    )?)
+}
+
+fn native_pull(project: &Path, args: &NativePull) -> Result<()> {
+    let into = match &args.into {
+        Some(name) => name.clone(),
+        None => format!("incoming/{}", args.name.as_str()).parse()?,
+    };
+    let basis = Repository::pin_branch_advance(project)?;
+    let fetched = native_fetch(
+        project,
+        &args.peer,
+        &args.name,
+        &into,
+        &NativeSyncPin {
+            revision: None,
+            expect: None,
+            request_key: None,
+        },
+    )?;
+    print_ref_receipt(&fetched)?;
+
+    let key = new_request_key()?;
+    errln!("Branch advance request: {key}")?;
+    match Repository::advance_pinned_branch(project, fetched.after.revision, &key, &basis) {
+        Ok(Some(receipt)) => print_workspace_move(&receipt),
+        Ok(None) => {
+            outln!(
+                "The current branch already contains {}.",
+                fetched.after.revision
+            )?;
+            Ok(())
+        }
+        Err(error) => {
+            if matches!(Repository::pending_switch(project), Ok(Some(_))) {
+                errln!("A workspace operation is pending. Run `avc status` for recovery steps.")?;
+            } else {
+                errln!(
+                    "Fetch is recorded in {}. Check status and the advance request before retrying.",
+                    into.as_str().escape_debug()
+                )?;
+            }
+            Err(error.into())
+        }
+    }
+}
+
 fn print_git_push(receipt: &GitPushReceipt) -> Result<()> {
     outln!(
         "upstream={} remote={:?} branch={:?} generation={} expected={} candidate={} revision={} request={} publication={}",
@@ -2096,6 +2173,7 @@ fn run(cli: CommandLine) -> Result<()> {
         Command::Init(_)
             | Command::Clone(_)
             | Command::Fetch(_)
+            | Command::Pull(_)
             | Command::Push(_)
             | Command::Worktree(_)
             | Command::Branch(Branches {
@@ -2219,21 +2297,10 @@ fn run(cli: CommandLine) -> Result<()> {
     let project = &location.root;
     match &cli.command {
         Command::Fetch(args) => {
-            let (revision, expected, key) = native_sync_scope(
-                &args.pin,
-                || {
-                    Ok(Repository::observe_native_ref(&args.peer, &args.name)?
-                        .ok_or("no such native reference on the peer")?
-                        .revision)
-                },
-                project,
-                &args.into,
-            )?;
-            let received = Repository::fetch_native(
-                project, &args.peer, &args.name, &args.into, revision, expected, &key,
-            )?;
+            let received = native_fetch(project, &args.peer, &args.name, &args.into, &args.pin)?;
             return print_ref_receipt(&received);
         }
+        Command::Pull(args) => return native_pull(project, args),
         Command::Push(args) => {
             let (revision, expected, key) = native_sync_scope(
                 &args.pin,
@@ -2439,6 +2506,7 @@ fn run(cli: CommandLine) -> Result<()> {
         Command::Init(_)
         | Command::Clone(_)
         | Command::Fetch(_)
+        | Command::Pull(_)
         | Command::Push(_)
         | Command::Backup(_)
         | Command::Status(_)

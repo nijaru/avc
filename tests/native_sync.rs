@@ -202,6 +202,36 @@ fn independent_native_clone_push_fetch_and_advance_use_no_git() {
     assert!(matches!(holder_repo.receipt("publish-second").unwrap(),
         Some(avc::repository::Receipt::Ref(receipt)) if receipt.operation == (RefOperation::SyncHistory { revision: b })));
 
+    // Pull leaves an inspected incoming ref even when local history diverged.
+    refuse(
+        &colleague,
+        &["--experimental", "pull", "../holder"],
+        "not a fast-forward",
+    );
+    assert_eq!(peer_repo.status().unwrap().revision, Some(c));
+    assert_eq!(
+        fs::read(colleague.join("a")).unwrap(),
+        b"independent version"
+    );
+    let incoming = "incoming/main".parse().unwrap();
+    assert_eq!(peer_repo.reference(&incoming).unwrap().unwrap().revision, d);
+
+    let e = commit(&editor, "fourth version");
+    ok(&editor, &["--experimental", "push", "../holder"]);
+    assert!(
+        ok(&fresh, &["--experimental", "pull", "../holder"]).contains("operation=branch-advance")
+    );
+    assert_eq!(fresh_repo.status().unwrap().revision, Some(e));
+    assert_eq!(fs::read(fresh.join("a")).unwrap(), b"fourth version");
+    assert_eq!(
+        fs::read(fresh.join("notes")).unwrap(),
+        b"keep these local notes"
+    );
+    let ahead = commit(&fresh, "local ahead");
+    assert!(ok(&fresh, &["--experimental", "pull", "../holder"]).contains("already contains"));
+    assert_eq!(fresh_repo.status().unwrap().revision, Some(ahead));
+    assert_eq!(fs::read(fresh.join("a")).unwrap(), b"local ahead");
+
     ok(&fresh, &["--experimental", "worktree", "add", "../linked"]);
     refuse(
         &fresh,

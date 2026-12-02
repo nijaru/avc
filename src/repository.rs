@@ -49,6 +49,7 @@ mod backup;
 mod branch;
 pub use branch::{BranchAction, BranchInfo, BranchLocation, BranchName};
 mod branch_switch;
+pub use branch_switch::BranchAdvanceBasis;
 mod capture;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod fresh_project;

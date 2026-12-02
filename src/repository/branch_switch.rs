@@ -29,6 +29,20 @@ pub(super) fn require_available(connection: &Connection, branch: &BranchName) ->
     Ok(())
 }
 
+/// The original physical worktree, selection and branch of a pending pull.
+/// A transfer can run without holding the workspace lock; applying its result
+/// then requires this same basis, not whichever branch is attached later.
+pub struct BranchAdvanceBasis {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    physical: [u8; 48],
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    worktree: i64,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    from: Selection,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    branch: BranchName,
+}
+
 impl Repository {
     /// Inspect the pending operation without accessing source files or escrow.
     pub fn pending_switch(project: &Path) -> Result<Option<(BranchName, String)>> {
@@ -72,13 +86,41 @@ impl Repository {
         key: &str,
     ) -> Result<Option<SelectionReceipt>> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        return unix::advance_native(project, revision, key);
+        return unix::advance_native(project, revision, key, None);
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (project, revision, key);
             Err(invalid(
                 "same-directory branch advance requires Linux or macOS",
             ))
+        }
+    }
+
+    /// Pin a clean attached worktree before fetching for a pull.
+    pub fn pin_branch_advance(project: &Path) -> Result<BranchAdvanceBasis> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::pin_native(project);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = project;
+            Err(invalid("native pull requires Linux or macOS"))
+        }
+    }
+
+    /// Apply a transfer only to the physical worktree and branch first pinned.
+    /// If the branch already contains the incoming revision, do not move it.
+    pub fn advance_pinned_branch(
+        project: &Path,
+        revision: Id,
+        key: &str,
+        basis: &BranchAdvanceBasis,
+    ) -> Result<Option<SelectionReceipt>> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::advance_native(project, revision, key, Some(basis));
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (project, revision, key, basis);
+            Err(invalid("native pull requires Linux or macOS"))
         }
     }
 

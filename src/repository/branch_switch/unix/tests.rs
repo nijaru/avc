@@ -126,7 +126,7 @@ fn switch_child() {
             .repo
             .frozen_branch_tip(&"topic".parse().unwrap())
             .unwrap();
-        prepare_native(&mut ctx, tip, KEY).unwrap().unwrap()
+        prepare_native(&mut ctx, tip, KEY, None).unwrap().unwrap()
     } else {
         prepare_test(&mut ctx)
     };
@@ -386,6 +386,29 @@ fn raced_creation_inside_a_removed_directory_survives_in_escrow() {
     );
     assert_eq!(fs::read(escrow.join("code")).unwrap(), b"code");
     assert!(!seed.project.join("modules").exists());
+}
+
+#[test]
+fn pinned_pull_does_not_follow_a_different_branch_at_the_same_tip() {
+    let seed = Seed::new();
+    let basis = Repository::pin_branch_advance(&seed.project).unwrap();
+    let mut repo = Repository::open(&seed.project).unwrap();
+    repo.change_branch(
+        BranchAction::New,
+        &"another".parse().unwrap(),
+        seed.from.generation,
+        "changed-branch",
+    )
+    .unwrap();
+    let changed = repo.branch_context().unwrap();
+    assert_eq!(changed.0.revision, seed.from.revision);
+    let tip = seed.to.revision.unwrap();
+    let error = Repository::advance_pinned_branch(&seed.project, tip, KEY, &basis).unwrap_err();
+    assert!(error.to_string().contains("changed during fetch"));
+    assert_eq!(repo.branch_context().unwrap(), changed);
+    assert!(repo.receipt(KEY).unwrap().is_none());
+    assert!(Repository::pending_switch(&seed.project).unwrap().is_none());
+    assert_eq!(fs::read(seed.project.join("a")).unwrap(), b"before a");
 }
 
 #[test]

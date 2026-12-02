@@ -18,16 +18,20 @@ avc --experimental push ../shared
 avc --experimental clone ../shared ../colleague
 
 # In a clone, after someone else pushes:
+avc --experimental pull ../shared
+
+# To review without moving the branch or files:
 avc --experimental fetch ../shared --into incoming/main
 avc ref show incoming/main
-avc --experimental branch advance "$revision"  # exact revision from ref show
 ```
 
-The three transfer commands default to `--ref main`. Clone publishes a complete, no-clobber project and attaches the named branch. It does not copy the peer's other refs, private receipts, or working files. Push sends the current authored revision, not saved drafts or on-disk edits. Fetch changes only the chosen local ref; push changes only the chosen peer ref. Both can create a name or fast-forward an existing one, and neither can overwrite a Git-tracked ref. Divergence is not resolved automatically.
+These commands default to `--ref main`. Clone publishes a complete, no-clobber project and attaches the named branch. It does not copy the peer's other refs, private receipts, or working files. Push sends the current authored revision, not saved drafts or on-disk edits. Fetch changes only the chosen local ref; push changes only the chosen peer ref. Both can create a name or fast-forward an existing one, and neither can overwrite a Git-tracked ref. Divergence is not resolved automatically.
 
 The receiver verifies the complete owning graph and any retained Git-origin evidence without running Git. For an existing name it verifies the retained native history independently, checks both the old generation and revision, and requires the incoming history to contain that revision. Objects, origins, and the ref receipt commit in one transaction. A concurrent update fails the lease rather than losing a commit. A same-tip exchange records another generation.
 
 Push and fetch print the exact request before moving a ref. After an uncertain response, inspect `avc receipt KEY` **in the receiving project**. To retry explicitly, use the same receiver, name, and `--revision ID --expect GENERATION:REVISION --request-key KEY` (or `--expect absent` for creation). An exact retry verifies the stream and returns its original receipt without moving the ref again. Fetch requires its source ref to match the revision pin when it starts. If the source has moved, inspect the receipt instead of replaying against the newer revision.
+
+`pull` records the fetched tip in `incoming/<ref>` by default, then fast-forwards the branch you were working on when the fetch started. It keeps the same folder. If you are already at or ahead of the fetched revision, it does not move the branch. If the branches diverged, the original branch changed during fetch, or incoming files overlap your edits, the fetched ref remains available for review. Pull does not auto-merge or roll back a successful fetch. If file moves were interrupted, use the same [resume or abort commands as branch switch](ux.md#switch-branches-in-this-directory).
 
 This is complete local transfer, not a network service or a partial clone. It reuses the existing portable history bytes and stores no endpoint or credentials.
 

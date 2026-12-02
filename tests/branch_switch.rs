@@ -955,6 +955,46 @@ fn switching_entry_types_keeps_the_old_inode_and_checks_each_directory() {
     assert_eq!(fs::read_link(editor.join("b")).unwrap(), Path::new("a"));
     assert_eq!(read(&editor, "c/child"), "original child");
     assert_eq!(read(&escrow, "0"), "original file plus a late save");
+
+    // The editable slot map is not the authority for recovery.
+    write(&escrow, "paths.txt", "0: b\n1: a\n");
+    let recovered = editor.canonicalize().unwrap().join("recovered");
+    let copy = [
+        "--experimental",
+        "recover",
+        "displaced",
+        key,
+        "a",
+        "--to",
+        recovered.to_str().unwrap(),
+    ];
+    let current = repo.branch_context().unwrap();
+    ok(&editor, &copy);
+    assert_eq!(read(&recovered, "a"), "original file plus a late save");
+    assert_eq!(repo.branch_context().unwrap(), current);
+    assert_eq!(read(&editor, "a"), "original file");
+    assert_eq!(read(&escrow, "0"), "original file plus a late save");
+    refuse(&editor, &copy, "exists");
+    assert_eq!(read(&recovered, "a"), "original file plus a late save");
+    refuse(
+        &editor,
+        &[
+            "--experimental",
+            "recover",
+            "displaced",
+            key,
+            "b",
+            "--to",
+            "bad-type",
+        ],
+        "original regular file",
+    );
+    assert!(!editor.join("bad-type").exists());
+    std::os::unix::fs::symlink(&recovered, editor.join("recover-link")).unwrap();
+    let mut aliased = copy;
+    aliased[6] = "recover-link/unsafe-output";
+    refuse(&editor, &aliased, "without following symlinks");
+    assert!(!recovered.join("unsafe-output").exists());
 }
 
 #[test]

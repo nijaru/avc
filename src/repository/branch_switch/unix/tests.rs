@@ -1632,7 +1632,38 @@ fn late_open_fd_bytes_survive_interruption_and_prevent_automatic_resume() {
         fs::read(stage.join("0")).unwrap(),
         b"before a editor added bytes"
     );
+    let recover = |project: &Path, name: &[u8]| {
+        Repository::displaced_workspace_file(project, KEY, &[name.to_vec()])
+    };
+    let recovered = (b"before a editor added bytes".to_vec(), false);
+    assert_eq!(recover(&seed.project, b"a").unwrap(), recovered);
+    assert!(
+        recover(&seed.project, b"b")
+            .unwrap_err()
+            .to_string()
+            .contains("not in escrow")
+    );
+    assert!(
+        recover(&seed.project, b"c")
+            .unwrap_err()
+            .to_string()
+            .contains("path was absent")
+    );
+    assert!(
+        recover(&seed.sibling, b"a")
+            .unwrap_err()
+            .to_string()
+            .contains("different physical worktree")
+    );
+    assert_eq!(
+        Repository::pending_switch(&seed.project)
+            .unwrap()
+            .unwrap()
+            .1,
+        KEY
+    );
     assert_eq!(Repository::abort_switch(&seed.project).unwrap(), KEY);
+    assert_eq!(recover(&seed.project, b"a").unwrap(), recovered);
     assert_eq!(
         fs::read(stage.join("0")).unwrap(),
         b"before a editor added bytes"

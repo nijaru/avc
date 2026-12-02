@@ -1574,8 +1574,16 @@ pub(super) fn resume(project: &Path) -> Result<SelectionReceipt> {
     if plan.physical != ctx.physical(&stage) {
         return Err(invalid("pending switch escrow was replaced"));
     }
+    let (engine, changes, files) = checked_delta(&ctx.repo, &plan)?;
+    apply(&mut ctx, &plan, &stage, &engine, &changes, &files)
+}
+
+fn checked_delta(
+    repo: &Repository,
+    plan: &Plan,
+) -> Result<(Engine, Vec<Difference>, Vec<Witness>)> {
     let [before, after] = plan.live_roots();
-    let engine = ctx.repo.load_roots([before, after])?;
+    let engine = repo.load_roots([before, after])?;
     let changes = changes(&engine, before, after)?;
     let files = plan
         .files
@@ -1589,7 +1597,49 @@ pub(super) fn resume(project: &Path) -> Result<SelectionReceipt> {
             "branch switch plan does not cover its source delta",
         ));
     }
-    apply(&mut ctx, &plan, &stage, &engine, &changes, &files)
+    Ok((engine, changes, files))
+}
+
+pub(super) fn displaced_file(
+    project: &Path,
+    key: &str,
+    path: &[Vec<u8>],
+) -> Result<(Vec<u8>, bool)> {
+    crate::validate_path(path)?;
+    if path.is_empty() {
+        return Err(invalid("name one exact displaced file"));
+    }
+    let ctx = Context::open(project)?;
+    let (plan, _) = Plan::read(&ctx.repo.connection, key)?;
+    if plan.worktree != ctx.repo.worktree
+        || &plan.physical[..48] != ctx.physical_scope().as_flattened()
+    {
+        return Err(invalid(
+            "move belongs to a different physical worktree or store",
+        ));
+    }
+    let stage = ctx.workspace.open_stage(&stage_name(key))?;
+    if plan.physical != ctx.physical(&stage) {
+        return Err(invalid("switch escrow was replaced"));
+    }
+    // Re-derive the path mapping from the checked plan, not paths.txt in the
+    // live folder. A pending, completed or aborted move can all retain bytes.
+    let (_, changes, files) = checked_delta(&ctx.repo, &plan)?;
+    let index = changes
+        .binary_search_by(|change| change.path.as_slice().cmp(path))
+        .map_err(|_| invalid("path was not part of this workspace move"))?;
+    let Some(before) = files[index].before else {
+        return Err(invalid("the path was absent before this workspace move"));
+    };
+    if !matches!(changes[index].before, Entry::File { .. }) {
+        return Err(invalid(
+            "displaced recovery requires an original regular file",
+        ));
+    }
+    let recovered = stage.read_displaced_file(&index.to_string(), before.id)?;
+    ctx.workspace.guard_stage(&stage)?;
+    ctx.guard(&ctx.repo.connection)?;
+    Ok(recovered)
 }
 
 pub(super) fn abort(project: &Path) -> Result<String> {

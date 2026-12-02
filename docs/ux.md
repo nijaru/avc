@@ -34,7 +34,8 @@ Switches move one file, symlink, or subtree at a time. After an interruption, `a
 
 - `avc --experimental branch resume` finishes if each file still matches one of the recorded states.
 - If a file changed since the switch started, inspect the files and use `avc --experimental branch abort` to stop. Abort keeps the old branch selected and doesn't undo any file changes or write over later edits. Review the resulting edits with `avc status` and `avc diff`.
-- The map in `.avc/switch-KEY/paths.txt` identifies the numbered files, links, or directories in escrow. The directory holds files staged for a pending switch and any files it moved aside. An editor that kept an old file open can still write to the moved copy. Inspect it or copy it to a fresh path before removing anything. AVC doesn't delete these files automatically, and a database backup does not include them.
+- To recover a displaced regular file by its original path, run `avc --experimental recover displaced KEY src/main.rs --to ../recovered`. The destination must not exist, and none of its parent directories may be symlinks. The example copies the observed escrow bytes to `../recovered/main.rs` without replacing any existing files or changing the branch, lease, or escrow.
+- The map in `.avc/switch-KEY/paths.txt` helps identify staged and displaced entries, including symlinks and directories. `recover displaced` uses the recorded move rather than that text file. It works after a completed, interrupted, or aborted move, but refuses an entry that was not displaced or is not an original regular file. An editor that still has the old inode open can write to it; save and close that buffer before recovering to capture its last save. AVC checks that the file stays stable during the read. AVC doesn't delete escrow automatically, and a database backup does not include it.
 
 Use another switch to return to the previous branch after a successful switch. `history undo` cannot reverse a file switch.
 

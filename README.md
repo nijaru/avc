@@ -102,7 +102,7 @@ To back out a published commit without rewriting the branch, run `avc --experime
 ## Recover work
 
 - [`avc --experimental restore --here PATH`](docs/ux.md#restore-one-file-in-the-editor-folder) restores one regular file in the current folder, even if you deleted it. It uses saved source unless you pass an exact `--revision`. If the file was present, the original bytes are available with `avc recover before-restore KEY`.
-
+- [`avc --experimental recover displaced KEY PATH --to NEW_DIR`](docs/ux.md#switch-branches-in-this-directory) copies one regular file that a workspace move displaced, including later saves to its old inode. It does not replace the file in your editor folder.
 - `avc history operations` lists recent local changes. `avc --experimental history undo` restores the most recent saved source and commit without rewriting files or remotes.
 - [`avc recover list` and `recover capture`](docs/ux.md#recover-captured-work-into-a-fresh-directory) recover saved files after later edits or undo. From the primary worktree, add `--linked` to recover a capture even if its linked directory was lost. Use `history fork --capture KEY --to NEW_DIR` to open one of the current worktree’s captures as a separate writable project.
 - Use [`avc backup create --output FILE`](docs/ux.md#back-up-the-local-repository) for a checked database snapshot and `avc --experimental backup restore --input FILE --to NEW_DIR` to recover it. Back up live files separately. Do not copy `store.sqlite` alone while the store is active: committed data can still be in the WAL.

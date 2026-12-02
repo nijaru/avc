@@ -213,6 +213,31 @@ impl Stage {
         binding(&self.0, name.as_bytes(), "switch escrow", false)
     }
 
+    /// Read the displaced inode's observed bytes, which may be newer than the
+    /// recorded before-source. Do not return a staged replacement instead.
+    pub(crate) fn read_displaced_file(
+        &self,
+        slot: &str,
+        expected: Identity,
+    ) -> Result<(Vec<u8>, bool)> {
+        let context = "switch escrow";
+        if self.binding(slot)?.is_none_or(|found| found.id != expected) {
+            return Err(refused(
+                context,
+                "the recorded displaced file is not in escrow",
+            ));
+        }
+        let (bytes, symlink, executable, stat) =
+            leaf(&self.0.fd, slot.as_bytes(), context, MAX_OBJECT_BYTES)?;
+        if symlink || identity(&stat) != expected {
+            return Err(refused(
+                context,
+                "the recorded displaced file changed identity or type",
+            ));
+        }
+        Ok((bytes, executable))
+    }
+
     pub(crate) fn verify(
         &self,
         name: &str,

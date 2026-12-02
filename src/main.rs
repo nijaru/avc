@@ -504,7 +504,21 @@ enum RecoverCommand {
     Capture(RecoverCapture),
     /// Write the original bytes recorded by a file restore to stdout.
     BeforeRestore(ReceiptArgs),
+    /// Copy one file displaced by a workspace move into a fresh directory.
+    Displaced(RecoverDisplaced),
 }
+
+#[derive(Args)]
+struct RecoverDisplaced {
+    /// Exact request key from the workspace move.
+    request_key: String,
+    /// Original project-root-relative path of one regular file.
+    path: PathBuf,
+    /// New directory that will contain the file under its original basename.
+    #[usage(long)]
+    to: PathBuf,
+}
+
 #[derive(Args)]
 struct RecoveryList {
     /// Exclusive request-key cursor in byte order.
@@ -1537,7 +1551,10 @@ fn status(location: &Project, args: StatusArgs) -> Result<()> {
             target.as_str().escape_debug()
         )?;
         outln!("Use `avc --experimental branch resume` or `avc --experimental branch abort`.")?;
-        outln!("File slot map: .avc/switch-{key}/paths.txt\n")?;
+        outln!("File slot map: .avc/switch-{key}/paths.txt")?;
+        outln!(
+            "Copy a displaced regular file: `avc --experimental recover displaced {key} PATH --to NEW_DIR`\n"
+        )?;
     }
     if let Some(key) = Repository::pending_file_restore(project)? {
         outln!("File restore {key} is incomplete; the file may already have changed.")?;
@@ -3344,7 +3361,7 @@ fn run(cli: CommandLine) -> Result<()> {
                     | ShelfCommand::Cancel(_)
             })
             | Command::Recover(Recover {
-                command: RecoverCommand::Capture(_)
+                command: RecoverCommand::Capture(_) | RecoverCommand::Displaced(_)
             })
             | Command::Commit(_)
             | Command::Capture(_)
@@ -4206,6 +4223,38 @@ fn run(cli: CommandLine) -> Result<()> {
                     &repo
                         .file_before_restore(&args.request_key)?
                         .ok_or("the path was absent before restore; there are no original bytes")?,
+                )?;
+            }
+            RecoverCommand::Displaced(args) => {
+                drop(repo);
+                let path = args
+                    .path
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .split(|&byte| byte == b'/')
+                    .map(<[u8]>::to_vec)
+                    .collect::<Vec<_>>();
+                let (bytes, executable) =
+                    Repository::displaced_workspace_file(project, &args.request_key, &path)?;
+                let basename = path.last().ok_or("expected a file path")?;
+                let mut engine = Engine::new();
+                let root = engine.empty()?;
+                let blob = engine.blob(bytes)?;
+                let root = engine.edit(
+                    root,
+                    &[Edit {
+                        path: vec![basename.clone()],
+                        expected: Entry::Absent,
+                        value: Entry::File { blob, executable },
+                    }],
+                )?;
+                avc::materialize::restore(&engine, root, &args.to).map_err(|error| {
+                    format!("{error}; escrow is unchanged; destination may be incomplete—use a different fresh directory")
+                })?;
+                outln!(
+                    "Copied {} into {:?}; no existing files replaced.",
+                    display_path(&path),
+                    args.to
                 )?;
             }
             RecoverCommand::Capture(capture) => {

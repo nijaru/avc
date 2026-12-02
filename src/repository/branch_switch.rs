@@ -256,6 +256,23 @@ impl GitPullObservation {
 }
 
 impl Repository {
+    /// Observe one displaced regular file from an exact workspace move.
+    /// Returns its present escrow bytes and executable bit, not a historical
+    /// blob or the staged replacement. Selection, live files and escrow stay put.
+    pub fn displaced_workspace_file(
+        project: &Path,
+        key: &str,
+        path: &[Vec<u8>],
+    ) -> Result<(Vec<u8>, bool)> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::displaced_file(project, key, path);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (project, key, path);
+            Err(invalid("displaced file recovery requires Linux or macOS"))
+        }
+    }
+
     /// Inspect a pending file restore without opening live source or escrow.
     pub fn pending_file_restore(project: &Path) -> Result<Option<String>> {
         let repo = Self::open_for_inspection(project)?;

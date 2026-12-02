@@ -3,9 +3,13 @@ use super::super::staged_objects::read_at;
 use super::*;
 use crate::git::GitOid;
 use std::io::BufWriter;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::io::{BufReader, Seek};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) mod delta;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests;
 
 fn verify_graph(
     root: Id,
@@ -152,16 +156,56 @@ struct Prepared {
     missing: Vec<(Id, u64, usize)>,
 }
 
+struct Scanned {
+    index: BTreeMap<Id, (u64, usize)>,
+    origins: Option<git_bridge::StagedOrigins>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    digest: blake3::Hash,
+}
+
 impl Import {
-    pub(super) fn read(
+    pub(super) fn read(reader: impl Read, header: &Header, hash: blake3::Hasher) -> Result<Self> {
+        let mut file = BufWriter::new(tempfile::tempfile()?);
+        let mut offset = 0;
+        let scanned = Self::scan(reader, header, hash, |payload| {
+            file.write_all(payload)?;
+            let start = offset;
+            offset += payload.len() as u64;
+            Ok(start)
+        })?;
+        Self::verify(
+            file.into_inner().map_err(|e| e.into_error())?,
+            header,
+            scanned,
+        )
+    }
+
+    /// Index the peer's already spooled archive without copying its objects.
+    /// The caller transfers ownership of a private staging file, not a live path.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn read_staged(file: File) -> Result<(Header, Self)> {
+        let mut reader = BufReader::new(file);
+        reader.rewind()?;
+        let mut hash = blake3::Hasher::new();
+        let header = Header::read(&mut reader, &mut hash, Format::History)?;
+        let mut offset = reader.stream_position()?;
+        let scanned = Self::scan(&mut reader, &header, hash, |payload| {
+            let start = offset + RECORD_HEADER_BYTES;
+            offset = start + payload.len() as u64;
+            Ok(start)
+        })?;
+        let import = Self::verify(reader.into_inner(), &header, scanned)?;
+        Ok((header, import))
+    }
+
+    fn scan(
         mut reader: impl Read,
         header: &Header,
         mut hash: blake3::Hasher,
-    ) -> Result<Self> {
-        let mut file = BufWriter::new(tempfile::tempfile()?);
+        mut stage: impl FnMut(&[u8]) -> Result<u64>,
+    ) -> Result<Scanned> {
         let mut index = BTreeMap::new();
         let mut previous = None;
-        let mut offset = 0u64;
         for _ in 0..header.count {
             // Header count and the per-record cap bound scratch size. No
             // total-size buffer or memory map backs this file.
@@ -175,11 +219,9 @@ impl Import {
             } else {
                 Object::decode(id, &payload)?;
             }
-            file.write_all(&payload)?;
-            index.insert(id, (offset, payload.len()));
-            offset += payload.len() as u64;
+            index.insert(id, (stage(&payload)?, payload.len()));
         }
-        let mut evidence = if header.has_origins {
+        let origins = if header.has_origins {
             if header.revision.is_none() {
                 return Err(invalid("origin history requires authored head"));
             }
@@ -190,14 +232,24 @@ impl Import {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let digest = hash.finalize();
         read_completion(reader, hash, Format::History.markers(header.has_origins).1)?;
-        let mut scratch = Self {
-            file: file.into_inner().map_err(|e| e.into_error())?,
+        Ok(Scanned {
             index,
+            origins,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            digest,
+        })
+    }
+
+    fn verify(file: File, header: &Header, scanned: Scanned) -> Result<Self> {
+        let mut evidence = scanned.origins;
+        let mut scratch = Self {
+            file,
+            index: scanned.index,
             native_roots: BTreeSet::new(),
             authored_root: None,
             origins: None,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            digest,
+            digest: scanned.digest,
         };
         let mut origin_ids = BTreeSet::new();
         let visited = verify_graph(header.root, header.revision, |id| -> Result<_> {

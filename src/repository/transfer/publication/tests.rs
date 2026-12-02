@@ -1,5 +1,11 @@
 use super::*;
 
+fn stage(bytes: &[u8]) -> File {
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(bytes).unwrap();
+    file
+}
+
 #[test]
 fn verified_publish_and_receipt_are_one_transaction() {
     let base = tempfile::tempdir().unwrap();
@@ -25,7 +31,7 @@ fn verified_publish_and_receipt_are_one_transaction() {
     let untouched = holder.status().unwrap();
     holder.connection.execute_batch("CREATE TEMP TRIGGER fail_ack BEFORE INSERT ON native_publications BEGIN SELECT RAISE(ABORT, 'denied durable result'); END;").unwrap();
     let error = holder
-        .receive_publication(archive.as_slice(), &request)
+        .receive_publication(stage(&archive), &request)
         .unwrap_err();
     assert!(
         error.to_string().contains("denied durable result"),
@@ -44,7 +50,7 @@ fn verified_publish_and_receipt_are_one_transaction() {
         .execute_batch("DROP TRIGGER fail_ack")
         .unwrap();
     holder
-        .receive_publication(archive.as_slice(), &request)
+        .receive_publication(stage(&archive), &request)
         .unwrap();
     // A caller that did not retain the publish response can recover it after
     // reopening, without either the archive or the original lease being live.
@@ -67,12 +73,12 @@ fn verified_publish_and_receipt_are_one_transaction() {
     damaged.pop();
     assert!(
         holder
-            .receive_publication(damaged.as_slice(), &request)
+            .receive_publication(stage(&damaged), &request)
             .is_err()
     );
     assert_eq!(
         holder
-            .receive_publication(archive.as_slice(), &request)
+            .receive_publication(stage(&archive), &request)
             .unwrap(),
         Outcome::Published(accepted.clone())
     );
@@ -105,7 +111,7 @@ fn uploaded_duplicates_cannot_repair_a_damaged_retained_tip() {
     sender.export_history(&mut archive).unwrap();
     assert!(matches!(
         holder
-            .receive_publication(archive.as_slice(), &request)
+            .receive_publication(stage(&archive), &request)
             .unwrap(),
         Outcome::Published(_)
     ));
@@ -132,7 +138,7 @@ fn uploaded_duplicates_cannot_repair_a_damaged_retained_tip() {
     archive.clear();
     sender.export_history(&mut archive).unwrap();
     assert!(
-        matches!(holder.receive_publication(archive.as_slice(), &request), Err(Error::MissingObject(id)) if id == blob)
+        matches!(holder.receive_publication(stage(&archive), &request), Err(Error::MissingObject(id)) if id == blob)
     );
     assert!(holder.revision(request.revision).is_err());
     assert_eq!(holder.reference(&name).unwrap(), tip);

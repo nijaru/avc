@@ -69,8 +69,10 @@ impl HistoryBody {
                     // not an authored basis offered on the first pull.
                     history_stream::Export::authored(repo, base)?;
                 }
+                repo.require_peer_receive(revision, expected, key)?;
+                let (header, staged) = history_stream::Import::read_staged(file)?;
                 check_endpoint()?;
-                repo.receive_peer_history(file, name, revision, expected, key)
+                staged.receive_peer(repo, header, name, revision, expected, key)
             }
             Self::Delta(file, base) => {
                 let delta = history_stream::delta::Delta::read(file, base, revision)?;
@@ -106,11 +108,9 @@ fn clone_pinned(
     project: fresh_project::FreshProject,
     name: &RefName,
     pin: RefValue,
-    mut reader: impl Read,
+    archive: File,
 ) -> Result<Selection> {
-    let mut hash = blake3::Hasher::new();
-    let header = Header::read(&mut reader, &mut hash, Format::History)?;
-    let staged = history_stream::Import::read(reader, &header, hash)?;
+    let (header, staged) = history_stream::Import::read_staged(archive)?;
     staged.require_pin(&header, pin.revision)?;
     let branch = name.as_str().parse()?;
     project.publish(".avc-clone-", |repo| {
@@ -502,7 +502,7 @@ mod tests {
                 fresh_project::FreshProject::new(&destination).unwrap(),
                 &name,
                 pin,
-                bytes,
+                spool(|file| Ok(file.write_all(bytes)?)).unwrap(),
             )
         };
         let error = clone(&bytes).unwrap_err();

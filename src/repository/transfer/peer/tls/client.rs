@@ -69,6 +69,11 @@ impl TlsPeer {
         clone_pinned(project, name, pin, file)
     }
 
+    /// Download a complete pinned history for admission into an independent store.
+    pub fn download_for_fetch(&self, name: &RefName, revision: Option<Id>) -> Result<PullHistory> {
+        self.download_history(name, revision, None)
+    }
+
     pub fn download(&self, name: &RefName, revision: Option<Id>) -> Result<(RefValue, File)> {
         let history = self.download_history(name, revision, None)?;
         match history.body {

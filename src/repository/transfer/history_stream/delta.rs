@@ -8,7 +8,6 @@ mod tests;
 const MAGIC: &[u8; 8] = b"AVCDLT01";
 const END: &[u8; 8] = b"AVCDEND1";
 const HEADER_BYTES: u64 = 8 + 3 * 33 + 1 + 8;
-const RECORD_HEADER_BYTES: u64 = 33 + 8;
 
 pub(in crate::repository::transfer) struct DeltaBase {
     revision: Id,

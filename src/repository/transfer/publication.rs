@@ -25,19 +25,12 @@ pub(super) struct Publication<'a> {
 impl Repository {
     pub(super) fn receive_publication(
         &mut self,
-        mut reader: impl Read,
+        file: File,
         request: &Publication<'_>,
     ) -> Result<Outcome> {
         self.ensure_idle()?;
         request.validate()?;
-        let mut hash = blake3::Hasher::new();
-        let header = Header::read(&mut reader, &mut hash, Format::History)?;
-        if header.revision != Some(request.revision) {
-            return Err(invalid(
-                "publication bundle does not match the requested revision",
-            ));
-        }
-        let staged = history_stream::Import::read(reader, &header, hash)?;
+        let (header, staged) = history_stream::Import::read_staged(file)?;
         staged.receive_publication(self, header, request)
     }
 

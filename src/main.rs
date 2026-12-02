@@ -1950,10 +1950,15 @@ fn native_fetch(
             )?;
             return Ok(target.receive_pull(history, into, expected, &key)?);
         }
-        let (source, body) = remote.download(name, pin.revision)?;
-        let (_, expected, key) =
-            native_sync_scope(pin, || Ok(source.revision), || Ok(lease), project, into)?;
-        return Ok(target.receive(body, into, source, expected, &key)?);
+        let history = remote.download_for_fetch(name, pin.revision)?;
+        let (_, expected, key) = native_sync_scope(
+            pin,
+            || Ok(history.pin().revision),
+            || Ok(lease),
+            project,
+            into,
+        )?;
+        return Ok(target.receive_pull(history, into, expected, &key)?);
     }
     let source = Repository::observe_native_ref(peer, name)?
         .ok_or("no such native reference on the peer")?;

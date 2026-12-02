@@ -138,6 +138,9 @@ fn write_source(mut writer: impl Write, root: Id, records: BTreeMap<Id, Vec<u8>>
     write_completion(writer, hash, Format::Source.markers(false).1)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const RECORD_HEADER_BYTES: u64 = 33 + 8;
+
 fn read_record(
     reader: &mut impl Read,
     hash: &mut blake3::Hasher,
@@ -293,19 +296,15 @@ impl Repository {
         staged.receive(self, header, update, revision)
     }
 
-    /// Verify the complete peer stream before acknowledging a receipt or
-    /// acquiring a write transaction. New names may start a new lineage;
-    /// existing names require the exact old revision and generation.
-    fn receive_peer_history(
-        &mut self,
-        mut reader: impl Read,
-        name: &RefName,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn require_peer_receive(
+        &self,
         revision: Id,
         expected: Option<RefValue>,
-        request_key: &str,
-    ) -> Result<RefReceipt> {
+        key: &str,
+    ) -> Result<()> {
         self.ensure_idle()?;
-        check_request_key(request_key)?;
+        check_request_key(key)?;
         if revision.kind != crate::REVISION_KIND
             || expected
                 .is_some_and(|tip| tip.generation == 0 || tip.revision.kind != crate::REVISION_KIND)
@@ -314,6 +313,22 @@ impl Repository {
                 "native exchange requires revision IDs and a valid reference lease",
             ));
         }
+        Ok(())
+    }
+
+    /// Verify the complete peer stream before acknowledging a receipt or
+    /// acquiring a write transaction. New names may start a new lineage;
+    /// existing names require the exact old revision and generation.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn receive_peer_history(
+        &mut self,
+        mut reader: impl Read,
+        name: &RefName,
+        revision: Id,
+        expected: Option<RefValue>,
+        request_key: &str,
+    ) -> Result<RefReceipt> {
+        self.require_peer_receive(revision, expected, request_key)?;
         let mut hash = blake3::Hasher::new();
         let header = Header::read(&mut reader, &mut hash, Format::History)?;
         let staged = history_stream::Import::read(reader, &header, hash)?;

@@ -334,7 +334,7 @@ To restore only that file from an older commit, pass its exact revision ID:
 avc --experimental restore --here src/parser.rs --revision "$revision"
 ```
 
-AVC checks the revision metadata and its source, not all earlier history. If the file wasn't in that revision, the command refuses rather than deleting it. To retry with the same request key, include the same revision.
+AVC checks the revision metadata, the stored path and the file bytes. It does not scan unrelated source or verify the complete history. If the file wasn't in that revision, the command refuses rather than deleting it. To retry with the same request key, include the same revision.
 
 If a file was present, AVC stores its original bytes before the exchange. Use the printed request key to recover them without overwriting the restored file:
 

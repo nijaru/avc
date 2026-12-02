@@ -205,13 +205,29 @@ fn source_root(repo: &Repository, saved_root: Id, revision: Option<Id>) -> Resul
     }
 }
 
-fn after_entry(engine: &Engine, root: Id, path: &[Vec<u8>]) -> Result<Entry> {
-    match engine.read(root, path)? {
-        entry @ Entry::File { .. } => Ok(entry),
-        _ => Err(invalid(
+fn load_file(repo: &Repository, root: Id, path: &[Vec<u8>]) -> Result<(Engine, Entry)> {
+    let mut statement = repo
+        .connection
+        .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
+    let after = crate::engine::read_path_scoped(root, path, |id| {
+        query_payload(&mut statement, id, |bytes| {
+            Ok(crate::engine::decode_path_node(id, bytes)?)
+        })?
+        .ok_or(Error::MissingObject(id))
+    })?;
+    let Entry::File { blob, .. } = after else {
+        return Err(invalid(
             "file restore requires a regular file in the chosen source",
-        )),
+        ));
+    };
+    // The scratch Engine holds only concrete blobs, never partial Map roots.
+    let mut engine = Engine::new();
+    let bytes = query_payload(&mut statement, blob, |bytes| Ok(bytes.to_vec()))?
+        .ok_or(Error::MissingObject(blob))?;
+    if engine.blob(bytes)? != blob {
+        return Err(invalid("file restore source blob hash mismatch"));
     }
+    Ok((engine, after))
 }
 
 pub(in crate::repository::branch_switch) fn start(
@@ -272,8 +288,7 @@ fn prepare(
     require_no_merge(&ctx.repo.connection, ctx.repo.worktree)?;
     let selection = ctx.repo.status()?;
     let root = source_root(&ctx.repo, selection.root, revision)?;
-    let mut engine = ctx.repo.load_root(root)?;
-    let after = after_entry(&engine, root, path)?;
+    let (mut engine, after) = load_file(&ctx.repo, root, path)?;
     let dest = ctx.workspace.destination(path)?;
     let (before, before_binding, before_object) = match dest.snapshot_file()? {
         Some((binding, bytes)) => {
@@ -377,8 +392,7 @@ pub(in crate::repository::branch_switch) fn resume(project: &Path) -> Result<Str
         return Err(invalid("file restore escrow was replaced"));
     }
     let root = source_root(&ctx.repo, plan.root, plan.source_revision)?;
-    let mut engine = ctx.repo.load_root(root)?;
-    let after = after_entry(&engine, root, &plan.path)?;
+    let (mut engine, after) = load_file(&ctx.repo, root, &plan.path)?;
     let before = if let Some(id) = plan.before {
         let blob = engine.blob(ctx.repo.read_object(id)?)?;
         if blob != id {

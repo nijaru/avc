@@ -265,6 +265,71 @@ fn restore_from_an_exact_revision_without_rewinding_the_branch_or_saved_source()
 }
 
 #[test]
+fn file_restore_authenticates_the_route_and_blob_without_reading_unrelated_payloads() {
+    const KEY: &str = "local-00000000000000000000000000002005";
+    for damaged in ["root", "file", "sibling"] {
+        let temp = tempfile::tempdir().unwrap();
+        let editor = temp.path().canonicalize().unwrap();
+        ok(&editor, &["--experimental", "init"]);
+        fs::create_dir(editor.join("src")).unwrap();
+        write(&editor, "src/file", "chosen bytes");
+        write(&editor, "src/sibling", "different bytes");
+        commit(&editor, "base", &["src/file", "src/sibling"]);
+        let repo = Repository::open(&editor).unwrap();
+        let (saved, engine) = repo.load().unwrap();
+        let id = if damaged == "root" {
+            saved.root
+        } else {
+            let Entry::File { blob, .. } = engine
+                .read(saved.root, &[b"src".to_vec(), damaged.as_bytes().to_vec()])
+                .unwrap()
+            else {
+                panic!("fixture path must be a file")
+            };
+            blob
+        };
+        let db = rusqlite::Connection::open(editor.join(".avc/store.sqlite")).unwrap();
+        db.execute_batch("DROP TRIGGER objects_no_update").unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE objects SET payload = zeroblob(length) WHERE id = ?1",
+                [id.to_bytes().unwrap().as_slice()]
+            )
+            .unwrap(),
+            1
+        );
+        drop(db);
+        write(&editor, "src/file", "live edits");
+        let args = [
+            "--experimental",
+            "restore",
+            "--here",
+            "src/file",
+            "--request-key",
+            KEY,
+        ];
+        if damaged == "sibling" {
+            ok(&editor, &args);
+            assert_eq!(read(&editor, "src/file"), "chosen bytes");
+            assert_eq!(read(&editor, "src/sibling"), "different bytes");
+            assert_eq!(
+                ok(&editor, &["recover", "before-restore", KEY]),
+                "live edits"
+            );
+        } else {
+            assert!(!avc(&editor, &args).0);
+            assert_eq!(read(&editor, "src/file"), "live edits");
+            assert!(!editor.join(format!(".avc/restore-{KEY}")).exists());
+        }
+        assert!(
+            repo.verify(saved.root).is_err(),
+            "restore is not full verification or repair"
+        );
+        assert_eq!(repo.status().unwrap(), saved);
+    }
+}
+
+#[test]
 fn receive_and_fast_forward_between_independent_native_projects() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();

@@ -55,11 +55,16 @@ impl Engine {
     fn path_witness(&self, root: Id, path: &[Vec<u8>]) -> Result<(Entry, Vec<Vec<u8>>)> {
         self.root(root)?;
         let mut payloads = Vec::new();
-        let (entry, _) = trace(root, path, |id| {
-            let node = self.node(id)?;
-            payloads.push(self.object(id)?.encode()?);
-            Ok(node.clone())
-        })?;
+        let entry = trace(
+            root,
+            path,
+            |id| {
+                let node = self.node(id)?;
+                payloads.push(self.object(id)?.encode()?);
+                Ok::<_, Error>(node.clone())
+            },
+            |_| {},
+        )?;
         Ok((entry, payloads))
     }
 }
@@ -145,30 +150,50 @@ impl Frame {
 
 fn verify_witness(base: Id, path: &[Vec<u8>], payloads: &[Vec<u8>]) -> Result<(Entry, Vec<Frame>)> {
     let mut payloads = payloads.iter();
-    let outcome = trace(base, path, |id| {
-        let bytes = payloads.next().ok_or(Error::NeedObjects(id))?;
-        let limits = DecodeLimits {
-            max_payload_bytes: MAX_MAP_PAYLOAD,
-        };
-        let Object::Map(node) = Object::decode_with_limits(id, bytes, limits)? else {
-            return Err(invalid("path proof requires map nodes"));
-        };
-        Ok(node)
-    })?;
+    let mut route = Vec::new();
+    let entry = trace(
+        base,
+        path,
+        |id| {
+            let bytes = payloads.next().ok_or(Error::NeedObjects(id))?;
+            decode_path_node(id, bytes)
+        },
+        |frame| route.push(frame),
+    )?;
     if payloads.next().is_some() {
         return Err(invalid("surplus map nodes in path proof"));
     }
-    Ok(outcome)
+    Ok((entry, route))
 }
 
-fn trace(
+pub(crate) fn decode_path_node(id: Id, bytes: &[u8]) -> Result<Node> {
+    let limits = DecodeLimits {
+        max_payload_bytes: MAX_MAP_PAYLOAD,
+    };
+    let Object::Map(node) = Object::decode_with_limits(id, bytes, limits)? else {
+        return Err(invalid("path proof requires map nodes"));
+    };
+    Ok(node)
+}
+
+/// Read one binding relative to an admitted root. The loader must verify each
+/// requested node by exact ID; this does not establish full root custody.
+pub(crate) fn read_path_scoped<E: From<Error>>(
     base: Id,
     path: &[Vec<u8>],
-    mut load: impl FnMut(Id) -> Result<Node>,
-) -> Result<(Entry, Vec<Frame>)> {
+    load: impl FnMut(Id) -> std::result::Result<Node, E>,
+) -> std::result::Result<Entry, E> {
+    trace(base, path, load, |_| {})
+}
+
+fn trace<E: From<Error>>(
+    base: Id,
+    path: &[Vec<u8>],
+    mut load: impl FnMut(Id) -> std::result::Result<Node, E>,
+    mut observe: impl FnMut(Frame),
+) -> std::result::Result<Entry, E> {
     validate_nonempty(path)?;
     let mut map = base;
-    let mut route = Vec::new();
     for (index, name) in path.iter().enumerate() {
         let nibbles = nibbles(name);
         let mut key = nibbles.as_slice();
@@ -177,8 +202,8 @@ fn trace(
         let entry = loop {
             match map.kind {
                 MAP_LEAF_KIND | MAP_BRANCH_KIND => {}
-                CONFLICT_KIND => return Err(Error::Conflict(map)),
-                _ => return Err(invalid("path proof requires a map root")),
+                CONFLICT_KIND => return Err(Error::Conflict(map).into()),
+                _ => return Err(invalid("path proof requires a map root").into()),
             }
             let node = load(map)?;
             let (slot, entry) = match &node {
@@ -186,7 +211,7 @@ fn trace(
                     let Ok(index) =
                         entries.binary_search_by(|(suffix, _)| suffix.as_slice().cmp(key))
                     else {
-                        return Ok((Entry::Absent, route));
+                        return Ok(Entry::Absent);
                     };
                     (Slot::Leaf(index), entries[index].1.clone())
                 }
@@ -197,34 +222,34 @@ fn trace(
                     ..
                 } => {
                     let Some(remaining) = key.strip_prefix(prefix.as_slice()) else {
-                        return Ok((Entry::Absent, route));
+                        return Ok(Entry::Absent);
                     };
                     if let Some((&slot, suffix)) = remaining.split_first() {
                         let Some(&child) = children.get(&slot) else {
-                            return Ok((Entry::Absent, route));
+                            return Ok(Entry::Absent);
                         };
                         map = child;
                         key = suffix;
-                        route.push(Frame {
+                        observe(Frame {
                             node,
                             slot: Slot::Child(slot),
                         });
                         continue;
                     }
                     let Some(entry) = terminal.clone() else {
-                        return Ok((Entry::Absent, route));
+                        return Ok(Entry::Absent);
                     };
                     (Slot::Terminal, entry)
                 }
             };
-            route.push(Frame { node, slot });
+            observe(Frame { node, slot });
             break entry;
         };
         match entry {
-            Entry::Conflict(id) => return Err(Error::Conflict(id)),
-            _ if index + 1 == path.len() => return Ok((entry, route)),
+            Entry::Conflict(id) => return Err(Error::Conflict(id).into()),
+            _ if index + 1 == path.len() => return Ok(entry),
             Entry::Directory(id) => map = id,
-            _ => return Err(invalid("non-directory ancestor")),
+            _ => return Err(invalid("non-directory ancestor").into()),
         }
     }
     unreachable!("nonempty path returns at final component")

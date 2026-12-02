@@ -402,28 +402,66 @@ impl Repository {
         git: &GitStore,
         revision: Id,
     ) -> Result<PreparedExport> {
-        self.plan_git_export(git, revision, |id| self.read_object(id), |_| Ok(()))
+        let mut row = self
+            .connection
+            .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
+        self.project_git_history(
+            git,
+            revision,
+            |id| {
+                query_payload(&mut row, id, |raw| Ok(Object::decode(id, raw)?))?
+                    .ok_or(Error::MissingObject(id))
+            },
+            |_| Ok(()),
+        )
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn plan_git_export(
         &self,
         git: &GitStore,
         revision: Id,
-        read: impl FnMut(Id) -> Result<Vec<u8>>,
+        mut read: impl FnMut(Id) -> Result<Vec<u8>>,
         check_tip_parents: impl Fn(&[GitOid]) -> Result<()>,
     ) -> Result<PreparedExport> {
-        let records = collect_closure([revision], read)?;
-        let mut engine = Engine::new();
-        engine.import(records, revision, limits())?;
+        self.project_git_history(
+            git,
+            revision,
+            |id| Ok(Object::decode(id, &read(id)?)?),
+            check_tip_parents,
+        )
+    }
+
+    fn project_git_history(
+        &self,
+        git: &GitStore,
+        revision: Id,
+        mut load: impl FnMut(Id) -> Result<Object>,
+        check_tip_parents: impl Fn(&[GitOid]) -> Result<()>,
+    ) -> Result<PreparedExport> {
+        if revision.kind != crate::REVISION_KIND {
+            return Err(invalid("Git export requires a revision"));
+        }
+        // The exact same immutable loader (including any provisional overlay)
+        // must serve both contextual verification and projection. A cached
+        // Git OID proves neither native custody nor Git object admission.
+        crate::engine::verify_loaded(
+            [revision],
+            Limits {
+                bytes: usize::MAX,
+                ..limits()
+            },
+            MAX_OBJECT_BYTES,
+            &mut load,
+        )?;
         let scope = OriginScope::load(&self.connection)?;
-        let mut plan = GitPlan::new();
+        let mut plan = GitPlan::history();
         let mut mapped = BTreeMap::new();
         let mut translations = BTreeMap::new();
         let mut seen = BTreeSet::new();
         let mut pending = vec![(revision, false)];
-        let mut origin_bytes = 0;
         while let Some((id, finish)) = pending.pop() {
-            let Object::Revision(value) = engine.object(id)? else {
+            let Object::Revision(value) = load(id)? else {
                 return Err(invalid("Git export requires a revision"));
             };
             if finish {
@@ -441,20 +479,19 @@ impl Repository {
                     check_tip_parents(&parents)?;
                 }
                 let oid = if let Some(origin) =
-                    read_origin(&self.connection, id, value, scope.as_ref())?
+                    read_origin(&self.connection, id, &value, scope.as_ref())?
                 {
-                    budget(&mut origin_bytes, origin.raw_commit.len())?;
                     let original = GitCommit::decode(origin.commit, origin.raw_commit)?;
                     if original.tree != origin.tree || original.parents != origin.parents {
                         return Err(invalid(
                             "retained Git origin fields do not match original commit",
                         ));
                     }
-                    verify_imported_revision(id, value, &original)?;
-                    verify_projected_parents(value, &original.parents, &parents)?;
-                    plan.original(&engine, value.root, &original)?
+                    verify_imported_revision(id, &value, &original)?;
+                    verify_projected_parents(&value, &original.parents, &parents)?;
+                    plan.plan_original_loaded(&mut load, value.root, &original)?
                 } else {
-                    let oid = plan.plan_commit(git, id, value, &parents)?;
+                    let oid = plan.plan_commit(git, id, &value, &parents)?;
                     check_export_mapping(&self.connection, id, oid)?;
                     translations.insert(id, oid);
                     oid
@@ -463,7 +500,7 @@ impl Repository {
             } else if seen.insert(id) {
                 if value.git_origin.is_none() {
                     // Check source even when a prior export cached its OID.
-                    plan.plan_tree(&engine, value.root)?;
+                    plan.plan_tree_loaded(&mut load, value.root)?;
                 }
                 pending.push((id, true));
                 pending.extend(value.parents.iter().map(|id| (*id, false)));

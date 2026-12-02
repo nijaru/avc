@@ -1121,7 +1121,7 @@ fn native_receive_keeps_git_ancestry_out_even_if_the_claim_is_omitted() {
 }
 
 #[test]
-fn origin_history_round_trips_exactly_without_git_including_large_release_bundle() {
+fn origin_history_transfers_offline_and_exits_exactly_to_git_beyond_the_buffer_limit() {
     use avc::{
         BLOB_KIND, Node,
         repository::{MAX_CLOSURE_BYTES, MAX_OBJECT_BYTES},
@@ -1151,14 +1151,18 @@ fn origin_history_round_trips_exactly_without_git_including_large_release_bundle
     let mut root = None;
     let identity = "Author <a@example.test>";
     let mut prior_git = None;
-    for i in 0..count {
+    let mut seed = None;
+    for i in 0..=count {
         let byte = u8::try_from(i).unwrap();
+        // Keep the current source small in both builds; only historical
+        // payloads require long-history traversal.
+        let len = if i == count { 16 } else { len };
         let payload = vec![byte; len];
         let blob = Id::hash(BLOB_KIND, &payload).unwrap();
-        blobs.insert(blob, byte);
-        let mut tree = b"100644 f\0".to_vec();
-        tree.extend_from_slice(&git_id("blob", &payload).to_bytes()[1..]);
-        let tree = git_id("tree", &tree).to_string();
+        blobs.insert(blob, (byte, len));
+        let mut raw_tree = b"100644 f\0".to_vec();
+        raw_tree.extend_from_slice(&git_id("blob", &payload).to_bytes()[1..]);
+        let tree = git_id("tree", &raw_tree).to_string();
         let parent = prior_git.take().map_or(String::new(), |oid: String| {
             format!("parent {}\n", &oid[5..])
         });
@@ -1169,7 +1173,11 @@ fn origin_history_round_trips_exactly_without_git_including_large_release_bundle
         )
         .into_bytes();
         let oid = git_id("commit", &raw);
-        prior_git = Some(oid.to_string());
+        let oid_text = oid.to_string();
+        if i == 0 {
+            seed = Some((oid_text.clone(), raw_tree, raw.clone()));
+        }
+        prior_git = Some(oid_text);
         let map = Object::Map(Node::Leaf(vec![(
             vec![6, 6],
             Entry::File {
@@ -1216,7 +1224,7 @@ fn origin_history_round_trips_exactly_without_git_including_large_release_bundle
     write(&[1]);
     write(&head.to_bytes().unwrap());
     write(&((blobs.len() + records.len()) as u64).to_le_bytes());
-    for (&id, &byte) in &blobs {
+    for (&id, &(byte, len)) in &blobs {
         write(&id.to_bytes().unwrap());
         write(&(len as u64).to_le_bytes());
         write(&vec![byte; len]);
@@ -1256,12 +1264,13 @@ fn origin_history_round_trips_exactly_without_git_including_large_release_bundle
         ],
         Some(&no_git),
     ));
-    let repo = Repository::open(&restored).unwrap();
+    let mut repo = Repository::open(&restored).unwrap();
     let selected = repo.status().unwrap();
     assert_eq!((selected.root, selected.revision), (root, Some(head)));
-    for claim in claims {
+    for claim in &claims {
         let origin = repo.git_origin(claim.revision).unwrap().unwrap();
-        assert_eq!((origin.commit, origin.raw_commit), (claim.oid, claim.raw));
+        assert_eq!(origin.commit, claim.oid);
+        assert_eq!(origin.raw_commit, claim.raw);
     }
     let output = scope.path().join("roundtrip.avc");
     success(cli(
@@ -1276,6 +1285,173 @@ fn origin_history_round_trips_exactly_without_git_including_large_release_bundle
             .finalize()
     };
     assert_eq!(hash_file(&wire), hash_file(&output));
+    fs::remove_file(wire).unwrap();
+    fs::remove_file(output).unwrap();
+
+    put(&mut repo, "edit-child", b"authored child\0\r\n");
+    let child = author(&mut repo, "publish-child");
+    let child_revision = repo.revision(child).unwrap();
+    let child_id = child.to_string();
+    let target = bare(scope.path(), "candidate.git");
+    let export = text(success(cli(
+        &restored,
+        &[
+            "--experimental",
+            "git",
+            "export",
+            "--git-dir",
+            target.to_str().unwrap(),
+            "--revision",
+            &child_id,
+        ],
+        None,
+    )));
+    let tip = prior_git.unwrap();
+    let current_blob = git_id("blob", &[u8::try_from(count).unwrap(); 16]);
+    let addition = git_id("blob", b"authored child\0\r\n");
+    let mut tree = b"100644 f\0".to_vec();
+    tree.extend_from_slice(&current_blob.to_bytes()[1..]);
+    tree.extend_from_slice(b"100644 native\0");
+    tree.extend_from_slice(&addition.to_bytes()[1..]);
+    let tree = git_id("tree", &tree).to_string();
+    let author = format!(
+        "Native <native@example.test> {} +0000",
+        child_revision.time_ns / 1_000_000_000
+    );
+    let expected_child = format!(
+        "tree {}\nparent {}\nauthor {author}\ncommitter {author}\navc-revision {child}\navc-time-ns {}\n\npublish-child",
+        &tree[5..],
+        &tip[5..],
+        child_revision.time_ns,
+    );
+    let candidate = git_id("commit", expected_child.as_bytes()).to_string();
+    assert!(export.contains(&format!("commit={candidate}")), "{export}");
+    assert!(git(&target, &["for-each-ref"], b"").is_empty());
+    for claim in &claims {
+        assert_eq!(
+            git(
+                &target,
+                &["cat-file", "commit", &claim.oid.to_string()[5..]],
+                b""
+            ),
+            claim.raw
+        );
+    }
+    assert_eq!(
+        git(&target, &["cat-file", "commit", &candidate[5..]], b""),
+        expected_child.as_bytes()
+    );
+
+    // Seed only the real Git ancestor. The receiver must acquire all later
+    // historical objects, not just the tip's source.
+    let (base, raw_tree, raw) = seed.unwrap();
+    hash(&git_dir, "blob", &vec![0; len]);
+    hash(&git_dir, "tree", &raw_tree);
+    assert_eq!(hash(&git_dir, "commit", &raw), base[5..]);
+    git(
+        &git_dir,
+        &["update-ref", "refs/heads/main", &base[5..]],
+        b"",
+    );
+    success(cli(
+        &restored,
+        &[
+            "--experimental",
+            "git",
+            "upstream",
+            "add",
+            "upstream/main",
+            "--remote",
+            git_dir.canonicalize().unwrap().to_str().unwrap(),
+            "--branch",
+            "refs/heads/main",
+            "--commit",
+            &base,
+            "--request-key",
+            "bind-main",
+        ],
+        None,
+    ));
+    let args = [
+        "--experimental",
+        "git",
+        "push",
+        "--upstream",
+        "upstream/main",
+        "--revision",
+        &child_id,
+        "--expected-generation",
+        "1",
+        "--expected-commit",
+        &base,
+        "--request-key",
+        "publish-main",
+    ];
+    let before = repo.status().unwrap();
+    let push = success(cli(&restored, &args, None));
+    assert!(
+        str::from_utf8(&push)
+            .unwrap()
+            .contains("publication=acknowledged")
+    );
+    assert_eq!(push, success(cli(&restored, &args, Some(&no_git))));
+    assert_eq!(repo.status().unwrap(), before);
+    assert_eq!(
+        text(git(&git_dir, &["rev-parse", "refs/heads/main"], b"")),
+        candidate[5..]
+    );
+    assert_eq!(objects(&git_dir), objects(&target));
+    git(&git_dir, &["fsck", "--strict", "--no-reflogs"], b"");
+    assert_eq!(
+        git(&git_dir, &["show", "refs/heads/main:native"], b""),
+        b"authored child\0\r\n"
+    );
+
+    // An already known translation and a mostly populated Git target are
+    // not proof that the native history still owns the old bytes.
+    let new_blob = addition.to_string();
+    fs::remove_file(
+        target
+            .join("objects")
+            .join(&new_blob[5..7])
+            .join(&new_blob[7..]),
+    )
+    .unwrap();
+    let target_before = objects(&target);
+    let old_blob = Id::hash(BLOB_KIND, &vec![1; len])
+        .unwrap()
+        .to_bytes()
+        .unwrap();
+    let connection = db(&restored);
+    connection
+        .execute_batch("DROP TRIGGER objects_no_update")
+        .unwrap();
+    assert_eq!(
+        connection
+            .execute(
+                "UPDATE objects SET payload = zeroblob(length) WHERE id = ?1",
+                [old_blob.as_slice()],
+            )
+            .unwrap(),
+        1
+    );
+    let refused = cli(
+        &restored,
+        &[
+            "--experimental",
+            "git",
+            "export",
+            "--git-dir",
+            target.to_str().unwrap(),
+            "--revision",
+            &child_id,
+        ],
+        None,
+    );
+    assert!(!refused.status.success());
+    assert!(text(refused.stderr).contains("hash mismatch"));
+    assert_eq!(objects(&target), target_before);
+    assert_eq!(repo.status().unwrap(), before);
 }
 
 #[test]

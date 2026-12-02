@@ -3558,6 +3558,11 @@ fn local_native_push_stages_only_missing_objects_before_borrowing_receiver() {
     let mut f = Fixture::new();
     // Force the corrupt slot below into a later cat-file window. Populate
     // the old source before native import, so only the edited path is new.
+    // This first path exceeds the inline plan budget, so all the later
+    // fillers (including the damaged slot) use staged candidate bytes.
+    let spill = hash(&f.git, "blob", &vec![b'1'; 4 * 1024 * 1024 + 1]);
+    f.listing
+        .extend_from_slice(format!("100644 blob {spill}\t0-spill\0").as_bytes());
     let mut filler = Vec::new();
     for i in 0..40 {
         let bytes = format!("unchanged {i:02}\n");
@@ -3672,8 +3677,8 @@ exec '{}' "$@"
     let original = filler.iter().max().unwrap();
     let other = hash(&remote, "blob", b"unchanged XX\n");
     let loose = |oid: &str| remote.join("objects").join(&oid[..2]).join(&oid[2..]);
-    // There are at most 13 non-filler slots other than this blob.
-    assert!(filler.iter().filter(|oid| **oid < new_blob).count() + 13 < 32);
+    // There are at most 14 non-filler slots other than this blob.
+    assert!(filler.iter().filter(|oid| **oid < new_blob).count() + 14 < 32);
     assert!(!loose(&new_blob).exists());
     let slot = loose(original);
     let saved = work.path().join("original");

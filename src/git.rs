@@ -2,8 +2,9 @@
 //! bare store; translation never writes into a Git worktree, index or ref.
 //!
 //! Limits apply independently to Git payloads and native canonical payloads:
-//! 16 MiB/object, 256 MiB/closure, 100,000 unique objects and expanded entries,
-//! 256 path components and 4096 path bytes. Export policy 1 refuses empty
+//! 16 MiB/object, 256 MiB/buffered closure, 100,000 unique objects and expanded
+//! entries, 256 path components and 4096 path bytes. Long native projection
+//! stages payloads on disk rather than buffering history. Export policy 1 refuses empty
 //! directory entries (not an empty root), conflicts, negative dates and
 //! NUL-containing commit messages.
 //! Git's own object validator also refuses `.git`/HFS/NTFS aliases and other
@@ -40,6 +41,8 @@ pub(crate) use push::{inspect_upstream_ancestry, verify_upstream_advance, with_u
 mod remote;
 pub use remote::{GitHttpsOptions, GitUpstream};
 pub(crate) use remote::{StagedGit, StagedHttpsPush};
+mod plan;
+use plan::PlannedObjects;
 mod syntax;
 use syntax::SyntaxBatch;
 
@@ -361,9 +364,10 @@ impl GitStore {
         Ok(Some(raw))
     }
 
-    fn missing_planned_slots<'a>(
+    fn missing_planned_slots(
         &self,
-        mut objects: impl Iterator<Item = (GitOid, Kind, &'a [u8])>,
+        plan: &PlannedObjects,
+        mut objects: impl Iterator<Item = GitOid>,
     ) -> Result<Vec<GitOid>> {
         const WINDOW: usize = 32;
         let (missing, status) = self.run_io(
@@ -385,17 +389,19 @@ impl GitStore {
                     // Git defers all replies until flush. Queue only this
                     // bounded window, then drain in order, one payload at a
                     // time. Neither pipe must fit the object's contents.
-                    for (oid, _, _) in &window {
+                    for oid in &window {
                         writeln!(requests, "contents {}", oid.hex())?;
                     }
                     requests.extend_from_slice(b"flush\n");
                     stdin.write_all(&requests)?;
                     requests.clear();
-                    for (oid, kind, raw) in window.drain(..) {
+                    for oid in window.drain(..) {
+                        // Recheck staged bytes even for missing slots before
+                        // any writes. The window holds IDs, not payloads.
+                        let (kind, raw) = plan.payload(oid)?;
                         match read_object_frame(&mut stdout, oid, kind, MAX_OBJECT_BYTES)? {
-                            // Exact equality carries over the plan's SHA1CD
-                            // and stock structured grammar checks.
-                            Some(actual) if actual == raw => {}
+                            // Exact equality carries over SHA1CD and grammar.
+                            Some(actual) if actual == raw.as_ref() => {}
                             Some(_) => {
                                 return Err(invalid("stored Git candidate differs from plan"));
                             }
@@ -1094,47 +1100,6 @@ impl GitTreeHasher {
     }
 }
 
-#[derive(Default)]
-struct PlannedObjects {
-    objects: BTreeMap<GitOid, (Kind, Vec<u8>)>,
-    budget: Budget,
-    unchecked: Vec<GitOid>,
-}
-impl PlannedObjects {
-    fn add(&mut self, kind: Kind, raw: &[u8]) -> Result<GitOid> {
-        let oid = hash_object(kind, raw)?;
-        if let Some((previous_kind, previous)) = self.objects.get(&oid) {
-            if *previous_kind != kind || previous != raw {
-                return Err(invalid("Git hash collision"));
-            }
-        } else {
-            self.budget.add(raw.len())?;
-            self.objects.insert(oid, (kind, raw.to_vec()));
-            // Blobs are opaque bytes; only structured objects have additional
-            // stock Git admission rules beyond the exact hash above.
-            if kind != Kind::Blob {
-                self.unchecked.push(oid);
-            }
-        }
-        Ok(oid)
-    }
-
-    fn validate_pending(&mut self, store: &GitStore) -> Result<()> {
-        self.check_syntax(store, self.unchecked.iter().copied())?;
-        self.unchecked.clear();
-        Ok(())
-    }
-
-    fn check_syntax(&self, store: &GitStore, ids: impl Iterator<Item = GitOid>) -> Result<()> {
-        let mut batch = SyntaxBatch::default();
-        for oid in ids {
-            let (kind, raw) = &self.objects[&oid];
-            batch.add(store, *kind, oid, raw)?;
-        }
-        batch.finish(store)
-    }
-}
-
 /// Read-only, bounded planning followed by immutable candidate-object writes.
 /// A failed planning operation invalidates the entire plan. Offline originals
 /// preserve their raw commit, including opaque unfetched foreign parents.
@@ -1156,28 +1121,46 @@ impl GitPlan {
         Self::default()
     }
 
-    fn source_tree(&mut self, engine: &Engine, root: Id) -> Result<TreeInfo> {
-        engine.require_verified_root(root)?;
-        self.sources.directory(
-            &mut |id| Ok(engine.object(id)?),
-            root,
-            0,
-            &mut |_, kind, raw| self.planned.add(kind, raw),
-        )
+    pub(crate) fn history() -> Self {
+        Self {
+            planned: PlannedObjects::history(),
+            sources: SourceTrees {
+                history: true,
+                ..SourceTrees::default()
+            },
+            ..Self::default()
+        }
+    }
+
+    fn source_tree<O: Borrow<Object>>(
+        &mut self,
+        load: &mut impl FnMut(Id) -> Result<O>,
+        root: Id,
+    ) -> Result<TreeInfo> {
+        self.sources.directory(load, root, 0, &mut |_, kind, raw| {
+            self.planned.add(kind, raw)
+        })
     }
 
     pub fn tree(&mut self, store: &GitStore, engine: &Engine, root: Id) -> Result<GitOid> {
-        let tree = self.plan_tree(engine, root)?;
+        if let Err(error) = engine.require_verified_root(root) {
+            self.failed = true;
+            return Err(error.into());
+        }
+        let tree = self.plan_tree_loaded(&mut |id| Ok(engine.object(id)?), root)?;
         self.verify_syntax(store)?;
         Ok(tree)
     }
 
-    pub(crate) fn plan_tree(&mut self, engine: &Engine, root: Id) -> Result<GitOid> {
+    /// Use only a loader from the same immutable, verified owning closure.
+    pub(crate) fn plan_tree_loaded<O: Borrow<Object>>(
+        &mut self,
+        load: &mut impl FnMut(Id) -> Result<O>,
+        root: Id,
+    ) -> Result<GitOid> {
         let result = (|| {
-            if self.failed {
-                return Err(invalid("Git preflight plan has failed"));
-            }
-            let info = self.source_tree(engine, root)?;
+            self.usable_objects()?;
+            let info = self.source_tree(load, root)?;
             // This includes cached original roots: original policy must never
             // confer policy-1 representability on a native candidate.
             if !info.native_candidate {
@@ -1194,14 +1177,28 @@ impl GitPlan {
     /// without Git. Foreign parents remain opaque OIDs, never fetched/fabricated.
     pub fn original(&mut self, engine: &Engine, root: Id, original: &GitCommit) -> Result<GitOid> {
         let result = (|| {
-            if self.failed {
-                return Err(invalid("Git preflight plan has failed"));
-            }
+            self.usable_objects()?;
             let decoded = GitCommit::decode(original.oid, original.raw.clone())?;
             if decoded != *original {
                 return Err(invalid("original Git commit fields do not match raw bytes"));
             }
-            if self.source_tree(engine, root)?.oid != original.tree {
+            engine.require_verified_root(root)?;
+            self.plan_original_loaded(&mut |id| Ok(engine.object(id)?), root, &decoded)
+        })();
+        self.failed |= result.is_err();
+        result
+    }
+
+    /// Caller checked exact origin fields and verified the owning closure.
+    pub(crate) fn plan_original_loaded<O: Borrow<Object>>(
+        &mut self,
+        load: &mut impl FnMut(Id) -> Result<O>,
+        root: Id,
+        original: &GitCommit,
+    ) -> Result<GitOid> {
+        let result = (|| {
+            self.usable_objects()?;
+            if self.source_tree(load, root)?.oid != original.tree {
                 return Err(invalid("original Git source tree mismatch"));
             }
             self.planned.add(Kind::Commit, &original.raw)
@@ -1239,8 +1236,8 @@ impl GitPlan {
             let tree = self.sources.roots[&revision.root].oid;
             let raw = native_commit_payload(revision_id, revision, tree, parents)?;
             for parent in parents {
-                if let Some((kind, _)) = self.planned.objects.get(parent) {
-                    if *kind != Kind::Commit {
+                if let Some(kind) = self.planned.kind(*parent) {
+                    if kind != Kind::Commit {
                         return Err(invalid("Git parent is not a commit"));
                     }
                 } else {
@@ -1335,67 +1332,6 @@ fn native_commit_payload(
     raw.push_str(&revision.message);
     Ok(raw)
 }
-
-impl PlannedObjects {
-    fn write(&self, store: &GitStore) -> Result<()> {
-        let missing = self.preflight(store)?;
-        self.install_missing(store, &missing)
-    }
-
-    fn preflight(&self, store: &GitStore) -> Result<Vec<GitOid>> {
-        // Check structured-object admission in this store, and check every
-        // present slot against the exact bytes in the plan, including blobs.
-        // Opaque references outside the plan are not availability claims.
-        self.check_syntax(store, self.objects.keys().copied())?;
-        let mut missing = store.missing_planned_slots(
-            self.objects
-                .iter()
-                .map(|(&oid, (kind, raw))| (oid, *kind, raw.as_slice())),
-        )?;
-        for (oid, (kind, raw)) in &self.objects {
-            if *kind == Kind::Tree && raw.is_empty() && !store.stored_empty_tree(*oid)? {
-                // The batch reader normally sees Git's synthesized empty
-                // tree even if its physical slot is missing.
-                if let Err(index) = missing.binary_search(oid) {
-                    missing.insert(index, *oid);
-                }
-            }
-        }
-        Ok(missing)
-    }
-
-    // Use only a checked missing set from this plan. A private scratch store
-    // can take that subset before borrowing the checked receiver read-only.
-    fn install_missing(&self, store: &GitStore, missing: &[GitOid]) -> Result<()> {
-        if missing.is_empty() {
-            return Ok(());
-        }
-        let installed = || {
-            missing.iter().map(|&oid| {
-                let (kind, raw) = &self.objects[&oid];
-                (oid, *kind, raw.as_slice())
-            })
-        };
-        for (oid, kind, raw) in installed() {
-            if store.hash(kind, raw, true)? != oid {
-                return Err(invalid("Git write hash mismatch"));
-            }
-        }
-        // hash-object -w can succeed without replacing a corrupt loose slot.
-        // Read back every installed object and check bytes against the plan
-        // before the caller may publish a ref.
-        if !store.missing_planned_slots(installed())?.is_empty() {
-            return Err(invalid("missing written Git object"));
-        }
-        for (oid, kind, raw) in installed() {
-            if kind == Kind::Tree && raw.is_empty() && !store.stored_empty_tree(oid)? {
-                return Err(invalid("written Git empty tree is not physically stored"));
-            }
-        }
-        Ok(())
-    }
-}
-
 fn read_object_frame(
     reader: &mut impl BufRead,
     oid: GitOid,

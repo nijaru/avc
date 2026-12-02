@@ -80,7 +80,10 @@ impl Request<'_> {
 }
 
 enum Attempt {
-    Local { endpoint: BarePush, plan: GitPlan },
+    Local {
+        endpoint: BarePush,
+        plan: Box<GitPlan>,
+    },
     Https(StagedHttpsPush),
 }
 
@@ -186,7 +189,7 @@ impl Repository {
                     prepared.commit,
                     Attempt::Local {
                         endpoint,
-                        plan: prepared.plan,
+                        plan: Box::new(prepared.plan),
                     },
                 ))
             }

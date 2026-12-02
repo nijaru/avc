@@ -472,7 +472,7 @@ fn install(
             revision
         }
     };
-    let (root, engine) = if let Some(update) = &update {
+    let (root, engine) = if let Some(update) = &mut update {
         (update.root, update.load_source(repo)?)
     } else {
         let root = repo.revision(revision)?.root;
@@ -518,7 +518,7 @@ fn install(
         ));
     }
     if let Some(update) = &mut update {
-        insert_objects(&tx, std::mem::take(&mut update.objects))?;
+        update.install_objects(&tx)?;
     }
     tx.execute(
         "INSERT INTO worktrees (token, project, directory, database_file) VALUES (?1, ?2, ?3, ?4)",

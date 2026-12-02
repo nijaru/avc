@@ -112,7 +112,7 @@ impl Repository {
         // output graph, but admit only its source and the new revision record.
         let mut records = collect_closure([root], |id| encode_bounded(engine.object(id)?))?;
         self.verify_graph([id], history_limits, |id| match engine.object(id) {
-            Ok(object) => Ok(Some(object)),
+            Ok(object) => Ok(Some(Cow::Borrowed(object))),
             Err(crate::Error::NeedObjects(_)) => Ok(None),
             Err(err) => Err(err.into()),
         })?;

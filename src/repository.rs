@@ -728,14 +728,14 @@ impl Repository {
         &self,
         roots: impl IntoIterator<Item = Id>,
         limits: Limits,
-        mut staged: impl FnMut(Id) -> Result<Option<&'a Object>>,
+        mut staged: impl FnMut(Id) -> Result<Option<Cow<'a, Object>>>,
     ) -> Result<BTreeSet<Id>> {
         let mut statement = self
             .connection
             .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
         crate::engine::verify_loaded(roots, limits, MAX_OBJECT_BYTES, |id| -> Result<_> {
             if let Some(object) = staged(id)? {
-                return Ok(Cow::Borrowed(object));
+                return Ok(object);
             }
             query_payload(&mut statement, id, |raw| Ok(Object::decode(id, raw)?))?
                 .map(Cow::Owned)
@@ -744,16 +744,28 @@ impl Repository {
     }
 
     fn load_roots<const N: usize>(&self, roots: [Id; N]) -> Result<Engine> {
+        self.load_roots_with(roots, |_| Ok(None))
+    }
+
+    fn load_roots_with<const N: usize>(
+        &self,
+        roots: [Id; N],
+        mut staged: impl FnMut(Id) -> Result<Option<Vec<u8>>>,
+    ) -> Result<Engine> {
         self.ensure_idle()?;
         // This walk reads every owning dependency, so a separate existence
         // query for each edge would be redundant. Decode the borrowed SQLite
         // bytes directly into the objects that the engine will verify in context.
-        let (objects, _) = gather_closure(
+        let mut statement = self
+            .connection
+            .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
+        let objects = gather_closure(
             roots,
-            &BTreeMap::new(),
-            0,
             |id| {
-                with_object_payload(&self.connection, id, |payload| {
+                if let Some(payload) = staged(id)? {
+                    return Ok((payload.len(), Object::decode(id, &payload)?));
+                }
+                query_payload(&mut statement, id, |payload| {
                     Ok((payload.len(), Object::decode(id, payload)?))
                 })?
                 .ok_or(Error::MissingObject(id))
@@ -1891,69 +1903,42 @@ fn collect_closure(
     roots: impl IntoIterator<Item = Id>,
     fetch: impl FnMut(Id) -> Result<Vec<u8>>,
 ) -> Result<BTreeMap<Id, Vec<u8>>> {
-    let mut closure = ClosureBuilder::default();
-    closure.extend(roots, fetch)?;
-    Ok(closure.records)
+    let mut fetch = fetch;
+    gather_closure(
+        roots,
+        |id| fetch(id).map(|payload| (payload.len(), payload)),
+        |id, payload| Ok(owning_refs(&Object::decode(id, payload)?)),
+    )
 }
 
-/// One cumulative owning-graph budget. Failed extensions leave it unchanged.
-#[derive(Default)]
-struct ClosureBuilder {
-    records: BTreeMap<Id, Vec<u8>>,
-    bytes: usize,
-}
-impl ClosureBuilder {
-    fn extend(
-        &mut self,
-        roots: impl IntoIterator<Item = Id>,
-        mut fetch: impl FnMut(Id) -> Result<Vec<u8>>,
-    ) -> Result<()> {
-        let (mut additions, bytes) = gather_closure(
-            roots,
-            &self.records,
-            self.bytes,
-            |id| fetch(id).map(|payload| (payload.len(), payload)),
-            |id, payload| Ok(owning_refs(&Object::decode(id, payload)?)),
-        )?;
-        self.records.append(&mut additions);
-        self.bytes = bytes;
-        Ok(())
-    }
-}
-
-/// Collect each newly needed record exactly once, without changing the
-/// caller's previously gathered records if an edge fails or a bound is hit.
+/// Collect each owning record exactly once, within the materialization bounds.
 fn gather_closure<T>(
     roots: impl IntoIterator<Item = Id>,
-    retained: &BTreeMap<Id, T>,
-    mut bytes: usize,
     mut fetch: impl FnMut(Id) -> Result<(usize, T)>,
     mut references: impl FnMut(Id, &T) -> Result<Vec<Id>>,
-) -> Result<(BTreeMap<Id, T>, usize)> {
-    let mut discovered: BTreeSet<_> = roots
-        .into_iter()
-        .filter(|id| !retained.contains_key(id))
-        .collect();
-    if retained.len() + discovered.len() > MAX_OBJECTS {
+) -> Result<BTreeMap<Id, T>> {
+    let mut discovered: BTreeSet<_> = roots.into_iter().collect();
+    if discovered.len() > MAX_OBJECTS {
         return Err(Error::Limit("closure objects"));
     }
     let mut pending: Vec<_> = discovered.iter().copied().collect();
-    let mut additions = BTreeMap::new();
+    let mut records = BTreeMap::new();
+    let mut bytes = 0;
     while let Some(id) = pending.pop() {
         let (length, record) = fetch(id)?;
         bounded_length(length as u64)?;
         budget(&mut bytes, length)?;
         for child in references(id, &record)? {
-            if !retained.contains_key(&child) && discovered.insert(child) {
-                if retained.len() + discovered.len() > MAX_OBJECTS {
+            if discovered.insert(child) {
+                if discovered.len() > MAX_OBJECTS {
                     return Err(Error::Limit("closure objects"));
                 }
                 pending.push(child);
             }
         }
-        additions.insert(id, record);
+        records.insert(id, record);
     }
-    Ok((additions, bytes))
+    Ok(records)
 }
 
 fn entry_ref(entry: &Entry) -> Option<Id> {

@@ -1,9 +1,5 @@
 use super::*;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
 
 fn fixture() -> (tempfile::TempDir, Repository, Id, Id) {
     let project = tempfile::tempdir().unwrap();
@@ -33,22 +29,21 @@ fn whole_range_rolls_back_after_partial_payload_insert_or_selection_receipt_comm
         let before = repo.status().unwrap();
         let count = object_count(&repo);
         let observer = Repository::open(project.path()).unwrap();
-        let inserted = Arc::new(AtomicUsize::new(0));
         if boundary == "commit" {
             repo.connection.commit_hook(Some(|| true)).unwrap();
+        } else if boundary == "objects" {
+            // Authorizers run at statement preparation, not once per row.
+            // Fail the second actual insertion, even with statement reuse.
+            repo.connection
+                .execute_batch(&format!(
+                    "CREATE TEMP TRIGGER fail_replay_insert BEFORE INSERT ON main.objects
+                 WHEN (SELECT count(*) FROM main.objects) > {count}
+                 BEGIN SELECT RAISE(ABORT, 'second replay insert'); END;"
+                ))
+                .unwrap();
         } else {
-            let inserted = inserted.clone();
             repo.connection
                 .authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
-                    AuthAction::Insert {
-                        table_name: "objects",
-                    } if boundary == "objects" => {
-                        if inserted.fetch_add(1, Ordering::Relaxed) == 1 {
-                            Authorization::Deny
-                        } else {
-                            Authorization::Allow
-                        }
-                    }
                     AuthAction::Insert {
                         table_name: "operations",
                     } if boundary == "operations" => Authorization::Deny,
@@ -60,16 +55,19 @@ fn whole_range_rolls_back_after_partial_payload_insert_or_selection_receipt_comm
                 }))
                 .unwrap();
         }
-        assert!(
-            repo.restack(base, onto, 4, "restack").is_err(),
-            "{boundary}"
-        );
+        let error = repo.restack(base, onto, 4, "restack").expect_err(boundary);
         repo.connection
             .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
             .unwrap();
         repo.connection.commit_hook(None::<fn() -> bool>).unwrap();
         if boundary == "objects" {
-            assert_eq!(inserted.load(Ordering::Relaxed), 2);
+            assert!(
+                error.to_string().contains("second replay insert"),
+                "{error}"
+            );
+            repo.connection
+                .execute_batch("DROP TRIGGER fail_replay_insert")
+                .unwrap();
         }
         assert_eq!(repo.status().unwrap(), before);
         assert_eq!(observer.status().unwrap(), before);
@@ -209,85 +207,34 @@ fn sql_scope_iff_and_head_presence_are_enforced_and_decoder_binds_exact_endpoint
 }
 
 #[test]
-fn failed_closure_extension_is_atomic_and_existing_ownership_never_refetches() {
-    let mut engine = Engine::new();
-    let empty = engine.empty().unwrap();
-    let blob = engine.blob(b"new".to_vec()).unwrap();
-    let root = engine
-        .edit(
-            empty,
-            &[crate::engine::Edit {
-                path: vec![b"file".to_vec()],
-                expected: Entry::Absent,
-                value: Entry::File {
-                    blob,
-                    executable: false,
-                },
-            }],
-        )
-        .unwrap();
-    let mut output = ClosureBuilder::default();
-    output
-        .extend([empty], |id| encode_bounded(engine.object(id)?))
-        .unwrap();
-    let before = output.records.clone();
-    let bytes = output.bytes;
-    assert!(
-        output
-            .extend([root], |id| if id == blob {
-                Err(Error::MissingObject(id))
-            } else {
-                encode_bounded(engine.object(id)?)
-            })
-            .is_err()
+fn materialized_source_union_keeps_a_shared_byte_budget() {
+    let ids: Vec<_> = (0..=16)
+        .map(|tag| Id::hash(crate::BLOB_KIND, &[tag]).unwrap())
+        .collect();
+    let load = |_| Ok((MAX_OBJECT_BYTES, ()));
+    let refs = |_, _: &()| Ok(Vec::new());
+    assert_eq!(
+        gather_closure(ids[..16].iter().copied(), load, refs)
+            .unwrap()
+            .len(),
+        16
     );
-    assert_eq!(output.records, before);
-    assert_eq!(output.bytes, bytes);
-    output
-        .extend([root], |id| encode_bounded(engine.object(id)?))
-        .unwrap();
-    output
-        .extend([empty, root, blob], |_| panic!("already owned"))
-        .unwrap();
-}
-
-#[test]
-fn cumulative_closure_bytes_charge_reused_input_and_do_not_reset_at_each_step() {
-    let mut output = ClosureBuilder::default();
-    // Each supplier is an already available input blob. Admission still charges
-    // its complete bytes, not just objects newly generated by a replay step.
-    for tag in 0..16 {
-        let object = Object::Blob(vec![tag; MAX_OBJECT_BYTES]);
-        let id = object.id().unwrap();
-        output.extend([id], |_| encode_bounded(&object)).unwrap();
-    }
-    assert_eq!(output.bytes, MAX_CLOSURE_BYTES);
-    let extra = Object::Blob(vec![255]);
-    let id = extra.id().unwrap();
     assert!(matches!(
-        output.extend([id], |_| encode_bounded(&extra)),
+        gather_closure(ids, load, refs),
         Err(Error::Limit("closure bytes"))
     ));
-    assert!(!output.records.contains_key(&id));
-    assert_eq!(output.bytes, MAX_CLOSURE_BYTES);
 }
 
 #[test]
-fn cumulative_closure_object_limit_rejects_new_roots_before_fetching() {
-    let input: BTreeMap<_, _> = (0..MAX_OBJECTS as u32)
-        .map(|n| {
-            let object = Object::Blob(n.to_le_bytes().to_vec());
-            (object.id().unwrap(), object.encode().unwrap())
-        })
-        .collect();
-    let mut output = ClosureBuilder::default();
-    output
-        .extend(input.keys().copied(), |id| Ok(input[&id].clone()))
-        .unwrap();
-    let extra = Object::Blob(b"extra".to_vec()).id().unwrap();
+fn materialized_source_union_checks_object_count_before_fetching() {
+    let ids =
+        (0..=MAX_OBJECTS as u32).map(|n| Id::hash(crate::BLOB_KIND, &n.to_le_bytes()).unwrap());
     assert!(matches!(
-        output.extend([extra], |_| panic!("over budget before fetch")),
+        gather_closure::<()>(
+            ids,
+            |_| panic!("over budget before fetch"),
+            |_, _| unreachable!()
+        ),
         Err(Error::Limit("closure objects"))
     ));
-    assert_eq!(output.records.len(), MAX_OBJECTS);
 }

@@ -2,7 +2,7 @@
 use avc::{
     Entry, Id, Object,
     engine::{Edit, Engine},
-    repository::{Operation, Receipt, Repository},
+    repository::{MAX_CLOSURE_BYTES, MAX_OBJECT_BYTES, Operation, Receipt, Repository},
 };
 use std::{
     path::Path,
@@ -79,6 +79,148 @@ fn fixture() -> (tempfile::TempDir, Repository, Id, Id, Vec<Id>) {
     );
     let last = author(&mut repo, "last");
     (dir, repo, base, onto, vec![first, middle, last])
+}
+
+#[test]
+fn cli_restacks_a_range_with_more_than_a_buffer_of_distinct_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let mut repo = Repository::init(p).unwrap();
+    let live = p.join("file");
+    std::fs::write(&live, b"untouched live bytes").unwrap();
+    source(
+        &mut repo,
+        &[("file", b"one\ntwo\nthree\nfour\nfive\n")],
+        "base-source",
+    );
+    let base = author(&mut repo, "base");
+    source(
+        &mut repo,
+        &[("file", b"one\ntwo\nthree\nfour\nupstream\n")],
+        "onto-source",
+    );
+    let onto = author(&mut repo, "onto");
+    repo.select_revision(base, 4, "branch").unwrap();
+    let versions = MAX_CLOSURE_BYTES / MAX_OBJECT_BYTES + 1;
+    let len = if cfg!(debug_assertions) {
+        1024
+    } else {
+        MAX_OBJECT_BYTES - 1024
+    };
+    let local = b"local\ntwo\nthree\nfour\nfive\n";
+    let merged = b"local\ntwo\nthree\nfour\nupstream\n";
+    let old_blob = Id::hash(avc::BLOB_KIND, &vec![0; len]).unwrap();
+    let mut old = Vec::new();
+    for tag in 0..versions {
+        let bytes = vec![u8::try_from(tag).unwrap(); len];
+        source(
+            &mut repo,
+            &[("file", local), ("large", &bytes)],
+            &format!("source-{tag}"),
+        );
+        old.push(author(&mut repo, &format!("version-{tag}")));
+    }
+    let before = repo.status().unwrap();
+    let base_arg = base.to_string();
+    let onto_arg = onto.to_string();
+    let generation = before.generation.to_string();
+    let command = [
+        "--experimental",
+        "restack",
+        "--base",
+        &base_arg,
+        "--onto",
+        &onto_arg,
+        "--expected-generation",
+    ];
+    let args = [
+        &command[..],
+        &[&generation, "--request-key", "long-restack"],
+    ]
+    .concat();
+    let accepted = success(p, &args);
+    let Some(Receipt::Selection(receipt)) = repo.receipt("long-restack").unwrap() else {
+        panic!("expected selection receipt");
+    };
+    let Operation::Restack {
+        base: from,
+        onto: target,
+        rewrites,
+    } = receipt.operation
+    else {
+        panic!("expected restack operation");
+    };
+    assert_eq!((from, target, rewrites.len()), (base, onto, old.len()));
+    let mut parent = onto;
+    for (pair, before) in rewrites.into_iter().zip(old) {
+        assert_eq!(pair.before, before);
+        let original = repo.revision(before).unwrap();
+        let actual = repo.revision(pair.after).unwrap();
+        assert_eq!(
+            actual,
+            avc::Revision {
+                parents: vec![parent],
+                root: actual.root,
+                ..original
+            }
+        );
+        assert_eq!(Object::Revision(actual).id().unwrap(), pair.after);
+        parent = pair.after;
+    }
+    assert_eq!(receipt.after.revision, Some(parent));
+    let tip_root = receipt.after.root;
+    let engine = repo.load_root(tip_root).unwrap();
+    let entry = |name: &str| engine.read(tip_root, &[name.as_bytes().to_vec()]).unwrap();
+    assert_eq!(
+        entry("file"),
+        Entry::File {
+            blob: Id::hash(avc::BLOB_KIND, merged).unwrap(),
+            executable: false
+        }
+    );
+    assert_eq!(
+        entry("large"),
+        Entry::File {
+            blob: Id::hash(avc::BLOB_KIND, &vec![(versions - 1) as u8; len]).unwrap(),
+            executable: false
+        }
+    );
+    repo.verify(parent).unwrap();
+    let undone = repo
+        .undo("long-restack", receipt.after.generation, "undo")
+        .unwrap()
+        .after;
+    assert_eq!(
+        (undone.root, undone.revision),
+        (before.root, before.revision)
+    );
+
+    // Damage a retained input outside the tip and target snapshots.
+    let db = rusqlite::Connection::open(p.join(".avc/store.sqlite")).unwrap();
+    let count = || {
+        db.query_row("SELECT count(*) FROM objects", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    let objects = count();
+    db.execute_batch("DROP TRIGGER objects_no_update").unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE objects SET payload = ?1 WHERE id = ?2",
+            rusqlite::params![vec![255u8; len], old_blob.to_bytes().unwrap().as_slice()]
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(success(p, &args).stdout, accepted.stdout);
+    let pin = undone.generation.to_string();
+    let args = [&command[..], &[&pin, "--request-key", "corrupt"]].concat();
+    let refused = cli(p, &args);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("object hash mismatch"));
+    assert!(repo.receipt("corrupt").unwrap().is_none());
+    assert_eq!(repo.status().unwrap(), undone);
+    assert_eq!(count(), objects);
+    assert_eq!(std::fs::read(live).unwrap(), b"untouched live bytes");
 }
 
 #[test]

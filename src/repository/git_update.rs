@@ -178,7 +178,7 @@ fn verify_replay_lineage(connection: &Connection, scope: &RestackScope, root: Id
 pub(super) struct PreparedUpdate<'a> {
     pub revision: Id,
     pub root: Id,
-    pub objects: Vec<(Id, Vec<u8>)>,
+    objects: restack::ReplayObjects,
     scope: Option<RestackScope>,
     merged: bool,
     from: Selection,
@@ -246,7 +246,9 @@ impl<'a> PreparedUpdate<'a> {
             GitUpdateMode::Merge { author, message } => {
                 let (object, root) =
                     prepare_merge(repo, from, previous, &observed, https, author, message)?;
-                (object.0, root, None, vec![object])
+                let mut objects = restack::ReplayObjects::default();
+                objects.stage(&repo.connection, object.0, &object.1)?;
+                (object.0, root, None, objects)
             }
             GitUpdateMode::MergeRebase { author, message } => {
                 let prepared =
@@ -258,13 +260,22 @@ impl<'a> PreparedUpdate<'a> {
                     prepared.objects,
                 )
             }
-            GitUpdateMode::Advance | GitUpdateMode::Rebase => prepare_advance(
-                repo,
-                previous,
-                &observed,
-                https,
-                mode == GitUpdateMode::Rebase,
-            )?,
+            GitUpdateMode::Advance | GitUpdateMode::Rebase => {
+                let rebase = mode == GitUpdateMode::Rebase;
+                let (revision, root, base) =
+                    prepare_advance(repo, previous, &observed, https, rebase)?;
+                if rebase {
+                    let prepared = repo.prepare_restack(previous, base, revision, true, None)?;
+                    (
+                        prepared.tip,
+                        prepared.root,
+                        Some(prepared.scope),
+                        prepared.objects,
+                    )
+                } else {
+                    (revision, root, None, restack::ReplayObjects::default())
+                }
+            }
         };
         Ok(Self {
             revision,
@@ -284,22 +295,12 @@ impl<'a> PreparedUpdate<'a> {
         })
     }
 
-    pub(super) fn load_source(&self, repo: &Repository) -> Result<Engine> {
-        if self.scope.is_none() {
-            return repo.load_root(self.root);
-        }
-        let prepared: BTreeMap<_, _> = self
-            .objects
-            .iter()
-            .map(|(id, bytes)| (*id, bytes))
-            .collect();
-        let records = collect_closure([self.root], |id| match prepared.get(&id) {
-            Some(bytes) => Ok((*bytes).clone()),
-            None => repo.read_object(id),
-        })?;
-        let mut engine = Engine::new();
-        engine.import(records, self.root, limits())?;
-        Ok(engine)
+    pub(super) fn load_source(&mut self, repo: &Repository) -> Result<Engine> {
+        repo.load_roots_with([self.root], |id| self.objects.read(id))
+    }
+
+    pub(super) fn install_objects(&mut self, tx: &Connection) -> Result<()> {
+        self.objects.install(tx)
     }
 
     pub(super) fn finish(
@@ -439,7 +440,7 @@ pub(super) fn read_basis(
 pub(super) struct AdvanceHere {
     pub revision: Id,
     pub root: Id,
-    pub objects: UpdateObjects,
+    pub objects: Vec<(Id, Vec<u8>)>,
     pub origins: Vec<GitOrigin>,
 }
 
@@ -453,11 +454,11 @@ pub(super) fn prepare_advance_here(
     let before = repo.revision(previous)?;
     // Keep the existing snapshot-only fast-forward for zero-parent anchors.
     if before.git_origin.is_some() && before.parents.is_empty() {
-        let (revision, root, _, objects) = prepare_advance(repo, previous, observed, https, false)?;
+        let (revision, root, _) = prepare_advance(repo, previous, observed, https, false)?;
         return Ok(AdvanceHere {
             revision,
             root,
-            objects,
+            objects: Vec::new(),
             origins: Vec::new(),
         });
     }
@@ -524,16 +525,13 @@ pub(super) fn prepare_advance_here(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-type UpdateObjects = Vec<(Id, Vec<u8>)>;
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn prepare_advance(
     repo: &Repository,
     previous: Id,
     observed: &TrackedGit,
     https: &crate::git::GitHttpsOptions,
     rebase: bool,
-) -> Result<(Id, Id, Option<RestackScope>, UpdateObjects)> {
+) -> Result<(Id, Id, Id)> {
     let (base, old) = find_base(repo, previous, rebase)?;
     let revision = observed.tip.revision;
     let new = repo
@@ -578,17 +576,7 @@ fn prepare_advance(
         Vec::new()
     };
     crate::git::verify_upstream_advance(&observed.upstream, old.commit, new.commit, &local, https)?;
-    if rebase {
-        let prepared = repo.prepare_restack(previous, base, revision, true, None)?;
-        Ok((
-            prepared.tip,
-            prepared.root,
-            Some(prepared.scope),
-            prepared.objects,
-        ))
-    } else {
-        Ok((revision, target, None, Vec::new()))
-    }
+    Ok((revision, target, base))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -689,19 +677,15 @@ fn prepare_mixed_update(
         ..from
     };
     let (integration, _) = prepare_integration(repo, boundary, observed, author, message)?;
-    let output = repo.prepare_restack(previous, base, integration.0, true, Some(&integration))?;
+    let mut output =
+        repo.prepare_restack(previous, base, integration.0, true, Some(&integration))?;
     // Check the actual replayed graph, not a projection of the old suffix.
     // Neither merge preparation nor preflight admits any object or writes Git.
-    let prepared: BTreeMap<_, _> = output
-        .objects
-        .iter()
-        .map(|(id, bytes)| (*id, bytes))
-        .collect();
     repo.plan_git_export(
         &scratch.store,
         output.tip,
-        |id| match prepared.get(&id) {
-            Some(bytes) => Ok((*bytes).clone()),
+        |id| match output.objects.read(id)? {
+            Some(bytes) => Ok(bytes),
             None => repo.read_object(id),
         },
         |_| Ok(()),

@@ -74,6 +74,7 @@ enum Command {
     /// Rewrite the selected tip using selected source, preserving ChangeId and parents.
     Amend(Amend),
     Merge(NativeMerge),
+    CherryPick(CherryPick),
     Rebase(Rebase),
     Restack(Restack),
     Git(Git),
@@ -648,6 +649,21 @@ struct NativeMerge {
     #[usage(long)]
     author: Option<String>,
     /// Retry an operation using its printed request key and original arguments.
+    #[usage(long)]
+    request_key: Option<String>,
+}
+/// Apply one exact native change as a new commit in this editor folder.
+#[derive(Args)]
+struct CherryPick {
+    /// Exact native revision with one parent. Root, merge and Git import revisions are excluded.
+    revision: Id,
+    /// Commit message for the new revision.
+    #[usage(short, long)]
+    message: String,
+    /// Author identity, supplied explicitly or through AVC_AUTHOR.
+    #[usage(long)]
+    author: Option<String>,
+    /// Retry with the printed key and the same revision, author and message.
     #[usage(long)]
     request_key: Option<String>,
 }
@@ -2213,6 +2229,27 @@ fn native_merge(project: &Path, args: &NativeMerge) -> Result<()> {
     }
 }
 
+fn cherry_pick(project: &Path, args: &CherryPick) -> Result<()> {
+    let key = args.request_key.clone().map_or_else(new_request_key, Ok)?;
+    let author = args
+        .author
+        .clone()
+        .or_else(|| std::env::var("AVC_AUTHOR").ok())
+        .ok_or("cherry-pick requires --author or AVC_AUTHOR")?;
+    errln!("Cherry-pick request: {key}")?;
+    match Repository::cherry_pick_here(project, args.revision, &author, &args.message, &key) {
+        Ok(receipt) => print_workspace_move(&receipt),
+        Err(error) => {
+            if matches!(Repository::pending_switch(project), Ok(Some(_))) {
+                errln!(
+                    "A workspace operation is pending. Run `avc status` for recovery steps and the file slot map."
+                )?;
+            }
+            Err(error.into())
+        }
+    }
+}
+
 fn print_workspace_move(receipt: &SelectionReceipt) -> Result<()> {
     use avc::repository::Operation;
     match &receipt.operation {
@@ -2226,6 +2263,10 @@ fn print_workspace_move(receipt: &SelectionReceipt) -> Result<()> {
         )?,
         Operation::BranchMerge { name, parent, .. } => outln!(
             "Merged {parent} into {} in this directory.",
+            name.as_str().escape_debug()
+        )?,
+        Operation::BranchPick { name, picked } => outln!(
+            "Cherry-picked {picked} onto {} in this directory.",
             name.as_str().escape_debug()
         )?,
         Operation::GitAdvanceHere {
@@ -2312,6 +2353,10 @@ fn print_receipt(receipt: &SelectionReceipt) -> Result<()> {
             preparation
                 .as_ref()
                 .map_or_else(String::new, |key| format!(" preparation={key}"))
+        ),
+        avc::repository::Operation::BranchPick { name, picked } => format!(
+            " operation=branch-pick branch={} picked={picked}",
+            name.as_str().escape_debug(),
         ),
         avc::repository::Operation::MergePrepare { name, base, parent } => format!(
             " operation=merge-prepare branch={} base={base} merge-parent={parent}",
@@ -2862,6 +2907,7 @@ fn run(cli: CommandLine) -> Result<()> {
             | Command::Capture(_)
             | Command::Amend(_)
             | Command::Merge(_)
+            | Command::CherryPick(_)
             | Command::Rebase(_)
             | Command::Restack(_)
             | Command::History(History {
@@ -3012,6 +3058,7 @@ fn run(cli: CommandLine) -> Result<()> {
         Command::Peer(args) => return native_peer(project, &args.command),
         Command::Pull(args) => return native_pull(project, args),
         Command::Merge(args) => return native_merge(project, args),
+        Command::CherryPick(args) => return cherry_pick(project, args),
         Command::Push(args) => return native_push(project, args),
         Command::Restore(args) if args.resume => {
             let key = Repository::resume_file_restore(project)?;
@@ -3280,6 +3327,7 @@ fn run(cli: CommandLine) -> Result<()> {
         | Command::Fetch(_)
         | Command::Pull(_)
         | Command::Merge(_)
+        | Command::CherryPick(_)
         | Command::Push(_)
         | Command::PushStatus(_)
         | Command::Peer(_)

@@ -267,6 +267,78 @@ pub(super) fn merge_native(
         .transpose()
 }
 
+pub(super) fn cherry_pick(
+    project: &Path,
+    picked: Id,
+    author: &str,
+    message: &str,
+    key: &str,
+) -> Result<SelectionReceipt> {
+    check_key(key)?;
+    history::validate_authoring(author, message)?;
+    let mut ctx = Context::open(project)?;
+    if let Some(prior) = ctx.repo.selection_receipt(key)? {
+        if matches!(prior.operation, Operation::BranchPick { picked: original, .. } if original == picked)
+            && history::authoring_matches(
+                &ctx.repo.connection,
+                &prior,
+                author,
+                message,
+                Authoring::Commit,
+            )?
+        {
+            return Ok(prior);
+        }
+        return Err(Error::RequestKeyReuse(key.to_owned()));
+    }
+    prepare_pick(&mut ctx, picked, author, message, key)?.apply(&mut ctx)
+}
+
+fn prepare_pick(
+    ctx: &mut Context,
+    picked: Id,
+    author: &str,
+    message: &str,
+    key: &str,
+) -> Result<Prepared> {
+    require_no_pending(&ctx.repo.connection, Some(ctx.repo.worktree))?;
+    require_no_merge(&ctx.repo.connection, ctx.repo.worktree)?;
+    let (from, branch) = ctx.repo.branch_context()?;
+    let target = branch.ok_or_else(|| invalid("attach a branch before cherry-picking"))?;
+    switch_revision(from)?;
+    history::require_clean_selection(&ctx.repo.connection, from)?;
+    let (base, revision) = pick_change(&ctx.repo.connection, picked)?;
+    let mut engine = ctx.repo.load_roots([base, from.root, revision.root])?;
+    let merged = engine.merge(
+        base,
+        from.root,
+        revision.root,
+        crate::engine::MergeBudget::default(),
+    )?;
+    if merged.unresolved {
+        return Err(invalid(
+            "cherry-pick has conflicts; no selection or files changed",
+        ));
+    }
+    if merged.root == from.root {
+        return Err(invalid("cherry-pick would leave the source unchanged"));
+    }
+    prepare_authored_move(
+        ctx,
+        key,
+        AuthoredMove {
+            from,
+            target,
+            history: MoveHistory::Pick(picked),
+            root: merged.root,
+            engine,
+        },
+        None,
+        author,
+        message,
+    )
+}
+
 fn prepare_merge(
     ctx: &mut Context,
     parent: Id,
@@ -282,19 +354,25 @@ fn prepare_merge(
             "merge has unresolved conflicts; no files or selection changed. Use merge --prepare REVISION to save the candidate for resolution",
         ));
     }
-    prepare_merge_move(ctx, key, candidate.move_spec, None, author, message).map(Some)
+    prepare_authored_move(ctx, key, candidate.move_spec, None, author, message).map(Some)
 }
 
 struct MergeCandidate {
     base: Id,
     unresolved: bool,
-    move_spec: MergeMove,
+    move_spec: AuthoredMove,
 }
 
-struct MergeMove {
+#[derive(Clone, Copy)]
+enum MoveHistory {
+    Merge(Id),
+    Pick(Id),
+}
+
+struct AuthoredMove {
     from: Selection,
     target: BranchName,
-    parent: Id,
+    history: MoveHistory,
     root: Id,
     engine: Engine,
 }
@@ -333,10 +411,10 @@ fn compose_merge(repo: &Repository, parent: Id) -> Result<Option<MergeCandidate>
     Ok(Some(MergeCandidate {
         base: base.revision,
         unresolved: merged.unresolved,
-        move_spec: MergeMove {
+        move_spec: AuthoredMove {
             from,
             target,
-            parent,
+            history: MoveHistory::Merge(parent),
             root: merged.root,
             engine,
         },
@@ -361,7 +439,7 @@ pub(super) fn draft_merge(project: &Path, parent: Id, key: &str) -> Result<Selec
             "merge is conflict-free; use merge REVISION -m MESSAGE",
         ));
     }
-    let MergeMove {
+    let AuthoredMove {
         from,
         target,
         root,
@@ -437,13 +515,13 @@ fn prepare_resolution(
     };
     let engine = ctx.repo.load_roots([draft.before.root, from.root])?;
     let root = from.root;
-    prepare_merge_move(
+    prepare_authored_move(
         ctx,
         key,
-        MergeMove {
+        AuthoredMove {
             from,
             target,
-            parent,
+            history: MoveHistory::Merge(parent),
             root,
             engine,
         },
@@ -453,47 +531,55 @@ fn prepare_resolution(
     )
 }
 
-fn prepare_merge_move(
+fn prepare_authored_move(
     ctx: &mut Context,
     key: &str,
-    movement: MergeMove,
+    movement: AuthoredMove,
     preparation: Option<String>,
     author: &str,
     message: &str,
 ) -> Result<Prepared> {
-    let MergeMove {
+    let AuthoredMove {
         from,
         target,
-        parent,
+        history,
         root,
         engine,
     } = movement;
     let mut records = collect_closure([root], |id| encode_bounded(engine.object(id)?))?;
     if records.keys().any(|id| id.kind == crate::CONFLICT_KIND) {
-        return Err(invalid(
-            "merge still has unresolved conflicts; inspect with avc show and resolve the saved source",
-        ));
+        return Err(invalid(match history {
+            MoveHistory::Merge(_) => {
+                "merge still has unresolved conflicts; inspect with avc show and resolve the saved source"
+            }
+            MoveHistory::Pick(_) => "cherry-pick has conflicts; no selection or files changed",
+        }));
     }
+    let (authoring, donor) = match history {
+        MoveHistory::Merge(parent) => (Authoring::Merge { parent }, None),
+        MoveHistory::Pick(picked) => (Authoring::Commit, Some(picked)),
+    };
     let (tip, raw) = history::prepare(
         &ctx.repo.connection,
         Selection { root, ..from },
         author,
         message,
-        Authoring::Merge { parent },
+        authoring,
     )?;
-    // The proposed revision owns both complete input histories. Validate it
-    // in that context without loading unrelated historical source into RAM.
+    // Verify both complete input histories without loading unrelated file data
+    // into RAM. A picked revision is evidence, not a parent of the result.
     let revision = Object::decode(tip, &raw)?;
-    ctx.repo.verify_graph([tip], history_limits(), |id| {
-        if id == tip {
-            return Ok(Some(Cow::Borrowed(&revision)));
-        }
-        match engine.object(id) {
-            Ok(object) => Ok(Some(Cow::Borrowed(object))),
-            Err(crate::Error::NeedObjects(_)) => Ok(None),
-            Err(error) => Err(error.into()),
-        }
-    })?;
+    ctx.repo
+        .verify_graph(std::iter::once(tip).chain(donor), history_limits(), |id| {
+            if id == tip {
+                return Ok(Some(Cow::Borrowed(&revision)));
+            }
+            match engine.object(id) {
+                Ok(object) => Ok(Some(Cow::Borrowed(object))),
+                Err(crate::Error::NeedObjects(_)) => Ok(None),
+                Err(error) => Err(error.into()),
+            }
+        })?;
     records.insert(tip, raw);
     let records = ctx.repo.prepare_objects(records)?;
     prepare_move(
@@ -507,8 +593,8 @@ fn prepare_merge_move(
             upstream: None,
             preparation,
         },
-        Admission::Merge {
-            parent,
+        Admission::Authored {
+            history,
             engine,
             records,
         },
@@ -603,8 +689,8 @@ enum Admission {
         plan: ShelfPlan,
         records: Vec<(Id, Vec<u8>)>,
     },
-    Merge {
-        parent: Id,
+    Authored {
+        history: MoveHistory,
         engine: Engine,
         records: Vec<(Id, Vec<u8>)>,
     },
@@ -706,14 +792,14 @@ fn prepare_move(
     if preparation.is_none() && from.root != live_basis {
         return Err(invalid("workspace move requires the authored selection"));
     }
-    let (engine, merge_parent, replay, replay_git_base, shelf, install) = match admission {
-        Admission::Merge {
-            parent,
+    let (engine, history, replay, replay_git_base, shelf, install) = match admission {
+        Admission::Authored {
+            history,
             engine,
             records,
         } => (
             engine,
-            Some(parent),
+            Some(history),
             None,
             None,
             None,
@@ -836,7 +922,14 @@ fn prepare_move(
         replay,
         replay_git_base,
         shelf,
-        merge_parent,
+        merge_parent: match history {
+            Some(MoveHistory::Merge(parent)) => Some(parent),
+            _ => None,
+        },
+        picked: match history {
+            Some(MoveHistory::Pick(picked)) => Some(picked),
+            _ => None,
+        },
         preparation,
         live_basis,
         physical: ctx.physical(&stage),
@@ -916,6 +1009,7 @@ impl Plan {
         install(&tx)?;
         self.verify_replay(&tx)?;
         self.verify_shelf(&tx)?;
+        self.verify_pick(&tx)?;
         let pin = self
             .upstream
             .as_ref()
@@ -928,8 +1022,8 @@ impl Plan {
             .map(|shelf| shelf.root().to_bytes())
             .transpose()?;
         tx.execute(
-            "INSERT INTO branch_switches (request_key, worktree, target, previous, generation, before_revision, after_revision, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation, replay_scope, shelf_root, shelf_source, shelf_scope, replay_git_base)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+            "INSERT INTO branch_switches (request_key, worktree, target, previous, generation, before_revision, after_revision, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation, replay_scope, shelf_root, shelf_source, shelf_scope, replay_git_base, picked_revision)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
             params![
                 self.key,
                 self.worktree,
@@ -952,6 +1046,7 @@ impl Plan {
                 self.shelf.as_ref().and_then(ShelfPlan::source),
                 self.shelf.as_ref().and_then(ShelfPlan::scope).map(|hash| hash.as_slice()),
                 self.replay_git_base.map(|oid| oid.to_bytes()),
+                self.picked.map(Id::to_bytes).transpose()?,
             ],
         )?;
         tx.commit()?;

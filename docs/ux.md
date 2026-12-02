@@ -225,6 +225,17 @@ avc log --branch review --all-parents --limit 10
 
 `--exclude` follows both parents even without `--all-parents`. You can start from an exact `--revision`, a local `--branch` (even one open in another worktree), or a native `--ref`. The graph view lists descendants before ancestors, shows shared revisions once, and stops at the native side of a Git import. The limit controls display; the graph view checks all reachable revision metadata for both tips within the history budget. It reads no file bodies and is not a substitute for `verify`.
 
+### Take one change without merging its branch
+
+```sh
+avc log --ref incoming/main --exclude YOUR_REVISION
+avc --experimental cherry-pick REVISION -m 'Backport the parser fix'
+```
+
+Use an exact native revision with one parent. AVC applies the source difference from that parent to the chosen revision, against the branch you're working on. The result has a new ChangeId and only your previous head as parent. Earlier commits on the incoming branch aren't brought in. Use `--author` or set `AVC_AUTHOR`.
+
+The command keeps the editor folder and unrelated live edits. It refuses saved edits, overlapping live edits, a no-op, or a conflicting result. Conflicting cherry-picks cannot yet be saved for resolution. After an interruption, use `branch resume` to finish the exact prepared move or `branch abort` to release the lease without reversing any file moves. To recover a lost reply, use `avc receipt KEY` or retry with the same revision, author, message, and printed `--request-key KEY`.
+
 ### Revert an authored change
 
 Use this when you want a new commit that backs out an earlier one, rather than moving the branch back or rewriting history:

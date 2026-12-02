@@ -324,6 +324,27 @@ impl Repository {
         }
     }
 
+    /// Apply one exact single-parent native change in this directory.
+    /// The new revision has only the current head as parent. Conflicts,
+    /// unchanged results and overlapping live edits refuse before file moves.
+    pub fn cherry_pick_here(
+        project: &Path,
+        picked: Id,
+        author: &str,
+        message: &str,
+        key: &str,
+    ) -> Result<SelectionReceipt> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::cherry_pick(project, picked, author, message, key);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (project, picked, author, message, key);
+            Err(invalid(
+                "same-directory cherry-pick requires Linux or macOS",
+            ))
+        }
+    }
+
     /// Read the active merge identity without scanning any live files.
     pub fn pending_merge(project: &Path) -> Result<Option<SelectionReceipt>> {
         let repo = Self::open_for_inspection(project)?;
@@ -472,6 +493,7 @@ struct Plan {
     replay_git_base: Option<crate::git::GitOid>,
     shelf: Option<ShelfPlan>,
     merge_parent: Option<Id>,
+    picked: Option<Id>,
     preparation: Option<String>,
     // The on-disk comparison basis is the original authored root, not the
     // resolved saved source used for the selection CAS and operation receipt.
@@ -485,7 +507,7 @@ struct Plan {
 impl Plan {
     fn checksum(&self) -> Result<blake3::Hash> {
         let mut h = blake3::Hasher::new();
-        h.update(b"AVCSWITCH11");
+        h.update(b"AVCSWITCH12");
         h.update(self.key.as_bytes());
         h.update(&self.worktree.to_le_bytes());
         for name in [Some(&self.target), self.previous.as_ref()] {
@@ -537,6 +559,12 @@ impl Plan {
         let preparation = self.preparation.as_deref().unwrap_or_default();
         h.update(&(preparation.len() as u64).to_le_bytes());
         h.update(preparation.as_bytes());
+        if let Some(picked) = self.picked {
+            h.update(&[1]);
+            h.update(&picked.to_bytes()?);
+        } else {
+            h.update(&[0]);
+        }
         h.update(&self.live_basis.to_bytes()?);
         h.update(&self.physical);
         h.update(&self.files);
@@ -545,9 +573,9 @@ impl Plan {
 
     fn read(connection: &Connection, key: &str) -> Result<(Self, i64)> {
         check_key(key)?;
-        let (worktree, target, previous, generation, before, after, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation, replay, shelf_root, shelf_source, shelf_scope, replay_git_base) = connection.query_row(
-            "SELECT worktree, target, previous, generation, before_revision, after_revision, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation, replay_scope, shelf_root, shelf_source, shelf_scope, replay_git_base FROM branch_switches WHERE request_key = ?1",
-            [key], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, i64>(3)?, row.get::<_, [u8; 33]>(4)?, row.get::<_, [u8; 33]>(5)?, row.get::<_, [u8; 64]>(6)?, row.get::<_, Vec<u8>>(7)?, row.get::<_, [u8; 32]>(8)?, row.get::<_, i64>(9)?, row.get::<_, Option<String>>(10)?, row.get::<_, Option<i64>>(11)?, row.get::<_, Option<[u8; 33]>>(12)?, row.get::<_, Option<[u8; 33]>>(13)?, row.get::<_, [u8; 33]>(14)?, row.get::<_, Option<String>>(15)?, row.get::<_, Option<Vec<u8>>>(16)?, row.get::<_, Option<[u8; 33]>>(17)?, row.get::<_, Option<String>>(18)?, row.get::<_, Option<[u8; 32]>>(19)?, row.get::<_, Option<[u8; 21]>>(20)?)),
+        let (worktree, target, previous, generation, before, after, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation, replay, shelf_root, shelf_source, shelf_scope, replay_git_base, picked) = connection.query_row(
+            "SELECT worktree, target, previous, generation, before_revision, after_revision, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation, replay_scope, shelf_root, shelf_source, shelf_scope, replay_git_base, picked_revision FROM branch_switches WHERE request_key = ?1",
+            [key], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, i64>(3)?, row.get::<_, [u8; 33]>(4)?, row.get::<_, [u8; 33]>(5)?, row.get::<_, [u8; 64]>(6)?, row.get::<_, Vec<u8>>(7)?, row.get::<_, [u8; 32]>(8)?, row.get::<_, i64>(9)?, row.get::<_, Option<String>>(10)?, row.get::<_, Option<i64>>(11)?, row.get::<_, Option<[u8; 33]>>(12)?, row.get::<_, Option<[u8; 33]>>(13)?, row.get::<_, [u8; 33]>(14)?, row.get::<_, Option<String>>(15)?, row.get::<_, Option<Vec<u8>>>(16)?, row.get::<_, Option<[u8; 33]>>(17)?, row.get::<_, Option<String>>(18)?, row.get::<_, Option<[u8; 32]>>(19)?, row.get::<_, Option<[u8; 21]>>(20)?, row.get::<_, Option<[u8; 33]>>(21)?)),
         )?;
         let shelf = ShelfPlan::decode(shelf_root, shelf_source, shelf_scope)?;
         let upstream = match (upstream, upstream_generation, upstream_revision) {
@@ -652,6 +680,7 @@ impl Plan {
                 .transpose()?,
             shelf,
             merge_parent,
+            picked: picked.as_ref().map(|raw| Id::from_bytes(raw)).transpose()?,
             preparation,
             live_basis,
             physical,
@@ -662,7 +691,36 @@ impl Plan {
         }
         plan.verify_replay(connection)?;
         plan.verify_shelf(connection)?;
+        plan.verify_pick(connection)?;
         Ok((plan, state))
+    }
+
+    fn verify_pick(&self, connection: &Connection) -> Result<()> {
+        let Some(picked) = self.picked else {
+            return Ok(());
+        };
+        if self.upstream.is_some()
+            || self.merge_parent.is_some()
+            || self.preparation.is_some()
+            || self.replay.is_some()
+            || self.shelf.is_some()
+            || self.switches_attachment()
+            || self.from.root == self.to.root
+        {
+            return Err(invalid("invalid workspace cherry-pick scope"));
+        }
+        let (_, original) = pick_change(connection, picked)?;
+        let authored = history::read_revision(connection, switch_revision(self.to)?)?;
+        if authored.parents != [switch_revision(self.from)?]
+            || authored.change == original.change
+            || authored.git_origin.is_some()
+            || authored.root != self.to.root
+        {
+            return Err(invalid(
+                "workspace cherry-pick does not match its authored revision",
+            ));
+        }
+        Ok(())
     }
 
     fn verify_replay(&self, connection: &Connection) -> Result<()> {
@@ -785,11 +843,31 @@ impl Plan {
                 parent,
                 preparation: self.preparation.clone(),
             },
+            None if let Some(picked) = self.picked => Operation::BranchPick {
+                name: self.target.clone(),
+                picked,
+            },
             None => Operation::BranchAdvance {
                 name: self.target.clone(),
             },
         }
     }
+}
+
+fn pick_change(connection: &Connection, picked: Id) -> Result<(Id, crate::Revision)> {
+    let changed = history::read_revision(connection, picked)?;
+    if let [parent] = changed.parents.as_slice()
+        && changed.git_origin.is_none()
+    {
+        let base = history::read_revision(connection, *parent)?;
+        if base.root == changed.root {
+            return Err(invalid("the requested revision did not change the source"));
+        }
+        return Ok((base.root, changed));
+    }
+    Err(invalid(
+        "cherry-pick requires a native change with exactly one parent",
+    ))
 }
 
 fn switch_revision(selected: Selection) -> Result<Id> {

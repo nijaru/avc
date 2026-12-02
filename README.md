@@ -80,7 +80,7 @@ A linked worktree starts at the current commit. It shares history and refs, but 
 
 ## Share with another native project
 
-On Linux and macOS, `avc push PEER`, `avc clone PEER DESTINATION`, and `avc pull PEER` exchange complete history with a trusted local project. Pull fast-forwards the branch you're working on in the same folder. Use `avc fetch PEER --into incoming/main` to inspect incoming commits without moving your branch or files. [See the local collaboration commands and limits.](docs/sync.md#share-between-independent-local-projects)
+On Linux and macOS, `avc push PEER`, `avc clone PEER DESTINATION`, and `avc pull PEER` exchange complete history with a trusted local project. Pull fast-forwards the branch you're working on in the same folder. Use `avc fetch PEER --into incoming/main` to inspect incoming commits without moving your branch or files. `avc log --ref incoming/main --exclude REVISION` reviews commits outside your current revision's history. To take one clean native change without merging the incoming branch, use [`cherry-pick REVISION -m MESSAGE`](docs/ux.md#take-one-change-without-merging-its-branch). [See the local collaboration commands and limits.](docs/sync.md#share-between-independent-local-projects)
 
 To collaborate across machines, [serve a repository over mutual TLS](docs/sync.md#share-across-machines). Clone, fetch, pull, and push accept an `avc+https://` endpoint and explicit TLS config. Configure it once with `avc --experimental peer add ENDPOINT --tls-config FILE`, then run `avc --experimental pull` or `avc --experimental push` on the bound branch. If a push loses its response, `push-status` checks what the server recorded without uploading again.
 

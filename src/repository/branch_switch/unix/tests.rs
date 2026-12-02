@@ -135,6 +135,9 @@ fn switch_child() {
         shelf::prepare_shelf(&mut ctx, KEY, shelf::Request::Apply(DRAFT)).unwrap()
     } else if point == "resolution-exchanged" {
         prepare_resolution(&mut ctx, DRAFT, "Ada", "finish merge", KEY).unwrap()
+    } else if point == "pick-exchanged" {
+        let picked = picked_revision(&ctx.repo);
+        prepare_pick(&mut ctx, picked, "Ada", "take edits", KEY).unwrap()
     } else if matches!(point.as_str(), "native-exchanged" | "merge-exchanged") {
         let tip = ctx
             .repo
@@ -159,6 +162,7 @@ fn switch_child() {
         | "shelf-apply-exchanged"
         | "native-exchanged"
         | "merge-exchanged"
+        | "pick-exchanged"
         | "resolution-exchanged" => {
             let dest = ctx
                 .workspace
@@ -612,6 +616,60 @@ fn interrupted_merge_resumes_exact_candidate_without_advancing_either_parent_ear
     assert_eq!(
         Repository::merge_branch_here(&seed.project, tip, "Ada", "merge topic", KEY).unwrap(),
         Some(receipt)
+    );
+}
+
+// In Seed, the two-file edit predates the two commits adding paths.
+fn picked_revision(repo: &Repository) -> Id {
+    let tip = repo.frozen_branch_tip(&"topic".parse().unwrap()).unwrap();
+    let prior = repo.revision(tip).unwrap().parents[0];
+    repo.revision(prior).unwrap().parents[0]
+}
+
+#[test]
+fn interrupted_pick_resumes_a_single_parent_candidate_without_touching_other_edits() {
+    let seed = Seed::new();
+    fs::write(seed.project.join("note"), b"local note").unwrap();
+    seed.simulate_exit("pick-exchanged");
+    let mut repo = Repository::open(&seed.project).unwrap();
+    let picked = picked_revision(&repo);
+    assert_eq!(repo.status().unwrap(), seed.from);
+    assert!(repo.receipt(KEY).unwrap().is_none());
+    assert_eq!(fs::read(seed.project.join("a")).unwrap(), b"after a");
+    assert_eq!(fs::read(seed.project.join("b")).unwrap(), b"before b");
+    let (plan, state) = Plan::read(&repo.connection, KEY).unwrap();
+    assert_eq!(state, 0);
+    assert_eq!(plan.picked, Some(picked));
+    let revision = repo.revision(plan.to.revision.unwrap()).unwrap();
+    assert_eq!(revision.parents, [seed.from.revision.unwrap()]);
+    assert_ne!(revision.change, repo.revision(picked).unwrap().change);
+    assert!(
+        repo.commit("Ada", "intervening commit", seed.from.generation, "other")
+            .is_err()
+    );
+    let receipt = Repository::resume_switch(&seed.project).unwrap();
+    assert_eq!(receipt.after, plan.to);
+    assert_eq!(
+        receipt.operation,
+        Operation::BranchPick {
+            name: "main".parse().unwrap(),
+            picked
+        }
+    );
+    assert_eq!(fs::read(seed.project.join("b")).unwrap(), b"after b");
+    assert_eq!(fs::read(seed.project.join("note")).unwrap(), b"local note");
+    assert!(!seed.project.join("c").exists());
+    assert_eq!(
+        Repository::cherry_pick_here(&seed.project, picked, "Ada", "take edits", KEY).unwrap(),
+        receipt
+    );
+    assert!(matches!(
+        Repository::cherry_pick_here(&seed.project, picked, "Ada", "different intent", KEY),
+        Err(Error::RequestKeyReuse(_))
+    ));
+    assert!(
+        repo.undo(KEY, receipt.after.generation, "cannot-undo")
+            .is_err()
     );
 }
 

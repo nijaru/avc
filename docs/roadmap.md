@@ -117,6 +117,8 @@ Explicit `export --history` / `import --history` implements [storage §8](storag
 
 **Verified rebase acceptance:** disjoint source composition, binary conflict terms, rootless replay, exact modes/symlinks/empty directories, authored metadata, unchanged/empty outcomes, retry/undo, concurrent CAS, denied-receipt rollback and corrupt-input refusal are covered. Differing resolutions of a conflicted base refuse; equal-resolution fast paths remain safe. Independent Python verifies actual CLI history exports. The first small Git round trip, explicit leaf/directory capture, covered missing-binding removal and explicit linear restacking are implemented. Nonlinear restacking remains separate. Keep `UnresolvedBase` where required: refusal is preferable to false-clean source loss. Do not claim arbitrary conflicted-history rebase is solved by the existing pure-source tests.
 
+**Implemented:** same-folder cherry-pick of one exact single-parent native change. It composes the local authored source with the donor delta, records the donor in the workspace journal, and authors a new single-parent revision with a new ChangeId. Conflicts refuse before file effects; typed cherry-pick resolution remains separate.
+
 ### Ordinary filesystem capture
 
 After the initial Git round trip, add the ordinary edit/select/commit workflow using [storage §6](storage.md#6-filesystem-observation-and-materialization) and [UX §3](ux.md#3-exact-authoring-and-change-editing). Capture bytes once, preview/select that pinned candidate, report omitted/unreadable/raced paths and never infer deletion from a failed read. Capture alone need not implement in-place checkout, background checkpoints or a full workspace manager.

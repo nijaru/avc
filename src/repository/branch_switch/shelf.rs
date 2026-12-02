@@ -18,48 +18,60 @@ pub enum ShelfState {
 }
 
 pub(super) enum ShelfPlan {
-    Save(Id),
+    Save { root: Id, scope: [u8; 32] },
     Apply { source: String, root: Id },
 }
 
 impl ShelfPlan {
-    pub(super) fn decode(root: Option<[u8; 33]>, source: Option<String>) -> Result<Option<Self>> {
+    pub(super) fn decode(
+        root: Option<[u8; 33]>,
+        source: Option<String>,
+        scope: Option<[u8; 32]>,
+    ) -> Result<Option<Self>> {
         let Some(root) = root else {
-            return if source.is_none() {
+            return if source.is_none() && scope.is_none() {
                 Ok(None)
             } else {
-                Err(invalid("shelf application has no root"))
+                Err(invalid("shelf request has no root"))
             };
         };
         let root = Id::from_bytes(&root)?;
         if !matches!(root.kind, crate::MAP_LEAF_KIND | crate::MAP_BRANCH_KIND) {
             return Err(invalid("shelf root must be a source map"));
         }
-        Ok(Some(match source {
-            None => Self::Save(root),
-            Some(source) => {
+        Ok(Some(match (source, scope) {
+            (None, Some(scope)) => Self::Save { root, scope },
+            (Some(source), None) => {
                 check_key(&source)?;
                 Self::Apply { source, root }
             }
+            _ => return Err(invalid("invalid shelf request shape")),
         }))
     }
 
     pub(super) fn root(&self) -> Id {
         match self {
-            Self::Save(root) | Self::Apply { root, .. } => *root,
+            Self::Save { root, .. } | Self::Apply { root, .. } => *root,
         }
     }
 
     pub(super) fn source(&self) -> Option<&str> {
         match self {
-            Self::Save(_) => None,
+            Self::Save { .. } => None,
             Self::Apply { source, .. } => Some(source),
+        }
+    }
+
+    pub(super) fn scope(&self) -> Option<&[u8; 32]> {
+        match self {
+            Self::Save { scope, .. } => Some(scope),
+            Self::Apply { .. } => None,
         }
     }
 
     pub(super) fn file_roots(&self, base: Id) -> [Id; 2] {
         match self {
-            Self::Save(root) => [*root, base],
+            Self::Save { root, .. } => [*root, base],
             Self::Apply { root, .. } => [base, *root],
         }
     }
@@ -76,7 +88,7 @@ pub(super) fn read_shelf(connection: &Connection, key: &str) -> Result<(ShelfEnt
         return Err(invalid("no such shelf save"));
     }
     let (plan, state) = Plan::read(connection, key)?;
-    let Some(ShelfPlan::Save(root)) = plan.shelf else {
+    let Some(ShelfPlan::Save { root, .. }) = plan.shelf else {
         return Err(invalid("invalid shelf save plan"));
     };
     Ok((
@@ -112,11 +124,32 @@ impl Repository {
     /// Retain changed tracked bytes, then reset only those paths to the
     /// unchanged authored selection. Untracked paths are not shelved.
     pub fn save_shelf(project: &Path, key: &str) -> Result<SelectionReceipt> {
+        Self::save_shelf_scope(CaptureScope::tracked(project)?, key)
+    }
+
+    /// Shelve only the named project-relative paths, including new files and
+    /// descendants of explicitly selected directories. The root is not a path
+    /// selection. Omitted paths remain live and are not in the shelf.
+    pub fn save_shelf_paths(
+        project: &Path,
+        paths: Vec<Vec<Vec<u8>>>,
+        key: &str,
+    ) -> Result<SelectionReceipt> {
+        if paths.iter().any(Vec::is_empty) {
+            return Err(invalid("name paths below the project root to shelve"));
+        }
+        Self::save_shelf_scope(
+            CaptureScope::recursive_removing_missing(project, paths)?,
+            key,
+        )
+    }
+
+    fn save_shelf_scope(scope: CaptureScope, key: &str) -> Result<SelectionReceipt> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        return unix::shelf::run(project, key, None);
+        return unix::shelf::run(scope.directory(), key, unix::shelf::Request::Save(&scope));
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            let _ = (project, key);
+            let _ = (scope, key);
             Err(invalid("worktree shelves require Linux or macOS"))
         }
     }
@@ -124,7 +157,7 @@ impl Repository {
     /// Apply at the shelf's base or a descendant without consuming it.
     pub fn apply_shelf(project: &Path, source: &str, key: &str) -> Result<SelectionReceipt> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        return unix::shelf::run(project, key, Some(source));
+        return unix::shelf::run(project, key, unix::shelf::Request::Apply(source));
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (project, source, key);

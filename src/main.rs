@@ -444,7 +444,7 @@ struct Shelves {
 }
 #[derive(Subcommands)]
 enum ShelfCommand {
-    /// Save tracked changes and restore those paths to the current authored bytes.
+    /// Put unfinished edits aside; with no paths, save tracked changes only.
     Save(ShelfSave),
     /// Reapply a shelf at its original revision or a descendant. The shelf is retained.
     Apply(ShelfApply),
@@ -453,9 +453,11 @@ enum ShelfCommand {
 }
 #[derive(Args)]
 struct ShelfSave {
-    /// Recover a completed save without writing any files.
+    /// Recover a completed save with the same scope without writing any files.
     #[usage(long)]
     request_key: Option<String>,
+    /// Save only these paths, including new entries under named directories.
+    paths: Vec<PathBuf>,
 }
 #[derive(Args)]
 struct ShelfApply {
@@ -2326,7 +2328,7 @@ fn print_receipt(receipt: &SelectionReceipt) -> Result<()> {
             branch.as_str().escape_debug(),
             upstream.as_str().escape_debug(),
         ),
-        avc::repository::Operation::ShelfSave { branch, root } => format!(
+        avc::repository::Operation::ShelfSave { branch, root, .. } => format!(
             " operation=shelf-save branch={} shelf-root={root}",
             branch.as_str().escape_debug()
         ),
@@ -3030,7 +3032,8 @@ fn run(cli: CommandLine) -> Result<()> {
     }
     if let Command::Shelf(args) = &cli.command {
         use avc::repository::ShelfState;
-        let (source, key) = match &args.command {
+        let command = &args.command;
+        let key = match command {
             ShelfCommand::List(_) => {
                 for entry in Repository::list_shelves(project)? {
                     let state = match entry.state {
@@ -3048,14 +3051,22 @@ fn run(cli: CommandLine) -> Result<()> {
                 }
                 return Ok(());
             }
-            ShelfCommand::Save(args) => (None, args.request_key.clone()),
-            ShelfCommand::Apply(args) => (Some(args.source.as_str()), args.request_key.clone()),
+            ShelfCommand::Save(args) => args.request_key.clone(),
+            ShelfCommand::Apply(args) => args.request_key.clone(),
         };
         let key = key.map_or_else(new_request_key, Ok)?;
         errln!("Shelf request: --request-key {}", key.escape_debug())?;
-        let receipt = match source {
-            None => Repository::save_shelf(project, &key),
-            Some(source) => Repository::apply_shelf(project, source, &key),
+        let receipt = match command {
+            ShelfCommand::Save(args) if args.paths.is_empty() => {
+                Repository::save_shelf(project, &key)
+            }
+            ShelfCommand::Save(args) => Repository::save_shelf_paths(
+                project,
+                location.scope_paths(None, args.paths.clone())?,
+                &key,
+            ),
+            ShelfCommand::Apply(args) => Repository::apply_shelf(project, &args.source, &key),
+            ShelfCommand::List(_) => unreachable!("shelf list returned above"),
         }
         .inspect_err(|_| {
             if matches!(Repository::pending_switch(project), Ok(Some(_))) {

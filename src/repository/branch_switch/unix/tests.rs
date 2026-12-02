@@ -124,9 +124,15 @@ fn switch_child() {
         )
         .unwrap()
     } else if matches!(point.as_str(), "shelf-prepared" | "shelf-exchanged") {
-        shelf::prepare_shelf(&mut ctx, KEY, None).unwrap()
+        let scope = CaptureScope::tracked(&ctx.directory).unwrap();
+        shelf::prepare_shelf(&mut ctx, KEY, shelf::Request::Save(&scope)).unwrap()
+    } else if point == "shelf-new-moved" {
+        let scope =
+            CaptureScope::recursive_removing_missing(&ctx.directory, vec![vec![b"new".to_vec()]])
+                .unwrap();
+        shelf::prepare_shelf(&mut ctx, KEY, shelf::Request::Save(&scope)).unwrap()
     } else if point == "shelf-apply-exchanged" {
-        shelf::prepare_shelf(&mut ctx, KEY, Some(DRAFT)).unwrap()
+        shelf::prepare_shelf(&mut ctx, KEY, shelf::Request::Apply(DRAFT)).unwrap()
     } else if point == "resolution-exchanged" {
         prepare_resolution(&mut ctx, DRAFT, "Ada", "finish merge", KEY).unwrap()
     } else if matches!(point.as_str(), "native-exchanged" | "merge-exchanged") {
@@ -161,6 +167,13 @@ fn switch_child() {
             dest.effect(&prepared.stage, "0", true, true).unwrap();
             // Exit immediately after the actual rename, with no dir sync,
             // postcheck, progress write, receipt, or Rust drop/DB close.
+        }
+        "shelf-new-moved" => {
+            let dest = ctx
+                .workspace
+                .destination(&prepared.changes[0].path)
+                .unwrap();
+            dest.effect(&prepared.stage, "0", true, false).unwrap();
         }
         "installed-directory" => {
             let dest = ctx
@@ -778,6 +791,45 @@ fn interrupted_git_move(rebase: bool) {
         third
     );
     assert_eq!(fs::read(editor.join("a")).unwrap(), b"third");
+}
+
+#[test]
+fn explicit_shelf_resumes_a_removed_new_file_without_clobbering_a_recreation() {
+    let seed = Seed::new();
+    let path = seed.project.join("new");
+    fs::write(&path, b"original untracked bytes").unwrap();
+    seed.simulate_exit("shelf-new-moved");
+    assert!(!path.exists());
+    assert_eq!(
+        fs::read(seed.project.join(".avc").join(stage_name(KEY)).join("0")).unwrap(),
+        b"original untracked bytes"
+    );
+    fs::write(&path, b"editor recreated file").unwrap();
+    assert!(Repository::resume_switch(&seed.project).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"editor recreated file");
+    let repo = Repository::open(&seed.project).unwrap();
+    assert!(repo.receipt(KEY).unwrap().is_none());
+    assert_eq!(repo.status().unwrap(), seed.from);
+    fs::remove_file(&path).unwrap();
+    let receipt = Repository::resume_switch(&seed.project).unwrap();
+    assert_eq!(
+        Repository::save_shelf_paths(&seed.project, vec![vec![b"new".to_vec()]], KEY).unwrap(),
+        receipt
+    );
+    assert!(Repository::save_shelf(&seed.project, KEY).is_err());
+    Repository::apply_shelf(&seed.project, KEY, DRAFT).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"original untracked bytes");
+
+    // An out-of-band change to the scope is not an alternate replay intent.
+    let update = "UPDATE branch_switches SET shelf_scope = zeroblob(32) WHERE request_key = ?1";
+    assert!(repo.connection.execute(update, [KEY]).is_err());
+    repo.connection
+        .execute_batch("DROP TRIGGER switch_plan_state")
+        .unwrap();
+    repo.connection.execute(update, [KEY]).unwrap();
+    let error = repo.receipt(KEY).unwrap_err();
+    assert!(error.to_string().contains("checksum"), "{error}");
+    assert_eq!(fs::read(&path).unwrap(), b"original untracked bytes");
 }
 
 #[test]

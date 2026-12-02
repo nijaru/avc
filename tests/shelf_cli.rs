@@ -40,6 +40,155 @@ fn refused(cwd: &Path, args: &[&str], reason: &str) {
 }
 
 #[test]
+fn explicit_shelf_saves_new_paths_and_binds_normalized_scope_on_retry() {
+    let temp = tempfile::tempdir().unwrap();
+    let editor = temp.path().canonicalize().unwrap();
+    let inner = editor.join("src");
+    fs::create_dir(&inner).unwrap();
+    ok(&editor, &["--experimental", "init"]);
+    fs::write(inner.join("base"), b"base").unwrap();
+    fs::write(inner.join("obsolete"), b"restore me").unwrap();
+    ok(
+        &editor,
+        &[
+            "--experimental",
+            "commit",
+            "--author",
+            "Ada",
+            "-m",
+            "base",
+            "src",
+        ],
+    );
+    ok(&editor, &["--experimental", "branch", "new", "main"]);
+    let repo = Repository::open(&editor).unwrap();
+    let before = repo.status().unwrap();
+    let inode = fs::metadata(&inner).unwrap().ino();
+    fs::write(inner.join("base"), b"unshelved tracked edit").unwrap();
+    fs::write(inner.join("new"), b"\0new\xff").unwrap();
+    fs::write(inner.join("note"), b"unshelved note").unwrap();
+    fs::remove_file(inner.join("obsolete")).unwrap();
+    fs::create_dir(inner.join("fixture")).unwrap();
+    fs::write(inner.join("fixture/sample"), b"nested new file").unwrap();
+    refused(
+        &editor,
+        &["--experimental", "shelf", "save", "."],
+        "below the project root",
+    );
+    refused(
+        &inner,
+        &[
+            "--experimental",
+            "shelf",
+            "save",
+            "fixture",
+            "fixture/sample",
+        ],
+        "overlapping",
+    );
+    let saved = ok(
+        &inner,
+        &[
+            "--experimental",
+            "shelf",
+            "save",
+            "--request-key",
+            SAVE,
+            "new",
+            "fixture",
+            "obsolete",
+        ],
+    );
+    assert!(!inner.join("new").exists());
+    assert!(!inner.join("fixture").exists());
+    assert_eq!(fs::read(inner.join("obsolete")).unwrap(), b"restore me");
+    assert_eq!(
+        fs::read(inner.join("base")).unwrap(),
+        b"unshelved tracked edit"
+    );
+    assert_eq!(fs::read(inner.join("note")).unwrap(), b"unshelved note");
+    let after_save = repo.status().unwrap();
+    assert_eq!(
+        (after_save.root, after_save.revision, after_save.generation),
+        (before.root, before.revision, before.generation + 1)
+    );
+
+    fs::write(inner.join("new"), b"recreated editor bytes").unwrap();
+    assert_eq!(
+        ok(
+            &editor,
+            &[
+                "--experimental",
+                "shelf",
+                "save",
+                "--request-key",
+                SAVE,
+                "src/obsolete",
+                "src/fixture",
+                "src/./new"
+            ]
+        ),
+        saved
+    );
+    refused(
+        &inner,
+        &[
+            "--experimental",
+            "shelf",
+            "save",
+            "--request-key",
+            SAVE,
+            "new",
+        ],
+        "reuse",
+    );
+    refused(
+        &inner,
+        &["--experimental", "shelf", "save", "--request-key", SAVE],
+        "reuse",
+    );
+    assert_eq!(repo.status().unwrap(), after_save);
+    let apply = [
+        "--experimental",
+        "shelf",
+        "apply",
+        SAVE,
+        "--request-key",
+        APPLY,
+    ];
+    refused(&inner, &apply, "occupied path src/new");
+    assert_eq!(
+        fs::read(inner.join("new")).unwrap(),
+        b"recreated editor bytes"
+    );
+    assert_eq!(fs::read(inner.join("obsolete")).unwrap(), b"restore me");
+    assert!(!inner.join("fixture").exists());
+    fs::remove_file(inner.join("new")).unwrap();
+    ok(&inner, &apply);
+    assert_eq!(fs::read(inner.join("new")).unwrap(), b"\0new\xff");
+    assert_eq!(
+        fs::read(inner.join("fixture/sample")).unwrap(),
+        b"nested new file"
+    );
+    assert!(!inner.join("obsolete").exists());
+    assert_eq!(
+        fs::read(inner.join("base")).unwrap(),
+        b"unshelved tracked edit"
+    );
+    assert_eq!(fs::read(inner.join("note")).unwrap(), b"unshelved note");
+    assert_eq!(fs::metadata(&inner).unwrap().ino(), inode);
+    let after_apply = repo.status().unwrap();
+    assert_eq!(
+        (
+            after_apply.root,
+            after_apply.revision,
+            after_apply.generation
+        ),
+        (before.root, before.revision, before.generation + 2)
+    );
+}
+
+#[test]
 fn pull_then_apply_keeps_incoming_history_and_unrelated_editor_bytes() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();

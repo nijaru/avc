@@ -482,7 +482,7 @@ struct Plan {
 impl Plan {
     fn checksum(&self) -> Result<blake3::Hash> {
         let mut h = blake3::Hasher::new();
-        h.update(b"AVCSWITCH09");
+        h.update(b"AVCSWITCH10");
         h.update(self.key.as_bytes());
         h.update(&self.worktree.to_le_bytes());
         for name in [Some(&self.target), self.previous.as_ref()] {
@@ -513,6 +513,9 @@ impl Plan {
             let source = shelf.source().unwrap_or_default().as_bytes();
             h.update(&(source.len() as u64).to_le_bytes());
             h.update(source);
+            if let Some(scope) = shelf.scope() {
+                h.update(scope);
+            }
         } else {
             h.update(&[0]);
         }
@@ -533,11 +536,11 @@ impl Plan {
 
     fn read(connection: &Connection, key: &str) -> Result<(Self, i64)> {
         check_key(key)?;
-        let (worktree, target, previous, generation, before, after, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation, replay, shelf_root, shelf_source) = connection.query_row(
-            "SELECT worktree, target, previous, generation, before_revision, after_revision, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation, replay_scope, shelf_root, shelf_source FROM branch_switches WHERE request_key = ?1",
-            [key], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, i64>(3)?, row.get::<_, [u8; 33]>(4)?, row.get::<_, [u8; 33]>(5)?, row.get::<_, [u8; 64]>(6)?, row.get::<_, Vec<u8>>(7)?, row.get::<_, [u8; 32]>(8)?, row.get::<_, i64>(9)?, row.get::<_, Option<String>>(10)?, row.get::<_, Option<i64>>(11)?, row.get::<_, Option<[u8; 33]>>(12)?, row.get::<_, Option<[u8; 33]>>(13)?, row.get::<_, [u8; 33]>(14)?, row.get::<_, Option<String>>(15)?, row.get::<_, Option<Vec<u8>>>(16)?, row.get::<_, Option<[u8; 33]>>(17)?, row.get::<_, Option<String>>(18)?)),
+        let (worktree, target, previous, generation, before, after, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation, replay, shelf_root, shelf_source, shelf_scope) = connection.query_row(
+            "SELECT worktree, target, previous, generation, before_revision, after_revision, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation, replay_scope, shelf_root, shelf_source, shelf_scope FROM branch_switches WHERE request_key = ?1",
+            [key], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, i64>(3)?, row.get::<_, [u8; 33]>(4)?, row.get::<_, [u8; 33]>(5)?, row.get::<_, [u8; 64]>(6)?, row.get::<_, Vec<u8>>(7)?, row.get::<_, [u8; 32]>(8)?, row.get::<_, i64>(9)?, row.get::<_, Option<String>>(10)?, row.get::<_, Option<i64>>(11)?, row.get::<_, Option<[u8; 33]>>(12)?, row.get::<_, Option<[u8; 33]>>(13)?, row.get::<_, [u8; 33]>(14)?, row.get::<_, Option<String>>(15)?, row.get::<_, Option<Vec<u8>>>(16)?, row.get::<_, Option<[u8; 33]>>(17)?, row.get::<_, Option<String>>(18)?, row.get::<_, Option<[u8; 32]>>(19)?)),
         )?;
-        let shelf = ShelfPlan::decode(shelf_root, shelf_source)?;
+        let shelf = ShelfPlan::decode(shelf_root, shelf_source, shelf_scope)?;
         let upstream = match (upstream, upstream_generation, upstream_revision) {
             (None, None, None)
                 if previous.as_ref() != Some(&target) || before != after || shelf.is_some() =>
@@ -722,9 +725,10 @@ impl Plan {
     fn operation(&self) -> Operation {
         if let Some(shelf) = &self.shelf {
             return match shelf {
-                ShelfPlan::Save(root) => Operation::ShelfSave {
+                ShelfPlan::Save { root, scope } => Operation::ShelfSave {
                     branch: self.target.clone(),
                     root: *root,
+                    scope: *scope,
                 },
                 ShelfPlan::Apply { source, .. } => Operation::ShelfApply {
                     branch: self.target.clone(),

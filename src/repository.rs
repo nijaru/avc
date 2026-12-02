@@ -42,7 +42,7 @@ pub const MAX_OBJECTS: usize = 100_000;
 const MAX_REQUEST_BYTES: usize = 1024;
 const APPLICATION_ID: i64 = 0x41564331;
 // Native peer receipts do not change the portable history framing.
-const SCHEMA_VERSION: i64 = 46;
+const SCHEMA_VERSION: i64 = 47;
 const PRIMARY_WORKTREE: i64 = 1;
 
 mod backup;
@@ -374,6 +374,7 @@ pub enum Operation {
     ShelfSave {
         branch: BranchName,
         root: Id,
+        scope: [u8; 32],
     },
     ShelfApply {
         branch: BranchName,
@@ -1358,6 +1359,7 @@ CREATE TABLE branch_switches (
     replay_scope BLOB CHECK(replay_scope IS NULL OR (upstream IS NOT NULL AND length(replay_scope) BETWEEN 176 AND 4334)),
     shelf_root BLOB REFERENCES objects(id) CHECK(shelf_root IS NULL OR (shelf_root != before_root AND length(shelf_root) = 33 AND substr(shelf_root, 1, 1) IN (X'02', X'03') AND previous IS target AND before_revision = after_revision AND upstream IS NULL AND merge_parent IS NULL AND length(files) > 0)),
     shelf_source TEXT REFERENCES branch_switches(request_key) CHECK(shelf_source IS NULL OR shelf_root IS NOT NULL),
+    shelf_scope BLOB CHECK((shelf_scope IS NOT NULL) = (shelf_root IS NOT NULL AND shelf_source IS NULL) AND (shelf_scope IS NULL OR length(shelf_scope) = 32)),
     merge_parent BLOB REFERENCES objects(id) CHECK(merge_parent IS NULL OR (upstream IS NULL AND previous IS target AND before_revision != merge_parent AND before_revision != after_revision AND length(merge_parent) = 33 AND substr(merge_parent, 1, 1) = X'05')),
     FOREIGN KEY(upstream, upstream_generation) REFERENCES operations(ref_name, after_ref_generation),
     CHECK((upstream IS NULL AND upstream_generation IS NULL AND upstream_revision IS NULL AND (previous IS NOT target OR before_revision != after_revision OR shelf_root IS NOT NULL)) OR
@@ -1394,7 +1396,7 @@ WHEN OLD.state != 0 OR NEW.state NOT IN (1, 2) OR NEW.request_key != OLD.request
     OR NEW.upstream IS NOT OLD.upstream OR NEW.upstream_generation IS NOT OLD.upstream_generation
     OR NEW.upstream_revision IS NOT OLD.upstream_revision OR NEW.merge_parent IS NOT OLD.merge_parent
     OR NEW.replay_scope IS NOT OLD.replay_scope
-    OR NEW.shelf_root IS NOT OLD.shelf_root OR NEW.shelf_source IS NOT OLD.shelf_source
+    OR NEW.shelf_root IS NOT OLD.shelf_root OR NEW.shelf_source IS NOT OLD.shelf_source OR NEW.shelf_scope IS NOT OLD.shelf_scope
 BEGIN SELECT RAISE(ABORT, 'immutable switch plan'); END;
 CREATE TRIGGER switch_plan_no_delete BEFORE DELETE ON branch_switches
 BEGIN SELECT RAISE(ABORT, 'retained switch plan'); END;

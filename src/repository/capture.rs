@@ -81,6 +81,21 @@ impl CaptureScope {
         let root = self.directory.as_os_str().as_encoded_bytes();
         out.extend_from_slice(&(root.len() as u32).to_le_bytes());
         out.extend_from_slice(root);
+        self.append_paths(&mut out);
+        out
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn shelf_scope(&self) -> [u8; 32] {
+        // The plan already pins the worktree. Bind the scan policy and the
+        // sorted project-relative paths, not the spelling of the project path.
+        let mut out = b"AVCSHELF01".to_vec();
+        out.push(self.mode as u8);
+        self.append_paths(&mut out);
+        *blake3::hash(&out).as_bytes()
+    }
+
+    fn append_paths(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&(self.paths.len() as u32).to_le_bytes());
         for path in &self.paths {
             out.extend_from_slice(&(path.len() as u16).to_le_bytes());
@@ -89,7 +104,6 @@ impl CaptureScope {
                 out.extend_from_slice(part);
             }
         }
-        out
     }
     #[cfg(unix)]
     pub(super) fn decode(bytes: &[u8]) -> Result<Self> {

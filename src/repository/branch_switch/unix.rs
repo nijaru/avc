@@ -900,8 +900,8 @@ impl Plan {
             .map(|shelf| shelf.root().to_bytes())
             .transpose()?;
         tx.execute(
-            "INSERT INTO branch_switches (request_key, worktree, target, previous, generation, before_revision, after_revision, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation, replay_scope, shelf_root, shelf_source)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+            "INSERT INTO branch_switches (request_key, worktree, target, previous, generation, before_revision, after_revision, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation, replay_scope, shelf_root, shelf_source, shelf_scope)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![
                 self.key,
                 self.worktree,
@@ -922,6 +922,7 @@ impl Plan {
                 self.replay.as_ref().map(RestackScope::bytes),
                 shelf_root.as_ref().map(|id| id.as_slice()),
                 self.shelf.as_ref().and_then(ShelfPlan::source),
+                self.shelf.as_ref().and_then(ShelfPlan::scope).map(|hash| hash.as_slice()),
             ],
         )?;
         tx.commit()?;

@@ -344,6 +344,8 @@ If a file was present, AVC stores its original bytes before the exchange. Use th
 
 If interrupted, `avc status` identifies the request. In the same worktree, `avc --experimental restore --resume` finishes only if the file and escrow still match, and `avc --experimental restore --abort` stops without rolling back files. If an editor saves through the old file descriptor, those later bytes may be in `.avc/restore-KEY/0`; they are not part of the original before-image. Retrying the same path with the completed request's `--request-key` reports its result without restoring over any later edits.
 
+**Measured restore and recovery.** On an Apple M3 Max, seven paired warm release-CLI runs timed restoring one historical text file and reading the exact displaced bytes with `recover before-restore`. With 64 MiB of unrelated tracked assets (16 files), the median went from 129 ms in `6b8585c` (120–139 ms range) to 47 ms in `7306e6a` (46–50 ms). With 64 KiB of unrelated assets, both medians were about 63 ms. Both builds passed the same byte checks, kept the authored head, and left the assets and an unrelated editor note untouched. These are local AVC comparisons, not timings against Git.
+
 ### Open an authored snapshot beside current work
 
 ```sh

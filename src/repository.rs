@@ -42,7 +42,7 @@ pub const MAX_OBJECTS: usize = 100_000;
 const MAX_REQUEST_BYTES: usize = 1024;
 const APPLICATION_ID: i64 = 0x41564331;
 // Native peer receipts do not change the portable history framing.
-const SCHEMA_VERSION: i64 = 64;
+const SCHEMA_VERSION: i64 = 65;
 const PRIMARY_WORKTREE: i64 = 1;
 
 mod backup;
@@ -66,7 +66,7 @@ pub use git_bridge::GitOrigin;
 mod git_push;
 pub use git_push::{GitPushObservation, GitPushReceipt, GitPushResult};
 mod git_update;
-pub use git_update::{GitBranchUpdate, GitUpdateMode, GitUpdateReplay};
+pub use git_update::{GitBranchUpdate, GitReplayBase, GitUpdateMode, GitUpdateReplay};
 mod history;
 pub use history::{BlameFile, BlameLine, LineOrigin, SelectionOperation};
 mod hunk_commit;
@@ -1548,7 +1548,7 @@ CREATE TABLE branch_switches (
     upstream_revision BLOB REFERENCES objects(id),
     replay_scope BLOB CHECK(replay_scope IS NULL OR (length(replay_scope) BETWEEN 176 AND 4334 AND previous IS target AND before_revision != after_revision AND shelf_root IS NULL AND change_revision IS NULL AND merge_parent IS NULL)),
     replay_git_base BLOB CHECK(replay_git_base IS NULL OR (replay_scope IS NOT NULL AND upstream IS NOT NULL AND
-        ((length(replay_git_base) = 21 AND substr(replay_git_base, 1, 1) = X'01') OR (replay_git_base = X'02' AND preparation IS NULL)))),
+        ((length(replay_git_base) = 21 AND substr(replay_git_base, 1, 1) = X'01') OR replay_git_base = X'02'))),
     shelf_root BLOB REFERENCES objects(id) CHECK(shelf_root IS NULL OR (((preparation IS NULL AND shelf_root != before_root) OR (preparation IS NOT NULL AND shelf_root = before_root AND shelf_source IS NOT NULL)) AND length(shelf_root) = 33 AND substr(shelf_root, 1, 1) IN (X'02', X'03') AND previous IS target AND before_revision = after_revision AND upstream IS NULL AND merge_parent IS NULL AND length(files) > 0)),
     shelf_source TEXT REFERENCES branch_switches(request_key) CHECK(shelf_source IS NULL OR shelf_root IS NOT NULL),
     shelf_scope BLOB CHECK((shelf_scope IS NOT NULL) = (shelf_root IS NOT NULL AND shelf_source IS NULL) AND (shelf_scope IS NULL OR length(shelf_scope) = 32)),
@@ -1730,15 +1730,15 @@ CREATE TABLE replay_drafts (
     upstream TEXT COLLATE BINARY,
     generation INTEGER CHECK(generation > 0),
     observed BLOB REFERENCES objects(id) CHECK(length(observed) = 33 AND substr(observed, 1, 1) = X'05'),
-    projected_base BLOB CHECK(projected_base IS NULL OR (length(projected_base) = 21 AND substr(projected_base, 1, 1) = X'01')),
+    git_base BLOB CHECK(git_base IS NULL OR git_base = X'02' OR (length(git_base) = 21 AND substr(git_base, 1, 1) = X'01')),
     base BLOB NOT NULL REFERENCES objects(id) CHECK(length(base) = 33 AND substr(base, 1, 1) = X'05'),
     onto BLOB NOT NULL REFERENCES objects(id) CHECK(length(onto) = 33 AND substr(onto, 1, 1) = X'05' AND onto != base),
     prefix BLOB NOT NULL CHECK(length(prefix) <= 4158 AND length(prefix) % 66 = 0),
     blocked BLOB NOT NULL REFERENCES objects(id) CHECK(length(blocked) = 33 AND substr(blocked, 1, 1) = X'05'),
     previous TEXT REFERENCES replay_drafts(request_key) CHECK(previous != request_key),
     FOREIGN KEY(upstream, generation) REFERENCES operations(ref_name, after_ref_generation),
-    CHECK((upstream IS NULL AND generation IS NULL AND observed IS NULL AND projected_base IS NULL) OR
-          (upstream IS NOT NULL AND generation IS NOT NULL AND observed IS NOT NULL AND (projected_base IS NULL) = (onto = observed)))
+    CHECK((upstream IS NULL AND generation IS NULL AND observed IS NULL AND git_base IS NULL) OR
+          (upstream IS NOT NULL AND generation IS NOT NULL AND observed IS NOT NULL AND (git_base IS NULL) = (onto = observed)))
 ) STRICT;
 CREATE TRIGGER replay_drafts_no_update BEFORE UPDATE ON replay_drafts
 BEGIN SELECT RAISE(ABORT, 'immutable replay preparation'); END;

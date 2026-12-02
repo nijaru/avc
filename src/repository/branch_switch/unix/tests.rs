@@ -1079,6 +1079,11 @@ fn interrupted_mixed_replay_resumes_with_the_exact_second_parent_observation() {
     interrupted_git_move(true, true, false, true);
 }
 
+#[test]
+fn interrupted_mixed_replay_resolution_uses_the_authored_live_basis() {
+    interrupted_git_move(true, true, true, true);
+}
+
 fn interrupted_git_move(rebase: bool, publish_prefix: bool, conflict: bool, integrated: bool) {
     use crate::git::{GitHttpsOptions, GitOid, GitUpstream};
     fn git(path: &Path, args: &[&str]) -> String {
@@ -1224,7 +1229,19 @@ fn interrupted_git_move(rebase: bool, publish_prefix: bool, conflict: bool, inte
     let pinned = repo.refresh_git(&name, 1, second, "fetch-second").unwrap();
     let authored_departure = repo.status().unwrap();
     if conflict {
-        let drafted = Repository::prepare_git_rebase(&editor, &name, DRAFT, &options).unwrap();
+        let drafted = if integrated {
+            Repository::prepare_git_merge_rebase(
+                &editor,
+                &name,
+                "Native <native@example.test>",
+                "Keep both histories",
+                DRAFT,
+                &options,
+            )
+        } else {
+            Repository::prepare_git_rebase(&editor, &name, DRAFT, &options)
+        }
+        .unwrap();
         let root = repo.revision(pinned.after.revision).unwrap().root;
         repo.commit_source(
             &repo.load_root(root).unwrap(),
@@ -1333,18 +1350,19 @@ fn interrupted_git_move(rebase: bool, publish_prefix: bool, conflict: bool, inte
         (completed.after, departure.1)
     );
     if integrated {
-        assert_eq!(
+        let retry = if conflict {
+            Repository::continue_git_rebase(&editor, DRAFT, KEY)
+        } else {
             Repository::merge_rebase_git_here(
                 &editor,
                 &name,
                 "Native <native@example.test>",
                 "Keep both histories",
                 KEY,
-                &options
+                &options,
             )
-            .unwrap(),
-            completed
-        );
+        };
+        assert_eq!(retry.unwrap(), completed);
         assert!(matches!(
             Repository::rebase_git_here(&editor, &name, KEY, &options),
             Err(Error::RequestKeyReuse(_))

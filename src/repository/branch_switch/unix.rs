@@ -1149,53 +1149,100 @@ pub(super) fn draft_git_rebase(
     upstream: &RefName,
     key: &str,
     https: &crate::git::GitHttpsOptions,
+    integration: Option<(&str, &str)>,
 ) -> Result<SelectionReceipt> {
     check_key(key)?;
+    if let Some((author, message)) = integration {
+        history::validate_authoring(author, message)?;
+    }
     let mut ctx = Context::open(project)?;
     if let Some(prior) = ctx.repo.selection_receipt(key)? {
-        return if matches!(&prior.operation, Operation::ReplayPrepare { draft, .. } if draft.git.as_ref().is_some_and(|git| git.upstream == *upstream) && draft.previous.is_none())
+        if let Operation::ReplayPrepare { draft, .. } = &prior.operation
+            && draft.previous.is_none()
+            && let Some(git) = &draft.git
+            && git.upstream == *upstream
         {
-            Ok(prior)
-        } else {
-            Err(Error::RequestKeyReuse(key.to_owned()))
-        };
+            let same = match (git.basis, integration) {
+                (Some(GitReplayBase::Integration), Some((author, message))) => {
+                    let merged = ctx.repo.revision(draft.checkpoint.onto)?;
+                    merged.author == author && merged.message == message
+                }
+                (Some(GitReplayBase::Integration), None) | (_, Some(_)) => false,
+                (_, None) => true,
+            };
+            if same {
+                return Ok(prior);
+            }
+        }
+        return Err(Error::RequestKeyReuse(key.to_owned()));
     }
     require_no_pending(&ctx.repo.connection, Some(ctx.repo.worktree))?;
     let (from, target, observed) = git_update::read_basis(&ctx.repo, upstream)?;
     let head = switch_revision(from)?;
-    let (draft, candidate, objects, origins) = git_update::with_replay_base(
-        &ctx.repo,
-        head,
-        &observed,
-        https,
-        |store, base, onto, objects, mut origins, projected_base| {
-            let restack::ReplayProgress::Blocked {
-                checkpoint,
-                candidate,
-                mut objects,
-            } = ctx
-                .repo
-                .prepare_replay_until_conflict(head, base, onto, objects, None)?
-            else {
-                return Err(invalid(
-                    "replay is conflict-free; use git update --rebase without --prepare",
-                ));
-            };
-            let prefix_tip = checkpoint.prefix.last().map_or(onto, |pair| pair.after);
-            ctx.repo
-                .plan_git_replay(store, prefix_tip, &mut objects, &mut origins)?;
-            let draft = ReplayDraft {
-                git: Some(ReplayGitPin {
-                    upstream: upstream.clone(),
-                    observed: observed.tip,
-                    projected_base,
-                }),
-                checkpoint,
-                previous: None,
-            };
-            Ok((draft, candidate, objects, origins))
-        },
-    )?;
+    let prepare = |store: &crate::git::GitStore, base, onto, objects, mut origins, basis| {
+        let restack::ReplayProgress::Blocked {
+            checkpoint,
+            candidate,
+            mut objects,
+        } = ctx
+            .repo
+            .prepare_replay_until_conflict(head, base, onto, objects, None)?
+        else {
+            return Err(invalid(
+                "replay is conflict-free; rerun git update without --prepare",
+            ));
+        };
+        let prefix_tip = checkpoint.prefix.last().map_or(onto, |pair| pair.after);
+        ctx.repo
+            .plan_git_replay(store, prefix_tip, &mut objects, &mut origins)?;
+        let draft = ReplayDraft {
+            git: Some(ReplayGitPin {
+                upstream: upstream.clone(),
+                observed: observed.tip,
+                basis,
+            }),
+            checkpoint,
+            previous: None,
+        };
+        Ok((draft, candidate, objects, origins))
+    };
+    let (draft, candidate, objects, origins) = if let Some((author, message)) = integration {
+        let (scratch, base, (onto, payload)) = git_update::mixed_replay_base(
+            &ctx.repo,
+            from,
+            &observed,
+            GitHistorySource::fresh(https),
+            author,
+            message,
+        )?;
+        let mut objects = StagedObjects::default();
+        objects.stage(&ctx.repo.connection, onto, &payload)?;
+        prepare(
+            &scratch.store,
+            base,
+            onto,
+            objects,
+            None,
+            Some(GitReplayBase::Integration),
+        )?
+    } else {
+        git_update::with_replay_base(
+            &ctx.repo,
+            head,
+            &observed,
+            https,
+            |store, base, onto, objects, origins, projected_base| {
+                prepare(
+                    store,
+                    base,
+                    onto,
+                    objects,
+                    origins,
+                    projected_base.map(GitReplayBase::Corridor),
+                )
+            },
+        )?
+    };
     publish_replay_checkpoint(
         &mut ctx,
         from,
@@ -1355,7 +1402,7 @@ fn prepare_replay_move(
         Admission::GitRebase(git_update::PreparedReplayHere {
             replay,
             origins: None,
-            git_base: git.projected_base.map(GitReplayBase::Corridor),
+            git_base: git.basis,
         })
     } else {
         Admission::NativeReplay(replay)

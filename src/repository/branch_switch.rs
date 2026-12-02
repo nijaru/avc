@@ -1,7 +1,7 @@
 //! A selection lease spans filesystem effects, without keeping SQLite's write
 //! lock held while talking to the filesystem. Only a checked completion moves
 //! the branch; abort stops the operation without overwriting anything.
-use super::{git_update::GitReplayBase, *};
+use super::*;
 
 mod shelf;
 use shelf::ShelfPlan;
@@ -959,10 +959,28 @@ impl Repository {
         https: &crate::git::GitHttpsOptions,
     ) -> Result<SelectionReceipt> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        return unix::draft_git_rebase(project, upstream, key, https);
+        return unix::draft_git_rebase(project, upstream, key, https, None);
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (project, upstream, key, https);
+            Err(invalid("same-directory Git replay requires Linux or macOS"))
+        }
+    }
+
+    /// Save a replay conflict above an integration merge at the shared prefix.
+    pub fn prepare_git_merge_rebase(
+        project: &Path,
+        upstream: &RefName,
+        author: &str,
+        message: &str,
+        key: &str,
+        https: &crate::git::GitHttpsOptions,
+    ) -> Result<SelectionReceipt> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::draft_git_rebase(project, upstream, key, https, Some((author, message)));
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (project, upstream, author, message, key, https);
             Err(invalid("same-directory Git replay requires Linux or macOS"))
         }
     }
@@ -1279,8 +1297,7 @@ impl Plan {
                         (Some(git), Some((name, pin))) => {
                             *name == git.upstream
                                 && *pin == git.observed
-                                && self.replay_git_base
-                                    == git.projected_base.map(GitReplayBase::Corridor)
+                                && self.replay_git_base == git.basis
                         }
                         (None, None) => self.replay_git_base.is_none(),
                         _ => false,

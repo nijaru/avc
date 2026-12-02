@@ -1024,7 +1024,7 @@ struct GitUpdate {
     #[usage(
         long,
         requires("--rebase", "--upstream"),
-        conflicts("--to", "--merge", "--continue", "--cancel")
+        conflicts("--to", "--continue", "--cancel")
     )]
     prepare: bool,
     /// Accept the saved resolution for this exact replay preparation.
@@ -3024,9 +3024,14 @@ fn print_receipt(receipt: &SelectionReceipt) -> Result<()> {
                     (
                         "git-rebase-prepare",
                         format!(
-                            "upstream={} upstream-generation={}",
+                            "upstream={} upstream-generation={}{}",
                             git.upstream.as_str().escape_debug(),
-                            git.observed.generation
+                            git.observed.generation,
+                            if git.basis == Some(avc::repository::GitReplayBase::Integration) {
+                                format!(" merge-parent={}", git.observed.revision)
+                            } else {
+                                String::new()
+                            }
                         ),
                     )
                 },
@@ -4279,7 +4284,7 @@ fn run(cli: CommandLine) -> Result<()> {
                     let upstream = args
                         .upstream
                         .ok_or("git update needs --upstream, --continue, or --cancel")?;
-                    if args.prepare {
+                    if args.prepare && !args.merge {
                         drop(repo);
                         return print_replay_progress(&Repository::prepare_git_rebase(
                             project, &upstream, &key, &https,
@@ -4295,6 +4300,12 @@ fn run(cli: CommandLine) -> Result<()> {
                         message = args
                             .message
                             .unwrap_or_else(|| format!("Merge {}", upstream.as_str()));
+                        if args.prepare {
+                            drop(repo);
+                            return print_replay_progress(&Repository::prepare_git_merge_rebase(
+                                project, &upstream, &author, &message, &key, &https,
+                            )?);
+                        }
                         if args.to.is_none() {
                             drop(repo);
                             let integrate = if args.rebase {

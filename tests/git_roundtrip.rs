@@ -3762,6 +3762,17 @@ fn git_rebase_here_retains_the_editor_and_qualifies_exact_rewrites() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn git_replay_resolves_two_commits_before_moving_the_editor() {
+    resolve_replay_in_editor(false);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn git_merge_replay_resolves_two_commits_before_moving_the_editor() {
+    resolve_replay_in_editor(true);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn resolve_replay_in_editor(integrated: bool) {
     use std::os::unix::fs::MetadataExt;
     let f = Fixture::with_raw_name(false);
     let root = f._temp.path().canonicalize().unwrap();
@@ -3860,22 +3871,30 @@ fn git_replay_resolves_two_commits_before_moving_the_editor() {
     let first = "local-00000000000000000000000000000081";
     let second = "local-00000000000000000000000000000082";
     let final_key = "local-00000000000000000000000000000083";
-    let prep = |key| {
-        cli(
-            &project,
-            &[
-                "--experimental",
-                "git",
-                "update",
-                "--upstream",
-                "origin/main",
-                "--rebase",
-                "--prepare",
-                "--request-key",
-                key,
-            ],
-        )
+    let prep = |key, merge_message: Option<&str>| {
+        let mut args = vec![
+            "--experimental",
+            "git",
+            "update",
+            "--upstream",
+            "origin/main",
+            "--rebase",
+            "--prepare",
+            "--request-key",
+            key,
+        ];
+        if let Some(message) = merge_message {
+            args.extend([
+                "--merge",
+                "--author",
+                "Ada <ada@example.test>",
+                "-m",
+                message,
+            ]);
+        }
+        cli(&project, &args)
     };
+    let message = integrated.then_some("Integrate teammate's Git history");
     let advance = |preparation, key| {
         cli(
             &project,
@@ -3897,7 +3916,7 @@ fn git_replay_resolves_two_commits_before_moving_the_editor() {
             &["--experimental", "git", "update", "--cancel", preparation],
         )
     };
-    let old_checkpoint = success(prep(cancelled));
+    let old_checkpoint = success(prep(cancelled, message));
     success(cli(
         &project,
         &[
@@ -3918,11 +3937,11 @@ fn git_replay_resolves_two_commits_before_moving_the_editor() {
     let stale = advance(cancelled, second);
     assert!(!stale.status.success());
     assert!(String::from_utf8_lossy(&stale.stderr).contains("upstream observation changed"));
-    assert_eq!(success(prep(cancelled)), old_checkpoint);
+    assert_eq!(success(prep(cancelled, message)), old_checkpoint);
     success(cancel(cancelled));
     assert_eq!(repo.status().unwrap().root, before.root);
     assert_eq!(repo.status().unwrap().revision, before.revision);
-    let initial = success(prep(first));
+    let initial = success(prep(first, message));
     assert!(initial.contains("rewritten=1"));
     assert!(success(cli(&project, &["status"])).contains(&format!("--continue {first}")));
     assert!(success(cli(&project, &["diff", "--saved"])).contains("README"));
@@ -3958,7 +3977,14 @@ fn git_replay_resolves_two_commits_before_moving_the_editor() {
     resolve("README", &b"resolved README\n"[..]);
     let offline = root.join("offline.git");
     fs::rename(&remote, &offline).unwrap();
-    assert_eq!(success(prep(first)), initial);
+    assert_eq!(success(prep(first, message)), initial);
+    if integrated {
+        for wrong in [None, Some("Different merge message")] {
+            let refused = prep(first, wrong);
+            assert!(!refused.status.success());
+            assert!(text(refused.stderr).contains("request key reused"));
+        }
+    }
     let selection = repo.status().unwrap();
     let records = counts(&project);
     let db = rusqlite::Connection::open(project.join(".avc/store.sqlite")).unwrap();
@@ -4021,6 +4047,7 @@ fn git_replay_resolves_two_commits_before_moving_the_editor() {
     let Operation::GitRebaseHere {
         replay,
         preparation,
+        merge_parent,
         ..
     } = receipt.operation
     else {
@@ -4030,11 +4057,19 @@ fn git_replay_resolves_two_commits_before_moving_the_editor() {
     assert_eq!(replay.base, shared);
     assert_ne!(replay.onto, pin.revision);
     let continued = repo.revision(replay.onto).unwrap();
-    assert_eq!(continued.parents, [shared]);
-    assert_eq!(
-        repo.git_origin(replay.onto).unwrap().unwrap().commit,
-        format!("sha1:{upstream}").parse().unwrap()
-    );
+    assert_eq!(merge_parent, integrated.then_some(pin.revision));
+    if integrated {
+        assert_eq!(continued.parents, [shared, pin.revision]);
+        assert_eq!(continued.root, repo.revision(pin.revision).unwrap().root);
+        assert_eq!(continued.message, message.unwrap());
+        assert!(repo.git_origin(replay.onto).unwrap().is_none());
+    } else {
+        assert_eq!(continued.parents, [shared]);
+        assert_eq!(
+            repo.git_origin(replay.onto).unwrap().unwrap().commit,
+            format!("sha1:{upstream}").parse().unwrap()
+        );
+    }
     let mut parent = replay.onto;
     assert_eq!(replay.rewrites.len(), 3);
     for (pair, original) in replay.rewrites.iter().zip(original) {
@@ -4063,8 +4098,26 @@ fn git_replay_resolves_two_commits_before_moving_the_editor() {
     assert_eq!(repo.status().unwrap().revision, Some(parent));
     fs::rename(offline, &remote).unwrap();
     success(cli(&project, &push));
-    let observed = text(git(&remote, &["rev-parse", "refs/heads/main~3"], b""));
+    let git_merge = "refs/heads/main~3";
+    let observed = text(git(
+        &remote,
+        &[
+            "rev-parse",
+            if integrated {
+                "refs/heads/main~3^2"
+            } else {
+                git_merge
+            },
+        ],
+        b"",
+    ));
     assert_eq!(observed, upstream);
+    if integrated {
+        assert_eq!(
+            text(git(&remote, &["rev-parse", "refs/heads/main~3^1"], b"")),
+            published
+        );
+    }
     assert_eq!(
         git(&remote, &["show", "refs/heads/main:guide"], b""),
         b"resolved guide\n"

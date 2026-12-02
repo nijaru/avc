@@ -6,7 +6,8 @@ use restack::{MAX_WORKSPACE_REPLAY, ReplayCheckpoint};
 pub struct ReplayGitPin {
     pub upstream: RefName,
     pub observed: RefValue,
-    pub projected_base: Option<crate::git::GitOid>,
+    /// `None` replays directly on the observed anchor.
+    pub basis: Option<GitReplayBase>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,7 +59,7 @@ impl ReplayDraft {
                 checkpoint.base,
                 checkpoint.onto,
                 git.observed.revision,
-                git.projected_base.map(git_update::GitReplayBase::Corridor),
+                git.basis,
             )?;
         }
         Ok(())
@@ -94,12 +95,12 @@ impl ReplayDraft {
             .map(|pin| pin.observed.revision.to_bytes())
             .transpose()?;
         connection.execute(
-            "INSERT INTO replay_drafts (request_key, upstream, generation, observed, projected_base, base, onto, prefix, blocked, previous) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            "INSERT INTO replay_drafts (request_key, upstream, generation, observed, git_base, base, onto, prefix, blocked, previous) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
             params![key,
                 self.git.as_ref().map(|pin| pin.upstream.as_str()),
                 self.git.as_ref().map(|pin| pin.observed.generation as i64),
                 observed.as_ref().map(|id| id.as_slice()),
-                self.git.as_ref().and_then(|pin| pin.projected_base.map(|oid| oid.to_bytes())),
+                self.git.as_ref().and_then(|pin| pin.basis.map(GitReplayBase::encode)),
                 self.checkpoint.base.to_bytes()?.as_slice(), self.checkpoint.onto.to_bytes()?.as_slice(), prefix, self.checkpoint.blocked.to_bytes()?.as_slice(), self.previous],
         )?;
         Ok(())
@@ -107,7 +108,7 @@ impl ReplayDraft {
 
     pub(super) fn read(connection: &Connection, key: &str) -> Result<Self> {
         let mut statement = connection.prepare(
-            "SELECT upstream, generation, observed, projected_base, base, onto, prefix, blocked, previous FROM replay_drafts WHERE request_key = ?1",
+            "SELECT upstream, generation, observed, git_base, base, onto, prefix, blocked, previous FROM replay_drafts WHERE request_key = ?1",
         )?;
         let mut rows = statement.query([key])?;
         let row = rows
@@ -131,10 +132,10 @@ impl ReplayDraft {
             })
             .collect::<Result<Vec<_>>>()?;
         let read_id = |index| -> Result<Id> { Ok(Id::from_bytes(&row.get::<_, Vec<u8>>(index)?)?) };
-        let projected_base = row
+        let basis = row
             .get::<_, Option<Vec<u8>>>(3)?
             .as_deref()
-            .map(crate::git::GitOid::from_bytes)
+            .map(GitReplayBase::decode)
             .transpose()?;
         let git = match (
             row.get::<_, Option<String>>(0)?,
@@ -148,10 +149,10 @@ impl ReplayDraft {
                         generation: generation as u64,
                         revision: Id::from_bytes(&observed)?,
                     },
-                    projected_base,
+                    basis,
                 })
             }
-            (None, None, None) if projected_base.is_none() => None,
+            (None, None, None) if basis.is_none() => None,
             _ => return Err(invalid("incomplete replay Git observation")),
         };
         Ok(Self {

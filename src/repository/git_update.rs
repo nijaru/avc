@@ -147,8 +147,9 @@ pub(super) fn read_update(
     })
 }
 
+/// How a replay builds on the observed Git snapshot rather than using it directly.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum GitReplayBase {
+pub enum GitReplayBase {
     Corridor(crate::git::GitOid),
     Integration,
 }
@@ -162,7 +163,6 @@ impl GitReplayBase {
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn encode(self) -> Vec<u8> {
         match self {
             Self::Corridor(oid) => oid.to_bytes().to_vec(),
@@ -1177,19 +1177,8 @@ pub(super) fn prepare_mixed_update(
     author: &str,
     message: &str,
 ) -> Result<super::restack::PreparedRestack> {
-    let scratch = crate::git::StagedGit::init()?;
-    let translated = repo
-        .prepare_git_export(&scratch.store, previous)?
-        .translations;
-    let base = source.inspect_ancestry(&observed.upstream, observed.commit, |ancestry| {
-        shared_native_base(repo, previous, &translated, ancestry, observed.commit)
-    })?;
-    drop(translated);
-    let boundary = Selection {
-        revision: Some(base),
-        ..from
-    };
-    let (integration, _) = prepare_integration(repo, boundary, observed, author, message)?;
+    let (scratch, base, integration) =
+        mixed_replay_base(repo, from, observed, source, author, message)?;
     let mut output =
         repo.prepare_restack(previous, base, integration.0, true, Some(&integration))?;
     // Check the actual replayed graph, not a projection of the old suffix.
@@ -1205,6 +1194,33 @@ pub(super) fn prepare_mixed_update(
     )?
     .ok_or_else(|| invalid("Git projection stopped before the replay tip"))?;
     Ok(output)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn mixed_replay_base(
+    repo: &Repository,
+    from: Selection,
+    observed: &TrackedGit,
+    source: GitHistorySource<'_>,
+    author: &str,
+    message: &str,
+) -> Result<(crate::git::StagedGit, Id, (Id, Vec<u8>))> {
+    let previous = from
+        .revision
+        .ok_or_else(|| invalid("Git integration requires an authored revision"))?;
+    let scratch = crate::git::StagedGit::init()?;
+    let translated = repo
+        .prepare_git_export(&scratch.store, previous)?
+        .translations;
+    let base = source.inspect_ancestry(&observed.upstream, observed.commit, |ancestry| {
+        shared_native_base(repo, previous, &translated, ancestry, observed.commit)
+    })?;
+    let boundary = Selection {
+        revision: Some(base),
+        ..from
+    };
+    let (integration, _) = prepare_integration(repo, boundary, observed, author, message)?;
+    Ok((scratch, base, integration))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

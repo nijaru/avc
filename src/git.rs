@@ -16,6 +16,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::str::FromStr;
@@ -478,13 +480,18 @@ impl GitStore {
     }
 
     pub fn import_source(&self, tree: GitOid, engine: &mut Engine) -> Result<Id> {
-        let (root, native) = self.import_batch(|import| Ok(import.tree(tree, 0)?.0))?;
+        let (root, native) = self.import_batch(|import| {
+            Ok(import
+                .tree(tree, 0, &mut |id| Err(Error::MissingObject(id)))?
+                .0)
+        })?;
         engine.import(import_records(native)?, root, limits())?;
         Ok(root)
     }
 
-    // Return oldest first. The pinned tip source is already retained and
-    // verified by the caller. All other source trees share one checked reader.
+    // The tip source is already retained and verified by the caller. Stage
+    // oldest first, in private scratch only: nothing is admitted until this
+    // complete cat-file session and all stock Git syntax batches succeed.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn import_linear(
         &self,
@@ -492,44 +499,72 @@ impl GitStore {
         tip: &GitCommit,
         tip_root: Id,
         max_commits: usize,
-    ) -> Result<(Vec<(GitCommit, Id)>, Engine)> {
+        staging: &mut impl LinearSink,
+    ) -> Result<()> {
         if base == tip.oid {
             return Err(invalid("branch already matches the observed Git tip"));
         }
-        let (mut corridor, native) = self.import_batch(|import| {
+        self.import_batch(|import| {
+            import.history = Some(ImportHistory::default());
             let mut cursor = tip.oid;
             let mut commits = Vec::new();
+            let mut raw_commits = tempfile::tempfile()?;
+            let mut offset = 0;
             while cursor != base {
                 if commits.len() == max_commits {
                     return Err(Error::Limit("linear Git update commits"));
                 }
-                let raw = import.read(cursor, Kind::Commit)?;
-                let commit = parse_commit(cursor, raw)?;
+                import.git_budget = Budget::default();
+                let commit = parse_commit(cursor, import.read(cursor, Kind::Commit)?)?;
                 let [parent] = commit.parents.as_slice() else {
                     return Err(invalid(
                         "Git update requires an exact linear advance from the branch head",
                     ));
                 };
-                let root = if cursor == tip.oid {
-                    if commit != *tip {
-                        return Err(invalid("Git observation does not match original commit"));
-                    }
-                    tip_root
-                } else {
-                    import.tree(commit.tree, 0)?.0
-                };
+                if cursor == tip.oid && commit != *tip {
+                    return Err(invalid("Git observation does not match original commit"));
+                }
+                let digest = blake3::hash(&commit.raw);
+                raw_commits.write_all(&commit.raw)?;
+                commits.push((cursor, offset, commit.raw.len(), digest));
+                offset += commit.raw.len() as u64;
                 cursor = *parent;
-                commits.push((commit, root));
             }
-            Ok(commits)
+            let mut trees = BTreeMap::new();
+            let mut parent = base;
+            for (oid, offset, length, digest) in commits.into_iter().rev() {
+                raw_commits.seek(SeekFrom::Start(offset))?;
+                let mut raw = vec![0; length];
+                raw_commits.read_exact(&mut raw)?;
+                if blake3::hash(&raw) != digest {
+                    return Err(invalid("staged Git commit changed after reading"));
+                }
+                let commit = parse_commit(oid, raw)?;
+                if commit.parents != [parent] {
+                    return Err(invalid("unexpected Git continuation parent"));
+                }
+                parent = oid;
+                if oid == tip.oid {
+                    staging.stage(commit, tip_root, None)?;
+                } else if let Some(&root) = trees.get(&commit.tree) {
+                    staging.stage(commit, root, None)?;
+                } else {
+                    let root = import.tree(commit.tree, 0, &mut |id| staging.blob(id))?.0;
+                    let reached =
+                        import
+                            .native
+                            .verify_bounded_closure(root, limits(), MAX_OBJECT_BYTES)?;
+                    if reached.len() != import.native.object_count() {
+                        return Err(invalid("Git snapshot contains non-owning objects"));
+                    }
+                    trees.insert(commit.tree, root);
+                    staging.stage(commit, root, Some(&import.native))?;
+                    import.reset_snapshot();
+                }
+            }
+            Ok(())
         })?;
-        let mut verified = Engine::new();
-        if corridor.len() > 1 {
-            let roots = corridor.iter().skip(1).map(|(_, root)| *root);
-            verified.import_roots(import_records(native)?, roots, limits())?;
-        }
-        corridor.reverse();
-        Ok((corridor, verified))
+        Ok(())
     }
 
     fn import_batch<T>(
@@ -547,6 +582,7 @@ impl GitStore {
                     native: Engine::new(),
                     entries: 0,
                     git_budget: Budget::default(),
+                    history: None,
                     trees: BTreeMap::new(),
                     blobs: BTreeMap::new(),
                     active: BTreeSet::new(),
@@ -673,6 +709,21 @@ impl Bounds {
     }
 }
 
+/// A sink owns the checked native copies of snapshots already staged. Blob
+/// reuse reads those copies, never an unchecked cache of foreign bytes.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) trait LinearSink {
+    fn stage(&mut self, commit: GitCommit, root: Id, source: Option<&Engine>) -> Result<()>;
+    fn blob(&mut self, id: Id) -> Result<Vec<u8>>;
+}
+
+#[derive(Default)]
+struct ImportHistory {
+    objects: BTreeMap<GitOid, (Kind, blake3::Hash)>,
+    blobs: BTreeMap<GitOid, (Id, usize)>,
+    bindings: usize,
+}
+
 struct Import<'a> {
     store: &'a GitStore,
     syntax: SyntaxBatch,
@@ -681,11 +732,22 @@ struct Import<'a> {
     native: Engine,
     entries: usize,
     git_budget: Budget,
+    history: Option<ImportHistory>,
     trees: BTreeMap<GitOid, (Id, Bounds)>,
     blobs: BTreeMap<GitOid, Id>,
     active: BTreeSet<GitOid>,
 }
 impl Import<'_> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn reset_snapshot(&mut self) {
+        self.native = Engine::new();
+        self.entries = 0;
+        self.git_budget = Budget::default();
+        self.trees.clear();
+        self.blobs.clear();
+        debug_assert!(self.active.is_empty());
+    }
+
     fn read(&mut self, oid: GitOid, kind: Kind) -> Result<Vec<u8>> {
         if self.git_budget.objects >= MAX_OBJECTS {
             return Err(Error::Limit("Git closure objects"));
@@ -704,22 +766,62 @@ impl Import<'_> {
         if hash_object(kind, &raw)? != oid {
             return Err(invalid("Git object hash mismatch"));
         }
-        // Only private scratch can observe these bytes until all grammar
-        // batches and the complete cat-file session have succeeded.
+        // Rebuilt snapshots may reuse the same Git objects. Their bytes are
+        // checked on every read; historical grammar work and object counts
+        // are charged once per exact OID.
+        if let Some(history) = &mut self.history {
+            let claim = (kind, blake3::hash(&raw));
+            if let Some(prior) = history.objects.get(&oid) {
+                if *prior != claim {
+                    return Err(invalid("Git object changed during linear import"));
+                }
+                return Ok(raw);
+            }
+            if history.objects.len() == MAX_OBJECTS {
+                return Err(Error::Limit("Git closure objects"));
+            }
+            history.objects.insert(oid, claim);
+        }
         self.syntax.add(self.store, kind, oid, &raw)?;
         Ok(raw)
     }
 
-    fn blob(&mut self, oid: GitOid) -> Result<Id> {
+    fn blob(&mut self, oid: GitOid, load: &mut impl FnMut(Id) -> Result<Vec<u8>>) -> Result<Id> {
         if let Some(id) = self.blobs.get(&oid) {
             return Ok(*id);
         }
-        let data = self.read(oid, Kind::Blob)?;
-        let id = self.native.blob(data)?;
+        let prior = self
+            .history
+            .as_ref()
+            .and_then(|h| h.blobs.get(&oid))
+            .copied();
+        let id = if let Some((id, length)) = prior {
+            // The Git object was SHA1CD-checked on its first read. Count the
+            // full bytes in this snapshot, then verify the native witness.
+            self.git_budget.add(length)?;
+            let bytes = load(id)?;
+            if bytes.len() != length || self.native.blob(bytes)? != id {
+                return Err(invalid("Git blob differs from its staged native copy"));
+            }
+            id
+        } else {
+            let data = self.read(oid, Kind::Blob)?;
+            let length = data.len();
+            let id = self.native.blob(data)?;
+            if let Some(history) = &mut self.history {
+                history.blobs.insert(oid, (id, length));
+            }
+            id
+        };
         self.blobs.insert(oid, id);
         Ok(id)
     }
-    fn tree(&mut self, oid: GitOid, depth: usize) -> Result<(Id, Bounds)> {
+    fn tree(
+        &mut self,
+        oid: GitOid,
+        depth: usize,
+        load: &mut impl FnMut(Id) -> Result<Vec<u8>>,
+    ) -> Result<(Id, Bounds)> {
         if depth > 256 {
             return Err(Error::Limit("Git tree nesting"));
         }
@@ -729,8 +831,18 @@ impl Import<'_> {
         if !self.active.insert(oid) {
             return Err(invalid("cyclic Git tree"));
         }
+        let first = self
+            .history
+            .as_ref()
+            .is_some_and(|h| !h.objects.contains_key(&oid));
         let raw = self.read(oid, Kind::Tree)?;
         let entries = parse_tree(&raw)?;
+        if let Some(history) = self.history.as_mut().filter(|_| first) {
+            history.bindings += entries.len();
+            if history.bindings > MAX_ENTRIES {
+                return Err(Error::Limit("Git closure bindings"));
+            }
+        }
         self.entries += entries.len();
         if self.entries > MAX_ENTRIES {
             return Err(Error::Limit("Git closure bindings"));
@@ -745,17 +857,17 @@ impl Import<'_> {
         {
             let (entry, child_bounds) = match mode {
                 Mode::Directory => {
-                    let (id, bounds) = self.tree(child, depth + 1)?;
+                    let (id, bounds) = self.tree(child, depth + 1, load)?;
                     (Entry::Directory(id), bounds)
                 }
                 Mode::File | Mode::Executable => (
                     Entry::File {
-                        blob: self.blob(child)?,
+                        blob: self.blob(child, load)?,
                         executable: mode == Mode::Executable,
                     },
                     Bounds::default(),
                 ),
-                Mode::Symlink => (Entry::Symlink(self.blob(child)?), Bounds::default()),
+                Mode::Symlink => (Entry::Symlink(self.blob(child, load)?), Bounds::default()),
                 Mode::Gitlink => return Err(invalid("unsupported Git mode (including gitlinks)")),
             };
             bounds.entry(&name, child_bounds)?;

@@ -1,7 +1,8 @@
 //! Selected-history streams with on-demand owning graph verification.
+use super::super::staged_objects::read_at;
 use super::*;
 use crate::git::GitOid;
-use std::io::{BufWriter, Seek, SeekFrom};
+use std::io::BufWriter;
 
 fn verify_graph(
     root: Id,
@@ -97,7 +98,7 @@ pub(super) struct Import {
     index: BTreeMap<Id, (u64, usize)>,
     native_roots: BTreeSet<Id>,
     authored_root: Option<Id>,
-    origins: Option<origins::Staged>,
+    origins: Option<git_bridge::StagedOrigins>,
 }
 
 struct Prepared {
@@ -136,7 +137,7 @@ impl Import {
             if header.revision.is_none() {
                 return Err(invalid("origin history requires authored head"));
             }
-            Some(origins::Staged::read(&mut reader, &mut hash)?)
+            Some(origins::read(&mut reader, &mut hash)?)
         } else {
             None
         };
@@ -283,13 +284,6 @@ impl Import {
             Prepared { file, missing },
         ))
     }
-}
-
-pub(super) fn read_at(file: &mut File, offset: u64, length: usize) -> Result<Vec<u8>> {
-    file.seek(SeekFrom::Start(offset))?;
-    let mut bytes = vec![0; length];
-    file.read_exact(&mut bytes)?;
-    Ok(bytes)
 }
 
 impl Prepared {

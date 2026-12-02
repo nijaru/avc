@@ -1,94 +1,11 @@
 //! Atomic replay of an explicit nonempty linear descendant range.
 use super::*;
-use std::io::{Seek, SeekFrom};
-
-/// Only missing objects owned by the rewritten tip. The private file is neither
-/// repository authority nor a receipt; each read is bounded to one record.
-#[derive(Default)]
-pub(super) struct ReplayObjects {
-    file: Option<File>,
-    index: BTreeMap<Id, (u64, usize)>,
-}
-
-impl ReplayObjects {
-    pub(super) fn stage(&mut self, connection: &Connection, id: Id, payload: &[u8]) -> Result<()> {
-        bounded_length(payload.len() as u64)?;
-        if let Some(existing) = self.read(id)? {
-            if existing != payload {
-                return Err(invalid("object collision"));
-            }
-            return Ok(());
-        }
-        if let Some(existing) = read_object_optional(connection, id)? {
-            if existing != payload {
-                return Err(invalid("object collision"));
-            }
-            return Ok(());
-        }
-        if self.index.len() >= MAX_OBJECTS {
-            return Err(Error::Limit("replay objects"));
-        }
-        let file = match &mut self.file {
-            Some(file) => file,
-            slot @ None => slot.insert(tempfile::tempfile()?),
-        };
-        let offset = file.seek(SeekFrom::End(0))?;
-        file.write_all(payload)?;
-        self.index.insert(id, (offset, payload.len()));
-        Ok(())
-    }
-
-    pub(super) fn read(&mut self, id: Id) -> Result<Option<Vec<u8>>> {
-        let Some(&(offset, length)) = self.index.get(&id) else {
-            return Ok(None);
-        };
-        let file = self
-            .file
-            .as_mut()
-            .expect("indexed replay objects have scratch");
-        file.seek(SeekFrom::Start(offset))?;
-        let mut payload = vec![0; length];
-        file.read_exact(&mut payload)?;
-        if Id::hash(id.kind, &payload)? != id {
-            return Err(invalid("object hash mismatch"));
-        }
-        Ok(Some(payload))
-    }
-
-    pub(super) fn install(&mut self, tx: &Connection) -> Result<()> {
-        if self.index.is_empty() {
-            return Ok(());
-        }
-        let mut missing = Vec::new();
-        // Check all concurrent winners before any insert. Installing a child
-        // first must not mask an already damaged retained parent.
-        for id in self.index.keys().copied().collect::<Vec<_>>() {
-            if let Some(existing) = read_object_optional(tx, id)? {
-                if self.read(id)?.as_deref() != Some(existing.as_slice()) {
-                    return Err(invalid("object collision"));
-                }
-            } else {
-                missing.push(id);
-            }
-        }
-        let mut insert = tx.prepare("INSERT INTO objects VALUES (?1, ?2, ?3)")?;
-        for id in missing {
-            let payload = self.read(id)?.ok_or(Error::MissingObject(id))?;
-            insert.execute(params![
-                id.to_bytes()?.as_slice(),
-                payload.len() as i64,
-                payload
-            ])?;
-        }
-        Ok(())
-    }
-}
 
 pub(super) struct PreparedRestack {
     pub root: Id,
     pub tip: Id,
     pub scope: RestackScope,
-    pub objects: ReplayObjects,
+    pub objects: StagedObjects,
 }
 
 impl Repository {
@@ -161,12 +78,12 @@ impl Repository {
         };
         // A mixed Git update may replay onto an integration revision that must
         // not enter the repository until the new worktree is registered.
-        let mut objects = ReplayObjects::default();
+        let mut objects = StagedObjects::default();
         if let Some((id, payload)) = pending_base {
             Object::decode(*id, payload)?;
             objects.stage(&self.connection, *id, payload)?;
         }
-        let decode_staged = |objects: &mut ReplayObjects, id| {
+        let decode_staged = |objects: &mut StagedObjects, id| {
             objects
                 .read(id)?
                 .map(|payload| Object::decode(id, &payload).map(Cow::Owned))
@@ -252,7 +169,7 @@ impl Repository {
         let scope = RestackScope::new(base, onto, rewrites)?;
         let reached =
             self.verify_graph([tip], history_limits, |id| decode_staged(&mut objects, id))?;
-        if objects.index.keys().any(|id| !reached.contains(id)) {
+        if objects.ids().any(|id| !reached.contains(id)) {
             return Err(invalid("unreachable replay object"));
         }
         Ok(PreparedRestack {
@@ -276,85 +193,4 @@ pub(super) fn reconcile(
         return Err(Error::RequestKeyReuse(prior.request_key));
     }
     Ok(prior)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn spool_checks_dedup_winners_before_any_insert() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut repo = Repository::init(dir.path()).unwrap();
-        let mut scratch = Engine::new();
-        let empty = scratch.empty().unwrap();
-        let blob = scratch.blob(b"new child".to_vec()).unwrap();
-        let parent = scratch
-            .edit(
-                empty,
-                &[crate::engine::Edit {
-                    path: vec![b"file".to_vec()],
-                    expected: Entry::Absent,
-                    value: Entry::File {
-                        blob,
-                        executable: false,
-                    },
-                }],
-            )
-            .unwrap();
-        let payload = encode_bounded(scratch.object(parent).unwrap()).unwrap();
-        let mut objects = ReplayObjects::default();
-        objects.stage(&repo.connection, blob, b"new child").unwrap();
-        objects.stage(&repo.connection, parent, &payload).unwrap();
-        objects.stage(&repo.connection, blob, b"new child").unwrap();
-        assert!(objects.stage(&repo.connection, blob, b"collision").is_err());
-        let tx = repo
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .unwrap();
-        tx.execute(
-            "INSERT INTO objects VALUES (?1, ?2, ?3)",
-            params![
-                parent.to_bytes().unwrap().as_slice(),
-                payload.len() as i64,
-                payload
-            ],
-        )
-        .unwrap();
-        assert!(matches!(objects.install(&tx), Err(Error::MissingObject(id)) if id == blob));
-        assert!(read_object_optional(&tx, blob).unwrap().is_none());
-        tx.rollback().unwrap();
-        let tx = repo
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .unwrap();
-        objects.install(&tx).unwrap();
-        tx.commit().unwrap();
-        repo.verify(parent).unwrap();
-    }
-
-    #[test]
-    fn spool_refuses_same_size_damage_on_install() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut repo = Repository::init(dir.path()).unwrap();
-        let mut objects = ReplayObjects::default();
-        let blob = Id::hash(crate::BLOB_KIND, b"good").unwrap();
-        objects.stage(&repo.connection, blob, b"good").unwrap();
-        let file = objects.file.as_mut().unwrap();
-        file.seek(SeekFrom::Start(0)).unwrap();
-        file.write_all(b"evil").unwrap();
-        let tx = repo
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .unwrap();
-        assert!(
-            objects
-                .install(&tx)
-                .unwrap_err()
-                .to_string()
-                .contains("object hash mismatch")
-        );
-        assert!(read_object_optional(&tx, blob).unwrap().is_none());
-        tx.rollback().unwrap();
-    }
 }

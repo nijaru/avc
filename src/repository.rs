@@ -73,8 +73,10 @@ mod rebase;
 mod restack;
 mod restack_scope;
 mod revert;
+mod staged_objects;
 use restack_scope::RestackScope;
 pub use restack_scope::RevisionRewrite;
+use staged_objects::StagedObjects;
 mod references;
 pub use references::{
     NamedRef, RefAbsenceProof, RefFileProof, RefName, RefOperation, RefReceipt, RefValue,

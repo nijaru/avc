@@ -1,0 +1,172 @@
+//! Bounded-record staging for history edits that publish through SQLite.
+use super::*;
+use std::io::{Seek, SeekFrom};
+
+/// An exact, missing-only batch prepared outside the repository write lock.
+/// Scratch is neither repository authority nor a publication receipt.
+#[derive(Default)]
+pub(super) struct StagedObjects {
+    file: Option<File>,
+    index: BTreeMap<Id, (u64, usize)>,
+}
+
+impl StagedObjects {
+    pub(super) fn ids(&self) -> impl Iterator<Item = &Id> {
+        self.index.keys()
+    }
+
+    pub(super) fn stage(&mut self, connection: &Connection, id: Id, payload: &[u8]) -> Result<()> {
+        bounded_length(payload.len() as u64)?;
+        if let Some(existing) = self.read(id)? {
+            if existing != payload {
+                return Err(invalid("object collision"));
+            }
+            return Ok(());
+        }
+        if let Some(existing) = read_object_optional(connection, id)? {
+            if existing != payload {
+                return Err(invalid("object collision"));
+            }
+            return Ok(());
+        }
+        if self.index.len() >= MAX_OBJECTS {
+            return Err(Error::Limit("staged objects"));
+        }
+        let file = match &mut self.file {
+            Some(file) => file,
+            slot @ None => slot.insert(tempfile::tempfile()?),
+        };
+        let offset = file.seek(SeekFrom::End(0))?;
+        file.write_all(payload)?;
+        self.index.insert(id, (offset, payload.len()));
+        Ok(())
+    }
+
+    pub(super) fn read(&mut self, id: Id) -> Result<Option<Vec<u8>>> {
+        let Some(&(offset, length)) = self.index.get(&id) else {
+            return Ok(None);
+        };
+        let file = self.file.as_mut().expect("indexed objects have scratch");
+        let payload = read_at(file, offset, length)?;
+        if Id::hash(id.kind, &payload)? != id {
+            return Err(invalid("object hash mismatch"));
+        }
+        Ok(Some(payload))
+    }
+
+    pub(super) fn install(&mut self, tx: &Connection) -> Result<()> {
+        if self.index.is_empty() {
+            return Ok(());
+        }
+        let mut missing = Vec::new();
+        // Check all concurrent winners before any insert. Installing a child
+        // first must not mask an already damaged retained parent.
+        for id in self.index.keys().copied().collect::<Vec<_>>() {
+            if let Some(existing) = read_object_optional(tx, id)? {
+                if self.read(id)?.as_deref() != Some(existing.as_slice()) {
+                    return Err(invalid("object collision"));
+                }
+            } else {
+                missing.push(id);
+            }
+        }
+        let mut insert = tx.prepare("INSERT INTO objects VALUES (?1, ?2, ?3)")?;
+        for id in missing {
+            let payload = self.read(id)?.ok_or(Error::MissingObject(id))?;
+            insert.execute(params![
+                id.to_bytes()?.as_slice(),
+                payload.len() as i64,
+                payload
+            ])?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn read_at(file: &mut File, offset: u64, length: usize) -> Result<Vec<u8>> {
+    file.seek(SeekFrom::Start(offset))?;
+    let mut bytes = vec![0; length];
+    file.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spool_checks_dedup_winners_before_any_insert() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut repo = Repository::init(dir.path()).unwrap();
+        let mut scratch = Engine::new();
+        let empty = scratch.empty().unwrap();
+        let blob = scratch.blob(b"new child".to_vec()).unwrap();
+        let parent = scratch
+            .edit(
+                empty,
+                &[crate::engine::Edit {
+                    path: vec![b"file".to_vec()],
+                    expected: Entry::Absent,
+                    value: Entry::File {
+                        blob,
+                        executable: false,
+                    },
+                }],
+            )
+            .unwrap();
+        let payload = encode_bounded(scratch.object(parent).unwrap()).unwrap();
+        let mut objects = StagedObjects::default();
+        objects.stage(&repo.connection, blob, b"new child").unwrap();
+        objects.stage(&repo.connection, parent, &payload).unwrap();
+        objects.stage(&repo.connection, blob, b"new child").unwrap();
+        assert!(objects.stage(&repo.connection, blob, b"collision").is_err());
+        let tx = repo
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        tx.execute(
+            "INSERT INTO objects VALUES (?1, ?2, ?3)",
+            params![
+                parent.to_bytes().unwrap().as_slice(),
+                payload.len() as i64,
+                payload
+            ],
+        )
+        .unwrap();
+        assert!(matches!(objects.install(&tx), Err(Error::MissingObject(id)) if id == blob));
+        assert!(read_object_optional(&tx, blob).unwrap().is_none());
+        tx.rollback().unwrap();
+        let tx = repo
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        objects.install(&tx).unwrap();
+        tx.commit().unwrap();
+        repo.verify(parent).unwrap();
+    }
+
+    #[test]
+    fn spool_refuses_same_size_damage_on_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut repo = Repository::init(dir.path()).unwrap();
+        let mut objects = StagedObjects::default();
+        let blob = Id::hash(crate::BLOB_KIND, b"good").unwrap();
+        objects.stage(&repo.connection, blob, b"good").unwrap();
+        let file = objects.file.as_mut().unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.write_all(b"evil").unwrap();
+        let tx = repo
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        assert!(
+            objects
+                .install(&tx)
+                .unwrap_err()
+                .to_string()
+                .contains("object hash mismatch")
+        );
+        assert!(read_object_optional(&tx, blob).unwrap().is_none());
+        tx.rollback().unwrap();
+    }
+}

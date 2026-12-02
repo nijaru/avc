@@ -402,7 +402,7 @@ impl Plan {
             return Err(Error::RequestKeyReuse(self.key.clone()));
         }
         if let Some(continuation) = continuation {
-            git_bridge::insert_with_origins(&tx, continuation.objects, &continuation.origins)?;
+            continuation.install(&tx)?;
         }
         let pin = self
             .upstream

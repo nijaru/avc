@@ -11,6 +11,8 @@ use crate::{
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod clone;
+mod origin_spool;
+pub(super) use origin_spool::{OriginSpool, StagedOrigins};
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 impl Repository {

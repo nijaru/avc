@@ -2221,13 +2221,37 @@ fn native_publication_continues_linear_peer_history_in_the_same_folder() {
         "--request-key",
         "local-00000000000000000000000000000017",
     ];
-    let update = || {
+    let run_update = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_avc"))
             .current_dir(&cwd)
             .args(args)
             .output()
             .unwrap()
     };
+    let update = || run_update(&args);
+    // A late refusal must roll both staged objects and raw origins back with
+    // the worktree lease, before applying any live file move.
+    let db = rusqlite::Connection::open(native.join(".avc/store.sqlite")).unwrap();
+    let db_before = counts(&native);
+    db.execute_batch(
+        "CREATE TRIGGER refuse_move BEFORE INSERT ON branch_switches
+                      BEGIN SELECT RAISE(ABORT, 'denied continuation lease'); END;",
+    )
+    .unwrap();
+    let mut denied = args;
+    *denied.last_mut().unwrap() = "local-00000000000000000000000000000018";
+    let refusal = run_update(&denied);
+    assert!(
+        !refusal.status.success() && text(refusal.stderr).contains("denied continuation lease")
+    );
+    assert_eq!(repo.status().unwrap(), before);
+    assert_eq!(counts(&native), db_before);
+    assert_eq!(Repository::pending_switch(&native).unwrap(), None);
+    assert_eq!(
+        fs::read(native.join("README")).unwrap(),
+        b"line one\r\nline two\n"
+    );
+    db.execute_batch("DROP TRIGGER refuse_move").unwrap();
     let receipt = success(update());
     let b = repo_head(&native);
     let x = repo.revision(b).unwrap().parents[0];
@@ -2310,6 +2334,122 @@ fn native_publication_continues_linear_peer_history_in_the_same_folder() {
         git(&target, &["show", &format!("{c_git}:native-c")], b""),
         b"next AVC edit\n"
     );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn same_folder_update_keeps_more_than_a_buffer_of_peer_history() {
+    use avc::repository::{MAX_CLOSURE_BYTES, MAX_OBJECT_BYTES};
+    let fixture = Fixture::with_raw_name(false);
+    let dir = fixture._temp.path().canonicalize().unwrap();
+    let native = dir.join("editor");
+    let remote = fixture.git.canonicalize().unwrap();
+    let upstream = GitUpstream::new(remote.to_str().unwrap(), "refs/heads/main").unwrap();
+    let options = avc::git::GitHttpsOptions::default();
+    Repository::clone_git(&upstream, Some(fixture.commit), &options, &native).unwrap();
+    let mut repo = Repository::open(&native).unwrap();
+    let name: RefName = "origin/main".parse().unwrap();
+    let departure = repo
+        .commit(
+            "AVC <avc@example.test>",
+            "Published native change",
+            repo.status().unwrap().generation,
+            "author",
+        )
+        .unwrap()
+        .after
+        .revision
+        .unwrap();
+    assert!(matches!(
+        repo.push_git(&name, 1, fixture.commit, departure, "push")
+            .unwrap(),
+        GitPushResult::Acknowledged(_)
+    ));
+    let published = text(git(&remote, &["rev-parse", "refs/heads/main"], b""));
+    let subtree = text(git(&remote, &["rev-parse", &format!("{published}:a")], b""));
+    let mut parent = published.clone();
+    let len = if cfg!(debug_assertions) {
+        1024
+    } else {
+        MAX_OBJECT_BYTES - 1024
+    };
+    let versions = MAX_CLOSURE_BYTES / MAX_OBJECT_BYTES + 1;
+    let mut expected = Vec::new();
+    for tag in 0..=versions {
+        let bytes = if tag == versions {
+            b"small observed tip\n".to_vec()
+        } else {
+            vec![tag as u8; len]
+        };
+        let blob = hash(&remote, "blob", &bytes);
+        let tree = text(git(
+            &remote,
+            &["mktree"],
+            format!("100644 blob {blob}\tREADME\n040000 tree {subtree}\ta\n").as_bytes(),
+        ));
+        let raw = commit_bytes(&tree, Some(&parent), format!("Snapshot {tag}\n").as_bytes());
+        parent = hash(&remote, "commit", &raw);
+        expected.push((
+            parent.parse::<GitOid>().unwrap(),
+            raw,
+            Id::hash(avc::BLOB_KIND, &bytes).unwrap(),
+        ));
+    }
+    git(
+        &remote,
+        &["update-ref", "refs/heads/main", &parent, &published],
+        b"",
+    );
+    repo.refresh_git(&name, 1, parent.parse().unwrap(), "fetch")
+        .unwrap();
+    let branch = native.join("a");
+    fs::write(branch.join("nested"), b"outside of the checked delta").unwrap();
+    let args = [
+        "--experimental",
+        "git",
+        "update",
+        "--upstream",
+        "origin/main",
+        "--request-key",
+        "local-00000000000000000000000000000009",
+    ];
+    let update = || {
+        Command::new(env!("CARGO_BIN_EXE_avc"))
+            .current_dir(&branch)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let receipt = success(update());
+    let tip = repo_head(&native);
+    repo.verify(tip).unwrap();
+    let mut id = tip;
+    for (oid, raw, blob) in expected.into_iter().rev() {
+        let stored = repo.git_origin(id).unwrap().unwrap();
+        assert_eq!((stored.commit, stored.raw_commit), (oid, raw));
+        let revision = repo.revision(id).unwrap();
+        let source = repo.load_root(revision.root).unwrap();
+        assert_eq!(
+            source.read(revision.root, &[b"README".to_vec()]).unwrap(),
+            Entry::File {
+                blob,
+                executable: false
+            }
+        );
+        assert_eq!(revision.parents.len(), 1);
+        id = revision.parents[0];
+    }
+    assert_eq!(id, departure);
+    assert_eq!(
+        fs::read(native.join("README")).unwrap(),
+        b"small observed tip\n"
+    );
+    assert_eq!(
+        fs::read(branch.join("nested")).unwrap(),
+        b"outside of the checked delta"
+    );
+    fs::rename(&remote, dir.join("offline.git")).unwrap();
+    assert_eq!(success(update()), receipt);
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -178,7 +178,7 @@ fn verify_replay_lineage(connection: &Connection, scope: &RestackScope, root: Id
 pub(super) struct PreparedUpdate<'a> {
     pub revision: Id,
     pub root: Id,
-    objects: restack::ReplayObjects,
+    objects: StagedObjects,
     scope: Option<RestackScope>,
     merged: bool,
     from: Selection,
@@ -246,7 +246,7 @@ impl<'a> PreparedUpdate<'a> {
             GitUpdateMode::Merge { author, message } => {
                 let (object, root) =
                     prepare_merge(repo, from, previous, &observed, https, author, message)?;
-                let mut objects = restack::ReplayObjects::default();
+                let mut objects = StagedObjects::default();
                 objects.stage(&repo.connection, object.0, &object.1)?;
                 (object.0, root, None, objects)
             }
@@ -273,7 +273,7 @@ impl<'a> PreparedUpdate<'a> {
                         prepared.objects,
                     )
                 } else {
-                    (revision, root, None, restack::ReplayObjects::default())
+                    (revision, root, None, StagedObjects::default())
                 }
             }
         };
@@ -440,8 +440,24 @@ pub(super) fn read_basis(
 pub(super) struct AdvanceHere {
     pub revision: Id,
     pub root: Id,
-    pub objects: Vec<(Id, Vec<u8>)>,
-    pub origins: Vec<GitOrigin>,
+    objects: StagedObjects,
+    origins: Option<git_bridge::StagedOrigins>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl AdvanceHere {
+    pub(super) fn install(mut self, tx: &Connection) -> Result<()> {
+        let missing = self
+            .origins
+            .as_mut()
+            .map(|origins| origins.missing(tx))
+            .transpose()?;
+        self.objects.install(tx)?;
+        if let (Some(origins), Some(missing)) = (&mut self.origins, missing) {
+            origins.install(tx, missing)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -458,8 +474,8 @@ pub(super) fn prepare_advance_here(
         return Ok(AdvanceHere {
             revision,
             root,
-            objects: Vec::new(),
-            origins: Vec::new(),
+            objects: StagedObjects::default(),
+            origins: None,
         });
     }
     let pinned = observed.tip.revision;
@@ -483,45 +499,78 @@ pub(super) fn prepare_advance_here(
         ));
     }
 
-    let (corridor, engine) =
-        crate::git::with_upstream_store(&observed.upstream, observed.commit, https, |store| {
-            // Never infer the projection from a trailer, cache, or branch mapping.
-            let base = repo.prepare_git_export(store, previous)?.commit;
-            store.import_linear(base, &original, tip.root, MAX_REPLAY)
-        })?;
-    let mut records = BTreeMap::new();
-    let mut total = 0;
-    for (id, object) in engine.objects() {
-        let bytes = encode_bounded(object)?;
-        budget(&mut total, bytes.len())?;
-        records.insert(id, bytes);
-    }
-    let mut parent = previous;
-    let mut origins = Vec::with_capacity(corridor.len());
-    for (commit, root) in corridor {
-        let object = Object::Revision(git_bridge::imported_revision(&commit, root, Some(parent)));
-        let payload = encode_bounded(&object)?;
-        budget(&mut total, payload.len())?;
-        budget(&mut total, commit.raw.len())?;
-        parent = object.id()?;
-        if records.len() >= MAX_OBJECTS {
+    let mut staging = Continuation {
+        repo,
+        parent: previous,
+        objects: StagedObjects::default(),
+        origins: git_bridge::OriginSpool::default(),
+        seen: BTreeSet::new(),
+    };
+    crate::git::with_upstream_store(&observed.upstream, observed.commit, https, |store| {
+        // Never infer the projection from a trailer, cache, or branch mapping.
+        let base = repo.prepare_git_export(store, previous)?.commit;
+        store.import_linear(base, &original, tip.root, MAX_REPLAY, &mut staging)
+    })?;
+    Ok(AdvanceHere {
+        revision: staging.parent,
+        root: tip.root,
+        objects: staging.objects,
+        origins: staging.origins.finish()?,
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct Continuation<'a> {
+    repo: &'a Repository,
+    parent: Id,
+    objects: StagedObjects,
+    origins: git_bridge::OriginSpool,
+    seen: BTreeSet<Id>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Continuation<'_> {
+    fn stage_object(&mut self, id: Id, object: &Object) -> Result<()> {
+        // Count all exact native candidates, not just currently missing rows.
+        if self.seen.insert(id) && self.seen.len() > MAX_OBJECTS {
             return Err(Error::Limit("linear Git update objects"));
         }
-        records.insert(parent, payload);
-        origins.push(GitOrigin {
-            revision: parent,
-            commit: commit.oid,
-            tree: commit.tree,
-            parents: commit.parents,
-            raw_commit: commit.raw,
-        });
+        self.objects
+            .stage(&self.repo.connection, id, &encode_bounded(object)?)
     }
-    Ok(AdvanceHere {
-        revision: parent,
-        root: tip.root,
-        objects: repo.prepare_objects(records)?,
-        origins,
-    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl crate::git::LinearSink for Continuation<'_> {
+    fn stage(
+        &mut self,
+        commit: crate::git::GitCommit,
+        root: Id,
+        source: Option<&Engine>,
+    ) -> Result<()> {
+        if let Some(source) = source {
+            for (id, object) in source.objects() {
+                self.stage_object(id, object)?;
+            }
+        }
+        let object = Object::Revision(git_bridge::imported_revision(
+            &commit,
+            root,
+            Some(self.parent),
+        ));
+        let id = object.id()?;
+        self.stage_object(id, &object)?;
+        self.origins.add(id, commit.oid, &commit.raw)?;
+        self.parent = id;
+        Ok(())
+    }
+
+    fn blob(&mut self, id: Id) -> Result<Vec<u8>> {
+        match self.objects.read(id)? {
+            Some(bytes) => Ok(bytes),
+            None => self.repo.read_object(id),
+        }
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

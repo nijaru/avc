@@ -31,9 +31,15 @@ The receiver verifies the complete owning graph and any retained Git-origin evid
 
 Push and fetch print the exact request before moving a ref. After an uncertain response, inspect `avc receipt KEY` **in the receiving project**. To retry explicitly, use the same receiver, name, and `--revision ID --expect GENERATION:REVISION --request-key KEY` (or `--expect absent` for creation). An exact retry verifies the stream and returns its original receipt without moving the ref again. Fetch checks the observed source generation as well as its revision before exporting. A same-tip update can invalidate that observation. If the source has moved, inspect the receipt instead of replaying against the newer revision.
 
-`pull` records the fetched tip in `incoming/<ref>` by default, then fast-forwards the branch you were working on when the fetch started. It keeps the same folder. If you are already at or ahead of the fetched revision, it does not move the branch. If the branches diverged, the original branch changed during fetch, or incoming files overlap your edits, the fetched ref remains available for review. Pull does not auto-merge or roll back a successful fetch. For divergence, use [native merge](ux.md#merge-in-the-current-directory) with the fetched revision. If file moves were interrupted, use the same [resume or abort commands as branch switch](ux.md#switch-branches-in-this-directory).
+`pull` records the fetched tip in `incoming/<ref>` by default, then fast-forwards the branch you were working on when the fetch started. It keeps the same folder. If you are already at or ahead of the fetched revision, it does not move the branch. If the branches diverged, the original branch changed during fetch, or incoming files overlap your edits, the fetched ref remains available for review. Pull does not auto-merge or roll back a successful fetch. For divergence, use [native merge](ux.md#merge-in-the-current-directory) with the fetched revision, or [replay a linear range of unpublished work](ux.md#atomic-linear-restacking). If file moves were interrupted, use the same [resume or abort commands as branch switch](ux.md#switch-branches-in-this-directory).
 
 This is complete local transfer, not a partial clone. It reuses the existing portable history bytes and stores no endpoint or credentials.
+
+### Share a fixed revision
+
+Create the tag with `avc --experimental ref tag v1.2 --revision REVISION`. Then push the **local tag's revision**, not the current branch tip, using `avc --experimental push ../shared --ref tags/v1.2`. The same command accepts an explicit authenticated native endpoint and TLS config. Choose a fresh name: publishing to an existing tag fails even when it already points to the same revision. An exact retry with the original request identity can still recover the original result.
+
+For a separate folder at that snapshot, run `avc --experimental clone ../shared ../release-check --ref tags/v1.2`. To keep the label in an existing project without changing its files, use `avc --experimental fetch ../shared --ref tags/v1.2 --into tags/v1.2`. Tags are independent of branch tips, specific to each repository, and are not imported as part of a normal clone of `main`.
 
 ## Share across machines
 

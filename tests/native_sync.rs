@@ -454,6 +454,132 @@ fn resolve_and_publish_a_conflicted_native_merge_without_git() {
 }
 
 #[test]
+fn native_tags_publish_an_exact_revision_without_advancing_with_main() {
+    let temp = tempfile::tempdir().unwrap();
+    let shared = temp.path().join("shared");
+    let editor = temp.path().join("editor");
+    for path in [&shared, &editor] {
+        fs::create_dir(path).unwrap();
+        ok(path, &["--experimental", "init"]);
+    }
+    let release = commit(&editor, "released");
+    let newer = commit(&editor, "new main");
+    ok(&editor, &["--experimental", "branch", "new", "main"]);
+    let repo = Repository::open(&editor).unwrap();
+    let before = repo.branch_context().unwrap();
+    let revision = release.to_string();
+    let new_tip = newer.to_string();
+    let name = "tags/v1";
+    let create = [
+        "--experimental",
+        "ref",
+        "tag",
+        "v1",
+        "--revision",
+        &revision,
+        "--request-key",
+        "label-release",
+    ];
+    refuse(
+        &editor,
+        &["ref", "tag", "v1", "--revision", &revision],
+        "--experimental",
+    );
+    let output = ok(&editor, &create);
+    assert!(output.contains("tag-create"));
+    assert_eq!(ok(&editor, &create), output);
+    assert_eq!(ok(&editor, &["receipt", "label-release"]), output);
+    let mut other = create;
+    other[5] = &new_tip;
+    refuse(&editor, &other, "request key");
+    assert_eq!(repo.branch_context().unwrap(), before);
+    assert_eq!(fs::read(editor.join("a")).unwrap(), b"new main");
+
+    ok(&editor, &["--experimental", "push", "../shared"]);
+    refuse(
+        &editor,
+        &[
+            "--experimental",
+            "push",
+            "../shared",
+            "--ref",
+            "tags/missing",
+        ],
+        "create the local tag",
+    );
+    let sent = ok(
+        &editor,
+        &["--experimental", "push", "../shared", "--ref", name],
+    );
+    let key = sent
+        .split_ascii_whitespace()
+        .find_map(|word| word.strip_prefix("request="))
+        .unwrap();
+    let push = [
+        "--experimental",
+        "push",
+        "../shared",
+        "--ref",
+        name,
+        "--revision",
+        &revision,
+        "--expect",
+        "absent",
+        "--request-key",
+        key,
+    ];
+    assert_eq!(ok(&editor, &push), sent);
+    let dst = Repository::open(&shared).unwrap();
+    let view = dst.reference(&name.parse().unwrap()).unwrap().unwrap();
+    assert_eq!((view.revision, view.generation), (release, 1));
+    refuse(
+        &editor,
+        &["--experimental", "push", "../shared", "--ref", name],
+        "cannot move",
+    );
+    refuse(
+        &shared,
+        &[
+            "--experimental",
+            "ref",
+            "set",
+            name,
+            "--revision",
+            &new_tip,
+            "--expected-generation",
+            "1",
+            "--request-key",
+            "retarget-label",
+        ],
+        "cannot move",
+    );
+    assert_eq!(dst.reference(&name.parse().unwrap()).unwrap(), Some(view));
+    assert!(dst.receipt("retarget-label").unwrap().is_none());
+    ok(
+        temp.path(),
+        &[
+            "--experimental",
+            "clone",
+            "shared",
+            "rollback",
+            "--ref",
+            name,
+        ],
+    );
+    assert_eq!(
+        fs::read(temp.path().join("rollback/a")).unwrap(),
+        b"released"
+    );
+    assert_eq!(
+        dst.reference(&"main".parse().unwrap())
+            .unwrap()
+            .unwrap()
+            .revision,
+        newer
+    );
+}
+
+#[test]
 fn restack_unpublished_history_in_the_editor_after_a_diverged_pull() {
     use avc::repository::{Operation, Receipt, RevisionRewrite};
     use std::os::unix::fs::MetadataExt as _;

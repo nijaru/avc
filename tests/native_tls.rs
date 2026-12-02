@@ -564,6 +564,27 @@ fn real_mtls_clone_fetch_pull_and_publish_without_git() {
     let now = store.reference(&main).unwrap().unwrap();
     assert_eq!((now.generation, now.revision), (current.generation + 1, d));
 
+    // A release tag uses the same authenticated, pinned object custody as
+    // ordinary publication, but neither same-tip nor fast-forward can move it.
+    let tag = "tags/v1".parse().unwrap();
+    for _ in 0..2 {
+        assert!(
+            matches!(publisher.push_history(&colleague, &id, &tag, b, None, "tag-v1").unwrap(),
+                NativePublication::Published(r) if r.after.revision == b && r.after.generation == 1)
+        );
+    }
+    let locked_tag = store.reference(&tag).unwrap().unwrap();
+    assert!(
+        publisher
+            .push_delta_from(&target, &id, &tag, d, locked_tag, "move-tag")
+            .is_err()
+    );
+    assert!(
+        matches!(publisher.push_history(&colleague, &id, &tag, d, None, "race-tag").unwrap(),
+            NativePublication::Stale { observed: Some(v), .. } if v == locked_tag)
+    );
+    assert_eq!(store.reference(&tag).unwrap(), Some(locked_tag));
+
     // Neither a matching revision ID nor intact live bytes establish custody.
     // Delete a retained historical blob from the disposable receiver only.
     let reader = TlsPeer::new(&endpoint, &tls).unwrap();

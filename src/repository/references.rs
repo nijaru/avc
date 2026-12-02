@@ -29,6 +29,11 @@ impl FromStr for RefName {
 }
 
 impl RefName {
+    /// Names under `tags/` are create-only labels for verified revisions.
+    pub fn is_tag(&self) -> bool {
+        self.0.starts_with("tags/")
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -103,6 +108,9 @@ pub struct TrackedGit {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RefOperation {
+    CreateTag {
+        revision: Id,
+    },
     Set {
         revision: Id,
     },
@@ -127,7 +135,7 @@ pub enum RefOperation {
 fn tracked_kind(kind: &str) -> Result<bool> {
     match kind {
         "track-git" | "refresh-git" => Ok(true),
-        "ref-set" | "receive-history" | "sync-history" | "fetch-git" => Ok(false),
+        "tag-create" | "ref-set" | "receive-history" | "sync-history" | "fetch-git" => Ok(false),
         _ => Err(invalid("reference journal kind")),
     }
 }
@@ -212,6 +220,7 @@ impl RefUpdate<'_> {
         let state = current(connection, self.name)?;
         let before = state.map(|(value, _)| value);
         let actual = self.lease.check(self.name, before)?;
+        require_tag_transition(self.name, before.is_some(), &self.operation)?;
         let tracked = state.is_some_and(|(_, tracked)| tracked);
         match &self.operation {
             RefOperation::RefreshGit { .. } if !tracked => {
@@ -233,6 +242,29 @@ impl RefUpdate<'_> {
             .ok_or(Error::Limit("reference generation exhausted"))?;
         Ok((before, next))
     }
+}
+
+fn require_tag_transition(
+    name: &RefName,
+    has_before: bool,
+    operation: &RefOperation,
+) -> Result<()> {
+    if name.is_tag() {
+        if has_before {
+            return Err(invalid("tag already exists and cannot move"));
+        }
+        if !matches!(
+            operation,
+            RefOperation::CreateTag { .. } | RefOperation::SyncHistory { .. }
+        ) {
+            return Err(invalid(
+                "use ref tag or verified native transfer to create a tag",
+            ));
+        }
+    } else if matches!(operation, RefOperation::CreateTag { .. }) {
+        return Err(invalid("tag names require the tags/ namespace"));
+    }
+    Ok(())
 }
 
 // The birth index enumerates names, not historical transitions. The correlated
@@ -336,6 +368,30 @@ impl Repository {
         Ok(result)
     }
 
+    /// Create a stable name after verifying the exact authored history, including
+    /// any Git origin claims. This does not select, materialize or publish it.
+    pub fn create_tag(
+        &mut self,
+        name: &RefName,
+        revision: Id,
+        request_key: &str,
+    ) -> Result<RefReceipt> {
+        self.ensure_idle()?;
+        check_request_key(request_key)?;
+        let update = RefUpdate {
+            name,
+            lease: RefLease::Generation(0),
+            key: request_key,
+            operation: RefOperation::CreateTag { revision },
+        };
+        if let Some(prior) = update.recover_committed(&self.connection)? {
+            return Ok(prior);
+        }
+        update.check_before(&self.connection)?;
+        self.verify_authored_history(revision)?;
+        self.publish_reference(update, |_| Ok(revision))
+    }
+
     /// CAS only this name. Exact retries recover the original transition before
     /// stale checks or target validation, without consulting the selection.
     pub fn set_reference(
@@ -388,6 +444,7 @@ impl Repository {
         let (before, next) = update.check_before(tx)?;
         let revision = admit(tx)?;
         let (kind, oid, upstream) = match &update.operation {
+            RefOperation::CreateTag { .. } => ("tag-create", None, None),
             RefOperation::Set { .. } => ("ref-set", None, None),
             RefOperation::ReceiveHistory { .. } => ("receive-history", None, None),
             RefOperation::SyncHistory { .. } => ("sync-history", None, None),
@@ -473,6 +530,9 @@ pub(super) fn decode_receipt(
         return Err(invalid("reference receipt generation step"));
     }
     let operation = match (kind, git_commit, upstream) {
+        ("tag-create", None, None) => RefOperation::CreateTag {
+            revision: after.revision,
+        },
         ("ref-set", None, None) => RefOperation::Set {
             revision: after.revision,
         },
@@ -491,6 +551,7 @@ pub(super) fn decode_receipt(
         }
         _ => return Err(invalid("reference receipt operation metadata")),
     };
+    require_tag_transition(&name, before_generation.is_some(), &operation)?;
     let before = before_generation.map(|generation| {
         let (revision, previous_kind): (Vec<u8>, String) = connection.query_row(
             "SELECT after_ref_revision, kind FROM operations WHERE ref_name = ?1 AND after_ref_generation = ?2",

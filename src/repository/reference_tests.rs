@@ -27,6 +27,58 @@ fn insert(
 }
 
 #[test]
+fn tags_require_verified_birth_and_have_no_second_generation() {
+    let (_project, mut repo, revision) = fixture();
+    let label = "tags/ship/v1".parse().unwrap();
+    assert!(
+        insert(
+            &repo.connection,
+            "invalid-birth",
+            "tags/ship/v1",
+            None,
+            1,
+            revision
+        )
+        .is_err()
+    );
+    let proof = repo.create_tag(&label, revision, "label").unwrap();
+    let revision_raw = revision.to_bytes().unwrap();
+    let invalid_transitions = [
+        ("tag-create", "ordinary", None, 1),
+        ("receive-history", "tags/other", None, 1),
+        ("tag-create", "tags/ship/v1", None, 1),
+        ("sync-history", "tags/ship/v1", Some(1), 2),
+    ];
+    for (kind, name, before, after) in invalid_transitions {
+        assert!(repo.connection.execute(
+            "INSERT INTO operations (request_key, kind, ref_name, before_ref_generation, after_ref_generation, after_ref_revision) VALUES ('invalid-transition', ?1, ?2, ?3, ?4, ?5)",
+            params![kind, name, before, after, revision_raw.as_slice()],
+        ).is_err());
+    }
+    let child = repo
+        .commit("Author", "child", 1, "child")
+        .unwrap()
+        .after
+        .revision
+        .unwrap();
+    repo.connection
+        .execute_batch("DROP TRIGGER objects_no_update")
+        .unwrap();
+    repo.connection
+        .execute(
+            "UPDATE objects SET payload = zeroblob(length) WHERE id = ?1",
+            [revision_raw.as_slice()],
+        )
+        .unwrap();
+    let missing = "tags/no-repair".parse().unwrap();
+    assert!(repo.revision(child).is_ok());
+    assert!(repo.create_tag(&missing, child, "bad").is_err());
+    assert!(repo.reference(&missing).unwrap().is_none());
+    assert!(repo.receipt("bad").unwrap().is_none());
+    assert_eq!(repo.create_tag(&label, revision, "label").unwrap(), proof);
+}
+
+#[test]
 fn journal_enforces_disjoint_shapes_and_explicit_presence() {
     let (_project, repo, revision) = fixture();
     let root = repo.status().unwrap().root.to_bytes().unwrap();

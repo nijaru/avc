@@ -44,6 +44,10 @@ fn clone_pinned(
 }
 
 impl Repository {
+    pub(in crate::repository) fn verify_authored_history(&self, revision: Id) -> Result<()> {
+        history_stream::Export::authored(self, revision).map(drop)
+    }
+
     /// Write only the exact authored history, never the current saved selection.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn write_authored_history(&self, revision: Id, writer: impl Write) -> Result<()> {

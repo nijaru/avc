@@ -544,8 +544,10 @@ enum RefCommand {
     Show(RefShow),
     /// List names in exact UTF-8 byte order; each page is one metadata snapshot.
     List(RefList),
-    /// Create or move one name without changing selected source/head.
+    /// Create or move one mutable name without changing selected source/head.
     Set(RefSet),
+    /// Create an immutable tags/NAME label for a verified authored revision.
+    Tag(RefTag),
 }
 // Validate names after argument parsing: usage-rs echoes failed typed values
 // verbatim, including controls rejected by RefName.
@@ -571,6 +573,17 @@ struct RefSet {
     expected_generation: u64,
     #[usage(long)]
     request_key: String,
+}
+#[derive(Args)]
+struct RefTag {
+    /// Tag name without the tags/ prefix.
+    name: String,
+    /// The exact authored revision to label, not the current saved source.
+    #[usage(long)]
+    revision: Id,
+    /// Recover this exact tag creation after a lost acknowledgement.
+    #[usage(long)]
+    request_key: Option<String>,
 }
 /// Commit tracked edits, named live paths, or an explicitly saved selection.
 #[derive(Args)]
@@ -1592,6 +1605,7 @@ fn print_reference(name: &RefName, value: RefValue) -> Result<()> {
 fn print_ref_receipt(receipt: &RefReceipt) -> Result<()> {
     let details = match &receipt.operation {
         RefOperation::Set { .. } => String::new(),
+        RefOperation::CreateTag { .. } => " operation=tag-create".to_owned(),
         RefOperation::ReceiveHistory { .. } => " operation=receive-history".to_owned(),
         RefOperation::SyncHistory { .. } => " operation=sync-history".to_owned(),
         RefOperation::FetchGit { commit } => format!(" foreign={commit} ancestry=foreign"),
@@ -1868,12 +1882,19 @@ fn native_push(project: &Path, args: &NativePush) -> Result<()> {
     let (destination, name) = (&route.peer, &route.name);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some((ref target, ref peer)) = route.tls {
-        let authored = if args.pin.revision.is_none() {
+        let authored = if args.pin.revision.is_some() {
+            None
+        } else if name.is_tag() {
+            Some(
+                target
+                    .reference(name)?
+                    .ok_or("create the local tag before pushing it")?
+                    .revision,
+            )
+        } else {
             let (selected, branch) = target.branch_context()?;
             route.require_bound_branch(branch.as_ref())?;
             selected.revision
-        } else {
-            None
         };
         if args.delta && args.pin.request_key.is_none() {
             return Err("--delta is only for replaying an exact network push".into());
@@ -1900,6 +1921,9 @@ fn native_push(project: &Path, args: &NativePush) -> Result<()> {
             destination,
             name,
         )?;
+        if name.is_tag() && expected.is_some() {
+            return Err("tag already exists and cannot move".into());
+        }
         let delta =
             args.delta || supports_delta && expected.is_some_and(|v| v.revision != revision);
         let result = if delta {
@@ -1928,10 +1952,14 @@ fn native_push(project: &Path, args: &NativePush) -> Result<()> {
     let (revision, expected, key) = native_sync_scope(
         &args.pin,
         || {
-            Ok(Repository::open(project)?
-                .status()?
-                .revision
-                .ok_or("commit before pushing")?)
+            let repo = Repository::open(project)?;
+            if name.is_tag() {
+                return Ok(repo
+                    .reference(name)?
+                    .ok_or("create the local tag before pushing it")?
+                    .revision);
+            }
+            Ok(repo.status()?.revision.ok_or("commit before pushing")?)
         },
         || Ok(Repository::observe_native_ref(destination, name)?),
         destination,
@@ -3106,7 +3134,7 @@ fn run(cli: CommandLine) -> Result<()> {
                     | HistoryCommand::Fork(_)
             })
             | Command::Ref(References {
-                command: RefCommand::Set(_)
+                command: RefCommand::Set(_) | RefCommand::Tag(_)
             })
             | Command::Git(Git {
                 command: GitCommand::Clone(_)
@@ -3944,6 +3972,11 @@ fn run(cli: CommandLine) -> Result<()> {
                     &args.request_key,
                 )?;
                 print_ref_receipt(&receipt)?;
+            }
+            RefCommand::Tag(args) => {
+                let name: RefName = format!("tags/{}", args.name).parse()?;
+                let key = args.request_key.map_or_else(new_request_key, Ok)?;
+                print_ref_receipt(&repo.create_tag(&name, args.revision, &key)?)?;
             }
         },
         Command::Source(args) => source(&mut repo, args.command)?,

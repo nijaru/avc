@@ -313,6 +313,17 @@ avc --experimental restack --here --base OLD_REVISION --onto NEW_PARENT
 
 Use this to replay unpublished work after a divergent pull. Choose the exact common revision to exclude and the exact incoming revision to replay onto. It requires an attached branch and accepts up to 64 native revisions. It stops before writing if any replay conflicts, the new parent equals the old base, or a changed path has an obstructing local edit. Paths outside the resulting file delta stay untouched. The branch moves only when the workspace update completes, and nothing is pushed. If interrupted, use `avc branch resume` or `avc branch abort` in the same folder; abort doesn't undo file effects. The receipt retains the old and new revisions, but `history undo` does not reverse this workspace update.
 
+### Pin a release or rollback point
+
+Use the exact authored revision you want to keep. A tag does not move the branch or write files:
+
+```sh
+avc --experimental ref tag v1.2 --revision REVISION
+avc ref show tags/v1.2
+```
+
+Tags in the `tags/` namespace cannot be moved or deleted, including by push. Use a new name if you chose the wrong revision. A tag records the revision, not a build, signature, or release announcement. Native tags do not create Git tags.
+
 ### Local named revision references
 
 **Available:** `avc ref show NAME`, `avc ref list [--after NAME] [--limit N]` and `avc --experimental ref set NAME --revision ID --expected-generation N --request-key KEY`. A name aliases an already-stored NativeRevision, including an imported Git anchor; a source-root ID is not a revision target.

@@ -31,7 +31,6 @@ pub(super) struct Export {
 }
 
 impl Export {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn authored(repo: &Repository, revision: Id) -> Result<Self> {
         Self::prepare(
             repo,

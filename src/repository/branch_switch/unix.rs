@@ -1025,7 +1025,13 @@ fn prepare_move(
                     ..
                 }
             );
-            let mode = staged_mode(witness.before, exec);
+            // A new regular file must not inherit permissions from an
+            // unrelated kind of inode (symlink, directory, or absence).
+            let prior_file = match change.before {
+                Entry::File { .. } => witness.before,
+                _ => None,
+            };
+            let mode = staged_mode(prior_file, exec);
             witness.after = Some(stage.write_entry(&slot, &engine, &change.after, mode)?);
         }
         writeln!(manifest, "{slot}: {}", display_path(&change.path)).expect("writing to String");
@@ -1232,17 +1238,8 @@ fn changes(engine: &Engine, from: Id, to: Id) -> Result<Vec<Difference>> {
     // copies as well, including many paths that reference a single large blob.
     let mut budget = DeltaBudget::default();
     for change in &changes {
-        if !matches!(
-            (&change.before, &change.after),
-            (Entry::Absent, _)
-                | (_, Entry::Absent)
-                | (Entry::File { .. }, Entry::File { .. })
-                | (Entry::Symlink(_), Entry::Symlink(_))
-        ) {
-            return Err(invalid(
-                "branch switch does not replace one entry type with another; use worktree add --branch",
-            ));
-        }
+        // A kind change stops the diff at this path. Charge both complete
+        // entries: exchange will move the old and new inode as a unit.
         budget.check(engine, &change.before, false)?;
         budget.check(engine, &change.after, true)?;
     }

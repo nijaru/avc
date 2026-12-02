@@ -781,6 +781,121 @@ fn detach_rename_merge_and_delete_preserve_the_editor_and_history() {
 }
 
 #[test]
+fn switching_entry_types_keeps_the_old_inode_and_checks_each_directory() {
+    use avc::engine::Edit;
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    let editor = temp.path().join("editor");
+    let author = temp.path().join("author");
+    fs::create_dir(&editor).unwrap();
+    ok(&editor, &["--experimental", "init"]);
+    write(&editor, "a", "original file");
+    symlink("a", editor.join("b")).unwrap();
+    fs::create_dir(editor.join("c")).unwrap();
+    write(&editor, "c/child", "original child");
+    write(&editor, ".gitignore", "scratch\n");
+    commit(&editor, "original types", &["a", "b", "c", ".gitignore"]);
+    ok(&editor, &["--experimental", "branch", "new", "main"]);
+    Repository::add_worktree(&editor, None, &author).unwrap();
+    ok(&author, &["--experimental", "branch", "new", "replacement"]);
+    let mut sibling = Repository::open(&author).unwrap();
+    let (before, mut engine) = sibling.load().unwrap();
+    let new_file = Entry::File {
+        blob: engine.blob(b"replacement contents".to_vec()).unwrap(),
+        executable: false,
+    };
+    let empty = engine.empty().unwrap();
+    let new_dir = engine
+        .edit(
+            empty,
+            &[Edit {
+                path: vec![b"child".to_vec()],
+                expected: Entry::Absent,
+                value: new_file.clone(),
+            }],
+        )
+        .unwrap();
+    let new_link = engine.blob(b"a/child".to_vec()).unwrap();
+    let edits = [
+        (b'a', Entry::Directory(new_dir)),
+        (b'b', new_file),
+        (b'c', Entry::Symlink(new_link)),
+    ]
+    .into_iter()
+    .map(|(name, value)| {
+        let path = vec![vec![name]];
+        let expected = engine.read(before.root, &path).unwrap();
+        Edit {
+            path,
+            expected,
+            value,
+        }
+    })
+    .collect::<Vec<_>>();
+    let root = engine.edit(before.root, &edits).unwrap();
+    sibling
+        .commit_source(&engine, root, before.generation, "new types")
+        .unwrap();
+    ok(
+        &author,
+        &[
+            "--experimental",
+            "commit",
+            "--saved",
+            "--author",
+            "Ada",
+            "-m",
+            "new types",
+        ],
+    );
+    ok(&author, &["--experimental", "branch", "detach"]);
+
+    let repo = Repository::open(&editor).unwrap();
+    let before = repo.status().unwrap();
+    let folder = fs::metadata(&editor).unwrap().ino();
+    let mut original = OpenOptions::new()
+        .append(true)
+        .open(editor.join("a"))
+        .unwrap();
+    let inode = original.metadata().unwrap().ino();
+    let switch = ["--experimental", "branch", "switch", "replacement"];
+    write(&editor, "c/scratch", "ignored editor bytes");
+    refuse(&editor, &switch, "unexpected entry scratch");
+    assert_eq!(repo.status().unwrap(), before);
+    assert!(Repository::pending_switch(&editor).unwrap().is_none());
+    assert_eq!(read(&editor, "a"), "original file");
+    assert_eq!(read(&editor, "c/scratch"), "ignored editor bytes");
+    fs::remove_file(editor.join("c/scratch")).unwrap();
+    let result = ok(&editor, &switch);
+    let key = result
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("request="))
+        .unwrap();
+    assert_eq!(fs::metadata(&editor).unwrap().ino(), folder);
+    assert_eq!(read(&editor, "a/child"), "replacement contents");
+    assert_eq!(read(&editor, "b"), "replacement contents");
+    assert_eq!(
+        fs::metadata(editor.join("b")).unwrap().mode() & 0o777,
+        0o644
+    );
+    assert_eq!(
+        fs::read_link(editor.join("c")).unwrap(),
+        Path::new("a/child")
+    );
+    let escrow = editor.join(format!(".avc/switch-{key}"));
+    original.write_all(b" plus a late save").unwrap();
+    assert_eq!(fs::metadata(escrow.join("0")).unwrap().ino(), inode);
+    assert_eq!(read(&escrow, "0"), "original file plus a late save");
+    assert_eq!(fs::read_link(escrow.join("1")).unwrap(), Path::new("a"));
+    assert_eq!(read(&escrow, "2/child"), "original child");
+    ok(&editor, &["--experimental", "branch", "switch", "main"]);
+    assert_eq!(read(&editor, "a"), "original file");
+    assert_eq!(fs::read_link(editor.join("b")).unwrap(), Path::new("a"));
+    assert_eq!(read(&editor, "c/child"), "original child");
+    assert_eq!(read(&escrow, "0"), "original file plus a late save");
+}
+
+#[test]
 fn switching_projects_with_new_directories_and_symlinks_checks_the_whole_delta() {
     use std::os::unix::fs::symlink;
     let temp = tempfile::tempdir().unwrap();

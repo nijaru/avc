@@ -181,6 +181,12 @@ fn switch_child() {
             KEY,
         )
         .unwrap()
+    } else if point == "replacement-exchanged" {
+        let tip = ctx
+            .repo
+            .frozen_branch_tip(&"replacement".parse().unwrap())
+            .unwrap();
+        prepare_native(&mut ctx, tip, KEY, None).unwrap().unwrap()
     } else if matches!(point.as_str(), "native-exchanged" | "merge-exchanged") {
         let tip = ctx
             .repo
@@ -204,6 +210,7 @@ fn switch_child() {
         | "shelf-exchanged"
         | "shelf-apply-exchanged"
         | "native-exchanged"
+        | "replacement-exchanged"
         | "merge-exchanged"
         | "pick-exchanged"
         | "revert-exchanged"
@@ -488,6 +495,96 @@ fn raced_creation_inside_a_removed_directory_survives_in_escrow() {
     );
     assert_eq!(fs::read(escrow.join("code")).unwrap(), b"code");
     assert!(!seed.project.join("modules").exists());
+}
+
+#[test]
+fn interrupted_directory_replacement_resumes_only_if_escrow_still_matches() {
+    for late_creation in [false, true] {
+        let seed = Seed::new();
+        let switch = "local-00000000000000000000000000000002";
+        let before = Repository::switch_branch(&seed.project, &"topic".parse().unwrap(), switch)
+            .unwrap()
+            .unwrap()
+            .after;
+        let mut author = Repository::open(&seed.sibling).unwrap();
+        let (base, mut engine) = author.load().unwrap();
+        assert_eq!(base.revision, before.revision);
+        let path = vec![b"modules".to_vec()];
+        let expected = engine.read(base.root, &path).unwrap();
+        let blob = engine
+            .blob(b"regular file in place of a directory".to_vec())
+            .unwrap();
+        let root = engine
+            .edit(
+                base.root,
+                &[crate::engine::Edit {
+                    path,
+                    expected,
+                    value: Entry::File {
+                        blob,
+                        executable: false,
+                    },
+                }],
+            )
+            .unwrap();
+        let saved = author
+            .commit_source(&engine, root, base.generation, "replace directory")
+            .unwrap()
+            .after;
+        let committed = author
+            .commit("Ada", "replace directory", saved.generation, "replacement")
+            .unwrap()
+            .after;
+        let name = "replacement".parse().unwrap();
+        let attached = author
+            .change_branch(
+                BranchAction::New,
+                &name,
+                committed.generation,
+                "name replacement",
+            )
+            .unwrap()
+            .after;
+        author
+            .change_branch(
+                BranchAction::Detach,
+                &name,
+                attached.generation,
+                "detach replacement",
+            )
+            .unwrap();
+        drop(author);
+
+        seed.simulate_exit("replacement-exchanged");
+        let repo = Repository::open(&seed.project).unwrap();
+        assert_eq!(repo.status().unwrap(), before);
+        assert!(repo.receipt(KEY).unwrap().is_none());
+        let escrow = seed.project.join(".avc").join(stage_name(KEY)).join("0");
+        assert_eq!(fs::read(escrow.join("code")).unwrap(), b"code");
+        let live = seed.project.join("modules");
+        assert_eq!(
+            fs::read(&live).unwrap(),
+            b"regular file in place of a directory"
+        );
+        if late_creation {
+            let late = escrow.join("empty/late");
+            fs::write(&late, b"an edit after the exchange").unwrap();
+            let error = Repository::resume_switch(&seed.project).unwrap_err();
+            assert!(error.to_string().contains("unexpected entry late"));
+            assert_eq!(repo.status().unwrap(), before);
+            assert_eq!(Repository::abort_switch(&seed.project).unwrap(), KEY);
+            assert_eq!(fs::read(late).unwrap(), b"an edit after the exchange");
+            assert!(live.is_file(), "abort does not undo the exchange");
+        } else {
+            let receipt = Repository::resume_switch(&seed.project).unwrap();
+            assert_eq!(receipt.after.revision, committed.revision);
+            assert_eq!(
+                repo.receipt(KEY).unwrap(),
+                Some(Receipt::Selection(receipt))
+            );
+            assert_eq!(fs::read(escrow.join("code")).unwrap(), b"code");
+        }
+    }
 }
 
 #[test]

@@ -1012,9 +1012,9 @@ struct GitFetch {
 /// Fetch a bound upstream and advance in the current editor folder.
 #[derive(Args)]
 struct GitPull {
-    /// Configured Git upstream (for example origin/main).
+    /// Override the attached branch's configured Git upstream.
     #[usage(long)]
-    upstream: RefName,
+    upstream: Option<RefName>,
     /// Replay unpublished linear commits if the upstream and local branch diverged.
     #[usage(long, conflicts("--merge"))]
     rebase: bool,
@@ -1086,6 +1086,12 @@ enum UpstreamCommand {
     Add(AddUpstream),
     /// Show the last accepted snapshot without contacting Git.
     Show(ShowUpstream),
+    /// Use an existing named upstream by default on the branch you're working on.
+    Use(ShowUpstream),
+    /// Show this branch's default and last observation without contacting Git.
+    Current,
+    /// Clear this branch's default without removing any upstream observation.
+    Clear,
 }
 #[derive(Args)]
 struct AddUpstream {
@@ -1135,7 +1141,7 @@ struct GitExport {
 }
 #[derive(Args)]
 struct GitPush {
-    /// Bound upstream on a trusted bare or HTTPS endpoint; the base for --create.
+    /// Override the branch's configured upstream; the base for --create.
     #[usage(long)]
     upstream: Option<RefName>,
     /// Publish to this exact new refs/heads/NAME on the same endpoint, if absent.
@@ -2580,27 +2586,31 @@ fn push_git(repo: &mut Repository, args: GitPush, https: &GitHttpsOptions) -> Re
     let result = if let Some(key) = args.resume {
         repo.resume_git_push(&key, https)?
     } else {
-        let name = args
-            .upstream
-            .ok_or("choose --upstream NAME or --resume KEY")?;
-        let (revision, generation, commit, key) = match (
+        let (name, revision, generation, commit, key) = match (
             args.revision,
             args.expected_generation,
             args.expected_commit,
             args.request_key,
         ) {
             (None, None, None, None) => {
-                let revision = repo.status()?.revision.ok_or("no commit to push")?;
-                let tracked = repo.git_upstream(&name)?.ok_or_else(|| {
-                    format!("no Git upstream named {}", name.as_str().escape_debug())
-                })?;
+                let (name, selection, tracked) = if let Some(name) = args.upstream {
+                    let tracked = repo.git_upstream(&name)?.ok_or_else(|| {
+                        avc::repository::Error::NotGitUpstream(name.clone())
+                    })?;
+                    (name, repo.status()?, tracked)
+                } else {
+                    let route = repo.default_git_upstream()?.ok_or(NO_GIT_DEFAULT)?;
+                    (route.name, route.selection, route.tracked)
+                };
+                let revision = selection.revision.ok_or("no commit to push")?;
                 let key = new_request_key()?;
                 // Print before the attempt: the process may not survive to print its receipt.
                 errln!("Push request {key}; check with: avc --experimental git push --resume {key}")?;
-                (revision, tracked.tip.generation, tracked.commit, key)
+                (name, revision, tracked.tip.generation, tracked.commit, key)
             }
             (Some(revision), Some(generation), Some(commit), Some(key)) => {
-                (revision, generation, commit, key)
+                let name = args.upstream.ok_or("a pinned push requires an explicit --upstream")?;
+                (name, revision, generation, commit, key)
             }
             _ => return Err("a pinned push requires --revision, --expected-generation, --expected-commit and --request-key together".into()),
         };
@@ -3534,15 +3544,34 @@ fn relocate(repo: &mut Repository, args: Move, copy: bool) -> Result<SelectionRe
     let root = engine.transform(base, &[action], &[])?;
     Ok(repo.commit_source(&engine, root, args.expected_generation, &args.request_key)?)
 }
+const NO_GIT_DEFAULT: &str = "no Git upstream configured for this branch; run `avc --experimental git upstream use NAME` or pass --upstream";
+
+fn print_git_upstream(name: &RefName, tracked: &avc::repository::TrackedGit) -> Result<()> {
+    outln!(
+        "upstream={} remote={:?} branch={:?} git-tip={} revision={} generation={} state=last-observed",
+        name.as_str().escape_debug(),
+        tracked.upstream.remote(),
+        tracked.upstream.branch(),
+        tracked.commit,
+        tracked.tip.revision,
+        tracked.tip.generation
+    )?;
+    Ok(())
+}
+
 fn fetch_git(repo: &mut Repository, args: GitFetch, https: &GitHttpsOptions) -> Result<RefReceipt> {
+    let provider = (&args.git_dir, &args.remote, &args.branch);
     let (commit, generation, key) = match (&args.upstream, args.commit, args.expected_generation, args.request_key) {
+        (None, None, None, None) if args.into.is_none() && provider == (&None, &None, &None) => {
+            let route = repo.default_git_upstream()?.ok_or(NO_GIT_DEFAULT)?;
+            return Ok(repo.observe_git_upstream(&route.name, &new_request_key()?, https)?);
+        }
         (Some(name), None, None, None) => {
             return Ok(repo.observe_git_upstream(name, &new_request_key()?, https)?);
         }
         (_, Some(commit), Some(generation), Some(key)) => (commit, generation, key),
         _ => return Err("a pinned fetch requires --commit, --expected-generation and --request-key together; use --upstream NAME to fetch without pins".into()),
     };
-    let provider = (&args.git_dir, &args.remote, &args.branch);
     let receipt = match (&args.into, &args.upstream, provider) {
         (Some(name), None, (Some(dir), None, None)) => {
             repo.fetch_git(dir, commit, name, generation, &key)
@@ -3568,27 +3597,29 @@ fn fetch_git(repo: &mut Repository, args: GitFetch, https: &GitHttpsOptions) -> 
 }
 
 fn git_pull(project: &Path, args: GitPull, https: &GitHttpsOptions) -> Result<()> {
-    let upstream = &args.upstream;
     let merge = if args.merge {
         let author = args
             .author
             .or_else(|| std::env::var("AVC_AUTHOR").ok())
             .ok_or("git pull --merge needs --author or AVC_AUTHOR")?;
-        let message = args
-            .message
-            .unwrap_or_else(|| format!("Merge {}", upstream.as_str()));
-        avc::git::validate_commit_metadata(&author, &message)?;
-        Some((author, message))
+        avc::git::validate_commit_metadata(
+            &author,
+            args.message.as_deref().unwrap_or("Merge Git upstream"),
+        )?;
+        Some((author, args.message))
     } else {
         None
     };
     let fetch_key = new_request_key()?;
     let update_key = new_request_key()?;
     errln!("Git fetch request: {fetch_key}")?;
-    let fetched = Repository::fetch_git_for_pull(project, upstream, &fetch_key, https)?;
+    let fetched =
+        Repository::fetch_git_for_pull_from(project, args.upstream.as_ref(), &fetch_key, https)?;
+    let upstream = fetched.receipt().name.clone();
     print_ref_receipt(fetched.receipt())?;
     errln!("Git update request: {update_key}")?;
     let moved = if let Some((author, message)) = merge {
+        let message = message.unwrap_or_else(|| format!("Merge {}", upstream.as_str()));
         Repository::merge_git_pull(project, fetched, &update_key, https, &author, &message)
     } else if args.rebase {
         Repository::replay_git_pull(project, fetched, &update_key, https)
@@ -3797,6 +3828,8 @@ fn run(cli: CommandLine) -> Result<()> {
                     | GitCommand::Update(_)
                     | GitCommand::Upstream(UpstreamCommands {
                         command: UpstreamCommand::Add(_)
+                            | UpstreamCommand::Use(_)
+                            | UpstreamCommand::Clear
                     })
                     | GitCommand::Export(_)
                     | GitCommand::Push(_),
@@ -4485,14 +4518,28 @@ fn run(cli: CommandLine) -> Result<()> {
                         let tracked = repo
                             .git_upstream(&args.name)?
                             .ok_or(avc::repository::Error::NotGitUpstream(args.name.clone()))?;
+                        print_git_upstream(&args.name, &tracked)?;
+                    }
+                    UpstreamCommand::Use(args) => {
+                        let branch = repo.configure_git_upstream(Some(&args.name))?;
                         outln!(
-                            "upstream={} remote={:?} branch={:?} git-tip={} revision={} generation={} state=last-observed",
-                            args.name.as_str().escape_debug(),
-                            tracked.upstream.remote(),
-                            tracked.upstream.branch(),
-                            tracked.commit,
-                            tracked.tip.revision,
-                            tracked.tip.generation
+                            "local-branch={:?} upstream={} default=git",
+                            branch.as_str(),
+                            args.name.as_str().escape_debug()
+                        )?;
+                    }
+                    UpstreamCommand::Current => match repo.default_git_upstream()? {
+                        Some(route) => {
+                            outln!("local-branch={:?}", route.branch.as_str())?;
+                            print_git_upstream(&route.name, &route.tracked)?;
+                        }
+                        None => outln!("{NO_GIT_DEFAULT}")?,
+                    },
+                    UpstreamCommand::Clear => {
+                        let branch = repo.configure_git_upstream(None)?;
+                        outln!(
+                            "local-branch={:?} default=none; upstream observations retained",
+                            branch.as_str()
                         )?;
                     }
                 },

@@ -599,6 +599,17 @@ impl Repository {
         key: &str,
         https: &crate::git::GitHttpsOptions,
     ) -> Result<GitPullObservation> {
+        Self::fetch_git_for_pull_from(project, Some(upstream), key, https)
+    }
+
+    /// As above, but use the pinned attached branch's configured default if
+    /// no explicit upstream was supplied.
+    pub fn fetch_git_for_pull_from(
+        project: &Path,
+        upstream: Option<&RefName>,
+        key: &str,
+        https: &crate::git::GitHttpsOptions,
+    ) -> Result<GitPullObservation> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         return unix::fetch_git_for_pull(project, upstream, key, https);
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]

@@ -72,14 +72,14 @@ impl Repository {
                 },
                 |_tx| Ok(anchor),
             )?;
-            Ok(repo
-                .change_branch(
-                    BranchAction::New,
-                    &branch,
-                    imported.after.generation,
-                    "clone:branch",
-                )?
-                .after)
+            let attached = repo.change_branch(
+                BranchAction::New,
+                &branch,
+                imported.after.generation,
+                "clone:branch",
+            )?;
+            repo.configure_git_upstream(Some(&tracked))?;
+            Ok(attached.after)
         })?;
         Ok((saved, commit))
     }

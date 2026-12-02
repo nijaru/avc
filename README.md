@@ -89,11 +89,11 @@ If the branches have diverged, copy the incoming revision from the pull receipt 
 ## Share with a Git team
 
 ```sh
-avc --experimental git push --upstream origin/main
-avc --experimental git pull --upstream origin/main
+avc --experimental git push
+avc --experimental git pull
 ```
 
-Push sends the current commit, not later edits on disk or in the saved selection. It fast-forwards the bound branch and refuses if the last accepted Git tip is stale. To [publish a new branch for review](docs/git.md#publish-a-new-branch-for-review), add `--create refs/heads/NAME`. Pull fetches a verified snapshot and fast-forwards in the same editor folder. If a teammate advanced a commit you published, AVC keeps your native history and the teammate's exact Git commits along a supported linear advance. Unrelated edits stay in place; if an edit blocks the update, AVC keeps the fetch for review.
+`git clone` sets the attached branch's default upstream. Use `git upstream current` to inspect it, `git upstream use NAME` to choose a bound upstream for another branch, or `--upstream NAME` to override it for one command. Push sends the current commit, not later edits on disk or in the saved selection. It fast-forwards the bound branch and refuses if the last accepted Git tip is stale. To [publish a new branch for review](docs/git.md#publish-a-new-branch-for-review), add `--create refs/heads/NAME`. Pull fetches a verified snapshot and fast-forwards in the same editor folder. If a teammate advanced a commit you published, AVC keeps your native history and the teammate's exact Git commits along a supported linear advance. Unrelated edits stay in place; if an edit blocks the update, AVC keeps the fetch for review.
 
 To inspect changes before moving any files, use `git fetch --upstream origin/main`, then `git update --upstream origin/main` when ready. Add `--rebase` to `git update` to replay unpublished linear commits; if it stops on a conflict, [prepare and resolve each step](docs/git.md#resolve-a-replay-without-leaving-the-editor). For a nonlinear Git advance that already contains your exact published head, [`git pull --merge`](docs/git.md#keep-native-history-after-a-teammate-advances-git) fetches and retains that head in an explicit merge in the current folder. The combined [`--merge --rebase`](docs/git.md#keep-the-shared-prefix-and-replay-unpublished-commits) mode for `git update` also handles unpublished commits above a shared prefix without leaving the editor folder. A Git branch enforcing linear history may reject either merge. See [Git collaboration and push recovery](docs/git.md#fetch-and-push-a-bound-branch) for scripting and lost replies.
 

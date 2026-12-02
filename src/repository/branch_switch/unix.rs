@@ -986,19 +986,29 @@ fn prepare_authored_move(
 
 pub(super) fn fetch_git_for_pull(
     project: &Path,
-    upstream: &RefName,
+    upstream: Option<&RefName>,
     key: &str,
     https: &crate::git::GitHttpsOptions,
 ) -> Result<GitPullObservation> {
-    let (basis, mut repo) = {
+    let (basis, upstream, mut repo) = {
         let ctx = Context::open(project)?;
         let basis = pin_pull(&ctx)?;
+        let upstream = match upstream {
+            Some(name) => name.clone(),
+            None => {
+                let route = ctx.repo.default_git_upstream()?.ok_or_else(|| invalid(
+                    "no Git upstream configured for this branch; run `avc git upstream use NAME` or pass --upstream",
+                ))?;
+                require_pull_basis(&ctx, &basis, route.selection, Some(&route.branch))?;
+                route.name
+            }
+        };
         // Keep this open repository, not a second resolution of the path.
         // The workspace lock and descriptors drop before contacting Git.
-        (basis, ctx.repo)
+        (basis, upstream, ctx.repo)
     };
     switch_revision(basis.from)?;
-    let (receipt, snapshot) = repo.observe_git_with_snapshot(upstream, key, https)?;
+    let (receipt, snapshot) = repo.observe_git_with_snapshot(&upstream, key, https)?;
     Ok(GitPullObservation {
         basis,
         receipt,

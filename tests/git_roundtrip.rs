@@ -1867,6 +1867,144 @@ fn track_main(f: &Fixture, repo: &mut Repository) -> RefName {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
+fn git_branch_defaults_follow_named_branches_and_never_inherit_another_worktrees_route() {
+    let f = Fixture::with_raw_name(false);
+    let root = f._temp.path().canonicalize().unwrap();
+    let main = root.join("main-editor");
+    let topic = root.join("topic-editor");
+    let restored = root.join("renamed-editor");
+    let oid = f.commit.to_string();
+    let old = oid.strip_prefix("sha1:").unwrap();
+    git(&f.git, &["update-ref", "refs/heads/review", old], b"");
+    Repository::clone_git(
+        &GitUpstream::new(f.git.to_str().unwrap(), "refs/heads/main").unwrap(),
+        Some(f.commit),
+        &Default::default(),
+        &main,
+    )
+    .unwrap();
+    let active = |at: &Path| success(cli(at, &["git", "upstream", "current"]));
+    let exp = |at: &Path, args: &[&str]| cli(at, &[&["--experimental"][..], args].concat());
+    assert!(active(&main).contains("upstream=origin/main"));
+    let mut repo = Repository::open(&main).unwrap();
+    let tip = repo.status().unwrap().revision.unwrap();
+    let review: RefName = "origin/review".parse().unwrap();
+    let target = GitUpstream::new(f.git.to_str().unwrap(), "refs/heads/review").unwrap();
+    repo.track_git(&review, &target, f.commit, "bind-review-route")
+        .unwrap();
+    success(exp(&main, &["branch", "create", "topic", &tip.to_string()]));
+    success(exp(
+        &main,
+        &[
+            "worktree",
+            "add",
+            topic.to_str().unwrap(),
+            "--branch",
+            "topic",
+        ],
+    ));
+    for cmd in ["fetch", "pull", "push"] {
+        let absent = exp(&topic, &["git", cmd]);
+        assert!(!absent.status.success());
+        assert!(text(absent.stderr).contains("no Git upstream configured"));
+    }
+    assert!(
+        !exp(&topic, &["git", "upstream", "use", "unbound"])
+            .status
+            .success()
+    );
+    assert!(
+        !cli(&topic, &["git", "upstream", "use", "origin/review"])
+            .status
+            .success()
+    );
+    success(exp(&topic, &["git", "upstream", "use", "origin/review"]));
+    assert!(active(&topic).contains("upstream=origin/review"));
+    assert!(active(&main).contains("upstream=origin/main"));
+    fs::write(topic.join("README"), b"review only\n").unwrap();
+    success(exp(
+        &topic,
+        &[
+            "commit",
+            "--author",
+            "Example <example@example.test>",
+            "-m",
+            "Review edit",
+        ],
+    ));
+    let sent = success(exp(&topic, &["git", "push"]));
+    assert!(sent.contains("upstream=origin/review") && sent.contains("publication=acknowledged"));
+    assert_eq!(
+        text(git(&f.git, &["rev-parse", "refs/heads/main"], b"")),
+        old
+    );
+    assert_eq!(
+        git(&f.git, &["show", "refs/heads/review:README"], b""),
+        b"review only\n"
+    );
+    success(exp(&topic, &["git", "fetch"]));
+    let review_tip = repo.git_upstream(&review).unwrap().unwrap();
+    assert_eq!(review_tip.tip.generation, 2);
+    assert_eq!(
+        review_tip.commit,
+        text(git(&f.git, &["rev-parse", "refs/heads/review"], b""))
+            .parse()
+            .unwrap()
+    );
+    assert_eq!(
+        repo.default_git_upstream()
+            .unwrap()
+            .unwrap()
+            .tracked
+            .tip
+            .generation,
+        1
+    );
+    success(exp(&topic, &["branch", "detach"]));
+    success(exp(&main, &["branch", "rename", "topic", "after-review"]));
+    success(exp(
+        &main,
+        &[
+            "worktree",
+            "add",
+            restored.to_str().unwrap(),
+            "--branch",
+            "after-review",
+        ],
+    ));
+    assert!(active(&restored).contains("local-branch=\"after-review\""));
+    assert!(active(&restored).contains("upstream=origin/review"));
+    success(exp(&restored, &["git", "upstream", "clear"]));
+    assert!(active(&restored).contains("no Git upstream configured"));
+    assert_eq!(repo.git_upstream(&review).unwrap().unwrap(), review_tip);
+    assert!(active(&main).contains("upstream=origin/main"));
+
+    let advanced = f.advance();
+    let https = Default::default();
+    let fetched =
+        Repository::fetch_git_for_pull_from(&main, None, "pin-main-default", &https).unwrap();
+    assert_eq!(fetched.receipt().name.as_str(), "origin/main");
+    let expected = fetched.receipt().after.revision;
+    repo.configure_git_upstream(Some(&review)).unwrap();
+    // The next command will use the new default. The observed pull still
+    // belongs to the original upstream, not the now-selected review branch.
+    let moved = Repository::advance_git_pull(
+        &main,
+        fetched,
+        "local-00000000000000000000000000000032",
+        &https,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(moved.after.revision, Some(expected));
+    assert_eq!(repo.git_origin(expected).unwrap().unwrap().commit, advanced);
+    assert_eq!(fs::read(main.join("upstream")).unwrap(), b"upstream only\n");
+    assert_eq!(repo.default_git_upstream().unwrap().unwrap().name, review);
+    git(&f.git, &["fsck", "--full", "--strict"], b"");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
 fn clone_opens_a_native_branch_and_binds_the_same_snapshot_for_push() {
     let f = Fixture::with_raw_name(false);
     let root = f._temp.path().canonicalize().unwrap();
@@ -1924,6 +2062,10 @@ fn clone_opens_a_native_branch_and_binds_the_same_snapshot_for_push() {
     let store = Repository::open(&native).unwrap();
     let name = "origin/main".parse().unwrap();
     let tracked = store.git_upstream(&name).unwrap().unwrap();
+    let route = store.default_git_upstream().unwrap().unwrap();
+    assert_eq!(route.name, name);
+    assert_eq!(route.tracked, tracked);
+    assert_eq!(route.branch.as_str(), "main");
     let anchor = store.status().unwrap().revision.unwrap();
     assert_eq!(tracked.tip.revision, anchor);
     assert_eq!(tracked.commit, f.commit);
@@ -1942,10 +2084,7 @@ fn clone_opens_a_native_branch_and_binds_the_same_snapshot_for_push() {
     ));
     let selected = store.status().unwrap();
     fs::write(native.join("README"), b"later live edit").unwrap();
-    let push = cli(
-        &native,
-        &["--experimental", "git", "push", "--upstream", "origin/main"],
-    );
+    let push = cli(&native, &["--experimental", "git", "push"]);
     let hint = String::from_utf8(push.stderr.clone()).unwrap();
     let output = success(push);
     let key = hint.split_whitespace().last().unwrap();
@@ -2044,14 +2183,15 @@ fn git_pull_applies_only_its_exact_observation_to_the_pinned_editor() {
     let before = repo.status().unwrap();
     let inode = fs::metadata(&native).unwrap().ino();
     fs::write(native.join("editor-note"), b"unrelated live file").unwrap();
-    let unchanged = pull();
+    let unchanged = cli(&native, &["--experimental", "git", "pull"]);
     assert!(unchanged.status.success(), "{unchanged:?}");
     assert!(text(unchanged.stdout).contains("already at the fetched Git tip"));
     assert_eq!(repo.status().unwrap(), before);
 
     let tip = f.advance();
     let observed =
-        Repository::fetch_git_for_pull(&native, &upstream, "pull-observation", &https).unwrap();
+        Repository::fetch_git_for_pull_from(&native, None, "pull-observation", &https).unwrap();
+    assert_eq!(observed.receipt().name, upstream);
     let anchor = observed.receipt().after.revision;
     let repeated = repo
         .observe_git_upstream(&upstream, "same-oid-new-generation", &https)
@@ -2096,6 +2236,9 @@ fn git_pull_applies_only_its_exact_observation_to_the_pinned_editor() {
     );
     assert_eq!(repo.branch_context().unwrap(), pinned);
     assert!(repo.receipt(key).unwrap().is_none());
+    let no_default = cli(&native, &["--experimental", "git", "pull"]);
+    assert!(!no_default.status.success());
+    assert!(text(no_default.stderr).contains("no Git upstream configured for this branch"));
 
     fs::write(native.join("upstream"), b"do not replace my draft").unwrap();
     let blocked = pull();

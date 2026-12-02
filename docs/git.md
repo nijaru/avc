@@ -101,12 +101,16 @@ A failed fetch, import or materialization does not publish a project. If interru
 
 ## Fetch and push a bound branch
 
-After cloning, commit your changes and use the upstream recorded at clone time:
+After cloning, commit your changes and use the default upstream for the branch you're working on:
 
 ```sh
-avc --experimental git push --upstream origin/main
-avc --experimental git fetch --upstream origin/main
+avc --experimental git push
+avc --experimental git fetch
 ```
+
+`git clone` configures the attached branch to use its `origin/NAME` binding. `git upstream current` shows the local branch and last accepted snapshot without contacting Git. Other branches start without a default, even when they have the same commit. To choose an already [bound upstream](#keep-a-named-upstream), use `avc --experimental git upstream use NAME`. `git upstream clear` removes only that branch's default; observations stay available. A detached branch keeps its default when renamed or opened in a different worktree.
+
+Plain `fetch`, `pull` and `push` read the attached branch's default when they start. Changing the default does not reroute an in-flight command or a recorded push retry. `--upstream NAME` explicitly overrides the default and is required for pinned pushes, pinned bound fetches and `git update`. HTTPS credentials and CA options remain per command.
 
 Push publishes the current commit, not saved changes or edits on disk. It uses the last locally accepted Git OID, and refuses if the remote has moved or the commit is not a fast-forward. It does not refresh the local observation after pushing. Fetch records a verified snapshot of the bound branch without changing your local branch or files. If someone else advanced the branch, fetching alone does not integrate their changes.
 

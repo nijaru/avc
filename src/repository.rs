@@ -42,7 +42,7 @@ pub const MAX_OBJECTS: usize = 100_000;
 const MAX_REQUEST_BYTES: usize = 1024;
 const APPLICATION_ID: i64 = 0x41564331;
 // Native peer receipts do not change the portable history framing.
-const SCHEMA_VERSION: i64 = 67;
+const SCHEMA_VERSION: i64 = 68;
 const PRIMARY_WORKTREE: i64 = 1;
 
 mod backup;
@@ -61,6 +61,8 @@ mod fresh_project;
 mod worktree;
 pub use capture::{CaptureScope, CapturedSource, LiveStatus, StatusReport, WorktreeStatus};
 use worktree::OpenTarget;
+mod git_binding;
+pub use git_binding::GitBranchUpstream;
 mod git_bridge;
 pub use git_bridge::GitOrigin;
 mod git_push;
@@ -1896,6 +1898,16 @@ CREATE TRIGGER objects_no_update BEFORE UPDATE ON objects BEGIN SELECT RAISE(ABO
 CREATE TRIGGER objects_no_delete BEFORE DELETE ON objects BEGIN SELECT RAISE(ABORT, 'retained object'); END;
 CREATE TRIGGER operations_no_update BEFORE UPDATE ON operations BEGIN SELECT RAISE(ABORT, 'immutable receipt'); END;
 CREATE TRIGGER operations_no_delete BEFORE DELETE ON operations BEGIN SELECT RAISE(ABORT, 'retained receipt'); END;
+CREATE TABLE git_branch_upstream (
+    local_branch TEXT PRIMARY KEY COLLATE BINARY REFERENCES branches(name) ON UPDATE CASCADE ON DELETE CASCADE,
+    binding TEXT NOT NULL REFERENCES operations(request_key)
+) STRICT;
+CREATE TRIGGER git_branch_upstream_insert BEFORE INSERT ON git_branch_upstream
+WHEN NOT EXISTS (SELECT 1 FROM operations WHERE request_key = NEW.binding AND kind = 'track-git')
+BEGIN SELECT RAISE(ABORT, 'Git branch default requires an upstream binding'); END;
+CREATE TRIGGER git_branch_upstream_update BEFORE UPDATE OF binding ON git_branch_upstream
+WHEN NOT EXISTS (SELECT 1 FROM operations WHERE request_key = NEW.binding AND kind = 'track-git')
+BEGIN SELECT RAISE(ABORT, 'Git branch default requires an upstream binding'); END;
 CREATE TABLE native_peer (
     local_branch TEXT PRIMARY KEY COLLATE BINARY REFERENCES branches(name) ON UPDATE CASCADE ON DELETE CASCADE,
     endpoint TEXT NOT NULL CHECK(length(endpoint) BETWEEN 1 AND 1024),

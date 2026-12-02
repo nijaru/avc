@@ -162,7 +162,7 @@ Use mature Git subprocess/library support and the boundary in [git.md](git.md), 
 
 **Implemented exact fetch:** local Git admission and transport over smart HTTPS or to a trusted bare Git endpoint. An isolated bare Git branch advances, AVC refuses a stale OID then accepts the pinned tip under a native-name CAS, and explicit rebase/export preserves disjoint edits and parents. Tests exercise exact retry without Git, concurrent fetch and atomic rollback.
 
-**Implemented upstream binding:** the birth receipt owns the exact configured endpoint and branch. Refresh checks a requested OID at that endpoint and advances the native name without altering the Git ref or native selection. Offline inspection and retries are supported. This is a last observation, not remote authority.
+**Implemented upstream binding:** the birth receipt owns the exact configured endpoint and branch. Refresh checks a requested OID at that endpoint and advances the native name without altering the Git ref or native selection. Offline inspection and retries are supported. This is a last observation, not remote authority. Git clone sets the branch's default for fetch, pull and push; linked or renamed branches keep their own explicit defaults. A same-tip branch switch or a later route change cannot substitute the destination of an observed pull.
 
 **Implemented local publication:** an isolated bare endpoint fast-forwards under the bound branch's exact old OID. Tests cover dirty native selection, consecutive pushes, competing writers, symbolic branch refusal, incomplete graph refusal and lost local acknowledgement. A pending retry cannot write again even if the branch returns to the old OID.
 

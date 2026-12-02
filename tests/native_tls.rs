@@ -8,8 +8,14 @@ use std::{
     fs,
     io::{BufRead, BufReader},
     path::Path,
+    pin::Pin,
     process::{Child, Command, Output, Stdio},
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    task::{Context, Poll},
     time::Duration,
 };
 
@@ -164,6 +170,42 @@ impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
+    }
+}
+
+/// A loopback transport whose response becomes unreadable, while the client
+/// can still flush its request. Nothing in the service implements this fault.
+struct WithheldReads<T>(T, Arc<AtomicBool>);
+
+impl<T: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for WithheldReads<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if self.1.load(Ordering::Relaxed) {
+            Poll::Pending
+        } else {
+            Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+}
+
+impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for WithheldReads<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
     }
 }
 
@@ -572,6 +614,108 @@ fn real_mtls_clone_fetch_pull_and_publish_without_git() {
         .unwrap_err();
     assert!(error.to_string().contains("project changed"), "{error}");
     assert!(replacement.reference(&put).unwrap().is_none());
+}
+
+#[test]
+fn recover_a_publication_when_the_authenticated_connection_loses_its_reply() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject as _};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let holder = root.join("holder");
+    let work = root.join("work");
+    fs::create_dir(&holder).unwrap();
+    fs::create_dir(&work).unwrap();
+    let server_repo = Repository::init(&holder).unwrap();
+    let client_repo = Repository::init(&work).unwrap();
+    let tip = commit(&work, b"author once", "candidate");
+    let mut body = Vec::new();
+    client_repo.export_history(&mut body).unwrap();
+    assert!(
+        body.len() < 16 * 1024,
+        "request needs no flow-control reads"
+    );
+    generate_ca(&root, "ca");
+    generate_leaf(&root, "holder", "serverAuth", "2");
+    generate_leaf(&root, "client", "clientAuth", "3");
+    let identity = root.join("client.json");
+    fs::write(
+        &identity,
+        r#"{"ca":"ca.pem","certificate":"client.pem","key":"client.key"}"#,
+    )
+    .unwrap();
+    let service = root.join("service.json");
+    fs::write(&service, r#"{"listen":"127.0.0.1:0","tls":{"ca":"ca.pem","certificate":"holder.pem","key":"holder.key"},"writers":["client.pem"]}"#).unwrap();
+    let (server, endpoint) = Server::start(&holder, &service);
+    let peer = TlsPeer::new(&endpoint, &identity).unwrap();
+    let name = "release".parse().unwrap();
+    let key = "lost-wire-reply";
+    let (store, lease) = peer.observe(&name).unwrap();
+    assert_eq!(lease, None);
+
+    let mut trust = rustls::RootCertStore::empty();
+    trust
+        .add(CertificateDer::from_pem_file(root.join("ca.pem")).unwrap())
+        .unwrap();
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_root_certificates(trust)
+    .with_client_auth_cert(
+        vec![CertificateDer::from_pem_file(root.join("client.pem")).unwrap()],
+        PrivateKeyDer::from_pem_file(root.join("client.key")).unwrap(),
+    )
+    .unwrap();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let address = endpoint.strip_prefix("avc+https://").unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let published = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let tcp = tokio::net::TcpStream::connect(address).await.unwrap();
+            let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+                .connect(ServerName::try_from("127.0.0.1").unwrap(), tcp).await.unwrap();
+            let blocked = Arc::new(AtomicBool::new(false));
+            let (sender, connection) = h2::client::handshake(WithheldReads(tls, blocked.clone())).await.unwrap();
+            let client = tokio::spawn(connection);
+            let mut sender = sender.ready().await.unwrap();
+            blocked.store(true, Ordering::Relaxed);
+            let headers = serde_json::json!({"store": store, "name": name.as_str(), "revision": tip.to_string(), "key": key, "expected": null});
+            let req = http::Request::post(format!("https://{address}/v1/publish"))
+                .header("content-type", "application/octet-stream")
+                .header("content-length", body.len())
+                .header("avc-intent", URL_SAFE_NO_PAD.encode(headers.to_string()))
+                .body(()).unwrap();
+            let (answer, mut send) = sender.send_request(req, false).unwrap();
+            send.send_data(bytes::Bytes::from(body), true).unwrap();
+            let published = loop {
+                assert!(!client.is_finished(), "client closed before publication");
+                if let Some(value) = server_repo.reference(&name).unwrap() { break value; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            // The reference committed, but the response could not reach the
+            // h2 client. Close the socket before it can read again.
+            client.abort();
+            assert!(client.await.unwrap_err().is_cancelled());
+            assert!(answer.await.is_err(), "got a reply after transport loss");
+            published
+        }).await.expect("upload should commit while response reads are withheld")
+    });
+    assert_eq!((published.generation, published.revision), (1, tip));
+    drop(server);
+    let (_server, endpoint) = Server::start(&holder, &service);
+    let recovered = TlsPeer::new(&endpoint, &identity).unwrap();
+    assert!(
+        matches!(recovered.publication(&store, key).unwrap(), NativePublication::Published(r) if r.after == published)
+    );
+    assert!(
+        matches!(recovered.push_history(&work, &store, &name, tip, None, key).unwrap(), NativePublication::Published(r) if r.after == published)
+    );
+    assert_eq!(server_repo.reference(&name).unwrap(), Some(published));
 }
 
 #[test]

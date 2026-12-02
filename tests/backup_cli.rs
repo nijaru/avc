@@ -11,6 +11,7 @@ fn cli(project: &Path, args: &[&str]) -> Output {
         .arg("--repository")
         .arg(project)
         .args(args)
+        .env("PATH", "")
         .output()
         .unwrap()
 }
@@ -95,6 +96,22 @@ fn backup_copies_committed_wal_and_recovers_refs_receipts_and_identity_without_s
             .len()
             > 32
     );
+
+    let count = |connection: &Connection| {
+        connection
+            .query_row("SELECT count(*) FROM objects", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    let latest_count = count(&db(&project));
+    assert!(latest_count > count(&reader));
+    let audit = ok(cli(&project, &["verify", "--storage"]));
+    assert!(audit.contains(&format!("{latest_count} native object records")));
+    assert_eq!(repo.status().unwrap(), dirty);
+    assert_eq!(generation(), 1);
+    assert_eq!(fs::read(&file).unwrap(), b"unobserved live bytes");
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
 
     let artifact = temp.path().join("backup %? #.sqlite");
     let report = ok(cli(
@@ -253,6 +270,18 @@ fn raw_db_and_corrupt_copies_refuse_before_installing_or_clobbering() {
     refused(restore(&malformed), "object hash mismatch");
     assert!(!destination.exists());
     damage(db(&project));
+    ok(cli(&project, &["verify"])); // The damaged row isn't in the selected source.
+    refused(
+        cli(&project, &["verify", "--storage"]),
+        "object hash mismatch",
+    );
+    refused(
+        cli(
+            &project,
+            &["verify", "--storage", "--root", &empty.to_string()],
+        ),
+        "cannot be used with",
+    );
     let refused_output = scratch.path().join("refused");
     refused(
         cli(

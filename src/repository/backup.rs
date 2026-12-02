@@ -6,6 +6,19 @@ use tempfile::TempPath;
 const BACKUP_ID: i64 = 0x41564342; // AVCB, not an openable repository (AVC1).
 
 impl Repository {
+    /// Audit one read snapshot of the main store, including committed WAL data,
+    /// without creating a backup or checking out files. Checks SQLite integrity,
+    /// foreign keys, and all native object bytes and direct owning edges. Does
+    /// not establish context for each retained root or verify Git origin claims.
+    pub fn verify_storage(project: &Path) -> Result<usize> {
+        let repo = Self::open_for_inspection(project)?;
+        let snapshot = repo.connection.unchecked_transaction()?;
+        require_live_format(&snapshot)?;
+        let objects = check_object_storage(&snapshot)?;
+        snapshot.commit()?;
+        Ok(objects)
+    }
+
     /// Copy one committed SQLite read snapshot, including WAL frames, into a
     /// private, standalone backup file. Never replace an existing path.
     /// A linked directory backs up the shared database; the returned selection
@@ -72,36 +85,7 @@ impl Repository {
         let connection = &self.connection;
         require_repository_instance(connection)?;
         branch_switch::require_no_pending(connection, None)?;
-        let result: String =
-            connection.query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))?;
-        if result != "ok" {
-            return Err(invalid("backup database failed SQLite integrity check"));
-        }
-        if connection
-            .prepare("PRAGMA foreign_key_check")?
-            .query([])?
-            .next()?
-            .is_some()
-        {
-            return Err(invalid("backup database has a dangling foreign key"));
-        }
-        let mut statement = connection.prepare("SELECT id, length, payload FROM objects")?;
-        let mut rows = statement.query([])?;
-        let mut exists =
-            connection.prepare("SELECT EXISTS(SELECT 1 FROM objects WHERE id = ?1)")?;
-        while let Some(row) = rows.next()? {
-            let rusqlite::types::ValueRef::Blob(bytes) = row.get_ref(0)? else {
-                return Err(invalid("object ID storage type"));
-            };
-            let id = Id::from_bytes(bytes)?;
-            for dependency in owning_refs(&Object::decode(id, checked_payload(row, 1, 2)?)?) {
-                let present: bool =
-                    exists.query_row([dependency.to_bytes()?.as_slice()], |row| row.get(0))?;
-                if !present {
-                    return Err(Error::MissingObject(dependency));
-                }
-            }
-        }
+        check_object_storage(connection)?;
         let selected = self.status()?;
         self.load_root(selected.root)?;
         if let Some(head) = selected.revision {
@@ -112,6 +96,40 @@ impl Repository {
         }
         Ok(selected)
     }
+}
+
+fn check_object_storage(connection: &Connection) -> Result<usize> {
+    let result: String = connection.query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))?;
+    if result != "ok" {
+        return Err(invalid("database failed SQLite integrity check"));
+    }
+    if connection
+        .prepare("PRAGMA foreign_key_check")?
+        .query([])?
+        .next()?
+        .is_some()
+    {
+        return Err(invalid("database has a dangling foreign key"));
+    }
+    let mut statement = connection.prepare("SELECT id, length, payload FROM objects")?;
+    let mut rows = statement.query([])?;
+    let mut exists = connection.prepare("SELECT EXISTS(SELECT 1 FROM objects WHERE id = ?1)")?;
+    let mut objects = 0;
+    while let Some(row) = rows.next()? {
+        let rusqlite::types::ValueRef::Blob(bytes) = row.get_ref(0)? else {
+            return Err(invalid("object ID storage type"));
+        };
+        let id = Id::from_bytes(bytes)?;
+        for dependency in owning_refs(&Object::decode(id, checked_payload(row, 1, 2)?)?) {
+            let present: bool =
+                exists.query_row([dependency.to_bytes()?.as_slice()], |row| row.get(0))?;
+            if !present {
+                return Err(Error::MissingObject(dependency));
+            }
+        }
+        objects += 1;
+    }
+    Ok(objects)
 }
 
 fn stage_copy(

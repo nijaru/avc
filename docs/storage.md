@@ -296,6 +296,10 @@ An export manifest includes format/protocol version, chosen refs/roots, source r
 
 Validate backup by independently restoring into an empty store and checking source bytes, revision ancestry and manifest integrity; then run representative local clone, read and diff without contacting the source. **Do not copy the main database alone from an active or unchecked store**: its WAL may own committed transactions, and an online file copy races writers. A database-level snapshot needs quiesced connections and a completed checked checkpoint, or SQLite's online backup protocol. AVC implements the online option below.
 
+### Storage audit
+
+`verify --storage` uses one read-only SQLite snapshot, including committed WAL records. It shares the backup's SQLite integrity, foreign key and native object-row checks without making a copy or checkpointing the source. A successful audit confirms the typed hashes, local object grammar and presence of each direct owning dependency, including for records outside the current selection. It does not traverse every retained root in context, validate raw Git origins or private receipt semantics, or check workspace files and escrow.
+
 ### Same-schema database snapshot
 
 `backup create --output NEW_FILE` uses SQLite's online backup API with one pinned read transaction. It includes committed WAL data without checkpointing the source and excludes uncommitted writes. It copies the entire database, including its local identity, selection, all retained objects, named refs, Git bindings, and receipts. It does not read the live files. AVC verifies SQLite structure and foreign keys, hashes and decodes every retained object, checks direct dependencies, and verifies the current selected and authored sources in context. This checks the snapshot, not the semantics of every historical root or private record.

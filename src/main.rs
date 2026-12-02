@@ -414,6 +414,9 @@ struct Diff {
 struct Verify {
     #[usage(long)]
     root: Option<Id>,
+    /// Check SQLite and all retained native object rows, without making a backup.
+    #[usage(long, conflicts("--root"))]
+    storage: bool,
 }
 /// Export exact source, or selected native history with --history.
 #[derive(Args)]
@@ -4323,6 +4326,13 @@ fn run(cli: CommandLine) -> Result<()> {
                     .map_or_else(|| "unborn".to_owned(), |id| id.to_string()),
             )?;
         }
+        return Ok(());
+    }
+    if let Command::Verify(Verify { storage: true, .. }) = &cli.command {
+        let objects = Repository::verify_storage(project)?;
+        outln!(
+            "Verified SQLite integrity, foreign keys and {objects} native object records. All direct owning links are present. No working files checked."
+        )?;
         return Ok(());
     }
     let mut repo = Repository::open(project)?;

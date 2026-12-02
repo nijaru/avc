@@ -410,6 +410,8 @@ This is not the filesystem `switch`, workspace or recovery workflow below.
 
 ### Back up the local repository
 
+Run `avc verify --storage` to check the database without making a copy. It scans one committed snapshot, including records outside your current branch, and checks SQLite integrity, foreign keys, native object bytes and direct dependencies. It does not check live files, each historical root in context, or Git origin evidence. Use `avc verify --root REVISION` to check one revision's complete native ancestry and source instead.
+
 ```sh
 avc backup create --output ../project-backup.sqlite
 avc --experimental backup restore --input ../project-backup.sqlite --to ../project-recovered

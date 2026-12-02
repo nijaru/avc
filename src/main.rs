@@ -122,7 +122,7 @@ struct NativeFetch {
     #[usage(long)]
     tls_config: Option<PathBuf>,
 }
-/// Fetch and fast-forward the branch you're working on.
+/// Fetch and fast-forward the branch you're working on, or merge explicitly.
 #[derive(Args)]
 struct NativePull {
     /// Explicit peer path or endpoint. Omit to use the configured peer.
@@ -135,6 +135,15 @@ struct NativePull {
     /// Client certificate, key and CA config for an avc+https:// peer.
     #[usage(long)]
     tls_config: Option<PathBuf>,
+    /// Merge cleanly divergent history instead of stopping after fetch.
+    #[usage(long, requires("--message"))]
+    merge: bool,
+    /// Message to use if a merge revision is needed.
+    #[usage(short, long, requires("--merge"))]
+    message: Option<String>,
+    /// Merge author, supplied explicitly or through AVC_AUTHOR.
+    #[usage(long, requires("--merge"))]
+    author: Option<String>,
 }
 /// Serve one native repository with explicit certificate grants for reading and publishing.
 #[derive(Args)]
@@ -2135,6 +2144,20 @@ fn native_push_status(args: &NativePushStatus) -> Result<()> {
 }
 
 fn native_pull(project: &Path, args: &NativePull) -> Result<()> {
+    let merge = if args.merge {
+        let message = args
+            .message
+            .as_deref()
+            .ok_or("pull --merge requires -m MESSAGE")?;
+        let author = args
+            .author
+            .clone()
+            .or_else(|| std::env::var("AVC_AUTHOR").ok())
+            .ok_or("pull --merge requires --author or AVC_AUTHOR")?;
+        Some((author, message))
+    } else {
+        None
+    };
     let basis = Repository::pin_branch_advance(project)?;
     let route = NativeRoute::resolve(
         project,
@@ -2163,8 +2186,14 @@ fn native_pull(project: &Path, args: &NativePull) -> Result<()> {
     print_ref_receipt(&fetched)?;
 
     let key = new_request_key()?;
-    errln!("Branch advance request: {key}")?;
-    match Repository::advance_pinned_branch(project, fetched.after.revision, &key, &basis) {
+    errln!("Pull workspace request: {key}")?;
+    let revision = fetched.after.revision;
+    let moved = if let Some((author, message)) = &merge {
+        Repository::merge_pinned_branch(project, revision, author, message, &key, &basis)
+    } else {
+        Repository::advance_pinned_branch(project, revision, &key, &basis)
+    };
+    match moved {
         Ok(Some(receipt)) => print_workspace_move(&receipt),
         Ok(None) => {
             outln!(
@@ -2178,9 +2207,14 @@ fn native_pull(project: &Path, args: &NativePull) -> Result<()> {
                 errln!("A workspace operation is pending. Run `avc status` for recovery steps.")?;
             } else {
                 errln!(
-                    "Fetch is recorded in {}. Check status and the advance request before retrying.",
+                    "Fetch is recorded in {}. Check status before retrying.",
                     into.as_str().escape_debug()
                 )?;
+                if matches!(error, avc::repository::Error::NotFastForward) {
+                    errln!(
+                        "Review with `avc log {revision}`. To integrate this exact tip, use `avc --experimental merge {revision} -m MESSAGE`."
+                    )?;
+                }
             }
             Err(error.into())
         }

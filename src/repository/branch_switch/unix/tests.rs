@@ -246,7 +246,7 @@ fn switch_child() {
             .frozen_branch_tip(&"topic".parse().unwrap())
             .unwrap();
         if point == "merge-exchanged" {
-            prepare_merge(&mut ctx, tip, "Ada", "merge topic", KEY)
+            prepare_merge(&mut ctx, tip, "Ada", "merge topic", KEY, None)
                 .unwrap()
                 .unwrap()
         } else {

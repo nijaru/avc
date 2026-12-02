@@ -582,6 +582,105 @@ fn native_tags_publish_an_exact_revision_without_advancing_with_main() {
 }
 
 #[test]
+fn explicit_pull_merge_uses_the_pinned_branch_and_keeps_the_editor_open() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let holder = root.join("holder");
+    let peer = root.join("peer");
+    let editor = root.join("editor");
+    for path in [&holder, &peer] {
+        fs::create_dir(path).unwrap();
+        ok(path, &["--experimental", "init"]);
+    }
+    commit(&peer, "base a");
+    commit_file(&peer, "b", "base b");
+    ok(&peer, &["--experimental", "branch", "new", "main"]);
+    ok(&peer, &["--experimental", "push", "../holder"]);
+    ok(&root, &["--experimental", "clone", "holder", "editor"]);
+    let inode = fs::metadata(&editor).unwrap().ino();
+    let left = commit_file(&editor, "a", "editor a");
+    let right = commit_file(&peer, "b", "peer b");
+    ok(&peer, &["--experimental", "push", "../holder"]);
+    fs::write(editor.join("notes"), b"local only").unwrap();
+    refuse(
+        &editor,
+        &["--experimental", "pull", "../holder"],
+        &format!("merge {right} -m MESSAGE"),
+    );
+    let repo = Repository::open(&editor).unwrap();
+    assert_eq!(repo.status().unwrap().revision, Some(left));
+    let basis = Repository::pin_branch_advance(&editor).unwrap();
+    ok(&editor, &["--experimental", "branch", "new", "other"]);
+    let stale = Repository::merge_pinned_branch(
+        &editor,
+        right,
+        "Ada",
+        "clean merge",
+        "local-00000000000000000000000000000026",
+        &basis,
+    )
+    .unwrap_err();
+    assert!(stale.to_string().contains("changed during fetch"));
+    assert_eq!(repo.status().unwrap().revision, Some(left));
+    assert_eq!(fs::read(editor.join("b")).unwrap(), b"base b");
+    ok(&editor, &["--experimental", "branch", "switch", "main"]);
+    let flags = [
+        "--experimental",
+        "pull",
+        "../holder",
+        "--merge",
+        "--author",
+        "Ada",
+        "-m",
+        "clean merge",
+    ];
+    let exact_basis = Repository::pin_branch_advance(&editor).unwrap();
+    let output = ok(&editor, &flags);
+    let key = output
+        .lines()
+        .find(|line| line.contains("operation=branch-merge"))
+        .unwrap()
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("request="))
+        .unwrap();
+    let merged = repo.status().unwrap().revision.unwrap();
+    assert_eq!(repo.revision(merged).unwrap().parents, [left, right]);
+    assert_eq!(
+        Repository::merge_pinned_branch(&editor, right, "Ada", "clean merge", key, &exact_basis)
+            .unwrap()
+            .unwrap()
+            .after
+            .revision,
+        Some(merged)
+    );
+    assert!(matches!(
+        Repository::merge_pinned_branch(
+            &editor,
+            right,
+            "Ada",
+            "different merge",
+            key,
+            &exact_basis
+        ),
+        Err(avc::repository::Error::RequestKeyReuse(_))
+    ));
+    assert_eq!(fs::metadata(&editor).unwrap().ino(), inode);
+    assert_eq!(fs::read(editor.join("a")).unwrap(), b"editor a");
+    assert_eq!(fs::read(editor.join("b")).unwrap(), b"peer b");
+    assert_eq!(fs::read(editor.join("notes")).unwrap(), b"local only");
+    assert!(ok(&editor, &flags).contains("already contains"));
+    assert_eq!(repo.status().unwrap().revision, Some(merged));
+    ok(&editor, &["--experimental", "push", "../holder"]);
+    assert!(ok(&peer, &flags).contains("operation=branch-advance"));
+    assert_eq!(
+        Repository::open(&peer).unwrap().status().unwrap().revision,
+        Some(merged)
+    );
+}
+
+#[test]
 fn restack_unpublished_history_in_the_editor_after_a_diverged_pull() {
     use avc::repository::{Operation, Receipt, RevisionRewrite};
     use std::os::unix::fs::MetadataExt as _;
@@ -619,6 +718,33 @@ fn restack_unpublished_history_in_the_editor_after_a_diverged_pull() {
         .unwrap()
         .unwrap();
     assert_eq!(retained.revision, conflict);
+    refuse(
+        &colleague,
+        &[
+            "--experimental",
+            "pull",
+            "../holder",
+            "--merge",
+            "--author",
+            "Ada",
+            "-m",
+            "conflicting merge",
+        ],
+        "merge has unresolved conflicts",
+    );
+    assert_eq!(repo.branch_context().unwrap(), before);
+    assert_eq!(
+        fs::read(colleague.join("b")).unwrap(),
+        b"last unpublished\0"
+    );
+    assert!(Repository::pending_switch(&colleague).unwrap().is_none());
+    let fetched_again = repo
+        .reference(&"incoming/main".parse().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(fetched_again.revision, retained.revision);
+    assert_eq!(fetched_again.generation, retained.generation + 1);
+    let retained = fetched_again;
     let generation = before.0.generation.to_string();
     let key = "local-00000000000000000000000000000025";
     let base_arg = base.to_string();

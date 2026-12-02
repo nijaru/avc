@@ -120,6 +120,7 @@ pub enum Error {
         expected: u64,
         actual: u64,
     },
+    NotFastForward,
     NotGitUpstream(RefName),
     GitUpstreamRequiresFetch(RefName),
     StaleGitTip {
@@ -180,6 +181,7 @@ impl fmt::Display for Error {
                     name.as_str().escape_debug()
                 )
             }
+            Self::NotFastForward => f.write_str("not a fast-forward: the requested revision does not descend from the current branch tip"),
             Self::NotGitUpstream(name) => {
                 write!(f, "not a Git upstream: {}", name.as_str().escape_debug())
             }

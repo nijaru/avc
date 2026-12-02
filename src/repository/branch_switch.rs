@@ -421,7 +421,7 @@ impl Repository {
         key: &str,
     ) -> Result<Option<SelectionReceipt>> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        return unix::advance_native(project, revision, key, None);
+        return unix::advance_native(project, revision, key, None, None);
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (project, revision, key);
@@ -510,11 +510,30 @@ impl Repository {
         basis: &BranchAdvanceBasis,
     ) -> Result<Option<SelectionReceipt>> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        return unix::advance_native(project, revision, key, Some(basis));
+        return unix::advance_native(project, revision, key, Some(basis), None);
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (project, revision, key, basis);
             Err(invalid("native pull requires Linux or macOS"))
+        }
+    }
+
+    /// Fast-forward the pinned branch, or author a clean merge if it diverged.
+    /// Conflicts and changed checkout/selection refuse without moving files.
+    pub fn merge_pinned_branch(
+        project: &Path,
+        revision: Id,
+        author: &str,
+        message: &str,
+        key: &str,
+        basis: &BranchAdvanceBasis,
+    ) -> Result<Option<SelectionReceipt>> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::advance_native(project, revision, key, Some(basis), Some((author, message)));
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (project, revision, author, message, key, basis);
+            Err(invalid("pull with merge requires Linux or macOS"))
         }
     }
 

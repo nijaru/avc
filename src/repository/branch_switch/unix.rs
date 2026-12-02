@@ -197,8 +197,12 @@ pub(super) fn advance_native(
     revision: Id,
     key: &str,
     basis: Option<&BranchAdvanceBasis>,
+    merge: Option<(&str, &str)>,
 ) -> Result<Option<SelectionReceipt>> {
     check_key(key)?;
+    if let Some((author, message)) = merge {
+        history::validate_authoring(author, message)?;
+    }
     let mut ctx = Context::open(project)?;
     if let Some(prior) = ctx.repo.selection_receipt(key)? {
         if matches!(&prior.operation, Operation::BranchAdvance { name }
@@ -207,9 +211,20 @@ pub(super) fn advance_native(
         {
             return Ok(Some(prior));
         }
+        if let Some((author, message)) = merge
+            && matches_merge_receipt(&ctx, &prior, revision, author, message, basis)?
+        {
+            return Ok(Some(prior));
+        }
         return Err(Error::RequestKeyReuse(key.to_owned()));
     }
-    prepare_native(&mut ctx, revision, key, basis)?
+    let prepared = match (prepare_native(&mut ctx, revision, key, basis), merge) {
+        (Err(Error::NotFastForward), Some((author, message))) => {
+            prepare_merge(&mut ctx, revision, author, message, key, basis)?
+        }
+        (result, _) => result?,
+    };
+    prepared
         .map(|prepared| prepared.apply(&mut ctx))
         .transpose()
 }
@@ -249,9 +264,7 @@ fn prepare_native(
         {
             return Ok(None);
         }
-        return Err(invalid(
-            "not a fast-forward: the requested revision does not descend from the current branch tip",
-        ));
+        return Err(Error::NotFastForward);
     }
     let to = next(from, revision, ctx.repo.revision(revision)?.root)?;
     prepare_move(
@@ -387,22 +400,37 @@ pub(super) fn merge_native(
     history::validate_authoring(author, message)?;
     let mut ctx = Context::open(project)?;
     if let Some(prior) = ctx.repo.selection_receipt(key)? {
-        if matches!(prior.operation, Operation::BranchMerge { parent: observed, preparation: None, .. } if observed == parent)
-            && history::authoring_matches(
-                &ctx.repo.connection,
-                &prior,
-                author,
-                message,
-                Authoring::Merge { parent },
-            )?
-        {
+        if matches_merge_receipt(&ctx, &prior, parent, author, message, None)? {
             return Ok(Some(prior));
         }
         return Err(Error::RequestKeyReuse(key.to_owned()));
     }
-    prepare_merge(&mut ctx, parent, author, message, key)?
+    prepare_merge(&mut ctx, parent, author, message, key, None)?
         .map(|prepared| prepared.apply(&mut ctx))
         .transpose()
+}
+
+fn matches_merge_receipt(
+    ctx: &Context,
+    prior: &SelectionReceipt,
+    parent: Id,
+    author: &str,
+    message: &str,
+    basis: Option<&BranchAdvanceBasis>,
+) -> Result<bool> {
+    if !matches!(&prior.operation,
+        Operation::BranchMerge { name, parent: observed, preparation: None }
+        if *observed == parent && basis.is_none_or(|pin| pin.branch == *name && pin.from == prior.before)
+    ) {
+        return Ok(false);
+    }
+    history::authoring_matches(
+        &ctx.repo.connection,
+        prior,
+        author,
+        message,
+        Authoring::Merge { parent },
+    )
 }
 
 pub(super) fn apply_change(
@@ -515,8 +543,9 @@ fn prepare_merge(
     author: &str,
     message: &str,
     key: &str,
+    basis: Option<&BranchAdvanceBasis>,
 ) -> Result<Option<Prepared>> {
-    let Some(candidate) = compose_merge(&ctx.repo, parent)? else {
+    let Some(candidate) = compose_merge(ctx, parent, basis)? else {
         return Ok(None);
     };
     if candidate.unresolved {
@@ -554,10 +583,18 @@ fn history_limits() -> Limits {
     }
 }
 
-fn compose_merge(repo: &Repository, parent: Id) -> Result<Option<MergeCandidate>> {
+fn compose_merge(
+    ctx: &Context,
+    parent: Id,
+    basis: Option<&BranchAdvanceBasis>,
+) -> Result<Option<MergeCandidate>> {
+    let repo = &ctx.repo;
     require_no_pending(&repo.connection, Some(repo.worktree))?;
     require_no_draft(&repo.connection, repo.worktree)?;
     let (from, branch) = repo.branch_context()?;
+    if let Some(pin) = basis {
+        require_pull_basis(ctx, pin, from, branch.as_ref())?;
+    }
     let target = branch.ok_or_else(|| invalid("attach a branch before merging"))?;
     let head = switch_revision(from)?;
     history::require_clean_selection(&repo.connection, from)?;
@@ -602,7 +639,7 @@ pub(super) fn draft_merge(project: &Path, parent: Id, key: &str) -> Result<Selec
             _ => Err(Error::RequestKeyReuse(key.to_owned())),
         };
     }
-    let candidate = compose_merge(&ctx.repo, parent)?
+    let candidate = compose_merge(&ctx, parent, None)?
         .ok_or_else(|| invalid("branch already contains the requested revision"))?;
     if !candidate.unresolved {
         return Err(invalid(

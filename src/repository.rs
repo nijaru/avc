@@ -92,8 +92,8 @@ pub use restack_scope::RevisionRewrite;
 use staged_objects::StagedObjects;
 mod references;
 pub use references::{
-    NamedRef, RefAbsenceProof, RefFileProof, RefName, RefOperation, RefReceipt, RefState, RefValue,
-    TrackedGit,
+    NamedRef, RefAbsenceProof, RefComparison, RefFileProof, RefName, RefOperation, RefReceipt,
+    RefState, RefValue, TrackedGit,
 };
 mod transfer;
 pub use transfer::{FileReplacement, ForkPoint};

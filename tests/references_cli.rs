@@ -67,6 +67,94 @@ fn actual_cli_sets_a_named_revision_without_changing_selected_source() {
 }
 
 #[test]
+fn compare_reference_counts_native_parents_and_pins_one_local_observation() {
+    use avc::repository::RefName;
+    let project = tempfile::tempdir().unwrap();
+    let directory = project.path();
+    let mut repo = Repository::init(directory).unwrap();
+    let base = repo.commit("Author", "base", 0, "seed").unwrap().after;
+    let base_id = base.revision.unwrap();
+    let base_name: RefName = "base".parse().unwrap();
+    repo.set_reference(&base_name, base_id, 0, "publish-base")
+        .unwrap();
+    let unborn = repo
+        .undo("seed", base.generation, "restore-unborn")
+        .unwrap()
+        .after;
+    let compare = |name: &str| text(success(directory, &["ref", "compare", name]));
+    assert!(compare("base").contains("head=unborn ahead=0 behind=1 state=unborn ancestry=native"));
+    let base_again = repo
+        .select_revision(base_id, unborn.generation, "select-base")
+        .unwrap()
+        .after;
+    assert!(compare("base").contains("ahead=0 behind=0 state=equal"));
+    let left = repo
+        .commit("Author", "left", base_again.generation, "left-commit")
+        .unwrap()
+        .after;
+    let left_id = left.revision.unwrap();
+    let left_name: RefName = "left".parse().unwrap();
+    repo.set_reference(&left_name, left_id, 0, "publish-left")
+        .unwrap();
+    assert!(compare("base").contains("ahead=1 behind=0 state=ahead"));
+    let base_again = repo
+        .select_revision(base_id, left.generation, "select-base-again")
+        .unwrap()
+        .after;
+    assert!(compare("left").contains("ahead=0 behind=1 state=behind"));
+    let right = repo
+        .commit("Author", "right", base_again.generation, "right-commit")
+        .unwrap()
+        .after;
+    let right_id = right.revision.unwrap();
+    assert_eq!(left.root, right.root);
+    let diverged = compare("left");
+    assert!(diverged.contains("ahead=1 behind=1 state=diverged"));
+    assert!(diverged.contains(&format!(
+        "reference=left generation=1 revision={left_id} head={right_id}"
+    )));
+    let merged = repo
+        .commit_merge(left_id, "Author", "merge", right.generation, "merge-commit")
+        .unwrap()
+        .after;
+    assert_eq!(
+        repo.revision(merged.revision.unwrap()).unwrap().parents,
+        [right_id, left_id]
+    );
+    assert!(compare("left").contains("ahead=2 behind=0 state=ahead"));
+    assert!(compare("base").contains("ahead=3 behind=0 state=ahead"));
+    assert_eq!(repo.status().unwrap(), merged);
+    assert!(
+        !cli(directory, &["ref", "compare", "missing"])
+            .status
+            .success()
+    );
+    let left_value = repo.compare_reference(&left_name).unwrap().observed;
+    repo.retire_reference(&left_name, left_value, "retire-left")
+        .unwrap();
+    let retired = cli(directory, &["ref", "compare", "left"]);
+    assert!(!retired.status.success());
+    assert!(String::from_utf8_lossy(&retired.stderr).contains("reference is retired"));
+    assert_eq!(repo.status().unwrap(), merged);
+
+    let db = rusqlite::Connection::open(directory.join(".avc/store.sqlite")).unwrap();
+    db.execute_batch("DROP TRIGGER objects_no_update").unwrap();
+    let damaged = left_id.to_bytes().unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE objects SET payload=zeroblob(length) WHERE id=?1",
+            [damaged.as_slice()]
+        )
+        .unwrap(),
+        1
+    );
+    let corrupt = cli(directory, &["ref", "compare", "base"]);
+    assert!(!corrupt.status.success());
+    assert!(corrupt.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&corrupt.stderr).contains("object hash mismatch"));
+}
+
+#[test]
 fn invalid_ref_name_diagnostics_never_echo_input_controls() {
     let project = tempfile::tempdir().unwrap();
     let mut repo = Repository::init(project.path()).unwrap();
@@ -80,6 +168,7 @@ fn invalid_ref_name_diagnostics_never_echo_input_controls() {
     ] {
         for args in [
             vec!["ref", "show", invalid],
+            vec!["ref", "compare", invalid],
             vec!["ref", "list", "--after", invalid],
             vec![
                 "--experimental",

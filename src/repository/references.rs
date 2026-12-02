@@ -184,6 +184,15 @@ impl RefState {
     }
 }
 
+/// Distance between the selected authored head and one exact local observation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RefComparison {
+    pub head: Option<Id>,
+    pub observed: RefValue,
+    pub ahead: usize,
+    pub behind: usize,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RefReceipt {
     pub request_key: String,
@@ -448,6 +457,28 @@ impl Repository {
     pub fn git_upstream(&self, name: &RefName) -> Result<Option<TrackedGit>> {
         self.ensure_idle()?;
         read_upstream(&self.connection, name)
+    }
+
+    /// Count revisions only reachable from the authored head (ahead) or
+    /// from this name (behind). This is a local metadata query; opaque Git
+    /// parents do not count and remote state is not contacted or inferred.
+    pub fn compare_reference(&self, name: &RefName) -> Result<RefComparison> {
+        self.ensure_idle()?;
+        let tx = self.connection.unchecked_transaction()?;
+        let head = selection(&tx, self.worktree)?.revision;
+        let observed = match RefState::from_current(current(&tx, name)?) {
+            RefState::Live(observed) => observed,
+            RefState::Absent => return Err(invalid("no such reference")),
+            RefState::Retired(_) => return Err(invalid("reference is retired")),
+        };
+        tx.commit()?;
+        let (ahead, behind) = self.history_distance(head, observed.revision)?;
+        Ok(RefComparison {
+            head,
+            observed,
+            ahead,
+            behind,
+        })
     }
 
     /// A bounded, byte-ordered page from one SQL read snapshot.

@@ -436,6 +436,72 @@ impl Repository {
         }
     }
 
+    /// Count exact native revisions exclusive to each side. Qualify the
+    /// complete metadata union once, then propagate reachability over its
+    /// reverse postorder. Neither file blobs nor foreign ancestry are read.
+    pub(super) fn history_distance(&self, head: Option<Id>, tip: Id) -> Result<(usize, usize)> {
+        enum Visit {
+            Enter(Id),
+            Leave(Id),
+        }
+        struct Seen {
+            parents: Vec<Id>,
+            complete: bool,
+            sides: usize,
+        }
+        let mut graph = BTreeMap::<Id, Seen>::new();
+        let mut order = Vec::new();
+        let mut bytes = 0;
+        for root in [head, Some(tip)].into_iter().flatten() {
+            let mut pending = vec![Visit::Enter(root)];
+            while let Some(visit) = pending.pop() {
+                match visit {
+                    Visit::Enter(id) => {
+                        if let Some(node) = graph.get(&id) {
+                            if !node.complete {
+                                return Err(invalid("revision ancestry cycle"));
+                            }
+                            continue;
+                        }
+                        if graph.len() == MAX_OBJECTS {
+                            return Err(Error::Limit("history ancestry records"));
+                        }
+                        let parents = self.read_log_record(id, &mut bytes)?.parents;
+                        pending.push(Visit::Leave(id));
+                        pending.extend(parents.iter().copied().map(Visit::Enter));
+                        graph.insert(
+                            id,
+                            Seen {
+                                parents,
+                                complete: false,
+                                sides: 0,
+                            },
+                        );
+                    }
+                    Visit::Leave(id) => {
+                        graph.get_mut(&id).expect("active ancestor").complete = true;
+                        order.push(id);
+                    }
+                }
+            }
+        }
+        if let Some(head) = head {
+            graph.get_mut(&head).expect("verified head").sides |= 1;
+        }
+        graph.get_mut(&tip).expect("verified tip").sides |= 2;
+        let mut counts = [0; 4];
+        for id in order.into_iter().rev() {
+            let node = graph.get_mut(&id).expect("verified ancestry");
+            let sides = node.sides;
+            counts[sides] += 1;
+            for parent in std::mem::take(&mut node.parents) {
+                graph.get_mut(&parent).expect("verified parent").sides |= sides;
+            }
+        }
+        debug_assert_eq!(counts[0], 0);
+        Ok((counts[1], counts[2]))
+    }
+
     fn read_log_record(&self, id: Id, total: &mut usize) -> Result<Revision> {
         let payload = self.read_object(id)?;
         budget(total, payload.len())?;

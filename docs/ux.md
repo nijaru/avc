@@ -251,6 +251,8 @@ avc log --branch review --all-parents --limit 10
 
 `--exclude` follows both parents even without `--all-parents`. You can start from an exact `--revision`, a local `--branch` (even one open in another worktree), or a native `--ref`. The graph view lists descendants before ancestors, shows shared revisions once, and stops at the native side of a Git import. The limit controls display; the graph view checks all reachable revision metadata for both tips within the history budget. It reads no file bodies and is not a substitute for `verify`.
 
+For a quick summary, run `avc ref compare incoming/main`. It reports the exact local ref generation and authored head, and counts revisions reachable only from the head (`ahead`) or only from the ref (`behind`). It follows both parents and counts shared ancestors once. This is a comparison of the last locally recorded tips, not a network query. It does not inspect saved or live changes, verify file bodies, or infer ancestry across opaque Git snapshots. Distinct Git snapshots can show `state=diverged ancestry=native` even if stock Git proves a fast-forward.
+
 ### Find when a path changed
 
 Run `avc log --path src/parser.rs` to see revisions that changed that exact path. You can use the same `--revision`, `--branch`, `--ref`, and `--exclude` filters. For each revision, including a merge, AVC compares its binding with its first parent. Mode changes count; a directory matches when any binding in it changes. Renames appear as separate removal and addition paths, not as a followed file identity. An imported Git snapshot marks the boundary of native history, even if the path is absent there.

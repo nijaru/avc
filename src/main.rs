@@ -607,6 +607,8 @@ struct References {
 enum RefCommand {
     /// Inspect one name's current target and independent generation.
     Show(RefShow),
+    /// Count native revisions ahead of and behind a locally recorded reference.
+    Compare(RefCompare),
     /// List published names locally or on an authenticated peer, one metadata page at a time.
     List(RefList),
     /// Create or move one mutable name without changing selected source/head.
@@ -632,6 +634,10 @@ struct RefShow {
     /// Require this exact peer store ID.
     #[usage(long, requires("--peer"))]
     store: Option<String>,
+}
+#[derive(Args)]
+struct RefCompare {
+    name: String,
 }
 #[derive(Args)]
 struct RefList {
@@ -4816,6 +4822,28 @@ fn run(cli: CommandLine) -> Result<()> {
                     RefState::Live(value) => print_reference(&name, value)?,
                     RefState::Retired(value) => print_retired_reference(&name, value)?,
                 }
+            }
+            RefCommand::Compare(args) => {
+                let name: RefName = args.name.parse()?;
+                let compared = repo.compare_reference(&name)?;
+                let state = match (compared.head, compared.ahead, compared.behind) {
+                    (None, _, _) => "unborn",
+                    (Some(_), 0, 0) => "equal",
+                    (Some(_), _, 0) => "ahead",
+                    (Some(_), 0, _) => "behind",
+                    (Some(_), _, _) => "diverged",
+                };
+                let head = compared
+                    .head
+                    .map_or_else(|| "unborn".to_owned(), |id| id.to_string());
+                outln!(
+                    "reference={} generation={} revision={} head={head} ahead={} behind={} state={state} ancestry=native",
+                    name.as_str().escape_debug(),
+                    compared.observed.generation,
+                    compared.observed.revision,
+                    compared.ahead,
+                    compared.behind
+                )?;
             }
             RefCommand::Retire(args) => {
                 let receipt = repo.retire_reference(

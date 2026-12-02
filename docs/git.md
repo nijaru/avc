@@ -232,18 +232,28 @@ A later `git push --upstream origin/main` publishes the extra merge commit as a 
 
 ### Keep the shared prefix and replay unpublished commits
 
-For a linear upstream advance, prefer `git update --rebase`. If a teammate landed a Git merge and you have unpublished commits above the shared native prefix, fetch and use both flags:
+For a linear upstream advance, prefer `git pull --rebase`. If a teammate landed a Git merge and you have unpublished commits above a shared native prefix, use both flags:
 
 ```sh
-avc --experimental git fetch --upstream origin/main
-avc --experimental git update --merge --rebase --upstream origin/main
+avc --experimental git pull --merge --rebase --author 'Name <email>'
 ```
 
-AVC finds the latest native commit in the branch whose exact Git projection is in the fetched tip's ancestry, including through a second parent. It creates an integration merge with that shared commit and the fetched anchor as its ordered parents, then replays only the unpublished commits above it. The unpublished range must be linear and at most 64 commits. `--author` or `AVC_AUTHOR` and `-m` apply to the merge, not the replayed commits.
+Pull uses the attached branch's configured upstream unless you pass `--upstream NAME`. To review the incoming snapshot before moving any files, fetch first and use `git update --merge --rebase --upstream NAME` instead.
+
+AVC finds the latest native commit in the branch whose exact Git projection is in the fetched tip's ancestry, including through a second parent. It creates an integration merge with that shared commit and the fetched anchor as its ordered parents, then replays only the unpublished commits above it. The unpublished range must be linear and at most 64 commits. `--author` or `AVC_AUTHOR` and `-m` apply to the merge, not the replayed commits. If Git already contains the exact native head, pull integrates without replaying anything. A snapshot-only checkout can advance directly, and a tip already represented in the branch requires no move. If local commits sit above only a foreign snapshot, use `--rebase` alone; combined mode does not guess a shared native prefix.
 
 The update keeps the editor folder and unrelated edits. A replay conflict or an obstructing live file stops the move without discarding the fetched observation. For a replay conflict, rerun the same update with `--prepare` and [resolve each saved step](#resolve-a-replay-without-leaving-the-editor). Preparation does not write live files or move the branch. `git update --continue PREPARATION` keeps the exact integration merge and upstream observation from the first preparation; it does not fetch or take new authoring options. If interrupted during the file move, use `branch resume` in the same folder; it does not need Git. The receipt names the fetched anchor and lists the rewritten revisions. To leave all current files untouched, add `--to ../project-updated` to open the updated branch in a new linked directory instead.
 
 Use this only on branches that permit a merge commit. “Shared” means the exact projected Git commit, not a cherry-pick or an earlier version of the same change. If you rewrote a commit after pushing it, inspect the history and integrate explicitly rather than replaying it automatically.
+
+On an Apple M3 Max, the same release build ran both workflows against an authenticated loopback Git server. Each timed trial started with a local edit and commit and ended when the integrated editor files were ready. The Git peer reached the shared native commit through its second parent. Every trial checked both peers' files, the open folder and an unrelated note, then published outside the timed interval and verified both integration parents with stock Git and `git fsck --strict`.
+
+| Unchanged assets | Fetch then update | Combined pull | Git upload-pack response bodies |
+| --- | ---: | ---: | ---: |
+| 64 KiB | 543 ms (497–626) | 529 ms (502–574) | 133,852 → 67,559 bytes |
+| 16 MiB | 3.034 s (2.995–3.093) | 1.976 s (1.863–2.023) | 33,569,884 → 16,785,575 bytes |
+
+Medians and ranges are from five alternating warm trials. Pull reuses the verified shallow snapshot when obtaining ancestry instead of asking Git to send a complete snapshot again. The bytes above are response bodies, not TLS wire bytes. The smaller fixture's timings overlap. These are loopback results, not a WAN or stock Git speed comparison.
 
 ## Fetch an exact remote branch tip
 

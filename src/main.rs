@@ -1021,10 +1021,10 @@ struct GitPull {
     /// Override the attached branch's configured Git upstream.
     #[usage(long)]
     upstream: Option<RefName>,
-    /// Replay unpublished linear commits if the upstream and local branch diverged.
-    #[usage(long, conflicts("--merge"))]
+    /// Replay unpublished linear commits. With --merge, keep a shared native prefix.
+    #[usage(long)]
     rebase: bool,
-    /// Integrate a Git advance that already contains your exact published head.
+    /// Integrate a Git advance that contains your exact head (or prefix with --rebase).
     #[usage(long)]
     merge: bool,
     /// Merge author (Name <email>); defaults to AVC_AUTHOR.
@@ -3612,7 +3612,18 @@ fn git_pull(project: &Path, args: GitPull, https: &GitHttpsOptions) -> Result<()
     errln!("Git update request: {update_key}")?;
     let moved = if let Some((author, message)) = merge {
         let message = message.unwrap_or_else(|| format!("Merge {}", upstream.as_str()));
-        Repository::merge_git_pull(project, fetched, &update_key, https, &author, &message)
+        if args.rebase {
+            Repository::merge_replay_git_pull(
+                project,
+                fetched,
+                &update_key,
+                https,
+                &author,
+                &message,
+            )
+        } else {
+            Repository::merge_git_pull(project, fetched, &update_key, https, &author, &message)
+        }
     } else if args.rebase {
         Repository::replay_git_pull(project, fetched, &update_key, https)
     } else {

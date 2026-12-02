@@ -1445,6 +1445,7 @@ pub(super) enum GitHere<'a> {
     PullReplay,
     Merge { author: &'a str, message: &'a str },
     PullMerge { author: &'a str, message: &'a str },
+    PullMergeReplay { author: &'a str, message: &'a str },
     MergeReplay { author: &'a str, message: &'a str },
 }
 
@@ -1474,6 +1475,9 @@ fn prepare_git_for_basis(
         GitHere::PullMerge { author, message } => {
             git_update::prepare_pull_merge(&ctx.repo, from, &observed, source, author, message)?
         }
+        GitHere::PullMergeReplay { author, message } => git_update::prepare_pull_merge_replay(
+            &ctx.repo, from, &observed, source, author, message,
+        )?,
         GitHere::MergeReplay { author, message } => Some(Replay(git_update::PreparedReplayHere {
             replay: git_update::prepare_mixed_update(
                 &ctx.repo, from, previous, &observed, source, author, message,

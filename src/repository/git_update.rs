@@ -1179,12 +1179,103 @@ pub(super) fn prepare_mixed_update(
 ) -> Result<super::restack::PreparedRestack> {
     let (scratch, base, integration) =
         mixed_replay_base(repo, from, observed, source, author, message)?;
+    plan_mixed_replay(repo, &scratch.store, previous, base, integration)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn prepare_pull_merge_replay(
+    repo: &Repository,
+    from: Selection,
+    observed: &TrackedGit,
+    source: GitHistorySource<'_>,
+    author: &str,
+    message: &str,
+) -> Result<Option<GitPullUpdate>> {
+    use GitPullUpdate::{Advance, Merge, Replay};
+    history::validate_authoring(author, message)?;
+    crate::git::validate_commit_metadata(author, message)?;
+    let previous = merge_head(from)?;
+    if is_snapshot_anchor(repo, previous)? {
+        return Ok(prepare_advance_here(repo, previous, observed, source)?.map(Advance));
+    }
+    checked_observation(repo, observed)?;
+    let scratch = crate::git::StagedGit::init()?;
+    let git_bridge::PreparedExport {
+        commit: head,
+        translations,
+        ..
+    } = repo.prepare_git_export(&scratch.store, previous)?;
+    if head == observed.commit {
+        return Ok(None);
+    }
+    let base = source.inspect_ancestry(&observed.upstream, observed.commit, |ancestry| {
+        if ancestry.contains(&head) {
+            return Ok(Some(previous));
+        }
+        // The local history was fully projected above. Inspect only its
+        // exact parent edges for a previously integrated anchor.
+        if history::owns_revision(&repo.connection, previous, observed.tip.revision)? {
+            return Ok(None);
+        }
+        let (base, oid) = shared_native_base(repo, previous, &translations, ancestry)?;
+        Ok((oid != observed.commit).then_some(base))
+    })?;
+    let Some(base) = base else { return Ok(None) };
+    let (object, root) = prepare_integration(
+        repo,
+        Selection {
+            revision: Some(base),
+            ..from
+        },
+        observed,
+        author,
+        message,
+    )?;
+    if base == previous {
+        // The previous head and incoming tree were independently projected
+        // above. Qualify the new merge and its exact two parents as well.
+        let (tip, raw) = &object;
+        repo.plan_git_export(
+            &scratch.store,
+            *tip,
+            |id| {
+                if id == *tip {
+                    Ok(raw.clone())
+                } else {
+                    repo.read_object(id)
+                }
+            },
+            |parents| {
+                if parents != [head, observed.commit] {
+                    return Err(invalid("Git integration projected different parents"));
+                }
+                Ok(true)
+            },
+        )?
+        .ok_or_else(|| invalid("Git projection stopped before the integration tip"))?;
+        return Ok(Some(Merge(PreparedIntegration { object, root })));
+    }
+    Ok(Some(Replay(PreparedReplayHere {
+        replay: plan_mixed_replay(repo, &scratch.store, previous, base, object)?,
+        origins: None,
+        git_base: Some(GitReplayBase::Integration),
+    })))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn plan_mixed_replay(
+    repo: &Repository,
+    store: &crate::git::GitStore,
+    previous: Id,
+    base: Id,
+    integration: (Id, Vec<u8>),
+) -> Result<super::restack::PreparedRestack> {
     let mut output =
         repo.prepare_restack(previous, base, integration.0, true, Some(&integration))?;
     // Check the actual replayed graph, not a projection of the old suffix.
     // Neither merge preparation nor preflight admits any object or writes Git.
     repo.plan_git_export(
-        &scratch.store,
+        store,
         output.tip,
         |id| match output.objects.read(id)? {
             Some(bytes) => Ok(bytes),
@@ -1212,9 +1303,19 @@ pub(super) fn mixed_replay_base(
     let translated = repo
         .prepare_git_export(&scratch.store, previous)?
         .translations;
-    let base = source.inspect_ancestry(&observed.upstream, observed.commit, |ancestry| {
-        shared_native_base(repo, previous, &translated, ancestry, observed.commit)
+    let (base, oid) = source.inspect_ancestry(&observed.upstream, observed.commit, |ancestry| {
+        shared_native_base(repo, previous, &translated, ancestry)
     })?;
+    if base == previous {
+        return Err(invalid(
+            "upstream already contains the native head; use only --merge",
+        ));
+    }
+    if oid == observed.commit {
+        return Err(invalid(
+            "upstream already matches the shared prefix; push the unpublished commits or fetch a newer tip",
+        ));
+    }
     let boundary = Selection {
         revision: Some(base),
         ..from
@@ -1229,8 +1330,7 @@ fn shared_native_base(
     head: Id,
     projected: &BTreeMap<Id, crate::git::GitOid>,
     upstream: &BTreeSet<crate::git::GitOid>,
-    observed: crate::git::GitOid,
-) -> Result<Id> {
+) -> Result<(Id, crate::git::GitOid)> {
     let mut id = head;
     for _ in 0..=MAX_REPLAY {
         let Some(oid) = projected.get(&id) else {
@@ -1241,17 +1341,7 @@ fn shared_native_base(
             ));
         };
         if upstream.contains(oid) {
-            if id == head {
-                return Err(invalid(
-                    "upstream already contains the native head; use only --merge",
-                ));
-            }
-            if *oid == observed {
-                return Err(invalid(
-                    "upstream already matches the shared prefix; push the unpublished commits or fetch a newer tip",
-                ));
-            }
-            return Ok(id);
+            return Ok((id, *oid));
         }
         let revision = repo.revision(id)?;
         let [parent] = revision.parents.as_slice() else {

@@ -2347,10 +2347,10 @@ fn git_pull_merge_keeps_the_exact_published_head_through_a_peers_second_parent()
     };
     let mut repo = Repository::open(&native).unwrap();
     let original = repo.status().unwrap();
-    assert!(success(pull(&[])).contains("already contains"));
+    assert!(success(pull(&["--rebase"])).contains("already contains"));
     assert_eq!(repo.status().unwrap(), original);
     f.advance();
-    assert!(success(pull(&[])).contains("operation=git-advance-here"));
+    assert!(success(pull(&["--rebase"])).contains("operation=git-advance-here"));
     assert_ne!(repo.status().unwrap(), original);
 
     let inode = fs::metadata(&native).unwrap().ino();
@@ -2406,15 +2406,10 @@ fn git_pull_merge_keeps_the_exact_published_head_through_a_peers_second_parent()
     );
 
     let prior = repo.git_upstream(&upstream).unwrap().unwrap().tip;
-    for (args, expected) in [
-        (&["--rebase"][..], "cannot be used with"),
-        (&["--author", "not a Git identity"][..], "Git identity"),
-    ] {
-        let result = pull(args);
-        assert!(!result.status.success(), "{result:?}");
-        assert!(text(result.stderr).contains(expected));
-        assert_eq!(repo.git_upstream(&upstream).unwrap().unwrap().tip, prior);
-    }
+    let invalid_author = pull(&["--rebase", "--author", "not a Git identity"]);
+    assert!(!invalid_author.status.success(), "{invalid_author:?}");
+    assert!(text(invalid_author.stderr).contains("Git identity"));
+    assert_eq!(repo.git_upstream(&upstream).unwrap().unwrap().tip, prior);
 
     let observed =
         Repository::fetch_git_for_pull(&native, &upstream, "pull-merge-pin", &https).unwrap();
@@ -2424,8 +2419,8 @@ fn git_pull_merge_keeps_the_exact_published_head_through_a_peers_second_parent()
         .unwrap();
     assert_eq!(repeat.after.revision, anchor);
     let key = "local-000000000000000000000000000000ab";
-    let stale =
-        Repository::merge_git_pull(&native, observed, key, &https, who, "stale").unwrap_err();
+    let stale = Repository::merge_replay_git_pull(&native, observed, key, &https, who, "stale")
+        .unwrap_err();
     assert!(stale.to_string().contains("upstream changed after fetch"));
     assert_eq!(repo.status().unwrap(), authored);
     assert!(repo.receipt(key).unwrap().is_none());
@@ -2477,6 +2472,60 @@ fn git_pull_merge_keeps_the_exact_published_head_through_a_peers_second_parent()
     );
     assert!(!unpublished.join("peer-file").exists());
 
+    // A default-route pull must keep the exact shared native commit, even
+    // though the remote merge reaches it only through its second parent.
+    success(cli(
+        &unpublished,
+        &["--experimental", "git", "upstream", "use", "origin/main"],
+    ));
+    let pull_both = || {
+        cli(
+            &unpublished,
+            &[
+                "--experimental",
+                "git",
+                "pull",
+                "--merge",
+                "--rebase",
+                "--author",
+                who,
+            ],
+        )
+    };
+    let folder = fs::metadata(&unpublished).unwrap().ino();
+    fs::write(unpublished.join("note"), b"keep live note").unwrap();
+    let output = success(pull_both());
+    assert!(output.contains("operation=git-rebase-here"), "{output}");
+    let replayed = local.status().unwrap();
+    let tip = local.revision(replayed.revision.unwrap()).unwrap();
+    let before = local.revision(local_pin.0.revision.unwrap()).unwrap();
+    assert_eq!(
+        (tip.change, tip.author, tip.message),
+        (before.change, before.author, before.message)
+    );
+    let merge = local.revision(tip.parents[0]).unwrap();
+    assert_eq!(merge.parents, [head, anchor]);
+    assert_eq!(merge.root, local.revision(anchor).unwrap().root);
+    assert_eq!(fs::metadata(&unpublished).unwrap().ino(), folder);
+    assert_eq!(
+        fs::read(unpublished.join("README")).unwrap(),
+        b"not published\n"
+    );
+    assert_eq!(
+        fs::read(unpublished.join("peer-file")).unwrap(),
+        b"peer contribution\n"
+    );
+    assert_eq!(
+        fs::read(unpublished.join("note")).unwrap(),
+        b"keep live note"
+    );
+    assert!(success(pull_both()).contains("already contains"));
+    assert_eq!(local.status().unwrap(), replayed);
+    assert_eq!(
+        text(git(&f.git, &["rev-parse", "refs/heads/main"], b"")),
+        merged
+    );
+
     // An overlapping live addition blocks application but not the fetch.
     fs::write(native.join("README"), b"unrelated live edit").unwrap();
     fs::write(native.join("peer-file"), b"obstruction").unwrap();
@@ -2491,7 +2540,7 @@ fn git_pull_merge_keeps_the_exact_published_head_through_a_peers_second_parent()
     );
     fs::rename(native.join("peer-file"), native.join("draft")).unwrap();
 
-    let output = success(pull(&["-m", "Integrate peer merge"]));
+    let output = success(pull(&["--rebase", "-m", "Integrate peer merge"]));
     assert!(output.contains("operation=git-merge-here"), "{output}");
     let integrated = repo.status().unwrap();
     let revision = repo.revision(integrated.revision.unwrap()).unwrap();
@@ -5030,7 +5079,9 @@ fn https_pull_reuses_the_verified_snapshot_and_rejects_a_tip_change_while_deepen
     let observation = pinned.receipt().after;
     let latest = step(&next_tree, &next, b"Concurrent peer advance\n");
     let key = "local-00000000000000000000000000000051";
-    let stale = Repository::advance_git_pull(&native, pinned, key, &auth).unwrap_err();
+    let who = "Ada <ada@example.test>";
+    let stale = Repository::merge_replay_git_pull(&native, pinned, key, &auth, who, "Integrate")
+        .unwrap_err();
     assert!(
         matches!(stale, Error::StaleGitTip { expected, actual }
         if expected == next.parse().unwrap() && actual == latest.parse().unwrap()),
@@ -5047,8 +5098,10 @@ fn https_pull_reuses_the_verified_snapshot_and_rejects_a_tip_change_while_deepen
     let start = server.upload_bytes().len();
     let out = run(&[
         "pull",
-        "--upstream",
-        "origin/main",
+        "--merge",
+        "--rebase",
+        "--author",
+        who,
         "--repository",
         native.to_str().unwrap(),
     ]);
@@ -6446,6 +6499,39 @@ fn git_update_merges_the_shared_prefix_and_replays_only_unpublished_commits() {
         let stderr = text(out.stderr);
         assert!(stderr.contains(reason), "{stderr}");
     };
+    let before_pull = Repository::open(&native)
+        .unwrap()
+        .git_upstream(&upstream.parse().unwrap())
+        .unwrap()
+        .unwrap();
+    let conflicted_pull = cli(
+        &native,
+        &[
+            "--experimental",
+            "git",
+            "pull",
+            "--merge",
+            "--rebase",
+            "--author",
+            avatar,
+        ],
+    );
+    assert!(!conflicted_pull.status.success());
+    let error = text(conflicted_pull.stderr);
+    assert!(
+        error.contains("would conflict when replaying") && error.contains("Fetch is recorded"),
+        "{error}"
+    );
+    let after_pull = Repository::open(&native)
+        .unwrap()
+        .git_upstream(&upstream.parse().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_pull.tip.generation, before_pull.tip.generation + 1);
+    assert_eq!(after_pull.tip.revision, before_pull.tip.revision);
+    assert_eq!(head(), old_tip);
+    assert!(!native.join("peer").exists());
+    assert_eq!(fs::read(native.join("local")).unwrap(), b"unpublished\n");
     let prior = counts(&native);
     refuses(
         update(&both, "would-conflict"),

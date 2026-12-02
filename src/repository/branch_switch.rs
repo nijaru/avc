@@ -678,6 +678,31 @@ impl Repository {
         }
     }
 
+    /// Integrate the pinned observation and replay only the unpublished
+    /// linear suffix above an independently proven shared native prefix.
+    pub fn merge_replay_git_pull(
+        project: &Path,
+        observation: GitPullObservation,
+        key: &str,
+        https: &crate::git::GitHttpsOptions,
+        author: &str,
+        message: &str,
+    ) -> Result<Option<SelectionReceipt>> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::apply_git_pull(
+            project,
+            observation,
+            key,
+            https,
+            unix::GitHere::PullMergeReplay { author, message },
+        );
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (project, observation, key, https, author, message);
+            Err(invalid("git pull --merge --rebase requires Linux or macOS"))
+        }
+    }
+
     /// Merge divergent native history into the attached branch and this directory.
     /// An ancestor already included by the branch has no effects. Conflicts,
     /// incomplete ancestry and obstructing local edits refuse before file moves.

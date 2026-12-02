@@ -913,8 +913,8 @@ struct GitUpdate {
         conflicts("--rebase", "--to", "--merge")
     )]
     cancel: Option<String>,
-    /// Keep shared native history in a merge commit in --to.
-    #[usage(long, requires("--to"))]
+    /// Keep shared native history in a new merge commit, without rewriting it.
+    #[usage(long)]
     merge: bool,
     /// Merge author (Name <email>); defaults to AVC_AUTHOR.
     #[usage(long, requires("--merge"))]
@@ -2543,6 +2543,13 @@ fn print_workspace_move(receipt: &SelectionReceipt) -> Result<()> {
             branch.as_str().escape_debug(),
             upstream.as_str().escape_debug()
         )?,
+        Operation::GitMergeHere {
+            branch, upstream, ..
+        } => outln!(
+            "Merged {} into {} in this directory. Remote unchanged.",
+            upstream.as_str().escape_debug(),
+            branch.as_str().escape_debug()
+        )?,
         Operation::GitRebaseHere {
             branch,
             upstream,
@@ -2680,6 +2687,16 @@ fn print_receipt(receipt: &SelectionReceipt) -> Result<()> {
             generation,
         } => format!(
             " operation=git-advance-here branch={} upstream={} upstream-generation={generation}",
+            branch.as_str().escape_debug(),
+            upstream.as_str().escape_debug(),
+        ),
+        avc::repository::Operation::GitMergeHere {
+            branch,
+            upstream,
+            generation,
+            parent,
+        } => format!(
+            " operation=git-merge-here branch={} upstream={} upstream-generation={generation} merge-parent={parent}",
             branch.as_str().escape_debug(),
             upstream.as_str().escape_debug(),
         ),
@@ -3864,6 +3881,9 @@ fn run(cli: CommandLine) -> Result<()> {
                             project, &upstream, &key, &https,
                         )?);
                     }
+                    if args.merge && args.rebase && args.to.is_none() {
+                        return Err("git update --merge --rebase requires --to; use --rebase alone to replay here".into());
+                    }
                     let author;
                     let message;
                     let mode = if args.merge {
@@ -3874,6 +3894,15 @@ fn run(cli: CommandLine) -> Result<()> {
                         message = args
                             .message
                             .unwrap_or_else(|| format!("Merge {}", upstream.as_str()));
+                        if args.to.is_none() {
+                            drop(repo);
+                            return print_workspace_move(
+                                &Repository::merge_git_here(
+                                    project, &upstream, &author, &message, &key, &https,
+                                )
+                                .inspect_err(pending_hint)?,
+                            );
+                        }
                         if args.rebase {
                             GitUpdateMode::MergeRebase {
                                 author: &author,

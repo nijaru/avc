@@ -123,6 +123,16 @@ fn switch_child() {
             point == "git-replay-exchanged",
         )
         .unwrap()
+    } else if point == "git-merge-exchanged" {
+        prepare_git_merge(
+            &mut ctx,
+            &"origin/main".parse().unwrap(),
+            "Native <native@example.test>",
+            "Keep both histories",
+            DRAFT,
+            &crate::git::GitHttpsOptions::default(),
+        )
+        .unwrap()
     } else if point == "git-replay-resolution-exchanged" {
         let from = ctx.repo.status().unwrap();
         let retained = require_draft(
@@ -250,6 +260,7 @@ fn switch_child() {
         "exchanged"
         | "git-exchanged"
         | "git-replay-exchanged"
+        | "git-merge-exchanged"
         | "git-replay-resolution-exchanged"
         | "shelf-exchanged"
         | "shelf-apply-exchanged"
@@ -1331,6 +1342,56 @@ fn interrupted_git_move(rebase: bool, publish_prefix: bool, conflict: bool) {
         third
     );
     assert_eq!(fs::read(editor.join("a")).unwrap(), b"third");
+
+    let fourth = commit(b"fourth");
+    let fourth_pin = repo.refresh_git(&name, 3, fourth, "fetch-fourth").unwrap();
+    // Preserve an already sealed linear continuation when integrating a
+    // later Git tip. Death after the exchange leaves the native tip and
+    // the exact upstream observation reserved until offline resume.
+    simulate_exit(&editor, "git-merge-exchanged");
+    assert_eq!(repo.status().unwrap(), third_move.after);
+    assert_eq!(fs::read(editor.join("a")).unwrap(), b"fourth");
+    assert_eq!(
+        fs::read(editor.join(".avc").join(stage_name(DRAFT)).join("0")).unwrap(),
+        b"third"
+    );
+    let (plan, state) = Plan::read(&repo.connection, DRAFT).unwrap();
+    assert_eq!(state, 0);
+    assert_eq!(plan.upstream, Some((name.clone(), fourth_pin.after)));
+    assert_eq!(plan.merge_parent, Some(fourth_pin.after.revision));
+    let fifth = commit(b"fifth");
+    let error = repo
+        .refresh_git(&name, 4, fifth, "fetch-fifth")
+        .unwrap_err();
+    assert!(error.to_string().contains("upstream reserved"), "{error}");
+    let offline = root.join("offline-merge");
+    fs::rename(&remote, &offline).unwrap();
+    let merged = Repository::resume_switch(&editor).unwrap();
+    let recorded = repo.revision(merged.after.revision.unwrap()).unwrap();
+    assert_eq!(recorded.parents, [third_native, fourth_pin.after.revision]);
+    assert_eq!(
+        recorded.root,
+        repo.revision(fourth_pin.after.revision).unwrap().root
+    );
+    assert!(
+        matches!(&merged.operation, Operation::GitMergeHere { generation: 4, parent, .. } if *parent == fourth_pin.after.revision)
+    );
+    assert_eq!(
+        Repository::merge_git_here(
+            &editor,
+            &name,
+            "Native <native@example.test>",
+            "Keep both histories",
+            DRAFT,
+            &options,
+        )
+        .unwrap(),
+        merged
+    );
+    assert!(matches!(
+        Repository::advance_git_here(&editor, &name, DRAFT, &options),
+        Err(Error::RequestKeyReuse(_))
+    ));
 }
 
 #[test]

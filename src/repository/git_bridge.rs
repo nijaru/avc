@@ -464,7 +464,7 @@ impl Repository {
         git: &GitStore,
         revision: Id,
         mut read: impl FnMut(Id) -> Result<Vec<u8>>,
-        check_tip_parents: impl Fn(&[GitOid]) -> Result<()>,
+        check_tip_parents: impl FnMut(&[GitOid]) -> Result<()>,
     ) -> Result<PreparedExport> {
         self.project_git_history(
             git,
@@ -514,7 +514,7 @@ impl Repository {
         revision: Id,
         mut load: impl FnMut(Id) -> Result<Object>,
         mut staged_origin: impl FnMut(Id) -> Result<Option<GitCommit>>,
-        check_tip_parents: impl Fn(&[GitOid]) -> Result<()>,
+        mut check_tip_parents: impl FnMut(&[GitOid]) -> Result<()>,
     ) -> Result<PreparedExport> {
         if revision.kind != crate::REVISION_KIND {
             return Err(invalid("Git export requires a revision"));

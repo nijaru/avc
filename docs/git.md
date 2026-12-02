@@ -191,17 +191,18 @@ A later check repeated that loop against `7fa492a` to measure borrowing retained
 
 ### Keep native history after a teammate advances Git
 
-Prefer the same-folder update for linear advances. To take the fetched files and keep both histories in an explicit merge when the upstream contains your native head, fetch and run:
+Use plain `git update` for a linear advance. If a teammate lands a Git merge and its history already contains the branch you're working on, integrate the fetched snapshot in the same editor folder:
 
 ```sh
 avc --experimental git fetch --upstream origin/main
-avc --experimental git update --merge --upstream origin/main --to ../project-updated
-cd ../project-updated
+avc --experimental git update --merge --upstream origin/main
 ```
 
 Set `AVC_AUTHOR` or pass `--author 'Name <email>'`. The message defaults to `Merge origin/main`; use `-m` to set it explicitly.
 
-AVC proves that the exact Git projection of your native head is an ancestor of the fetched tip. It records a new merge commit with your unchanged native head as its first parent and the fetched anchor as its second. Its tree is exactly the fetched tree. Your original directory and Git remote stay untouched. If some of your current commits aren't upstream, this mode refuses rather than discard them.
+AVC proves that the exact Git projection of your head is an ancestor of the fetched tip. It records a new merge commit with your unchanged native head as first parent, the fetched anchor as second parent, and exactly the fetched tree. It does not reconstruct the Git merge's foreign history as native revisions. The update keeps unrelated working files and refuses an overlapping edit or occupied destination. If interrupted, use `avc status` and `avc --experimental branch resume` in the same folder; resume does not contact Git. To leave all existing working files untouched, add `--to ../project-updated` and open that linked worktree instead.
+
+The Git remote is unchanged by this update. If some of your current commits aren't upstream, this mode refuses rather than discard them.
 
 A later `git push --upstream origin/main` publishes the extra merge commit as a fast-forward, provided the Git tip hasn't moved again. This workflow adds a merge commit to Git history; it isn't suitable for branches that enforce linear history.
 

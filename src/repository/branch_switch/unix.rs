@@ -864,6 +864,79 @@ pub(super) fn update_git(
     prepare_git(&mut ctx, upstream, key, https, rebase)?.apply(&mut ctx)
 }
 
+pub(super) fn merge_git(
+    project: &Path,
+    upstream: &RefName,
+    author: &str,
+    message: &str,
+    key: &str,
+    https: &crate::git::GitHttpsOptions,
+) -> Result<SelectionReceipt> {
+    check_key(key)?;
+    history::validate_authoring(author, message)?;
+    let mut ctx = Context::open(project)?;
+    if let Some(prior) = ctx.repo.selection_receipt(key)? {
+        if let Operation::GitMergeHere {
+            upstream: observed,
+            parent,
+            ..
+        } = &prior.operation
+            && observed == upstream
+            && history::authoring_matches(
+                &ctx.repo.connection,
+                &prior,
+                author,
+                message,
+                Authoring::Merge { parent: *parent },
+            )?
+        {
+            return Ok(prior);
+        }
+        return Err(Error::RequestKeyReuse(key.to_owned()));
+    }
+    prepare_git_merge(&mut ctx, upstream, author, message, key, https)?.apply(&mut ctx)
+}
+
+fn prepare_git_merge(
+    ctx: &mut Context,
+    upstream: &RefName,
+    author: &str,
+    message: &str,
+    key: &str,
+    https: &crate::git::GitHttpsOptions,
+) -> Result<Prepared> {
+    require_no_pending(&ctx.repo.connection, Some(ctx.repo.worktree))?;
+    let (from, target, observed) = git_update::read_basis(&ctx.repo, upstream)?;
+    let ((tip, raw), root) = git_update::prepare_merge(
+        &ctx.repo,
+        from,
+        switch_revision(from)?,
+        &observed,
+        https,
+        author,
+        message,
+    )?;
+    let engine = ctx.repo.load_roots([from.root, root])?;
+    let records = ctx.repo.prepare_objects(BTreeMap::from([(tip, raw)]))?;
+    prepare_move(
+        ctx,
+        key,
+        MoveSpec {
+            from,
+            to: next(from, tip, root)?,
+            previous: Some(target.clone()),
+            target,
+            upstream: Some((upstream.clone(), observed.tip)),
+            preparation: None,
+        },
+        Admission::Authored {
+            history: MoveHistory::Merge(observed.tip.revision),
+            engine,
+            records,
+        },
+    )
+}
+
 pub(super) fn draft_git_rebase(
     project: &Path,
     upstream: &RefName,
@@ -1471,6 +1544,12 @@ impl Plan {
             return Err(Error::RequestKeyReuse(self.key.clone()));
         }
         install(&tx)?;
+        if self.merge_parent.is_some() {
+            self.verify_merge(
+                &tx,
+                &history::read_revision(&tx, switch_revision(self.to)?)?,
+            )?;
+        }
         self.verify_replay(&tx)?;
         self.verify_shelf(&tx)?;
         self.verify_change(&tx)?;

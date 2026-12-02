@@ -633,6 +633,7 @@ pub(super) fn undo_selection(
         Operation::BranchAdvance { .. }
             | Operation::BranchMerge { .. }
             | Operation::BranchPick { .. }
+            | Operation::GitMergeHere { .. }
     ) {
         return Err(invalid(
             "undo cannot reverse a workspace advance, merge or cherry-pick",

@@ -2824,6 +2824,7 @@ fn peer_fast_forward_updates_the_editors_existing_folder_and_replays_offline() {
                 "--upstream",
                 "origin/main",
                 "--merge",
+                "--rebase",
             ],
         ),
         "--to",
@@ -3921,27 +3922,107 @@ fn git_update_merges_a_peers_advance_without_rewriting_native_history() {
     git(&peer, &["pull", "--ff-only"], b"");
     assert_eq!(fs::read(peer.join("peer-file")).unwrap(), b"peer edit\n");
 
-    // A previous native merge is not a special boundary on the next round.
-    let advanced = peer_advance("next-file", b"second peer edit\n");
+    // A Git teammate lands a real merge. Its parents are not a linear
+    // continuation; integrate that exact tree without closing the editor.
+    let shared = tip();
+    git(&peer, &["branch", "side"], b"");
+    peer_advance("next-file", b"second peer edit\n");
+    git(&peer, &["switch", "side"], b"");
+    fs::write(peer.join("feature"), b"side branch edit\n").unwrap();
+    git(&peer, &["add", "feature"], b"");
+    let identity = ["-c", "user.name=Peer", "-c", "user.email=peer@example.test"];
+    git(
+        &peer,
+        &[&identity[..], &["commit", "-m", "Side branch"]].concat(),
+        b"",
+    );
+    git(&peer, &["switch", "main"], b"");
+    git(
+        &peer,
+        &[
+            &identity[..],
+            &["merge", "--no-ff", "-m", "Peer merge", "side"],
+        ]
+        .concat(),
+        b"",
+    );
+    git(&peer, &["push", "origin", "main"], b"");
+    let advanced = tip();
     let anchor = fetch(&next);
-    let third = root.join("third");
-    success(update(
-        &next,
-        &third,
-        "second-round",
-        &["--merge", "-m", "Preserve both histories"],
-    ));
-    let third_repo = Repository::open(&third).unwrap();
-    let revision = third_repo
-        .revision(third_repo.status().unwrap().revision.unwrap())
-        .unwrap();
-    assert_eq!(revision.parents, [merged, anchor]);
-    assert_eq!(revision.message, "Preserve both histories");
+    let key = "local-00000000000000000000000000000001";
+    let here = |offline: bool, options: &[&str]| {
+        let mut command = cli_command(
+            &next,
+            &[
+                "--experimental",
+                "git",
+                "update",
+                "--upstream",
+                "origin/main",
+                "--request-key",
+                key,
+                "--author",
+                who,
+            ],
+        );
+        if offline {
+            command.env("PATH", "");
+        }
+        command.args(options).output().unwrap()
+    };
+    let editor = fs::metadata(&next).unwrap().ino();
+    let prior = next_repo.branch_context().unwrap();
+    let inventory = counts(&native);
+    fs::write(next.join("note"), b"unrelated live bytes").unwrap();
+    fs::write(next.join("feature"), b"overlapping new file").unwrap();
+    let choice = ["--merge", "-m", "Preserve both histories"];
+    refuses(here(false, &choice), "occupied path");
+    assert_eq!(next_repo.branch_context().unwrap(), prior);
+    assert_eq!(counts(&native), inventory);
     assert_eq!(
-        fs::read(third.join("next-file")).unwrap(),
+        fs::read(next.join("feature")).unwrap(),
+        b"overlapping new file"
+    );
+    fs::remove_file(next.join("feature")).unwrap();
+    let output = success(here(false, &choice));
+    let final_revision = next_repo.status().unwrap().revision.unwrap();
+    let revision = repo.revision(final_revision).unwrap();
+    assert_eq!(revision.parents, [merged, anchor]);
+    assert_eq!(revision.root, repo.revision(anchor).unwrap().root);
+    assert_eq!(revision.message, "Preserve both histories");
+    assert_eq!(fs::metadata(&next).unwrap().ino(), editor);
+    assert_eq!(
+        fs::read(next.join("note")).unwrap(),
+        b"unrelated live bytes"
+    );
+    assert_eq!(
+        fs::read(next.join("feature")).unwrap(),
+        b"side branch edit\n"
+    );
+    assert_eq!(
+        fs::read(next.join("next-file")).unwrap(),
         b"second peer edit\n"
     );
     assert_eq!(tip(), advanced);
+    assert!(output.contains("operation=git-merge-here branch=main upstream=origin/main"));
+    assert!(output.contains(&format!("merge-parent={anchor}")));
+    fs::rename(&f.git, &parked).unwrap();
+    assert_eq!(success(here(true, &choice)), output);
+    refuses(
+        here(true, &["--merge", "-m", "Different"]),
+        "request key reused",
+    );
+    fs::rename(&parked, &f.git).unwrap();
+    publish(&next);
+    assert_eq!(
+        text(git(&f.git, &["rev-parse", "refs/heads/main^1"], b"")),
+        shared
+    );
+    assert_eq!(
+        text(git(&f.git, &["rev-parse", "refs/heads/main^2"], b"")),
+        advanced
+    );
+    git(&f.git, &["fsck", "--strict"], b"");
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -812,7 +812,7 @@ fn prepare_advance(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn prepare_merge(
+pub(super) fn prepare_merge(
     repo: &Repository,
     from: Selection,
     previous: Id,
@@ -821,14 +821,16 @@ fn prepare_merge(
     author: &str,
     message: &str,
 ) -> Result<((Id, Vec<u8>), Id)> {
-    if repo.git_origin(previous)?.is_some() {
+    let before = repo.revision(previous)?;
+    if before.git_origin.is_some() && before.parents.is_empty() {
         return Err(invalid("head is an imported Git snapshot; omit --merge"));
     }
     let ((revision, bytes), root) = prepare_integration(repo, from, observed, author, message)?;
     // Preflight the actual merge, including both histories and the new
     // metadata, without writing Git objects or updating export mappings.
     let scratch = crate::git::StagedGit::init()?;
-    let projected = repo.plan_git_export(
+    let mut previous_projection = None;
+    repo.plan_git_export(
         &scratch.store,
         revision,
         |id| {
@@ -839,19 +841,24 @@ fn prepare_merge(
             }
         },
         |parents| {
-            if parents == [observed.commit, observed.commit] {
+            let [old, incoming] = parents else {
+                return Err(invalid("Git integration requires two projected parents"));
+            };
+            if *incoming != observed.commit {
+                return Err(invalid(
+                    "Git integration projection does not match the observed tip",
+                ));
+            }
+            if old == incoming {
                 return Err(invalid(
                     "upstream already matches the branch head; fetch first to see newer commits",
                 ));
             }
+            previous_projection = Some(*old);
             Ok(())
         },
     )?;
-    let old = projected
-        .translations
-        .get(&previous)
-        .copied()
-        .ok_or_else(|| invalid("git update --merge requires a native head"))?;
+    let old = previous_projection.ok_or_else(|| invalid("missing Git integration projection"))?;
     crate::git::verify_upstream_advance(&observed.upstream, old, observed.commit, &[], https)?;
     Ok(((revision, bytes), root))
 }

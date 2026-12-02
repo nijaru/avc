@@ -661,6 +661,25 @@ impl Repository {
         )
     }
 
+    /// Merge an exact observed Git snapshot that already contains the branch's
+    /// verified Git projection, retaining the authored head and staying here.
+    pub fn merge_git_here(
+        project: &Path,
+        upstream: &RefName,
+        author: &str,
+        message: &str,
+        key: &str,
+        https: &crate::git::GitHttpsOptions,
+    ) -> Result<SelectionReceipt> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::merge_git(project, upstream, author, message, key, https);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (project, upstream, author, message, key, https);
+            Err(invalid("same-directory Git merge requires Linux or macOS"))
+        }
+    }
+
     /// Advance the attached branch to the exact verified upstream snapshot in
     /// this physical directory, retaining every displaced entry in escrow.
     pub fn advance_git_here(
@@ -883,7 +902,7 @@ impl Plan {
             {
                 let matches_origin: bool = connection.query_row(
                     "SELECT EXISTS(SELECT 1 FROM operations r JOIN git_origins o ON o.revision = ?4 AND o.commit_oid = r.git_commit WHERE r.ref_name = ?1 AND r.after_ref_generation = ?2 AND r.after_ref_revision = ?3 AND r.kind IN ('track-git', 'refresh-git'))",
-                    params![name, n, pin.as_slice(), if replay.is_some() { &pin } else { &after }.as_slice()],
+                    params![name, n, pin.as_slice(), if replay.is_some() || merge_parent.is_some() { &pin } else { &after }.as_slice()],
                     |row| row.get(0),
                 )?;
                 if !matches_origin {
@@ -911,18 +930,6 @@ impl Plan {
             .map(|raw| Id::from_bytes(raw))
             .transpose()?;
         let after_revision = history::read_revision(connection, after)?;
-        if let Some(parent) = merge_parent
-            && (upstream.is_some()
-                || previous.as_ref() != Some(&target)
-                || before == parent
-                || before == after
-                || after_revision.parents != [before, parent]
-                || after_revision.git_origin.is_some())
-        {
-            return Err(invalid(
-                "workspace merge does not match its ordered parents",
-            ));
-        }
         let live_basis = history::read_revision(connection, before)?.root;
         let before_root = Id::from_bytes(&before_root)?;
         let replay = replay
@@ -979,10 +986,38 @@ impl Plan {
                 "workspace move has a different saved and authored basis",
             ));
         }
+        plan.verify_merge(connection, &after_revision)?;
         plan.verify_replay(connection)?;
         plan.verify_shelf(connection)?;
         plan.verify_change(connection)?;
         Ok((plan, state))
+    }
+
+    fn verify_merge(&self, connection: &Connection, after: &crate::Revision) -> Result<()> {
+        let Some(parent) = self.merge_parent else {
+            return Ok(());
+        };
+        let before = switch_revision(self.from)?;
+        if self.switches_attachment()
+            || parent == before
+            || self.from.revision == self.to.revision
+            || after.parents != [before, parent]
+            || after.git_origin.is_some()
+        {
+            return Err(invalid(
+                "workspace merge does not match its ordered parents",
+            ));
+        }
+        if let Some((_, pin)) = &self.upstream
+            && (pin.revision != parent
+                || self.preparation.is_some()
+                || history::read_revision(connection, parent)?.root != self.to.root)
+        {
+            return Err(invalid(
+                "workspace Git merge must keep the exact observed source",
+            ));
+        }
+        Ok(())
     }
 
     fn verify_draft(&self, connection: &Connection, draft: &SelectionReceipt) -> Result<()> {
@@ -1192,6 +1227,12 @@ impl Plan {
                     onto: scope.onto(),
                     rewrites: scope.rewrites().to_vec(),
                 }),
+            },
+            Some((name, pin)) if let Some(parent) = self.merge_parent => Operation::GitMergeHere {
+                branch: self.target.clone(),
+                upstream: name.clone(),
+                generation: pin.generation,
+                parent,
             },
             Some((name, pin)) => Operation::GitAdvanceHere {
                 branch: self.target.clone(),

@@ -1,5 +1,7 @@
 //! Move a branch into a newly materialized worktree at a pinned Git advance.
 use super::*;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::git::GitHistorySource;
 
 // Bounds both the native range walk and the remote ancestry probes.
 use restack::{MAX_WORKSPACE_REPLAY as MAX_REPLAY, MAX_WORKSPACE_SCOPE as MAX_REPLAY_SCOPE};
@@ -276,10 +278,11 @@ impl<'a> PreparedUpdate<'a> {
         let previous = from
             .revision
             .ok_or_else(|| invalid("git update requires an authored revision"))?;
+        let source = GitHistorySource::fresh(https);
         let (revision, root, scope, objects) = match mode {
             GitUpdateMode::Merge { author, message } => {
                 let PreparedIntegration { object, root } =
-                    prepare_merge(repo, from, &observed, https, author, message)?;
+                    prepare_merge(repo, from, &observed, source, author, message)?;
                 let mut objects = StagedObjects::default();
                 objects.stage(&repo.connection, object.0, &object.1)?;
                 (object.0, root, None, objects)
@@ -295,7 +298,7 @@ impl<'a> PreparedUpdate<'a> {
                 )
             }
             GitUpdateMode::Rebase => {
-                let (onto, _, base) = prepare_advance(repo, previous, &observed, https, true)?;
+                let (onto, _, base) = prepare_advance(repo, previous, &observed, source, true)?;
                 let prepared = repo.prepare_restack(previous, base, onto, true, None)?;
                 (
                     prepared.tip,
@@ -305,7 +308,8 @@ impl<'a> PreparedUpdate<'a> {
                 )
             }
             GitUpdateMode::Advance => {
-                let (revision, root, _) = prepare_advance(repo, previous, &observed, https, false)?;
+                let (revision, root, _) =
+                    prepare_advance(repo, previous, &observed, source, false)?;
                 (revision, root, None, StagedObjects::default())
             }
         };
@@ -489,7 +493,7 @@ pub(super) fn prepare_advance_here(
     repo: &Repository,
     previous: Id,
     observed: &TrackedGit,
-    https: &crate::git::GitHttpsOptions,
+    source: GitHistorySource<'_>,
 ) -> Result<Option<AdvanceHere>> {
     let before = repo.revision(previous)?;
     if before.git_origin.is_some()
@@ -505,7 +509,7 @@ pub(super) fn prepare_advance_here(
     }
     // Keep the existing snapshot-only fast-forward for zero-parent anchors.
     if before.git_origin.is_some() && before.parents.is_empty() {
-        let (revision, root, _) = prepare_advance(repo, previous, observed, https, false)?;
+        let (revision, root, _) = prepare_advance(repo, previous, observed, source, false)?;
         return Ok(Some(AdvanceHere {
             revision,
             root,
@@ -514,7 +518,7 @@ pub(super) fn prepare_advance_here(
         }));
     }
     let (root, original) = checked_observation(repo, observed)?;
-    crate::git::with_upstream_store(&observed.upstream, observed.commit, https, |store| {
+    source.with_store(&observed.upstream, observed.commit, |store| {
         // Never infer the projection from a trailer, cache, or branch mapping.
         let base = repo.prepare_git_export(store, previous)?.commit;
         if base == original.oid {
@@ -660,9 +664,9 @@ pub(super) fn prepare_rebase_here(
     repo: &Repository,
     previous: Id,
     observed: &TrackedGit,
-    https: &crate::git::GitHttpsOptions,
+    source: GitHistorySource<'_>,
 ) -> Result<PreparedReplayHere> {
-    with_projected_replay_base(repo, previous, observed, https, |store, shared| {
+    with_projected_replay_base(repo, previous, observed, source, |store, shared| {
         shared.require_divergence(previous)?;
         replay_here(repo, previous, observed, store, shared)
     })
@@ -680,15 +684,15 @@ pub(super) fn prepare_pull_replay_here(
     repo: &Repository,
     previous: Id,
     observed: &TrackedGit,
-    https: &crate::git::GitHttpsOptions,
+    source: GitHistorySource<'_>,
 ) -> Result<Option<GitPullUpdate>> {
     let head = repo.revision(previous)?;
     if head.git_origin.is_some() && head.parents.is_empty() {
         return Ok(
-            prepare_advance_here(repo, previous, observed, https)?.map(GitPullUpdate::Advance)
+            prepare_advance_here(repo, previous, observed, source)?.map(GitPullUpdate::Advance)
         );
     }
-    with_projected_replay_base(repo, previous, observed, https, |store, shared| {
+    with_projected_replay_base(repo, previous, observed, source, |store, shared| {
         if shared.projected == observed.commit {
             // No unpublished revision needs to be replayed on an older tip.
             return Ok(None);
@@ -750,19 +754,25 @@ pub(super) fn with_replay_base<T>(
         Option<crate::git::GitOid>,
     ) -> Result<T>,
 ) -> Result<T> {
-    with_projected_replay_base(repo, previous, observed, https, |store, shared| {
-        shared.require_divergence(previous)?;
-        let base = shared.base;
-        let start = shared.stage(repo, store, observed)?;
-        run(
-            store,
-            base,
-            start.onto,
-            start.objects,
-            start.origins,
-            start.projected_base,
-        )
-    })
+    with_projected_replay_base(
+        repo,
+        previous,
+        observed,
+        GitHistorySource::fresh(https),
+        |store, shared| {
+            shared.require_divergence(previous)?;
+            let base = shared.base;
+            let start = shared.stage(repo, store, observed)?;
+            run(
+                store,
+                base,
+                start.onto,
+                start.objects,
+                start.origins,
+                start.projected_base,
+            )
+        },
+    )
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -837,11 +847,11 @@ fn with_projected_replay_base<T>(
     repo: &Repository,
     previous: Id,
     observed: &TrackedGit,
-    https: &crate::git::GitHttpsOptions,
+    source: GitHistorySource<'_>,
     run: impl FnOnce(&crate::git::GitStore, ProjectedReplayBase) -> Result<T>,
 ) -> Result<T> {
     let (root, original) = checked_observation(repo, observed)?;
-    crate::git::with_upstream_store(&observed.upstream, observed.commit, https, |store| {
+    source.with_store(&observed.upstream, observed.commit, |store| {
         let exported = repo.prepare_git_export(store, previous)?;
         let (base, projected, anchor) = if exported.commit == original.oid {
             // The exact projection already equals the pinned, checked tip.
@@ -910,7 +920,7 @@ fn prepare_advance(
     repo: &Repository,
     previous: Id,
     observed: &TrackedGit,
-    https: &crate::git::GitHttpsOptions,
+    source: GitHistorySource<'_>,
     rebase: bool,
 ) -> Result<(Id, Id, Id)> {
     let (base, old) = find_base(repo, previous, rebase)?;
@@ -956,7 +966,7 @@ fn prepare_advance(
     } else {
         Vec::new()
     };
-    crate::git::verify_upstream_advance(&observed.upstream, old.commit, new.commit, &local, https)?;
+    source.verify_advance(&observed.upstream, old.commit, new.commit, &local)?;
     Ok((revision, target, base))
 }
 
@@ -971,7 +981,7 @@ pub(super) fn prepare_merge(
     repo: &Repository,
     from: Selection,
     observed: &TrackedGit,
-    https: &crate::git::GitHttpsOptions,
+    source: GitHistorySource<'_>,
     author: &str,
     message: &str,
 ) -> Result<PreparedIntegration> {
@@ -979,7 +989,7 @@ pub(super) fn prepare_merge(
     if is_snapshot_anchor(repo, previous)? {
         return Err(invalid("head is an imported Git snapshot; omit --merge"));
     }
-    plan_integration(repo, from, observed, https, author, message, false)?.ok_or_else(|| {
+    plan_integration(repo, from, observed, source, author, message, false)?.ok_or_else(|| {
         invalid("upstream already matches the branch head; fetch first to see newer commits")
     })
 }
@@ -989,7 +999,7 @@ pub(super) fn prepare_pull_merge(
     repo: &Repository,
     from: Selection,
     observed: &TrackedGit,
-    https: &crate::git::GitHttpsOptions,
+    source: GitHistorySource<'_>,
     author: &str,
     message: &str,
 ) -> Result<Option<GitPullUpdate>> {
@@ -998,11 +1008,11 @@ pub(super) fn prepare_pull_merge(
     let previous = merge_head(from)?;
     if is_snapshot_anchor(repo, previous)? {
         return Ok(
-            prepare_advance_here(repo, previous, observed, https)?.map(GitPullUpdate::Advance)
+            prepare_advance_here(repo, previous, observed, source)?.map(GitPullUpdate::Advance)
         );
     }
     Ok(
-        plan_integration(repo, from, observed, https, author, message, true)?
+        plan_integration(repo, from, observed, source, author, message, true)?
             .map(GitPullUpdate::Merge),
     )
 }
@@ -1024,7 +1034,7 @@ fn plan_integration(
     repo: &Repository,
     from: Selection,
     observed: &TrackedGit,
-    https: &crate::git::GitHttpsOptions,
+    source: GitHistorySource<'_>,
     author: &str,
     message: &str,
     allow_contained: bool,
@@ -1062,12 +1072,10 @@ fn plan_integration(
     }
     drop(projected);
     let old = previous_projection.ok_or_else(|| invalid("missing Git integration projection"))?;
-    let contains_head = crate::git::inspect_upstream_ancestry(
-        &observed.upstream,
-        observed.commit,
-        https,
-        |ancestry| Ok(ancestry.contains(&old)),
-    )?;
+    let contains_head =
+        source.inspect_ancestry(&observed.upstream, observed.commit, |ancestry| {
+            Ok(ancestry.contains(&old))
+        })?;
     if !contains_head {
         // Check only exact owning reachability, never tree equality or a
         // presumed relationship to opaque parents. Both closures and Git
@@ -1137,10 +1145,9 @@ fn prepare_mixed_update(
     let translated = repo
         .prepare_git_export(&scratch.store, previous)?
         .translations;
-    let base = crate::git::inspect_upstream_ancestry(
+    let base = GitHistorySource::fresh(https).inspect_ancestry(
         &observed.upstream,
         observed.commit,
-        https,
         |ancestry| shared_native_base(repo, previous, &translated, ancestry, observed.commit),
     )?;
     drop(translated);

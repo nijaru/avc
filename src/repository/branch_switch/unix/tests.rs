@@ -130,7 +130,7 @@ fn switch_child() {
             &mut ctx,
             &name,
             DRAFT,
-            &crate::git::GitHttpsOptions::default(),
+            GitHistorySource::fresh(&crate::git::GitHttpsOptions::default()),
             GitHere::Merge {
                 author: "Native <native@example.test>",
                 message: "Keep both histories",

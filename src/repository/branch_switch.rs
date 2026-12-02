@@ -268,6 +268,8 @@ pub struct GitPullObservation {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     basis: BranchAdvanceBasis,
     receipt: RefReceipt,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    snapshot: Option<crate::git::GitSnapshot>,
 }
 
 impl GitPullObservation {

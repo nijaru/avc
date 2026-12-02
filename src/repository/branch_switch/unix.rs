@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     capture::workspace::{Binding, DeltaBudget, Destination, Identity, Stage, Workspace},
     engine::Difference,
+    git::GitHistorySource,
 };
 use std::fmt::Write as _;
 
@@ -997,8 +998,12 @@ pub(super) fn fetch_git_for_pull(
         (basis, ctx.repo)
     };
     switch_revision(basis.from)?;
-    let receipt = repo.observe_git_upstream(upstream, key, https)?;
-    Ok(GitPullObservation { basis, receipt })
+    let (receipt, snapshot) = repo.observe_git_with_snapshot(upstream, key, https)?;
+    Ok(GitPullObservation {
+        basis,
+        receipt,
+        snapshot,
+    })
 }
 
 pub(super) fn apply_git_pull(
@@ -1011,7 +1016,12 @@ pub(super) fn apply_git_pull(
     check_key(key)?;
     let mut ctx = Context::open(project)?;
     require_no_pending(&ctx.repo.connection, Some(ctx.repo.worktree))?;
-    let GitPullObservation { basis, receipt } = observation;
+    let GitPullObservation {
+        basis,
+        receipt,
+        snapshot,
+    } = observation;
+    let source = GitHistorySource::for_observation(https, snapshot.as_ref());
     let read = |ctx: &Context| {
         let (from, target, observed) = git_update::read_basis(&ctx.repo, &receipt.name)?;
         require_pull_basis(ctx, &basis, from, Some(&target))?;
@@ -1028,7 +1038,7 @@ pub(super) fn apply_git_pull(
         Ok((from, target, observed))
     };
     let pinned = read(&ctx)?;
-    match prepare_git_for_basis(&mut ctx, &receipt.name, key, https, mode, pinned)? {
+    match prepare_git_for_basis(&mut ctx, &receipt.name, key, source, mode, pinned)? {
         Some(prepared) => prepared.apply(&mut ctx).map(Some),
         None => {
             read(&ctx)?;
@@ -1109,7 +1119,7 @@ pub(super) fn merge_git(
         &mut ctx,
         upstream,
         key,
-        https,
+        GitHistorySource::fresh(https),
         GitHere::Merge { author, message },
         basis,
     )?
@@ -1350,7 +1360,7 @@ fn prepare_git(
     } else {
         GitHere::Advance
     };
-    prepare_git_for_basis(ctx, upstream, key, https, mode, basis)?.ok_or_else(|| invalid(
+    prepare_git_for_basis(ctx, upstream, key, GitHistorySource::fresh(https), mode, basis)?.ok_or_else(|| invalid(
         "branch is already based on the observed Git snapshot; fetch first to see newer commits",
     ))
 }
@@ -1367,7 +1377,7 @@ fn prepare_git_for_basis(
     ctx: &mut Context,
     upstream: &RefName,
     key: &str,
-    https: &crate::git::GitHttpsOptions,
+    source: GitHistorySource<'_>,
     mode: GitHere<'_>,
     (from, target, observed): (Selection, BranchName, TrackedGit),
 ) -> Result<Option<Prepared>> {
@@ -1375,19 +1385,19 @@ fn prepare_git_for_basis(
     let previous = switch_revision(from)?;
     let update = match mode {
         GitHere::Advance => {
-            git_update::prepare_advance_here(&ctx.repo, previous, &observed, https)?.map(Advance)
+            git_update::prepare_advance_here(&ctx.repo, previous, &observed, source)?.map(Advance)
         }
         GitHere::Replay => Some(Replay(git_update::prepare_rebase_here(
-            &ctx.repo, previous, &observed, https,
+            &ctx.repo, previous, &observed, source,
         )?)),
         GitHere::PullReplay => {
-            git_update::prepare_pull_replay_here(&ctx.repo, previous, &observed, https)?
+            git_update::prepare_pull_replay_here(&ctx.repo, previous, &observed, source)?
         }
         GitHere::Merge { author, message } => Some(Merge(git_update::prepare_merge(
-            &ctx.repo, from, &observed, https, author, message,
+            &ctx.repo, from, &observed, source, author, message,
         )?)),
         GitHere::PullMerge { author, message } => {
-            git_update::prepare_pull_merge(&ctx.repo, from, &observed, https, author, message)?
+            git_update::prepare_pull_merge(&ctx.repo, from, &observed, source, author, message)?
         }
     };
     let (revision, root, admission) = match update {

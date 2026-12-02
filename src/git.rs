@@ -37,12 +37,12 @@ pub use foreign::edit::{ForeignCandidate, ForeignChange, ForeignCommitMetadata, 
 pub use foreign::publish::push_foreign;
 pub use foreign::{ForeignView, GitTreeListing, GitUnavailable};
 mod push;
-pub(crate) use push::{BarePush, BareTag};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use push::{inspect_upstream_ancestry, verify_upstream_advance, with_upstream_store};
+pub(crate) use push::GitHistorySource;
+pub(crate) use push::{BarePush, BareTag};
 mod remote;
 pub use remote::{GitHttpsOptions, GitUpstream};
-pub(crate) use remote::{StagedGit, StagedHttpsPush};
+pub(crate) use remote::{GitSnapshot, StagedGit, StagedHttpsPush};
 mod plan;
 use plan::PlannedObjects;
 mod syntax;

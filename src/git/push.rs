@@ -297,59 +297,83 @@ impl BarePush {
     }
 }
 
-/// Prove ancestry without installing objects in or writing refs to the peer.
+/// Read ancestry without installing objects in or writing refs to the peer.
+/// A pull can fill in the history of its own earlier verified shallow fetch.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn verify_upstream_advance(
-    upstream: &GitUpstream,
-    previous: GitOid,
-    next: GitOid,
-    replayed: &[GitOid],
-    https: &super::GitHttpsOptions,
-) -> Result<()> {
-    inspect_upstream_ancestry(upstream, next, https, |ancestry| {
-        if previous == next || !ancestry.contains(&previous) {
-            return Err(invalid(
-                "observed tip is not a proven fast-forward of the branch's Git base",
-            ));
-        }
-        if replayed.iter().any(|oid| ancestry.contains(oid)) {
-            return Err(invalid(
-                "observed upstream already contains a local commit; git update will not replay it or drop its native history",
-            ));
-        }
-        Ok(())
-    })
+#[derive(Clone, Copy)]
+pub(crate) struct GitHistorySource<'a> {
+    https: &'a super::GitHttpsOptions,
+    snapshot: Option<&'a super::GitSnapshot>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn inspect_upstream_ancestry<T>(
-    upstream: &GitUpstream,
-    next: GitOid,
-    https: &super::GitHttpsOptions,
-    evaluate: impl FnOnce(&std::collections::BTreeSet<GitOid>) -> Result<T>,
-) -> Result<T> {
-    with_upstream_store(upstream, next, https, |store| {
-        let ancestry = store.verified_ancestry(next)?;
-        let accepted = evaluate(&ancestry)?;
-        // Hashing the parent walk does not check the availability of trees
-        // and blobs. Also prove connectivity before exposing the result.
-        store.connected(next)?;
-        Ok(accepted)
-    })
-}
+impl<'a> GitHistorySource<'a> {
+    pub(crate) fn fresh(https: &'a super::GitHttpsOptions) -> Self {
+        Self {
+            https,
+            snapshot: None,
+        }
+    }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn with_upstream_store<T>(
-    upstream: &GitUpstream,
-    next: GitOid,
-    https: &super::GitHttpsOptions,
-    inspect: impl FnOnce(&GitStore) -> Result<T>,
-) -> Result<T> {
-    if upstream.is_https() {
-        let staged = StagedGit::fetch(upstream, next, https, true)?;
-        inspect(&staged.store)
-    } else {
-        if !https.is_empty() {
+    pub(crate) fn for_observation(
+        https: &'a super::GitHttpsOptions,
+        snapshot: Option<&'a super::GitSnapshot>,
+    ) -> Self {
+        Self { https, snapshot }
+    }
+
+    pub(crate) fn verify_advance(
+        self,
+        upstream: &GitUpstream,
+        previous: GitOid,
+        next: GitOid,
+        replayed: &[GitOid],
+    ) -> Result<()> {
+        self.inspect_ancestry(upstream, next, |ancestry| {
+            if previous == next || !ancestry.contains(&previous) {
+                return Err(invalid(
+                    "observed tip is not a proven fast-forward of the branch's Git base",
+                ));
+            }
+            if replayed.iter().any(|oid| ancestry.contains(oid)) {
+                return Err(invalid(
+                    "observed upstream already contains a local commit; git update will not replay it or drop its native history",
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn inspect_ancestry<T>(
+        self,
+        upstream: &GitUpstream,
+        next: GitOid,
+        evaluate: impl FnOnce(&std::collections::BTreeSet<GitOid>) -> Result<T>,
+    ) -> Result<T> {
+        self.with_store(upstream, next, |store| {
+            let ancestry = store.verified_ancestry(next)?;
+            let accepted = evaluate(&ancestry)?;
+            // Hashing the parent walk does not check the availability of trees
+            // and blobs. Also prove connectivity before exposing the result.
+            store.connected(next)?;
+            Ok(accepted)
+        })
+    }
+
+    pub(crate) fn with_store<T>(
+        self,
+        upstream: &GitUpstream,
+        next: GitOid,
+        inspect: impl FnOnce(&GitStore) -> Result<T>,
+    ) -> Result<T> {
+        if let Some(snapshot) = self.snapshot {
+            return inspect(snapshot.deepen(upstream, next, self.https)?);
+        }
+        if upstream.is_https() {
+            let staged = StagedGit::fetch(upstream, next, self.https, true)?;
+            return inspect(&staged.store);
+        }
+        if !self.https.is_empty() {
             return Err(invalid(
                 "HTTPS options cannot be used with a local Git endpoint",
             ));

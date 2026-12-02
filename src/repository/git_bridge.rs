@@ -265,6 +265,16 @@ impl Repository {
         request_key: &str,
         https: &GitHttpsOptions,
     ) -> Result<RefReceipt> {
+        let (receipt, _) = self.observe_git_with_snapshot(name, request_key, https)?;
+        Ok(receipt)
+    }
+
+    pub(super) fn observe_git_with_snapshot(
+        &mut self,
+        name: &RefName,
+        request_key: &str,
+        https: &GitHttpsOptions,
+    ) -> Result<(RefReceipt, Option<crate::git::GitSnapshot>)> {
         self.ensure_idle()?;
         check_request_key(request_key)?;
         if self.receipt(request_key)?.is_some() {
@@ -273,14 +283,17 @@ impl Repository {
         let tracked = self
             .git_upstream(name)?
             .ok_or_else(|| Error::NotGitUpstream(name.clone()))?;
-        let (staged, commit) = StagedGit::fetch_snapshot(&tracked.upstream, https, false)?;
-        self.fetch_git_from(
+        let reuse = tracked.upstream.is_https();
+        let snapshot = crate::git::GitSnapshot::fetch(tracked.upstream, https)?;
+        let commit = snapshot.commit;
+        let receipt = self.fetch_git_from(
             name,
             tracked.tip.generation,
             request_key,
             RefOperation::RefreshGit { commit },
-            |repo| repo.prepare_git_anchor(&staged.store, commit),
-        )
+            |repo| repo.prepare_git_anchor(snapshot.store(), commit),
+        )?;
+        Ok((receipt, reuse.then_some(snapshot)))
     }
 
     fn fetch_git_from(

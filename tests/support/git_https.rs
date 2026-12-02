@@ -110,6 +110,14 @@ impl HttpsServer {
         self.controls.path().join("webdav-request").exists()
     }
 
+    pub fn upload_bytes(&self) -> Vec<usize> {
+        fs::read_to_string(self.controls.path().join("upload-bytes"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| line.parse().expect("fixture upload byte count"))
+            .collect()
+    }
+
     pub fn receives(&self) -> usize {
         fs::read_to_string(self.controls.path().join("receive-count"))
             .unwrap_or_default()

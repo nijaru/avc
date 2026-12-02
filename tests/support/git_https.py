@@ -141,6 +141,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 status = int(val.split()[0])
             else:
                 fields.append((name, val.strip()))
+        if url.path == "/foreign.git/git-upload-pack":
+            with (controls / "upload-bytes").open("a") as sizes:
+                sizes.write(f"{len(body)}\n")
         self.send_response(status)
         for name, val in fields:
             self.send_header(name, val)

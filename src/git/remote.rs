@@ -119,6 +119,45 @@ pub(crate) struct StagedGit {
     pub(crate) store: GitStore,
 }
 
+/// A verified smart fetch bound to the exact endpoint, branch and commit it
+/// observed. Only the operation that recorded it may carry it into pull.
+pub(crate) struct GitSnapshot {
+    staged: StagedGit,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    upstream: GitUpstream,
+    pub(crate) commit: GitOid,
+}
+
+impl GitSnapshot {
+    pub(crate) fn fetch(upstream: GitUpstream, https: &GitHttpsOptions) -> Result<Self> {
+        let (staged, commit) = StagedGit::fetch_snapshot(&upstream, https, false)?;
+        Ok(Self {
+            staged,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            upstream,
+            commit,
+        })
+    }
+
+    pub(crate) fn store(&self) -> &GitStore {
+        &self.staged.store
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn deepen(
+        &self,
+        upstream: &GitUpstream,
+        expected: GitOid,
+        https: &GitHttpsOptions,
+    ) -> Result<&GitStore> {
+        if &self.upstream != upstream || self.commit != expected {
+            return Err(invalid("Git snapshot does not match the pinned upstream"));
+        }
+        self.staged.deepen(upstream, expected, https)?;
+        Ok(self.store())
+    }
+}
+
 pub(crate) struct StagedHttpsPush {
     staged: StagedGit,
     exec: PathBuf,
@@ -170,17 +209,48 @@ impl StagedGit {
         https: &GitHttpsOptions,
         full_history: bool,
     ) -> Result<(Self, GitOid)> {
+        let staged = Self::init()?;
+        let actual = staged.fetch_branch(upstream, https, full_history)?;
+        Ok((staged, actual))
+    }
+
+    /// Fill in ancestry in the same private HTTPS staging store. The shallow
+    /// pack was already fetched with fsck; the next fetch negotiates against
+    /// its verified objects. Never return a different tip or a shallow graph.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn deepen(
+        &self,
+        upstream: &GitUpstream,
+        expected: GitOid,
+        https: &GitHttpsOptions,
+    ) -> Result<()> {
+        let actual = self.staged_tip()?;
+        if actual != expected {
+            return Err(Error::StaleGitTip { expected, actual });
+        }
+        let actual = self.fetch_branch(upstream, https, true)?;
+        if actual != expected {
+            return Err(Error::StaleGitTip { expected, actual });
+        }
+        Ok(())
+    }
+
+    fn fetch_branch(
+        &self,
+        upstream: &GitUpstream,
+        https: &GitHttpsOptions,
+        full_history: bool,
+    ) -> Result<GitOid> {
         let branch = upstream.branch();
         let (endpoint, protocol) = upstream.endpoint()?;
         if full_history && !upstream.is_https() {
             return Err(invalid("full-history transport staging requires HTTPS"));
         }
-        let staged = Self::init()?;
-        let store = &staged.store;
+        let store = &self.store;
         store
             .small(&["check-ref-format", branch], &[], 0)
             .map_err(|_| invalid("invalid Git branch name"))?;
-        let mut command = staged.transport_command(protocol, https)?;
+        let mut command = self.transport_command(protocol, https)?;
         if protocol == "file" {
             // For a depth-one snapshot on the same machine, searching for
             // deltas among current files and compressing harder can cost
@@ -227,26 +297,29 @@ impl StagedGit {
                 "Git transport failed; check endpoint, branch, access and SHA-1 support",
             ));
         }
-        let actual = store.small(
+        if full_history
+            && store.small(&["rev-parse", "--is-shallow-repository"], &[], 16)? != b"false\n"
+        {
+            return Err(invalid(
+                "Git HTTPS operation requires complete, non-shallow branch ancestry",
+            ));
+        }
+        self.staged_tip()
+    }
+
+    fn staged_tip(&self) -> Result<GitOid> {
+        let actual = self.store.small(
             &["rev-parse", "--verify", "--end-of-options", STAGED_REF],
             &[],
             41,
         )?;
-        let actual: GitOid = std::str::from_utf8(
+        std::str::from_utf8(
             actual
                 .strip_suffix(b"\n")
                 .ok_or_else(|| invalid("Git staging ref framing"))?,
         )
         .map_err(|_| invalid("Git staging ref is not a SHA-1 OID"))?
-        .parse()?;
-        if full_history
-            && store.small(&["rev-parse", "--is-shallow-repository"], &[], 16)? != b"false\n"
-        {
-            return Err(invalid(
-                "Git HTTPS publication requires complete, non-shallow branch ancestry",
-            ));
-        }
-        Ok((staged, actual))
+        .parse()
     }
 
     fn transport_command(&self, protocol: &str, https: &GitHttpsOptions) -> Result<Command> {

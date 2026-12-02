@@ -4760,6 +4760,130 @@ fn git_update_obtains_ancestry_over_authenticated_https_without_pushing() {
     assert_eq!(server.receives(), 1);
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn https_pull_reuses_the_verified_snapshot_and_rejects_a_tip_change_while_deepening() {
+    let f = Fixture::with_raw_name(false);
+    let root = f._temp.path().canonicalize().unwrap();
+    let native = root.join("https-editor");
+    let upstream: RefName = "origin/main".parse().unwrap();
+    let mut payload = vec![0; 1024 * 1024];
+    blake3::Hasher::new().finalize_xof().fill(&mut payload);
+    let oid = hash(&f.git, "blob", &payload);
+    let mut listing = f.listing;
+    listing.extend_from_slice(format!("100644 blob {oid}\tasset\0").as_bytes());
+    let tree = text(git(&f.git, &["mktree", "-z"], &listing));
+    let first = f.commit.to_string().replace("sha1:", "");
+    let step = |tree: &str, before: &str, description: &[u8]| {
+        let tip = hash(
+            &f.git,
+            "commit",
+            &commit_bytes(tree, Some(before), description),
+        );
+        git(
+            &f.git,
+            &["update-ref", "refs/heads/main", &tip, before],
+            b"",
+        );
+        tip
+    };
+    let base = step(&tree, &first, b"Base with an unchanged asset\n");
+    let server = https::HttpsServer::start(&root);
+    let ca = server.ca_file();
+    let auth = avc::git::GitHttpsOptions::basic(https::USER, https::TOKEN)
+        .unwrap()
+        .with_ca_file(ca.clone());
+    let run = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_avc"));
+        server.command(&mut cmd);
+        let out = cmd
+            .current_dir(&root)
+            .args([
+                "--experimental",
+                "git",
+                "--https-auth",
+                "--https-ca-file",
+                ca.to_str().unwrap(),
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!has_secret(&out.stdout) && !has_secret(&out.stderr));
+        success(out)
+    };
+    run(&[
+        "clone",
+        &server.url("foreign.git"),
+        native.to_str().unwrap(),
+        "--branch",
+        "main",
+    ]);
+    let repo = Repository::open(&native).unwrap();
+    let before = repo.branch_context().unwrap();
+    let inode = fs::metadata(&native).unwrap().ino();
+    fs::write(native.join("editor-note"), b"keep open and unchanged").unwrap();
+
+    let added = hash(&f.git, "blob", b"incoming peer bytes\n");
+    listing.extend_from_slice(format!("100644 blob {added}\tpeer-file\0").as_bytes());
+    let next_tree = text(git(&f.git, &["mktree", "-z"], &listing));
+    let next = step(&next_tree, &base, b"First peer advance\n");
+    let pinned =
+        Repository::fetch_git_for_pull(&native, &upstream, "https-deepen-first", &auth).unwrap();
+    let observation = pinned.receipt().after;
+    let latest = step(&next_tree, &next, b"Concurrent peer advance\n");
+    let key = "local-00000000000000000000000000000051";
+    let stale = Repository::advance_git_pull(&native, pinned, key, &auth).unwrap_err();
+    assert!(
+        matches!(stale, Error::StaleGitTip { expected, actual }
+        if expected == next.parse().unwrap() && actual == latest.parse().unwrap()),
+        "{stale}"
+    );
+    assert_eq!(repo.branch_context().unwrap(), before);
+    assert_eq!(
+        repo.git_upstream(&upstream).unwrap().unwrap().tip,
+        observation
+    );
+    assert!(repo.receipt(key).unwrap().is_none());
+    assert!(!native.join("peer-file").exists());
+
+    let start = server.upload_bytes().len();
+    let out = run(&[
+        "pull",
+        "--upstream",
+        "origin/main",
+        "--repository",
+        native.to_str().unwrap(),
+    ]);
+    assert!(out.contains("operation=git-advance-here"), "{out}");
+    let uploads = server.upload_bytes();
+    let sizes = &uploads[start..];
+    // Allow negotiation packets and compression variance, but not another
+    // copy of the unchanged, incompressible asset during the ancestry fetch.
+    assert!(
+        sizes.iter().filter(|&&n| n >= payload.len()).count() == 1,
+        "{sizes:?}"
+    );
+    assert!(
+        sizes.iter().sum::<usize>() < payload.len() + 256 * 1024,
+        "{sizes:?}"
+    );
+    let after = repo.status().unwrap();
+    let origin = repo.git_origin(after.revision.unwrap()).unwrap().unwrap();
+    assert_eq!(origin.commit, latest.parse().unwrap());
+    assert_eq!(fs::metadata(&native).unwrap().ino(), inode);
+    assert_eq!(fs::read(native.join("asset")).unwrap(), payload);
+    assert_eq!(
+        fs::read(native.join("peer-file")).unwrap(),
+        b"incoming peer bytes\n"
+    );
+    assert_eq!(
+        fs::read(native.join("editor-note")).unwrap(),
+        b"keep open and unchanged"
+    );
+    assert_eq!(server.receives(), 0);
+    assert!(!server.saw_webdav());
+}
+
 #[test]
 fn authenticated_https_push_enforces_server_lease_and_reconciles_lost_reply() {
     let f = Fixture::new();

@@ -165,4 +165,86 @@ fn revert_accepts_second_parent_ancestry_and_publishes_a_new_commit_without_git(
         fs::read(editor.join("flag")).unwrap(),
         b"different authored value\0"
     );
+
+    let inverse = tip.to_string();
+    let prep = "local-00000000000000000000000000000011";
+    let cancel_key = "local-00000000000000000000000000000012";
+    let prepare = |key| ["revert", "--prepare", &inverse, "--request-key", key];
+    let first = ok(&editor, &prepare(prep));
+    let saved = repo.status().unwrap();
+    assert_eq!(saved.revision, before_conflict.revision);
+    assert_ne!(saved.root, before_conflict.root);
+    assert_eq!(ok(&editor, &prepare(prep)), first);
+    assert_eq!(repo.status().unwrap(), saved);
+    assert!(first.contains("operation=revert-prepare"));
+    assert!(ok(&editor, &["status"]).contains(&format!("revert --finish {prep}")));
+    refuse(
+        &editor,
+        &["cherry-pick", "--cancel", prep],
+        "not the active cherry-pick preparation",
+    );
+    refuse(&editor, &["history", "undo"], "use revert --cancel");
+    let cancel = ["revert", "--cancel", prep, "--request-key", cancel_key];
+    let cancelled = ok(&editor, &cancel);
+    assert_eq!(ok(&editor, &cancel), cancelled);
+    assert!(cancelled.contains("operation=revert-cancel"));
+    assert_eq!(repo.status().unwrap().root, before_conflict.root);
+    assert_eq!(
+        fs::read(editor.join("flag")).unwrap(),
+        b"different authored value\0"
+    );
+
+    let prep = "local-00000000000000000000000000000013";
+    let applied_key = "local-00000000000000000000000000000014";
+    ok(&editor, &prepare(prep));
+    let finish = [
+        "revert",
+        "--finish",
+        prep,
+        "--author",
+        "Ada",
+        "-m",
+        "resolve inverse",
+        "--request-key",
+        applied_key,
+    ];
+    refuse(&editor, &finish, "still has unresolved conflicts");
+    assert!(Repository::pending_switch(&editor).unwrap().is_none());
+    let (draft, engine) = repo.load().unwrap();
+    let avc::Entry::Conflict(conflict) = engine.read(draft.root, &[b"flag".to_vec()]).unwrap()
+    else {
+        panic!("expected a saved conflict");
+    };
+    fs::write(temp.path().join("resolved"), b"reconciled value\0").unwrap();
+    ok(
+        &editor,
+        &[
+            "source",
+            "resolve",
+            "flag",
+            "--expect",
+            &conflict.to_string(),
+            "--file",
+            "../resolved",
+        ],
+    );
+    let applied = ok(&editor, &finish);
+    assert!(applied.contains(&format!("reverted={inverse} preparation={prep}")));
+    assert_eq!(ok(&editor, &finish), applied);
+    let (success, text) = run_revert(tip, applied_key, "resolve inverse");
+    assert!(!success && text.contains("request key"), "{text}");
+    assert!(!ok(&editor, &["status"]).contains("is prepared"));
+    let after = repo.status().unwrap();
+    assert_eq!(
+        repo.revision(after.revision.unwrap()).unwrap().parents,
+        [before_conflict.revision.unwrap()]
+    );
+    assert_eq!(
+        fs::read(editor.join("flag")).unwrap(),
+        b"reconciled value\0"
+    );
+    assert_eq!(
+        fs::read(editor.join("local")).unwrap(),
+        b"unrelated dirty local"
+    );
 }

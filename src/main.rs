@@ -74,8 +74,10 @@ enum Command {
     /// Rewrite the selected tip using selected source, preserving ChangeId and parents.
     Amend(Amend),
     Merge(NativeMerge),
-    CherryPick(CherryPick),
-    Revert(Revert),
+    /// Apply one exact native change as a new commit in this editor folder.
+    CherryPick(SingleChange),
+    /// Reverse one exact authored ancestor as a new commit in this editor folder.
+    Revert(SingleChange),
     Rebase(Rebase),
     Restack(Restack),
     Git(Git),
@@ -653,12 +655,11 @@ struct NativeMerge {
     #[usage(long)]
     request_key: Option<String>,
 }
-/// Apply one exact native change as a new commit in this editor folder.
 #[derive(Args)]
-struct CherryPick {
-    /// Exact native revision with one parent. Root, merge and Git import revisions are excluded.
+struct SingleChange {
+    /// Exact native single-parent revision. Revert requires an ancestor.
     revision: Option<Id>,
-    /// Save a conflicting pick for resolution without writing working files.
+    /// Save a conflicting candidate for resolution without writing working files.
     #[usage(long, conflicts("--finish", "--cancel", "--message", "--author"))]
     prepare: bool,
     /// Author the resolved saved source and update this folder.
@@ -667,24 +668,9 @@ struct CherryPick {
     /// Discard the saved candidate without writing working files.
     #[usage(long, conflicts("--message", "--author"), value_name = "PREPARATION")]
     cancel: Option<String>,
-    /// Commit message for the new revision (required for a clean pick or --finish).
+    /// Commit message for the new revision (required unless preparing or cancelling).
     #[usage(short, long)]
     message: Option<String>,
-    /// Author identity, supplied explicitly or through AVC_AUTHOR.
-    #[usage(long)]
-    author: Option<String>,
-    /// Retry with the printed key and the same revision, author and message.
-    #[usage(long)]
-    request_key: Option<String>,
-}
-/// Reverse one exact authored ancestor as a new commit in this editor folder.
-#[derive(Args)]
-struct Revert {
-    /// Exact native ancestor with one parent.
-    revision: Id,
-    /// Commit message for the new revision.
-    #[usage(short, long)]
-    message: String,
     /// Author identity, supplied explicitly or through AVC_AUTHOR.
     #[usage(long)]
     author: Option<String>,
@@ -1477,6 +1463,7 @@ fn status(location: &Project, args: StatusArgs) -> Result<()> {
         let (title, command, revision) = match draft.operation {
             Operation::MergePrepare { parent, .. } => ("Merge", "merge", parent),
             Operation::PickPrepare { picked, .. } => ("Cherry-pick", "cherry-pick", picked),
+            Operation::RevertPrepare { reverted, .. } => ("Revert", "revert", reverted),
             _ => return Err("invalid active integration receipt".into()),
         };
         outln!("{title} of {revision} is prepared ({}).", draft.request_key)?;
@@ -2263,22 +2250,38 @@ fn native_merge(project: &Path, args: &NativeMerge) -> Result<()> {
     }
 }
 
-fn cherry_pick(project: &Path, args: &CherryPick) -> Result<()> {
+#[derive(Clone, Copy)]
+enum EditorChange {
+    Pick,
+    Revert,
+}
+
+fn editor_change(project: &Path, args: &SingleChange, edit: EditorChange) -> Result<()> {
+    let (title, command) = match edit {
+        EditorChange::Pick => ("Cherry-pick", "cherry-pick"),
+        EditorChange::Revert => ("Revert", "revert"),
+    };
     let key = args.request_key.clone().map_or_else(new_request_key, Ok)?;
     if (args.finish.is_some() || args.cancel.is_some()) == args.revision.is_some() {
         return Err("provide a revision, --finish PREPARATION, or --cancel PREPARATION".into());
     }
     if let Some(preparation) = args.cancel.as_deref() {
-        errln!("Cherry-pick cancel request: {key}")?;
-        let receipt = Repository::cancel_cherry_pick(project, preparation, &key)?;
-        outln!("Cherry-pick cancelled. Live files were not changed.")?;
+        errln!("{title} cancel request: {key}")?;
+        let receipt = match edit {
+            EditorChange::Pick => Repository::cancel_cherry_pick(project, preparation, &key)?,
+            EditorChange::Revert => Repository::cancel_revert(project, preparation, &key)?,
+        };
+        outln!("{title} cancelled. Live files were not changed.")?;
         return print_receipt(&receipt);
     }
     if args.prepare {
         let revision = args.revision.ok_or("--prepare requires a revision")?;
-        errln!("Cherry-pick preparation request: {key}")?;
-        let receipt = Repository::prepare_cherry_pick(project, revision, &key)?;
-        outln!("Cherry-pick candidate saved. Live files and branch tip were not changed.")?;
+        errln!("{title} preparation request: {key}")?;
+        let receipt = match edit {
+            EditorChange::Pick => Repository::prepare_cherry_pick(project, revision, &key)?,
+            EditorChange::Revert => Repository::prepare_revert(project, revision, &key)?,
+        };
+        outln!("{title} candidate saved. Live files and branch tip were not changed.")?;
         outln!(
             "Use `avc diff --saved` and `avc show PATH`, then resolve with `avc --experimental source resolve`. Finish or cancel using preparation key {key}."
         )?;
@@ -2287,23 +2290,34 @@ fn cherry_pick(project: &Path, args: &CherryPick) -> Result<()> {
     let message = args
         .message
         .as_deref()
-        .ok_or("cherry-pick requires -m MESSAGE")?;
+        .ok_or_else(|| format!("{command} requires -m MESSAGE"))?;
     let author = args
         .author
         .clone()
         .or_else(|| std::env::var("AVC_AUTHOR").ok())
-        .ok_or("cherry-pick requires --author or AVC_AUTHOR")?;
-    errln!("Cherry-pick request: {key}")?;
-    let result = if let Some(preparation) = args.finish.as_deref() {
-        Repository::finish_cherry_pick(project, preparation, &author, message, &key)
-    } else {
-        Repository::cherry_pick_here(
+        .ok_or_else(|| format!("{command} requires --author or AVC_AUTHOR"))?;
+    errln!("{title} request: {key}")?;
+    let result = match (edit, args.finish.as_deref()) {
+        (EditorChange::Pick, Some(prep)) => {
+            Repository::finish_cherry_pick(project, prep, &author, message, &key)
+        }
+        (EditorChange::Revert, Some(prep)) => {
+            Repository::finish_revert(project, prep, &author, message, &key)
+        }
+        (EditorChange::Pick, None) => Repository::cherry_pick_here(
             project,
             args.revision.expect("checked revision"),
             &author,
             message,
             &key,
-        )
+        ),
+        (EditorChange::Revert, None) => Repository::revert_here(
+            project,
+            args.revision.expect("checked revision"),
+            &author,
+            message,
+            &key,
+        ),
     };
     report_workspace_move(project, result)
 }
@@ -2325,20 +2339,6 @@ fn report_workspace_move(
     }
 }
 
-fn revert(project: &Path, args: &Revert) -> Result<()> {
-    let key = args.request_key.clone().map_or_else(new_request_key, Ok)?;
-    let author = args
-        .author
-        .clone()
-        .or_else(|| std::env::var("AVC_AUTHOR").ok())
-        .ok_or("revert requires --author or AVC_AUTHOR")?;
-    errln!("Revert request: {key}")?;
-    report_workspace_move(
-        project,
-        Repository::revert_here(project, args.revision, &author, &args.message, &key),
-    )
-}
-
 fn print_workspace_move(receipt: &SelectionReceipt) -> Result<()> {
     use avc::repository::Operation;
     match &receipt.operation {
@@ -2358,7 +2358,7 @@ fn print_workspace_move(receipt: &SelectionReceipt) -> Result<()> {
             "Cherry-picked {picked} onto {} in this directory.",
             name.as_str().escape_debug()
         )?,
-        Operation::BranchRevert { name, reverted } => outln!(
+        Operation::BranchRevert { name, reverted, .. } => outln!(
             "Reverted {reverted} on {} in this directory.",
             name.as_str().escape_debug()
         )?,
@@ -2458,10 +2458,24 @@ fn print_receipt(receipt: &SelectionReceipt) -> Result<()> {
                 .as_ref()
                 .map_or_else(String::new, |key| format!(" preparation={key}"))
         ),
-        avc::repository::Operation::BranchRevert { name, reverted } => format!(
-            " operation=branch-revert branch={} reverted={reverted}",
+        avc::repository::Operation::BranchRevert {
+            name,
+            reverted,
+            preparation,
+        } => format!(
+            " operation=branch-revert branch={} reverted={reverted}{}",
+            name.as_str().escape_debug(),
+            preparation
+                .as_ref()
+                .map_or_else(String::new, |key| format!(" preparation={key}"))
+        ),
+        avc::repository::Operation::RevertPrepare { name, reverted } => format!(
+            " operation=revert-prepare branch={} reverted={reverted}",
             name.as_str().escape_debug()
         ),
+        avc::repository::Operation::RevertCancel { preparation } => {
+            format!(" operation=revert-cancel preparation={preparation}")
+        }
         avc::repository::Operation::PickPrepare { name, picked } => format!(
             " operation=pick-prepare branch={} picked={picked}",
             name.as_str().escape_debug(),
@@ -3170,8 +3184,8 @@ fn run(cli: CommandLine) -> Result<()> {
         Command::Peer(args) => return native_peer(project, &args.command),
         Command::Pull(args) => return native_pull(project, args),
         Command::Merge(args) => return native_merge(project, args),
-        Command::CherryPick(args) => return cherry_pick(project, args),
-        Command::Revert(args) => return revert(project, args),
+        Command::CherryPick(args) => return editor_change(project, args, EditorChange::Pick),
+        Command::Revert(args) => return editor_change(project, args, EditorChange::Revert),
         Command::Push(args) => return native_push(project, args),
         Command::Restore(args) if args.resume => {
             let key = Repository::resume_file_restore(project)?;

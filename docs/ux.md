@@ -258,9 +258,22 @@ avc --experimental revert REVISION -m 'Back out the parser regression'
 
 The target must be an exact single-parent native ancestor of the attached branch. Either parent of a later merge can lead to that ancestor. AVC reverses the change, not the entire snapshot, and makes a new commit with the previous head as its sole parent. The working directory stays open and unrelated edits stay in place. The remote is unchanged until you push.
 
-An outstanding saved selection, an unchanged result, conflicting history, or an edit that would be overwritten stops the operation before it changes files. If file application is interrupted, use `branch resume` or `branch abort`; abort does not reverse any moves already made. To recover a lost reply, use `avc receipt KEY` or retry with the printed `--request-key KEY` and the same revision, author and message. To undo a completed revert with another commit, revert the new revision.
+An outstanding saved selection, an unchanged result, or an edit that would be overwritten stops the operation before it changes files. If file application is interrupted, use `branch resume` or `branch abort`; abort does not reverse any moves already made. To recover a lost reply, use `avc receipt KEY` or retry with the printed `--request-key KEY` and the same revision, author and message. To undo a completed revert with another commit, revert the new revision.
 
-For review or conflict resolution without changing live files, prepare only the saved source:
+If later changes conflict with the inverse, nothing moves. To resolve the inverse and still finish in this folder:
+
+```sh
+avc --experimental revert --prepare REVISION
+avc diff --saved
+avc show PATH
+# Resolve each conflict using its exact ID; the resolution file is separate.
+avc --experimental source resolve PATH --expect CONFLICT --file RESOLVED_FILE
+avc --experimental revert --finish PREPARATION -m 'Back out the parser regression'
+```
+
+Use the preparation key from the command or from `avc status`. Preparing and resolving do not move the branch or write working files. Use `revert --cancel PREPARATION` to discard the saved inverse without touching live files. If you resolve it back to the current authored source, cancel rather than finish.
+
+For review without reserving a preparation or applying any live changes, use the saved-source command:
 
 ```sh
 avc --experimental source revert REVISION
@@ -270,7 +283,7 @@ avc --experimental commit --saved -m 'Revert the parser regression'
 
 `source revert` reverses the change from the named revision's parent to that revision, keeping unrelated later changes. The target must be a native ancestor of the current head with exactly one parent. Merge commits, roots and foreign import snapshots are not accepted. It refuses an outstanding saved selection and a revert that changes nothing.
 
-The command only saves source. Working files, the current commit and the remote are unchanged. If later changes overlap the inverse, inspect the exact conflict terms with `show PATH` and `show PATH --variant BLOB`; [resolve](#resolve-one-exact-conflict) before committing. Cancel a just-saved revert with `avc --experimental history undo`. Supply both `--expected-generation` and `--request-key` for an exact retry, or omit both.
+The command only saves source. Working files, the current commit and the remote are unchanged. If later changes overlap the inverse, [resolve the saved conflicts](#resolve-one-exact-conflict) before committing. This form never updates the working files. Cancel a just-saved revert with `avc --experimental history undo`. Supply both `--expected-generation` and `--request-key` for an exact retry, or omit both.
 
 ### Review an exact capture
 

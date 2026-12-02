@@ -457,6 +457,14 @@ pub(super) fn undo_selection(
     }
     if matches!(
         original.operation,
+        Operation::RevertPrepare { .. } | Operation::RevertCancel { .. }
+    ) {
+        return Err(invalid(
+            "undo cannot change revert preparation state; use revert --cancel",
+        ));
+    }
+    if matches!(
+        original.operation,
         Operation::ShelfSave { .. } | Operation::ShelfApply { .. }
     ) {
         return Err(invalid(

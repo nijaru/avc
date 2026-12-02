@@ -54,6 +54,7 @@ fn active_preparation(connection: &Connection, worktree: i64) -> Result<Option<S
 pub(super) enum DraftKind {
     Merge,
     Pick,
+    Revert,
 }
 
 impl DraftKind {
@@ -61,6 +62,7 @@ impl DraftKind {
         match operation {
             Operation::MergePrepare { .. } => Some(Self::Merge),
             Operation::PickPrepare { .. } => Some(Self::Pick),
+            Operation::RevertPrepare { .. } => Some(Self::Revert),
             _ => None,
         }
     }
@@ -70,6 +72,7 @@ impl DraftKind {
         match self {
             Self::Merge => Operation::MergeCancel { preparation },
             Self::Pick => Operation::PickCancel { preparation },
+            Self::Revert => Operation::RevertCancel { preparation },
         }
     }
 }
@@ -94,6 +97,9 @@ pub(super) fn require_no_draft(connection: &Connection, worktree: i64) -> Result
                 Some(DraftKind::Pick) => {
                     "a cherry-pick is active; run avc status, then finish or cancel it"
                 }
+                Some(DraftKind::Revert) => {
+                    "a revert is active; run avc status, then finish or cancel it"
+                }
                 None => "an invalid integration preparation reserves this worktree",
             },
         ));
@@ -110,7 +116,7 @@ pub(super) fn read_preparation(
     // Check the kind before decoding; a malformed cancellation must not
     // recursively follow arbitrary operation links.
     let prepared: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM operations WHERE request_key = ?1 AND worktree = ?2 AND kind IN ('merge-prepare', 'pick-prepare'))",
+        "SELECT EXISTS(SELECT 1 FROM operations WHERE request_key = ?1 AND worktree = ?2 AND kind IN ('merge-prepare', 'pick-prepare', 'revert-prepare'))",
         params![key, worktree], |row| row.get(0),
     )?;
     if !prepared {
@@ -133,6 +139,7 @@ pub(super) fn require_draft(
         invalid(match kind {
             Some(DraftKind::Merge) => "not the active merge preparation in this worktree",
             Some(DraftKind::Pick) => "not the active cherry-pick preparation in this worktree",
+            Some(DraftKind::Revert) => "not the active revert preparation in this worktree",
             None => "not the active integration preparation in this worktree",
         })
     };
@@ -143,8 +150,9 @@ pub(super) fn require_draft(
     if kind.is_some() && DraftKind::of(&draft.operation) != kind {
         return Err(wrong_preparation());
     }
-    let (Operation::MergePrepare { name, .. } | Operation::PickPrepare { name, .. }) =
-        &draft.operation
+    let (Operation::MergePrepare { name, .. }
+    | Operation::PickPrepare { name, .. }
+    | Operation::RevertPrepare { name, .. }) = &draft.operation
     else {
         return Err(invalid("invalid integration preparation kind"));
     };
@@ -457,7 +465,7 @@ impl Repository {
     /// Save a conflicting cherry-pick without touching live files or advancing the branch.
     pub fn prepare_cherry_pick(project: &Path, picked: Id, key: &str) -> Result<SelectionReceipt> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        return unix::draft_pick(project, picked, key);
+        return unix::draft_change(project, ChangeEdit::Pick(picked), key);
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (project, picked, key);
@@ -493,6 +501,46 @@ impl Repository {
         key: &str,
     ) -> Result<SelectionReceipt> {
         Self::cancel_draft(project, preparation, key, DraftKind::Pick)
+    }
+
+    /// Save a conflicting inverse without writing working files or moving the branch.
+    pub fn prepare_revert(project: &Path, reverted: Id, key: &str) -> Result<SelectionReceipt> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::draft_change(project, ChangeEdit::Revert(reverted), key);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (project, reverted, key);
+            Err(invalid("same-directory revert requires Linux or macOS"))
+        }
+    }
+
+    /// Author the resolved inverse as a new commit and apply its workspace delta.
+    pub fn finish_revert(
+        project: &Path,
+        preparation: &str,
+        author: &str,
+        message: &str,
+        key: &str,
+    ) -> Result<SelectionReceipt> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::finish_draft(
+            project,
+            preparation,
+            author,
+            message,
+            key,
+            DraftKind::Revert,
+        );
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (project, preparation, author, message, key);
+            Err(invalid("same-directory revert requires Linux or macOS"))
+        }
+    }
+
+    /// End one exact revert preparation without touching live files.
+    pub fn cancel_revert(project: &Path, preparation: &str, key: &str) -> Result<SelectionReceipt> {
+        Self::cancel_draft(project, preparation, key, DraftKind::Revert)
     }
 
     fn cancel_draft(
@@ -778,9 +826,7 @@ impl Plan {
             merge_parent,
             change: match (change_revision.as_ref(), change_inverse) {
                 (Some(raw), 0) => Some(ChangeEdit::Pick(Id::from_bytes(raw)?)),
-                (Some(raw), 1) if preparation.is_none() => {
-                    Some(ChangeEdit::Revert(Id::from_bytes(raw)?))
-                }
+                (Some(raw), 1) => Some(ChangeEdit::Revert(Id::from_bytes(raw)?)),
                 (None, 0) => None,
                 _ => return Err(invalid("invalid workspace change direction")),
             },
@@ -812,6 +858,9 @@ impl Plan {
             }
             Operation::PickPrepare { name, picked } => {
                 name == &self.target && Some(ChangeEdit::Pick(*picked)) == self.change
+            }
+            Operation::RevertPrepare { name, reverted } => {
+                name == &self.target && Some(ChangeEdit::Revert(*reverted)) == self.change
             }
             _ => false,
         };
@@ -985,7 +1034,7 @@ impl Plan {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum ChangeEdit {
+pub(super) enum ChangeEdit {
     Pick(Id),
     Revert(Id),
 }
@@ -1008,11 +1057,26 @@ impl ChangeEdit {
                 picked,
                 preparation,
             },
-            Self::Revert(reverted) => Operation::BranchRevert { name, reverted },
+            Self::Revert(reverted) => Operation::BranchRevert {
+                name,
+                reverted,
+                preparation,
+            },
         }
     }
 
-    fn endpoints(self, connection: &Connection, head: Id) -> Result<(Id, crate::Revision)> {
+    pub(super) fn preparation(self, name: BranchName) -> Operation {
+        match self {
+            Self::Pick(picked) => Operation::PickPrepare { name, picked },
+            Self::Revert(reverted) => Operation::RevertPrepare { name, reverted },
+        }
+    }
+
+    pub(super) fn endpoints(
+        self,
+        connection: &Connection,
+        head: Id,
+    ) -> Result<(Id, crate::Revision)> {
         let revision = self.revision();
         if self.is_inverse() && !history::owns_revision(connection, head, revision)? {
             return Err(invalid(
@@ -1021,10 +1085,6 @@ impl ChangeEdit {
         }
         single_parent_change(connection, revision, self.is_inverse())
     }
-}
-
-pub(super) fn pick_change(connection: &Connection, picked: Id) -> Result<(Id, crate::Revision)> {
-    single_parent_change(connection, picked, false)
 }
 
 fn single_parent_change(

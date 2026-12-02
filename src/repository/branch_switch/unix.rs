@@ -284,7 +284,11 @@ pub(super) fn apply_change(
                 preparation: None,
                 ..
             } => Some(ChangeEdit::Pick(picked)),
-            Operation::BranchRevert { reverted, .. } => Some(ChangeEdit::Revert(reverted)),
+            Operation::BranchRevert {
+                reverted,
+                preparation: None,
+                ..
+            } => Some(ChangeEdit::Revert(reverted)),
             _ => None,
         };
         if recorded == Some(change)
@@ -317,7 +321,7 @@ fn prepare_change(
                 "cherry-pick has conflicts; no selection or files changed. Use cherry-pick --prepare REVISION"
             }
             ChangeEdit::Revert(_) => {
-                "revert has conflicts; no selection or files changed. Use source revert REVISION to prepare only the saved source"
+                "revert has conflicts; no selection or files changed. Use revert --prepare REVISION"
             }
         }));
     }
@@ -471,25 +475,36 @@ pub(super) fn draft_merge(project: &Path, parent: Id, key: &str) -> Result<Selec
     save_draft(&mut ctx, candidate.move_spec, key, Some(base))
 }
 
-pub(super) fn draft_pick(project: &Path, picked: Id, key: &str) -> Result<SelectionReceipt> {
+pub(super) fn draft_change(
+    project: &Path,
+    edit: ChangeEdit,
+    key: &str,
+) -> Result<SelectionReceipt> {
     check_key(key)?;
     let mut ctx = Context::open(project)?;
     if let Some(prior) = ctx.repo.selection_receipt(key)? {
-        return match prior.operation {
-            Operation::PickPrepare {
-                picked: recorded, ..
-            } if recorded == picked => Ok(prior),
-            _ => Err(Error::RequestKeyReuse(key.to_owned())),
+        let recorded = match prior.operation {
+            Operation::PickPrepare { picked, .. } => Some(ChangeEdit::Pick(picked)),
+            Operation::RevertPrepare { reverted, .. } => Some(ChangeEdit::Revert(reverted)),
+            _ => None,
+        };
+        return if recorded == Some(edit) {
+            Ok(prior)
+        } else {
+            Err(Error::RequestKeyReuse(key.to_owned()))
         };
     }
-    let (candidate, unresolved) = compose_change(&ctx.repo, ChangeEdit::Pick(picked))?;
+    let (candidate, unresolved) = compose_change(&ctx.repo, edit)?;
     if !unresolved {
-        return Err(invalid(
-            "cherry-pick is conflict-free; use cherry-pick REVISION -m MESSAGE",
-        ));
+        return Err(invalid(match edit {
+            ChangeEdit::Pick(_) => {
+                "cherry-pick is conflict-free; use cherry-pick REVISION -m MESSAGE"
+            }
+            ChangeEdit::Revert(_) => "revert is conflict-free; use revert REVISION -m MESSAGE",
+        }));
     }
     ctx.repo.verify_graph(
-        [switch_revision(candidate.from)?, picked],
+        [switch_revision(candidate.from)?, edit.revision()],
         history_limits(),
         |_| Ok(None),
     )?;
@@ -519,9 +534,9 @@ fn save_draft(
             parent,
             root,
         },
-        (MoveHistory::Change(ChangeEdit::Pick(picked)), None) => Mutation::PickPrepare {
+        (MoveHistory::Change(edit), None) => Mutation::ChangePrepare {
             name: &target,
-            picked,
+            edit,
             root,
         },
         _ => return Err(invalid("invalid integration preparation inputs")),
@@ -558,6 +573,13 @@ pub(super) fn finish_draft(
                     ..
                 },
                 DraftKind::Pick,
+            )
+            | (
+                Operation::BranchRevert {
+                    preparation: Some(prepared),
+                    ..
+                },
+                DraftKind::Revert,
             ) if prepared == preparation => Some(Authoring::Commit),
             _ => None,
         };
@@ -591,15 +613,23 @@ fn prepare_resolution(
     let (target, history) = match draft.operation {
         Operation::MergePrepare { name, parent, .. } => (name, MoveHistory::Merge(parent)),
         Operation::PickPrepare { name, picked } => {
-            if from.root == draft.before.root {
-                return Err(invalid(
-                    "cherry-pick would leave the source unchanged; use cherry-pick --cancel",
-                ));
-            }
             (name, MoveHistory::Change(ChangeEdit::Pick(picked)))
+        }
+        Operation::RevertPrepare { name, reverted } => {
+            (name, MoveHistory::Change(ChangeEdit::Revert(reverted)))
         }
         _ => return Err(invalid("invalid integration preparation kind")),
     };
+    if let MoveHistory::Change(edit) = history
+        && from.root == draft.before.root
+    {
+        return Err(invalid(match edit {
+            ChangeEdit::Pick(_) => {
+                "cherry-pick would leave the source unchanged; use cherry-pick --cancel"
+            }
+            ChangeEdit::Revert(_) => "revert would leave the source unchanged; use revert --cancel",
+        }));
+    }
     let engine = ctx.repo.load_roots([draft.before.root, from.root])?;
     prepare_authored_move(
         ctx,
@@ -641,7 +671,9 @@ fn prepare_authored_move(
             MoveHistory::Change(ChangeEdit::Pick(_)) => {
                 "cherry-pick still has unresolved conflicts; inspect with avc show and resolve the saved source"
             }
-            MoveHistory::Change(ChangeEdit::Revert(_)) => "revert still has unresolved conflicts",
+            MoveHistory::Change(ChangeEdit::Revert(_)) => {
+                "revert still has unresolved conflicts; inspect with avc show and resolve the saved source"
+            }
         }));
     }
     let (authoring, donor) = match history {

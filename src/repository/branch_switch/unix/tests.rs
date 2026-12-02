@@ -156,6 +156,16 @@ fn switch_child() {
     } else if point == "pick-exchanged" {
         let picked = picked_revision(&ctx.repo);
         prepare_change(&mut ctx, ChangeEdit::Pick(picked), "Ada", "take edits", KEY).unwrap()
+    } else if point == "revert-resolution-exchanged" {
+        prepare_resolution(
+            &mut ctx,
+            DRAFT,
+            "Ada",
+            "reverse edits",
+            KEY,
+            DraftKind::Revert,
+        )
+        .unwrap()
     } else if point == "revert-exchanged" {
         let reverted = ctx
             .repo
@@ -197,6 +207,7 @@ fn switch_child() {
         | "merge-exchanged"
         | "pick-exchanged"
         | "revert-exchanged"
+        | "revert-resolution-exchanged"
         | "pick-resolution-exchanged"
         | "resolution-exchanged" => {
             let dest = ctx
@@ -773,46 +784,108 @@ fn interrupted_pick_resumes_a_single_parent_candidate_without_touching_other_edi
 
 #[test]
 fn interrupted_revert_retains_the_old_branch_until_exact_finish() {
-    let seed = Seed::new();
-    let advance_key = "local-00000000000000000000000000000002";
-    let before =
-        Repository::advance_branch_here(&seed.project, seed.to.revision.unwrap(), advance_key)
-            .unwrap()
-            .unwrap()
-            .after;
-    let repo = Repository::open(&seed.project).unwrap();
-    let reverted = picked_revision(&repo);
-    fs::write(seed.project.join("c"), b"later editor bytes").unwrap();
-    seed.simulate_exit("revert-exchanged");
-    assert_eq!(repo.status().unwrap(), before);
-    assert!(repo.receipt(KEY).unwrap().is_none());
-    assert_eq!(fs::read(seed.project.join("a")).unwrap(), b"before a");
-    assert_eq!(fs::read(seed.project.join("b")).unwrap(), b"after b");
-    let (plan, state) = Plan::read(&repo.connection, KEY).unwrap();
-    assert_eq!(state, 0);
-    assert_eq!(plan.change, Some(ChangeEdit::Revert(reverted)));
-    let receipt = Repository::resume_switch(&seed.project).unwrap();
-    assert_eq!(receipt.after, plan.to);
-    assert_eq!(
-        receipt.operation,
-        Operation::BranchRevert {
-            name: "main".parse().unwrap(),
-            reverted,
+    for resolve in [false, true] {
+        let seed = Seed::new();
+        let advance_key = "local-00000000000000000000000000000002";
+        let mut basis =
+            Repository::advance_branch_here(&seed.project, seed.to.revision.unwrap(), advance_key)
+                .unwrap()
+                .unwrap()
+                .after;
+        let mut repo = Repository::open(&seed.project).unwrap();
+        let reverted = picked_revision(&repo);
+        let (before, prep) = if resolve {
+            fs::write(seed.project.join("a"), b"newer a").unwrap();
+            basis = repo
+                .commit_worktree(
+                    &CaptureScope::new(&seed.project, vec![vec![b"a".to_vec()]]).unwrap(),
+                    "Ada",
+                    "edit a again",
+                    basis.generation,
+                    "newer a",
+                )
+                .unwrap()
+                .after;
+            let draft = Repository::prepare_revert(&seed.project, reverted, DRAFT).unwrap();
+            let mut engine = repo.load_roots([draft.after.root, seed.from.root]).unwrap();
+            let a = vec![b"a".to_vec()];
+            let conflict = engine.read(draft.after.root, &a).unwrap();
+            assert!(matches!(conflict, Entry::Conflict(_)));
+            let original = engine.read(seed.from.root, &a).unwrap();
+            let root = engine
+                .edit(
+                    draft.after.root,
+                    &[crate::engine::Edit {
+                        path: a,
+                        expected: conflict,
+                        value: original,
+                    }],
+                )
+                .unwrap();
+            let saved = repo
+                .commit_source(&engine, root, draft.after.generation, "choose original")
+                .unwrap()
+                .after;
+            (saved, Some(DRAFT))
+        } else {
+            (basis, None)
+        };
+        fs::write(seed.project.join("c"), b"later editor bytes").unwrap();
+        seed.simulate_exit(if resolve {
+            "revert-resolution-exchanged"
+        } else {
+            "revert-exchanged"
+        });
+        assert_eq!(repo.status().unwrap(), before);
+        assert!(repo.receipt(KEY).unwrap().is_none());
+        assert_eq!(fs::read(seed.project.join("a")).unwrap(), b"before a");
+        assert_eq!(fs::read(seed.project.join("b")).unwrap(), b"after b");
+        if resolve {
+            assert!(
+                Repository::cancel_revert(
+                    &seed.project,
+                    DRAFT,
+                    "local-00000000000000000000000000000124"
+                )
+                .is_err()
+            );
         }
-    );
-    assert_eq!(fs::read(seed.project.join("b")).unwrap(), b"before b");
-    assert_eq!(
-        fs::read(seed.project.join("c")).unwrap(),
-        b"later editor bytes"
-    );
-    assert_eq!(
-        Repository::revert_here(&seed.project, reverted, "Ada", "reverse edits", KEY).unwrap(),
-        receipt
-    );
-    assert!(matches!(
-        Repository::cherry_pick_here(&seed.project, reverted, "Ada", "reverse edits", KEY),
-        Err(Error::RequestKeyReuse(_))
-    ));
+        let (plan, state) = Plan::read(&repo.connection, KEY).unwrap();
+        assert_eq!(state, 0);
+        assert_eq!(plan.change, Some(ChangeEdit::Revert(reverted)));
+        assert_eq!(plan.preparation.as_deref(), prep);
+        assert_eq!(plan.live_basis, basis.root);
+        let receipt = Repository::resume_switch(&seed.project).unwrap();
+        assert_eq!(receipt.after, plan.to);
+        assert_eq!(
+            receipt.operation,
+            Operation::BranchRevert {
+                name: "main".parse().unwrap(),
+                reverted,
+                preparation: prep.map(str::to_owned),
+            }
+        );
+        assert_eq!(fs::read(seed.project.join("b")).unwrap(), b"before b");
+        assert_eq!(
+            fs::read(seed.project.join("c")).unwrap(),
+            b"later editor bytes"
+        );
+        let retry = if let Some(preparation) = prep {
+            Repository::finish_revert(&seed.project, preparation, "Ada", "reverse edits", KEY)
+        } else {
+            Repository::revert_here(&seed.project, reverted, "Ada", "reverse edits", KEY)
+        };
+        assert_eq!(retry.unwrap(), receipt);
+        assert!(matches!(
+            Repository::cherry_pick_here(&seed.project, reverted, "Ada", "reverse edits", KEY),
+            Err(Error::RequestKeyReuse(_))
+        ));
+        assert!(
+            active_draft(&repo.connection, repo.worktree, receipt.after)
+                .unwrap()
+                .is_none()
+        );
+    }
 }
 
 #[test]

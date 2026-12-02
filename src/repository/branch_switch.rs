@@ -1,7 +1,7 @@
 //! A selection lease spans filesystem effects, without keeping SQLite's write
 //! lock held while talking to the filesystem. Only a checked completion moves
 //! the branch; abort stops the operation without overwriting anything.
-use super::*;
+use super::{git_update::GitReplayBase, *};
 
 mod shelf;
 use shelf::ShelfPlan;
@@ -888,11 +888,32 @@ impl Repository {
         https: &crate::git::GitHttpsOptions,
     ) -> Result<SelectionReceipt> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        return unix::merge_git(project, upstream, author, message, key, https);
+        return unix::merge_git(project, upstream, author, message, key, https, false);
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (project, upstream, author, message, key, https);
             Err(invalid("same-directory Git merge requires Linux or macOS"))
+        }
+    }
+
+    /// Integrate the fetched Git snapshot on the shared native prefix and
+    /// replay unpublished linear revisions in the current directory.
+    pub fn merge_rebase_git_here(
+        project: &Path,
+        upstream: &RefName,
+        author: &str,
+        message: &str,
+        key: &str,
+        https: &crate::git::GitHttpsOptions,
+    ) -> Result<SelectionReceipt> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return unix::merge_git(project, upstream, author, message, key, https, true);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (project, upstream, author, message, key, https);
+            Err(invalid(
+                "same-directory Git merge and replay requires Linux or macOS",
+            ))
         }
     }
 
@@ -1019,7 +1040,7 @@ struct Plan {
     replay: Option<RestackScope>,
     // A verified shared native boundary may project to an earlier Git commit
     // than the observation. Pin that exact projection for offline replay.
-    replay_git_base: Option<crate::git::GitOid>,
+    replay_git_base: Option<GitReplayBase>,
     shelf: Option<ShelfPlan>,
     merge_parent: Option<Id>,
     change: Option<ChangeEdit>,
@@ -1036,7 +1057,7 @@ struct Plan {
 impl Plan {
     fn checksum(&self) -> Result<blake3::Hash> {
         let mut h = blake3::Hasher::new();
-        h.update(b"AVCSWITCH16");
+        h.update(b"AVCSWITCH17");
         h.update(self.key.as_bytes());
         h.update(&self.worktree.to_le_bytes());
         for name in [Some(&self.target), self.previous.as_ref()] {
@@ -1061,12 +1082,14 @@ impl Plan {
         let replay = self.replay.as_ref().map_or(&[][..], RestackScope::bytes);
         h.update(&(replay.len() as u64).to_le_bytes());
         h.update(replay);
-        if let Some(base) = self.replay_git_base {
-            h.update(&[1]);
-            h.update(&base.to_bytes());
-        } else {
-            h.update(&[0]);
-        }
+        match self.replay_git_base {
+            None => h.update(&[0]),
+            Some(GitReplayBase::Integration) => h.update(&[2]),
+            Some(GitReplayBase::Corridor(oid)) => {
+                h.update(&[1]);
+                h.update(&oid.to_bytes())
+            }
+        };
         if let Some(shelf) = &self.shelf {
             h.update(&[1]);
             h.update(&shelf.root().to_bytes()?);
@@ -1104,7 +1127,7 @@ impl Plan {
         check_key(key)?;
         let (worktree, target, previous, generation, before, after, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation, replay, shelf_root, shelf_source, shelf_scope, replay_git_base, change_revision, change_inverse) = connection.query_row(
             "SELECT worktree, target, previous, generation, before_revision, after_revision, physical, files, checksum, state, upstream, upstream_generation, upstream_revision, merge_parent, before_root, preparation, replay_scope, shelf_root, shelf_source, shelf_scope, replay_git_base, change_revision, change_inverse FROM branch_switches WHERE request_key = ?1",
-            [key], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, i64>(3)?, row.get::<_, [u8; 33]>(4)?, row.get::<_, [u8; 33]>(5)?, row.get::<_, [u8; 64]>(6)?, row.get::<_, Vec<u8>>(7)?, row.get::<_, [u8; 32]>(8)?, row.get::<_, i64>(9)?, row.get::<_, Option<String>>(10)?, row.get::<_, Option<i64>>(11)?, row.get::<_, Option<[u8; 33]>>(12)?, row.get::<_, Option<[u8; 33]>>(13)?, row.get::<_, [u8; 33]>(14)?, row.get::<_, Option<String>>(15)?, row.get::<_, Option<Vec<u8>>>(16)?, row.get::<_, Option<[u8; 33]>>(17)?, row.get::<_, Option<String>>(18)?, row.get::<_, Option<[u8; 32]>>(19)?, row.get::<_, Option<[u8; 21]>>(20)?, row.get::<_, Option<[u8; 33]>>(21)?, row.get::<_, i64>(22)?)),
+            [key], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, i64>(3)?, row.get::<_, [u8; 33]>(4)?, row.get::<_, [u8; 33]>(5)?, row.get::<_, [u8; 64]>(6)?, row.get::<_, Vec<u8>>(7)?, row.get::<_, [u8; 32]>(8)?, row.get::<_, i64>(9)?, row.get::<_, Option<String>>(10)?, row.get::<_, Option<i64>>(11)?, row.get::<_, Option<[u8; 33]>>(12)?, row.get::<_, Option<[u8; 33]>>(13)?, row.get::<_, [u8; 33]>(14)?, row.get::<_, Option<String>>(15)?, row.get::<_, Option<Vec<u8>>>(16)?, row.get::<_, Option<[u8; 33]>>(17)?, row.get::<_, Option<String>>(18)?, row.get::<_, Option<[u8; 32]>>(19)?, row.get::<_, Option<Vec<u8>>>(20)?, row.get::<_, Option<[u8; 33]>>(21)?, row.get::<_, i64>(22)?)),
         )?;
         let shelf = ShelfPlan::decode(shelf_root, shelf_source, shelf_scope)?;
         let upstream = match (upstream, upstream_generation, upstream_revision) {
@@ -1176,8 +1199,8 @@ impl Plan {
             upstream,
             replay,
             replay_git_base: replay_git_base
-                .as_ref()
-                .map(|oid| crate::git::GitOid::from_bytes(oid))
+                .as_deref()
+                .map(GitReplayBase::decode)
                 .transpose()?,
             shelf,
             merge_parent,
@@ -1256,7 +1279,8 @@ impl Plan {
                         (Some(git), Some((name, pin))) => {
                             *name == git.upstream
                                 && *pin == git.observed
-                                && self.replay_git_base == git.projected_base
+                                && self.replay_git_base
+                                    == git.projected_base.map(GitReplayBase::Corridor)
                         }
                         (None, None) => self.replay_git_base.is_none(),
                         _ => false,
@@ -1438,6 +1462,8 @@ impl Plan {
                 upstream: name.clone(),
                 generation: pin.generation,
                 preparation: self.preparation.clone(),
+                merge_parent: (self.replay_git_base == Some(GitReplayBase::Integration))
+                    .then_some(pin.revision),
                 replay: Box::new(GitUpdateReplay {
                     base: scope.base(),
                     onto: scope.onto(),

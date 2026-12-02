@@ -42,7 +42,7 @@ pub const MAX_OBJECTS: usize = 100_000;
 const MAX_REQUEST_BYTES: usize = 1024;
 const APPLICATION_ID: i64 = 0x41564331;
 // Native peer receipts do not change the portable history framing.
-const SCHEMA_VERSION: i64 = 63;
+const SCHEMA_VERSION: i64 = 64;
 const PRIMARY_WORKTREE: i64 = 1;
 
 mod backup;
@@ -412,6 +412,7 @@ pub enum Operation {
         upstream: RefName,
         generation: u64,
         replay: Box<GitUpdateReplay>,
+        merge_parent: Option<Id>,
         preparation: Option<String>,
     },
     ReplayPrepare {
@@ -1546,7 +1547,8 @@ CREATE TABLE branch_switches (
     upstream_generation INTEGER CHECK(upstream_generation > 0),
     upstream_revision BLOB REFERENCES objects(id),
     replay_scope BLOB CHECK(replay_scope IS NULL OR (length(replay_scope) BETWEEN 176 AND 4334 AND previous IS target AND before_revision != after_revision AND shelf_root IS NULL AND change_revision IS NULL AND merge_parent IS NULL)),
-    replay_git_base BLOB CHECK(replay_git_base IS NULL OR (replay_scope IS NOT NULL AND upstream IS NOT NULL AND length(replay_git_base) = 21 AND substr(replay_git_base, 1, 1) = X'01')),
+    replay_git_base BLOB CHECK(replay_git_base IS NULL OR (replay_scope IS NOT NULL AND upstream IS NOT NULL AND
+        ((length(replay_git_base) = 21 AND substr(replay_git_base, 1, 1) = X'01') OR (replay_git_base = X'02' AND preparation IS NULL)))),
     shelf_root BLOB REFERENCES objects(id) CHECK(shelf_root IS NULL OR (((preparation IS NULL AND shelf_root != before_root) OR (preparation IS NOT NULL AND shelf_root = before_root AND shelf_source IS NOT NULL)) AND length(shelf_root) = 33 AND substr(shelf_root, 1, 1) IN (X'02', X'03') AND previous IS target AND before_revision = after_revision AND upstream IS NULL AND merge_parent IS NULL AND length(files) > 0)),
     shelf_source TEXT REFERENCES branch_switches(request_key) CHECK(shelf_source IS NULL OR shelf_root IS NOT NULL),
     shelf_scope BLOB CHECK((shelf_scope IS NOT NULL) = (shelf_root IS NOT NULL AND shelf_source IS NULL) AND (shelf_scope IS NULL OR length(shelf_scope) = 32)),

@@ -123,18 +123,25 @@ fn switch_child() {
             point == "git-replay-exchanged",
         )
         .unwrap()
-    } else if point == "git-merge-exchanged" {
+    } else if matches!(
+        point.as_str(),
+        "git-merge-exchanged" | "git-integrated-replay-exchanged"
+    ) {
         let name = "origin/main".parse().unwrap();
         let basis = git_update::read_basis(&ctx.repo, &name).unwrap();
+        let author = "Native <native@example.test>";
+        let message = "Keep both histories";
+        let (key, mode) = if point == "git-integrated-replay-exchanged" {
+            (KEY, GitHere::MergeReplay { author, message })
+        } else {
+            (DRAFT, GitHere::Merge { author, message })
+        };
         prepare_git_for_basis(
             &mut ctx,
             &name,
-            DRAFT,
+            key,
             GitHistorySource::fresh(&crate::git::GitHttpsOptions::default()),
-            GitHere::Merge {
-                author: "Native <native@example.test>",
-                message: "Keep both histories",
-            },
+            mode,
             basis,
         )
         .unwrap()
@@ -265,6 +272,7 @@ fn switch_child() {
         | "git-exchanged"
         | "git-replay-exchanged"
         | "git-merge-exchanged"
+        | "git-integrated-replay-exchanged"
         | "git-replay-resolution-exchanged"
         | "shelf-exchanged"
         | "shelf-apply-exchanged"
@@ -1048,25 +1056,30 @@ fn interrupted_revert_retains_the_old_branch_until_exact_finish() {
 
 #[test]
 fn interrupted_git_advance_resumes_the_reserved_observation_without_contacting_git() {
-    interrupted_git_move(false, true, false);
+    interrupted_git_move(false, true, false, false);
 }
 
 #[test]
 fn interrupted_git_replay_resumes_and_preserves_the_original_native_tip() {
-    interrupted_git_move(true, false, false);
+    interrupted_git_move(true, false, false, false);
 }
 
 #[test]
 fn interrupted_shared_prefix_replay_resumes_with_exact_continuation_origins() {
-    interrupted_git_move(true, true, false);
+    interrupted_git_move(true, true, false, false);
 }
 
 #[test]
 fn interrupted_git_resolution_resumes_with_saved_resolution_and_live_before_image() {
-    interrupted_git_move(true, true, true);
+    interrupted_git_move(true, true, true, false);
 }
 
-fn interrupted_git_move(rebase: bool, publish_prefix: bool, conflict: bool) {
+#[test]
+fn interrupted_mixed_replay_resumes_with_the_exact_second_parent_observation() {
+    interrupted_git_move(true, true, false, true);
+}
+
+fn interrupted_git_move(rebase: bool, publish_prefix: bool, conflict: bool, integrated: bool) {
     use crate::git::{GitHttpsOptions, GitOid, GitUpstream};
     fn git(path: &Path, args: &[&str]) -> String {
         let out = Command::new("git")
@@ -1169,7 +1182,45 @@ fn interrupted_git_move(rebase: bool, publish_prefix: bool, conflict: bool) {
     } else {
         authored
     };
-    let second = commit(b"second");
+    let second = if integrated {
+        let published = git(&peer, &["rev-parse", "HEAD"]);
+        let tree = git(&peer, &["rev-parse", "HEAD^{tree}"]);
+        let author = ["-c", "user.name=Peer", "-c", "user.email=peer@example.test"];
+        let first = first.to_string();
+        let side = git(
+            &peer,
+            &[
+                author.as_slice(),
+                &["commit-tree", &tree, "-p", &first[5..], "-m", "Side"],
+            ]
+            .concat(),
+        );
+        fs::write(peer.join("a"), b"second").unwrap();
+        git(&peer, &["add", "a"]);
+        let tree = git(&peer, &["write-tree"]);
+        let merge = git(
+            &peer,
+            &[
+                author.as_slice(),
+                &[
+                    "commit-tree",
+                    &tree,
+                    "-p",
+                    &side,
+                    "-p",
+                    &published,
+                    "-m",
+                    "Peer merge",
+                ],
+            ]
+            .concat(),
+        );
+        git(&peer, &["reset", "--hard", &merge]);
+        git(&peer, &["push", remote_path, "main"]);
+        merge.parse().unwrap()
+    } else {
+        commit(b"second")
+    };
     let pinned = repo.refresh_git(&name, 1, second, "fetch-second").unwrap();
     let authored_departure = repo.status().unwrap();
     if conflict {
@@ -1186,6 +1237,8 @@ fn interrupted_git_move(rebase: bool, publish_prefix: bool, conflict: bool) {
     let departure = repo.branch_context().unwrap();
     let exit = if conflict {
         "git-replay-resolution-exchanged"
+    } else if integrated {
+        "git-integrated-replay-exchanged"
     } else if rebase {
         "git-replay-exchanged"
     } else {
@@ -1226,13 +1279,24 @@ fn interrupted_git_move(rebase: bool, publish_prefix: bool, conflict: bool) {
     if rebase {
         let Operation::GitRebaseHere {
             generation: 2,
+            merge_parent,
             replay,
             ..
         } = &completed.operation
         else {
             panic!("wrong resume receipt: {:?}", completed.operation);
         };
-        if publish_prefix {
+        assert_eq!(*merge_parent, integrated.then_some(pinned.after.revision));
+        if integrated {
+            assert_eq!(replay.base, authored);
+            let merged = repo.revision(replay.onto).unwrap();
+            assert_eq!(merged.parents, [authored, pinned.after.revision]);
+            assert_eq!(
+                merged.root,
+                repo.revision(pinned.after.revision).unwrap().root
+            );
+            assert!(repo.git_origin(replay.onto).unwrap().is_none());
+        } else if publish_prefix {
             assert_ne!(replay.onto, pinned.after.revision);
             assert_eq!(replay.base, authored);
             assert_eq!(repo.revision(replay.onto).unwrap().parents, [authored]);
@@ -1268,6 +1332,25 @@ fn interrupted_git_move(rebase: bool, publish_prefix: bool, conflict: bool) {
         repo.branch_context().unwrap(),
         (completed.after, departure.1)
     );
+    if integrated {
+        assert_eq!(
+            Repository::merge_rebase_git_here(
+                &editor,
+                &name,
+                "Native <native@example.test>",
+                "Keep both histories",
+                KEY,
+                &options
+            )
+            .unwrap(),
+            completed
+        );
+        assert!(matches!(
+            Repository::rebase_git_here(&editor, &name, KEY, &options),
+            Err(Error::RequestKeyReuse(_))
+        ));
+        return;
+    }
     fs::rename(offline, &remote).unwrap();
     repo.refresh_git(&name, 2, third, "fetch-third").unwrap();
     let update = if rebase {

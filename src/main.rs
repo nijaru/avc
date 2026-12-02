@@ -2841,9 +2841,15 @@ fn print_workspace_move(receipt: &SelectionReceipt) -> Result<()> {
             branch,
             upstream,
             replay,
+            merge_parent,
             ..
         } => outln!(
-            "Replayed {} unpublished commits on {} in this directory ({}). Remote unchanged.",
+            "{}Replayed {} unpublished commits on {} in this directory ({}). Remote unchanged.",
+            if merge_parent.is_some() {
+                "Integrated the fetched Git snapshot. "
+            } else {
+                ""
+            },
             replay.rewrites.len(),
             upstream.as_str().escape_debug(),
             branch.as_str().escape_debug()
@@ -2992,11 +2998,13 @@ fn print_receipt(receipt: &SelectionReceipt) -> Result<()> {
             upstream,
             generation,
             preparation,
+            merge_parent,
             ..
         } => format!(
-            " operation=git-rebase-here branch={} upstream={} upstream-generation={generation}{}",
+            " operation=git-rebase-here branch={} upstream={} upstream-generation={generation}{}{}",
             branch.as_str().escape_debug(),
             upstream.as_str().escape_debug(),
+            merge_parent.map_or_else(String::new, |id| format!(" merge-parent={id}")),
             preparation
                 .as_ref()
                 .map_or_else(String::new, |key| format!(" preparation={key}")),
@@ -4277,9 +4285,6 @@ fn run(cli: CommandLine) -> Result<()> {
                             project, &upstream, &key, &https,
                         )?);
                     }
-                    if args.merge && args.rebase && args.to.is_none() {
-                        return Err("git update --merge --rebase requires --to; use --rebase alone to replay here".into());
-                    }
                     let author;
                     let message;
                     let mode = if args.merge {
@@ -4292,11 +4297,14 @@ fn run(cli: CommandLine) -> Result<()> {
                             .unwrap_or_else(|| format!("Merge {}", upstream.as_str()));
                         if args.to.is_none() {
                             drop(repo);
+                            let integrate = if args.rebase {
+                                Repository::merge_rebase_git_here
+                            } else {
+                                Repository::merge_git_here
+                            };
                             return print_workspace_move(
-                                &Repository::merge_git_here(
-                                    project, &upstream, &author, &message, &key, &https,
-                                )
-                                .inspect_err(pending_hint)?,
+                                &integrate(project, &upstream, &author, &message, &key, &https)
+                                    .inspect_err(pending_hint)?,
                             );
                         }
                         if args.rebase {

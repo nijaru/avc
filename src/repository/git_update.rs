@@ -147,18 +147,41 @@ pub(super) fn read_update(
     })
 }
 
-/// Check the retained linear Git corridor against the exact pinned snapshot.
-/// Preparation already checked every tree and the exact base projection; the
-/// immutable plan binds that projection without needing Git during recovery.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum GitReplayBase {
+    Corridor(crate::git::GitOid),
+    Integration,
+}
+
+impl GitReplayBase {
+    pub(super) fn decode(raw: &[u8]) -> Result<Self> {
+        if raw == [2] {
+            Ok(Self::Integration)
+        } else {
+            Ok(Self::Corridor(crate::git::GitOid::from_bytes(raw)?))
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn encode(self) -> Vec<u8> {
+        match self {
+            Self::Corridor(oid) => oid.to_bytes().to_vec(),
+            Self::Integration => vec![2],
+        }
+    }
+}
+
+/// Verify how the replay landed on the pinned snapshot. Preparation checked
+/// the Git ancestry and projection; recovery checks the retained witnesses.
 pub(super) fn verify_replay_observation(
     connection: &Connection,
     base: Id,
     onto: Id,
     pinned: Id,
-    projected_base: Option<crate::git::GitOid>,
+    git_base: Option<GitReplayBase>,
 ) -> Result<()> {
     let mismatch = || invalid("workspace replay does not match its Git observation");
-    let Some(base_oid) = projected_base else {
+    let Some(git_base) = git_base else {
         return if onto == pinned {
             Ok(())
         } else {
@@ -184,6 +207,19 @@ pub(super) fn verify_replay_observation(
     if !observed.parents.is_empty() {
         return Err(mismatch());
     }
+    let GitReplayBase::Corridor(base_oid) = git_base else {
+        let integration = history::read_revision(connection, onto)?;
+        let shared = history::read_revision(connection, base)?;
+        return if shared.git_origin.is_none()
+            && integration.git_origin.is_none()
+            && integration.parents == [base, pinned]
+            && integration.root == observed.root
+        {
+            Ok(())
+        } else {
+            Err(mismatch())
+        };
+    };
     let mut expected = original.oid;
     let mut cursor = onto;
     for index in 0..MAX_REPLAY {
@@ -289,7 +325,7 @@ impl<'a> PreparedUpdate<'a> {
             }
             GitUpdateMode::MergeRebase { author, message } => {
                 let prepared =
-                    prepare_mixed_update(repo, from, previous, &observed, https, author, message)?;
+                    prepare_mixed_update(repo, from, previous, &observed, source, author, message)?;
                 (
                     prepared.tip,
                     prepared.root,
@@ -656,7 +692,7 @@ pub(super) fn install_continuation(
 pub(super) struct PreparedReplayHere {
     pub replay: restack::PreparedRestack,
     pub origins: Option<git_bridge::StagedOrigins>,
-    pub projected_base: Option<crate::git::GitOid>,
+    pub git_base: Option<GitReplayBase>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -735,7 +771,7 @@ fn replay_here(
     Ok(PreparedReplayHere {
         replay,
         origins,
-        projected_base,
+        git_base: projected_base.map(GitReplayBase::Corridor),
     })
 }
 
@@ -1132,12 +1168,12 @@ fn prepare_integration(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn prepare_mixed_update(
+pub(super) fn prepare_mixed_update(
     repo: &Repository,
     from: Selection,
     previous: Id,
     observed: &TrackedGit,
-    https: &crate::git::GitHttpsOptions,
+    source: GitHistorySource<'_>,
     author: &str,
     message: &str,
 ) -> Result<super::restack::PreparedRestack> {
@@ -1145,11 +1181,9 @@ fn prepare_mixed_update(
     let translated = repo
         .prepare_git_export(&scratch.store, previous)?
         .translations;
-    let base = GitHistorySource::fresh(https).inspect_ancestry(
-        &observed.upstream,
-        observed.commit,
-        |ancestry| shared_native_base(repo, previous, &translated, ancestry, observed.commit),
-    )?;
+    let base = source.inspect_ancestry(&observed.upstream, observed.commit, |ancestry| {
+        shared_native_base(repo, previous, &translated, ancestry, observed.commit)
+    })?;
     drop(translated);
     let boundary = Selection {
         revision: Some(base),

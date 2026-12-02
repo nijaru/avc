@@ -3198,9 +3198,11 @@ fn peer_fast_forward_updates_the_editors_existing_folder_and_replays_offline() {
                 "origin/main",
                 "--merge",
                 "--rebase",
+                "--author",
+                "Ada <ada@example.test>",
             ],
         ),
-        "--to",
+        "no shared native prefix",
     );
     fs::write(native.join("README"), b"overlapping edit").unwrap();
     rejects(update(), "local edits");
@@ -5919,6 +5921,26 @@ fn git_update_merges_the_shared_prefix_and_replays_only_unpublished_commits() {
     let rebase = ["--rebase"];
     let merge = ["--merge", "--author", avatar];
     let both = ["--merge", "--rebase", "--author", avatar];
+    let mix_here = |editor: &Path, flags: &[&str], key| {
+        cli(
+            editor,
+            &[
+                [
+                    "--experimental",
+                    "git",
+                    "update",
+                    "--upstream",
+                    upstream,
+                    "--request-key",
+                    key,
+                ]
+                .as_slice(),
+                flags,
+            ]
+            .concat(),
+        )
+    };
+    let in_place_key = "local-00000000000000000000000000000043";
     let refuses = |out: std::process::Output, reason| {
         assert!(!out.status.success());
         let stderr = text(out.stderr);
@@ -5929,8 +5951,13 @@ fn git_update_merges_the_shared_prefix_and_replays_only_unpublished_commits() {
         update(&both, "would-conflict"),
         "would conflict when replaying",
     );
+    refuses(
+        mix_here(&native, &both, in_place_key),
+        "would conflict when replaying",
+    );
     assert_eq!(counts(&native), prior);
     assert!(!next.exists());
+    assert!(!native.join("peer").exists());
     assert_eq!(head(), old_tip);
 
     git(&peer, &["rm", "local"], b"");
@@ -6088,6 +6115,75 @@ fn git_update_merges_the_shared_prefix_and_replays_only_unpublished_commits() {
     assert_eq!(fs::read(pull_ff.join("peer")).unwrap(), b"colleague\n");
     assert!(success(pull(&pull_ff)).contains("already contains the fetched Git tip"));
 
+    let mixed = dir.join("mixed-editor");
+    Repository::add_worktree(&native, Some(old_tip), &mixed).unwrap();
+    success(cli(
+        &mixed,
+        &["--experimental", "branch", "new", "mixed-editor"],
+    ));
+    let mixed_repo = Repository::open(&mixed).unwrap();
+    let before = mixed_repo.branch_context().unwrap();
+    let inode = fs::metadata(&mixed).unwrap().ino();
+    fs::write(mixed.join("shared"), b"keep the editor's newer bytes").unwrap();
+    fs::write(mixed.join("peer"), b"do not replace this untracked file").unwrap();
+    assert!(!mix_here(&mixed, &both, in_place_key).status.success());
+    assert_eq!(mixed_repo.branch_context().unwrap(), before);
+    assert!(mixed_repo.receipt(in_place_key).unwrap().is_none());
+    assert_eq!(
+        fs::read(mixed.join("peer")).unwrap(),
+        b"do not replace this untracked file"
+    );
+    fs::remove_file(mixed.join("peer")).unwrap();
+    let mixed_result = success(mix_here(&mixed, &both, in_place_key));
+    assert!(mixed_result.contains("Integrated the fetched Git snapshot"));
+    let Some(Receipt::Selection(in_place)) = mixed_repo.receipt(in_place_key).unwrap() else {
+        panic!("missing same-folder receipt")
+    };
+    let Operation::GitRebaseHere {
+        merge_parent: Some(incoming),
+        replay: mixed_replay,
+        ..
+    } = &in_place.operation
+    else {
+        panic!("wrong same-folder receipt");
+    };
+    assert_eq!(*incoming, pinned.tip.revision);
+    assert_eq!(mixed_replay.base, shared);
+    assert_eq!(
+        mixed_repo.revision(mixed_replay.onto).unwrap().parents,
+        [shared, *incoming]
+    );
+    assert_eq!(
+        mixed_repo.revision(mixed_replay.onto).unwrap().root,
+        mixed_repo.revision(*incoming).unwrap().root
+    );
+    assert_eq!(
+        mixed_replay
+            .rewrites
+            .iter()
+            .map(|step| step.before)
+            .collect::<Vec<_>>(),
+        [first_local, old_tip]
+    );
+    for step in &mixed_replay.rewrites {
+        assert_eq!(
+            mixed_repo.revision(step.before).unwrap().change,
+            mixed_repo.revision(step.after).unwrap().change
+        );
+    }
+    assert_eq!(fs::metadata(&mixed).unwrap().ino(), inode);
+    assert_eq!(
+        fs::read(mixed.join("shared")).unwrap(),
+        b"keep the editor's newer bytes"
+    );
+    assert_eq!(fs::read(mixed.join("peer")).unwrap(), b"colleague\n");
+    assert_eq!(fs::read(mixed.join("local")).unwrap(), b"unpublished\n");
+    assert_eq!(
+        mixed_repo.branch_context().unwrap(),
+        (in_place.after, before.1)
+    );
+    assert_eq!(tip(), advanced);
+
     fs::write(native.join("local"), b"uncommitted after capture\n").unwrap();
     let receipt = success(update(&both, "integrate"));
     let repo = Repository::open(&next).unwrap();
@@ -6137,9 +6233,31 @@ fn git_update_merges_the_shared_prefix_and_replays_only_unpublished_commits() {
     fs::rename(&next, &parked_output).unwrap();
     assert_eq!(success(update(&both, "integrate")), receipt);
     refuses(update(&merge, "integrate"), "request key reused");
+    assert_eq!(success(mix_here(&mixed, &both, in_place_key)), mixed_result);
+    refuses(
+        mix_here(&mixed, &rebase, in_place_key),
+        "request key reused",
+    );
+    refuses(mix_here(&mixed, &merge, in_place_key), "request key reused");
+    refuses(
+        mix_here(
+            &mixed,
+            &[
+                "--merge",
+                "--rebase",
+                "--author",
+                avatar,
+                "-m",
+                "other intent",
+            ],
+            in_place_key,
+        ),
+        "request key reused",
+    );
     fs::rename(&parked_remote, &remote).unwrap();
     fs::rename(&parked_output, &next).unwrap();
-    push(&next);
+    push(&mixed);
+    git(&remote, &["fsck", "--strict"], b"");
     let result_oid = tip();
     assert_eq!(
         text(git(

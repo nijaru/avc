@@ -1068,6 +1068,7 @@ pub(super) fn update_git(
                 Operation::GitRebaseHere {
                     upstream: observed,
                     preparation: None,
+                    merge_parent: None,
                     ..
                 },
                 true,
@@ -1090,25 +1091,37 @@ pub(super) fn merge_git(
     message: &str,
     key: &str,
     https: &crate::git::GitHttpsOptions,
+    rebase: bool,
 ) -> Result<SelectionReceipt> {
     check_key(key)?;
     history::validate_authoring(author, message)?;
     let mut ctx = Context::open(project)?;
     if let Some(prior) = ctx.repo.selection_receipt(key)? {
-        if let Operation::GitMergeHere {
-            upstream: observed,
-            parent,
-            ..
-        } = &prior.operation
-            && observed == upstream
-            && history::authoring_matches(
+        let same = match &prior.operation {
+            Operation::GitMergeHere {
+                upstream: observed,
+                parent,
+                ..
+            } if !rebase && observed == upstream => history::authoring_matches(
                 &ctx.repo.connection,
                 &prior,
                 author,
                 message,
                 Authoring::Merge { parent: *parent },
-            )?
-        {
+            )?,
+            Operation::GitRebaseHere {
+                upstream: observed,
+                merge_parent: Some(_),
+                preparation: None,
+                replay,
+                ..
+            } if rebase && observed == upstream => {
+                let merged = ctx.repo.revision(replay.onto)?;
+                merged.author == author && merged.message == message
+            }
+            _ => false,
+        };
+        if same {
             return Ok(prior);
         }
         return Err(Error::RequestKeyReuse(key.to_owned()));
@@ -1120,7 +1133,11 @@ pub(super) fn merge_git(
         upstream,
         key,
         GitHistorySource::fresh(https),
-        GitHere::Merge { author, message },
+        if rebase {
+            GitHere::MergeReplay { author, message }
+        } else {
+            GitHere::Merge { author, message }
+        },
         basis,
     )?
     .ok_or_else(|| invalid("explicit Git integration did not produce a merge"))?
@@ -1338,7 +1355,7 @@ fn prepare_replay_move(
         Admission::GitRebase(git_update::PreparedReplayHere {
             replay,
             origins: None,
-            projected_base: git.projected_base,
+            git_base: git.projected_base.map(GitReplayBase::Corridor),
         })
     } else {
         Admission::NativeReplay(replay)
@@ -1371,6 +1388,7 @@ pub(super) enum GitHere<'a> {
     PullReplay,
     Merge { author: &'a str, message: &'a str },
     PullMerge { author: &'a str, message: &'a str },
+    MergeReplay { author: &'a str, message: &'a str },
 }
 
 fn prepare_git_for_basis(
@@ -1399,6 +1417,13 @@ fn prepare_git_for_basis(
         GitHere::PullMerge { author, message } => {
             git_update::prepare_pull_merge(&ctx.repo, from, &observed, source, author, message)?
         }
+        GitHere::MergeReplay { author, message } => Some(Replay(git_update::PreparedReplayHere {
+            replay: git_update::prepare_mixed_update(
+                &ctx.repo, from, previous, &observed, source, author, message,
+            )?,
+            origins: None,
+            git_base: Some(GitReplayBase::Integration),
+        })),
     };
     let (revision, root, admission) = match update {
         Some(Advance(candidate)) => (
@@ -1598,13 +1623,13 @@ fn prepare_move(
         Admission::GitRebase(git_update::PreparedReplayHere {
             mut replay,
             origins,
-            projected_base,
+            git_base,
         }) => (
             ctx.repo
                 .load_roots_with([live_basis, to.root], |id| replay.objects.read(id))?,
             None,
             Some(replay.scope),
-            projected_base,
+            git_base,
             None,
             Install::Replay(replay.objects, origins),
         ),
@@ -1917,7 +1942,7 @@ impl Plan {
                 shelf_root.as_ref().map(|id| id.as_slice()),
                 self.shelf.as_ref().and_then(ShelfPlan::source),
                 self.shelf.as_ref().and_then(ShelfPlan::scope).map(|hash| hash.as_slice()),
-                self.replay_git_base.map(|oid| oid.to_bytes()),
+                self.replay_git_base.map(GitReplayBase::encode),
                 self.change.map(ChangeEdit::revision).map(Id::to_bytes).transpose()?,
                 self.change.is_some_and(ChangeEdit::is_inverse),
             ],

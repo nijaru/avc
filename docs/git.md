@@ -218,15 +218,18 @@ A later `git push --upstream origin/main` publishes the extra merge commit as a 
 
 ### Keep the shared prefix and replay unpublished commits
 
-For a linear upstream advance, prefer `git update --rebase` in the same folder. To integrate an upstream advance with an explicit merge in a new directory instead, use both flags after fetching:
+For a linear upstream advance, prefer `git update --rebase`. If a teammate landed a Git merge and you have unpublished commits above the shared native prefix, fetch and use both flags:
 
 ```sh
-avc --experimental git update --merge --rebase --upstream origin/main --to ../project-updated
+avc --experimental git fetch --upstream origin/main
+avc --experimental git update --merge --rebase --upstream origin/main
 ```
 
-AVC checks the fetched tip's Git ancestry and finds the latest native commit in the branch whose exact Git projection is already there. It creates the same integration merge at that commit, then replays only the unpublished commits above it. Those commits must form a linear range of at most 64, with no replay conflicts. The new directory has the teammate's files and the replayed commits; the old files and selections stay intact apart from the branch moving to the new directory. `--author` or `AVC_AUTHOR` and `-m` apply to the integration merge, not the replayed commits.
+AVC finds the latest native commit in the branch whose exact Git projection is in the fetched tip's ancestry, including through a second parent. It creates an integration merge with that shared commit and the fetched anchor as its ordered parents, then replays only the unpublished commits above it. The unpublished range must be linear, at most 64 commits, and free of replay conflicts. `--author` or `AVC_AUTHOR` and `-m` apply to the merge, not the replayed commits.
 
-The receipt names the fetched anchor and lists the rewritten revisions. An overlapping replay refuses before publishing a directory or moving the branch. Use this only on branches that permit a merge commit. “Shared” means the exact projected Git commit, not a cherry-pick or an earlier version of the same change. If you rewrote a commit after pushing it, inspect the history and integrate explicitly rather than replaying it automatically.
+The update keeps the editor folder and unrelated edits. A replay conflict or an obstructing live file stops the move without discarding the fetched observation. If interrupted during the file move, use `branch resume` in the same folder; it does not need Git. The receipt names the fetched anchor and lists the rewritten revisions. To leave all current files untouched, add `--to ../project-updated` to open the updated branch in a new linked directory instead.
+
+Use this only on branches that permit a merge commit. “Shared” means the exact projected Git commit, not a cherry-pick or an earlier version of the same change. If you rewrote a commit after pushing it, inspect the history and integrate explicitly rather than replaying it automatically.
 
 ## Fetch an exact remote branch tip
 

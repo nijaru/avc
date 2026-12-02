@@ -58,7 +58,7 @@ impl ReplayDraft {
                 checkpoint.base,
                 checkpoint.onto,
                 git.observed.revision,
-                git.projected_base,
+                git.projected_base.map(git_update::GitReplayBase::Corridor),
             )?;
         }
         Ok(())

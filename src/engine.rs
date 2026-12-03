@@ -422,36 +422,7 @@ impl Engine {
         expected: Id,
         take: usize,
     ) -> Result<Id> {
-        if expected.kind != crate::CONFLICT_KIND {
-            return Err(invalid("resolution requires an exact conflict ID"));
-        }
-        let witness = Entry::Conflict(expected);
-        if self.read(root, path)? != witness {
-            return Err(Error::Stale);
-        }
-        let Object::Conflict(conflict) = self.object(expected)? else {
-            return Err(invalid("expected conflict object"));
-        };
-        let choice = take
-            .checked_sub(1)
-            .and_then(|index| conflict.positive.get(index))
-            .ok_or_else(|| invalid("resolution choice must be a listed positive term"))?;
-        let value = choice.0.clone();
-        if path.is_empty() {
-            let Entry::Directory(selected) = value else {
-                return Err(invalid("root conflict choice must be a directory"));
-            };
-            self.root(selected)?;
-            return Ok(selected);
-        }
-        self.edit(
-            root,
-            &[Edit {
-                path: path.to_vec(),
-                expected: witness,
-                value,
-            }],
-        )
+        self.resolve_positive_binding(root, path, expected, take)
     }
 
     pub fn transform(&mut self, root: Id, moves: &[Relocate], edits: &[Edit]) -> Result<Id> {

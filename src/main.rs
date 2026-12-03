@@ -10,7 +10,7 @@ use avc::repository::{
     GitPushObservation, GitPushReceipt, GitPushRequest, GitPushResult, GitUpdateMode,
     HunkSelection, InspectedSource, RefName, RefOperation, RefReceipt, RefState, RefValue,
     Repository, RetainedReview, ReviewSource, ScopedLiveReview, Selection, SelectionReceipt,
-    SourceAt, WorkspacePathState,
+    SourceAt, SourceResolution, WorkspacePathState,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use avc::repository::{NativeFetchTarget, NativePublication, TlsPeer, serve_native};
@@ -3558,38 +3558,16 @@ fn source(repo: &mut Repository, command: SourceCommand) -> Result<()> {
         SourceCommand::Resolve(args) => {
             let (generation, key) =
                 selection_operation(repo, args.expected_generation, args.request_key)?;
-            let (base, mut engine) = mutation_base(repo, None, generation, &key)?;
             let path = source_path(args.path.as_deref())?;
-            let root = match (args.take, args.file) {
-                (Some(take), None) => engine.resolve_positive(base, &path, args.expect, take)?,
-                (None, Some(file)) => {
-                    if path.is_empty() || args.expect.kind != avc::CONFLICT_KIND {
-                        return Err(
-                            "file resolution requires a non-root path and its exact conflict ID"
-                                .into(),
-                        );
-                    }
-                    let expected = Entry::Conflict(args.expect);
-                    if engine.read(base, &path)? != expected {
-                        return Err("stale witness: the path is not this conflict".into());
-                    }
-                    let blob =
-                        engine.blob(read_file_bytes(&file, avc::repository::MAX_BLOB_BYTES)?)?;
-                    engine.edit(
-                        base,
-                        &[Edit {
-                            path,
-                            expected,
-                            value: Entry::File {
-                                blob,
-                                executable: args.executable,
-                            },
-                        }],
-                    )?
-                }
+            let resolution = match (args.take, args.file.as_deref()) {
+                (Some(take), None) => SourceResolution::Take(take),
+                (None, Some(input)) => SourceResolution::File {
+                    input,
+                    executable: args.executable,
+                },
                 _ => return Err("choose --take N or --file PATH".into()),
             };
-            repo.commit_source(&engine, root, generation, &key)?
+            repo.resolve_source(&path, args.expect, resolution, generation, &key)?
         }
         SourceCommand::Revert(args) => {
             let (generation, key) =

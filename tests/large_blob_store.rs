@@ -45,7 +45,7 @@ fn a_large_source_can_be_edited_and_restored_without_buffering_or_moving_unchang
         file.write_all(&[i as u8 + 1]).unwrap();
     }
     let note = project.join("note");
-    fs::write(&note, b"before\n").unwrap();
+    fs::write(&note, b"before\0").unwrap();
     for (message, paths) in [("base", &names[..5]), ("grow", &names[5..])] {
         let mut args = vec!["commit", "-m", message, "note"];
         args.extend(paths.iter().map(String::as_str));
@@ -55,18 +55,18 @@ fn a_large_source_can_be_edited_and_restored_without_buffering_or_moving_unchang
     ok(&project, &["status"]);
     let first = cli(&project, &["show", "note"]);
     assert!(first.status.success());
-    assert_eq!(first.stdout, b"before\n");
+    assert_eq!(first.stdout, b"before\0");
     ok(&project, &["worktree", "add", other.to_str().unwrap()]);
     ok(&other, &["branch", "new", "topic"]);
-    fs::write(other.join("note"), b"after\n").unwrap();
+    fs::write(other.join("note"), b"after\0").unwrap();
     ok(&other, &["diff"]);
     ok(&other, &["commit", "-m", "edit the large source"]);
     ok(&other, &["branch", "detach"]);
     let unchanged_inode = fs::metadata(project.join("asset-8")).unwrap().ino();
     ok(&project, &["branch", "switch", "topic"]);
-    assert_eq!(fs::read(&note).unwrap(), b"after\n");
+    assert_eq!(fs::read(&note).unwrap(), b"after\0");
     ok(&project, &["branch", "switch", "main"]);
-    assert_eq!(fs::read(&note).unwrap(), b"before\n");
+    assert_eq!(fs::read(&note).unwrap(), b"before\0");
     assert_eq!(
         fs::metadata(project.join("asset-8")).unwrap().ino(),
         unchanged_inode
@@ -75,6 +75,53 @@ fn a_large_source_can_be_edited_and_restored_without_buffering_or_moving_unchang
     assert_eq!(bytes.len(), MAX_BLOB_BYTES);
     assert_eq!(bytes[MAX_BLOB_BYTES - 1], 9);
     assert!(bytes[..MAX_BLOB_BYTES - 1].iter().all(|&byte| byte == 0));
+    drop(bytes);
+
+    ok(&project, &["branch", "switch", "topic"]);
+    let selected = || {
+        avc::repository::Repository::open(&project)
+            .unwrap()
+            .status()
+            .unwrap()
+    };
+    let introduced = selected().revision.unwrap().to_string();
+    fs::write(&note, b"overlap\0").unwrap();
+    ok(&project, &["commit", "-m", "overlap", "note"]);
+    let authored = selected();
+    ok(&project, &["source", "revert", &introduced]);
+    let conflict = cli(&project, &["show", "note"]);
+    assert!(conflict.status.success());
+    let listing = String::from_utf8(conflict.stdout).unwrap();
+    let id = listing
+        .lines()
+        .next()
+        .unwrap()
+        .strip_prefix("Conflict ")
+        .unwrap();
+    let input = temp.path().join("resolution");
+    fs::write(&input, b"resolved\0").unwrap();
+    let generation = selected().generation.to_string();
+    let args = [
+        "source",
+        "resolve",
+        "note",
+        "--expect",
+        id,
+        "--file",
+        input.to_str().unwrap(),
+        "--expected-generation",
+        &generation,
+        "--request-key",
+        "large-resolution",
+    ];
+    let first = cli(&project, &args);
+    assert!(first.status.success(), "{:?}", first.stderr);
+    let retry = cli(&project, &args);
+    assert!(retry.status.success(), "{:?}", retry.stderr);
+    assert_eq!(first.stdout, retry.stdout);
+    assert_eq!(selected().revision, authored.revision);
+    assert_eq!(fs::read(&note).unwrap(), b"overlap\0");
+    assert_eq!(cli(&project, &["show", "note"]).stdout, b"resolved\0");
     ok(&project, &["verify", "--storage"]);
 }
 

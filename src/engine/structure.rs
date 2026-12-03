@@ -55,6 +55,39 @@ pub(super) trait Structure {
         Ok(entry)
     }
 
+    fn resolve_positive_binding(
+        &mut self,
+        root: Id,
+        path: &[Vec<u8>],
+        expected: Id,
+        take: usize,
+    ) -> Result<Id> {
+        if expected.kind != crate::CONFLICT_KIND {
+            return Err(invalid("resolution requires an exact conflict ID"));
+        }
+        let witness = Entry::Conflict(expected);
+        if self.read_binding(root, path)? != witness {
+            return Err(Error::Stale);
+        }
+        let Object::Conflict(conflict) = self.object(expected)? else {
+            return Err(invalid("expected conflict object"));
+        };
+        let choice = take
+            .checked_sub(1)
+            .and_then(|index| conflict.positive.get(index))
+            .ok_or_else(|| invalid("resolution choice must be a listed positive term"))?;
+        let value = choice.0.clone();
+        if path.is_empty() {
+            let Entry::Directory(selected) = value else {
+                return Err(invalid("root conflict choice must be a directory"));
+            };
+            self.root(selected)?;
+            return Ok(selected);
+        }
+        self.check_entry(&value, path)?;
+        self.update_path(root, path, value)
+    }
+
     fn diff_binding(&self, before: Id, after: Id, path: &[Vec<u8>]) -> Result<Vec<Difference>> {
         let mut output = Vec::new();
         MapDiff(|id| self.node(id)).diff_entry(

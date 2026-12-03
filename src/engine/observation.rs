@@ -175,6 +175,16 @@ impl ObservationView {
         Ok(ids)
     }
 
+    pub(crate) fn resolve_positive(
+        &mut self,
+        root: Id,
+        path: &[Vec<u8>],
+        expected: Id,
+        take: usize,
+    ) -> Result<Id> {
+        self.resolve_positive_binding(root, path, expected, take)
+    }
+
     pub(crate) fn observed_metadata(&self) -> impl Iterator<Item = (Id, &Object)> {
         self.observed
             .iter()

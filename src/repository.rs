@@ -113,7 +113,7 @@ mod revert;
 mod source_inventory;
 mod source_merge;
 mod source_view;
-pub use source_view::{InspectedSource, SourceAt};
+pub use source_view::{InspectedSource, SourceAt, SourceResolution};
 mod staged_objects;
 use restack_scope::RestackScope;
 pub use restack_scope::RevisionRewrite;

@@ -31,7 +31,7 @@ fn read_decoded(statement: &mut rusqlite::Statement<'_>, id: Id) -> Result<Decod
         .ok_or(Error::MissingObject(id))
 }
 
-pub(super) struct ComposedShelf {
+pub(super) struct ComposedSource {
     pub merged: Merged,
     before: Id,
     bounds: Limits,
@@ -39,11 +39,11 @@ pub(super) struct ComposedShelf {
     generated: BTreeMap<Id, DecodedObject>,
 }
 
-pub(super) fn compose_shelf(
+pub(super) fn compose_source(
     repo: &Repository,
     roots: [Id; 3],
     bounds: Limits,
-) -> Result<ComposedShelf> {
+) -> Result<ComposedSource> {
     repo.ensure_idle()?;
     let mut statement = repo
         .connection
@@ -58,7 +58,7 @@ pub(super) fn compose_shelf(
         MergeBudget::default(),
         |id| read_decoded(&mut statement, id),
     )?;
-    Ok(ComposedShelf {
+    Ok(ComposedSource {
         merged,
         before: roots[1],
         bounds,
@@ -67,7 +67,7 @@ pub(super) fn compose_shelf(
     })
 }
 
-pub(super) struct ShelfMove {
+pub(super) struct CheckedMove {
     pub basis: Id,
     pub root: Id,
     pub engine: Engine,
@@ -75,7 +75,7 @@ pub(super) struct ShelfMove {
     pub records: Vec<(Id, Vec<u8>)>,
 }
 
-impl ComposedShelf {
+impl ComposedSource {
     fn qualify(&self) -> Result<CheckedSources<&Object, 2>> {
         let checked = verify_sources([self.before, self.merged.root], self.bounds, |id| {
             self.retained
@@ -85,7 +85,7 @@ impl ComposedShelf {
                 .ok_or(Error::MissingObject(id))
         })?;
         if checked.unresolved != [false, self.merged.unresolved] {
-            return Err(invalid("unexpected conflicts in shelf source"));
+            return Err(invalid("unexpected conflicts in composed source"));
         }
         Ok(checked)
     }
@@ -109,10 +109,10 @@ impl ComposedShelf {
         self.prepare_records(repo, &checked)
     }
 
-    pub(super) fn for_move(mut self, repo: &Repository) -> Result<ShelfMove> {
+    pub(super) fn for_move(mut self, repo: &Repository) -> Result<CheckedMove> {
         let checked = self.qualify()?;
         if checked.unresolved[1] {
-            return Err(invalid("shelf source contains unresolved conflicts"));
+            return Err(invalid("composed source contains unresolved conflicts"));
         }
         let (basis, root) = (self.before, self.merged.root);
         let changes = diff_inventory(basis, root, checked.records())?;
@@ -126,7 +126,7 @@ impl ComposedShelf {
             Some(row) => Ok(row),
             None => read_decoded(&mut statement, id),
         })?;
-        Ok(ShelfMove {
+        Ok(CheckedMove {
             basis,
             root,
             engine,
@@ -136,30 +136,27 @@ impl ComposedShelf {
     }
 }
 
-pub(super) fn finish_shelf(
+/// First two roots are the authored live basis and saved resolution. Verify
+/// the remaining inputs even if the resolution discarded their alternatives.
+pub(super) fn finish_retained_move<const N: usize>(
     repo: &Repository,
-    [basis, root]: [Id; 2],
-    [base, shelf, draft]: [Id; 3],
+    roots: [Id; N],
     bounds: Limits,
-) -> Result<ShelfMove> {
+    conflict: &'static str,
+) -> Result<CheckedMove> {
+    let &[basis, root] = roots.first_chunk().expect("live basis and resolution");
     repo.ensure_idle()?;
     let mut statement = repo
         .connection
         .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
-    // The resolution may no longer reference the conflict or any of its
-    // alternatives. Prove all retained inputs anyway, without an overlay.
-    let checked = verify_sources([basis, root, base, shelf, draft], bounds, |id| {
-        read_graph_record(&mut statement, id)
-    })?;
+    let checked = verify_sources(roots, bounds, |id| read_graph_record(&mut statement, id))?;
     if checked.unresolved[0] || checked.unresolved[1] {
-        return Err(invalid(
-            "resolve all saved shelf conflicts before finishing",
-        ));
+        return Err(invalid(conflict));
     }
     let changes = diff_inventory(basis, root, checked.records())?;
     drop(checked);
     let (engine, changes) = materialize(changes, |id| read_decoded(&mut statement, id))?;
-    Ok(ShelfMove {
+    Ok(CheckedMove {
         basis,
         root,
         engine,
@@ -298,14 +295,14 @@ mod tests {
             ..limits()
         };
         let roots = [base, left, shelf];
-        let smaller = compose_shelf(&repo, roots, bounds).unwrap();
+        let smaller = compose_source(&repo, roots, bounds).unwrap();
         assert_eq!(smaller.merged, expected);
         assert!(matches!(
             smaller.for_move(&repo),
             Err(Error::Limit("closure bytes"))
         ));
         assert!(matches!(
-            compose_shelf(
+            compose_source(
                 &repo,
                 roots,
                 Limits {
@@ -315,7 +312,7 @@ mod tests {
             ),
             Err(Error::Limit("closure bytes"))
         ));
-        let composed = compose_shelf(
+        let composed = compose_source(
             &repo,
             roots,
             Limits {
@@ -376,7 +373,7 @@ mod tests {
             bytes: draft_bytes,
             ..limits()
         };
-        let prepared = compose_shelf(&repo, [base, basis, shelf], bounds).unwrap();
+        let prepared = compose_source(&repo, [base, basis, shelf], bounds).unwrap();
         assert_eq!(prepared.merged, merged);
         let records = prepared.for_draft(&repo).unwrap();
         let expected: BTreeSet<_> = engine
@@ -396,7 +393,15 @@ mod tests {
         insert_objects(&repo.connection, records).unwrap();
 
         let proof = [base, shelf, merged.root];
-        let finish = |root, bounds| finish_shelf(&repo, [basis, root], proof, bounds);
+        let [base, shelf, draft] = proof;
+        let finish = |root, bounds| {
+            finish_retained_move(
+                &repo,
+                [basis, root, base, shelf, draft],
+                bounds,
+                "resolve all saved shelf conflicts before finishing",
+            )
+        };
         assert!(matches!(
             finish(
                 root,

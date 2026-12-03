@@ -885,6 +885,56 @@ fn interrupted_resolution_uses_authored_file_basis_but_fences_the_saved_root() {
 }
 
 #[test]
+fn finishing_merge_refuses_a_damaged_discarded_conflict_candidate() {
+    let seed = Seed::new();
+    let tip = seed.to.revision.unwrap();
+    let mut repo = Repository::open(&seed.project).unwrap();
+    fs::write(seed.project.join("a"), b"local a").unwrap();
+    repo.commit_worktree(
+        &CaptureScope::new(&seed.project, vec![vec![b"a".to_vec()]]).unwrap(),
+        "Ada",
+        "local a",
+        seed.from.generation,
+        "local a",
+    )
+    .unwrap();
+    let draft = Repository::prepare_branch_merge(&seed.project, tip, DRAFT).unwrap();
+    let engine = repo.load_root(seed.to.root).unwrap();
+    let resolved = repo
+        .commit_source(
+            &engine,
+            seed.to.root,
+            draft.after.generation,
+            "take incoming",
+        )
+        .unwrap()
+        .after;
+    // Both authored histories and the selected resolution remain intact.
+    // Only the original preparation references this conflict candidate.
+    repo.connection
+        .execute_batch("DROP TRIGGER objects_no_update")
+        .unwrap();
+    assert_eq!(
+        repo.connection
+            .execute(
+                "UPDATE objects SET payload = zeroblob(length) WHERE id = ?1",
+                [draft.after.root.to_bytes().unwrap()],
+            )
+            .unwrap(),
+        1
+    );
+    let error =
+        Repository::finish_branch_merge(&seed.project, DRAFT, "Ada", "merge", KEY).unwrap_err();
+    assert!(error.to_string().contains("hash mismatch"), "{error}");
+    assert_eq!(repo.status().unwrap(), resolved);
+    assert!(repo.receipt(KEY).unwrap().is_none());
+    assert!(Repository::pending_switch(&seed.project).unwrap().is_none());
+    assert!(!seed.project.join(".avc").join(stage_name(KEY)).exists());
+    assert_eq!(fs::read(seed.project.join("a")).unwrap(), b"local a");
+    assert_eq!(fs::read(seed.project.join("b")).unwrap(), b"before b");
+}
+
+#[test]
 fn interrupted_merge_resumes_exact_candidate_without_advancing_either_parent_early() {
     let seed = Seed::new();
     let tip = seed.to.revision.unwrap();

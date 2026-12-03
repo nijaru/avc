@@ -283,9 +283,8 @@ pub(super) fn advance_native(
             let Some(candidate) = compose_merge(&ctx, revision, Some(basis))? else {
                 return Ok(None);
             };
-            if save_conflicts && candidate.unresolved {
-                return save_draft(&mut ctx, candidate.move_spec, key, Some(candidate.base))
-                    .map(Some);
+            if save_conflicts && candidate.source.merged.unresolved {
+                return save_merge_draft(&mut ctx, candidate, key).map(Some);
             }
             Some(prepare_clean_merge(
                 &mut ctx, candidate, key, author, message,
@@ -669,10 +668,10 @@ fn prepare_change(
             }
         }));
     }
-    prepare_authored_move(ctx, key, candidate, None, author, message)
+    prepare_change_move(ctx, key, candidate, None, author, message)
 }
 
-fn compose_change(repo: &Repository, change: ChangeEdit) -> Result<(AuthoredMove, bool)> {
+fn compose_change(repo: &Repository, change: ChangeEdit) -> Result<(ChangeMove, bool)> {
     require_no_pending(&repo.connection, Some(repo.worktree))?;
     require_no_draft(&repo.connection, repo.worktree)?;
     let (from, branch) = repo.branch_context()?;
@@ -704,10 +703,10 @@ fn compose_change(repo: &Repository, change: ChangeEdit) -> Result<(AuthoredMove
         }));
     }
     Ok((
-        AuthoredMove {
+        ChangeMove {
             from,
             target,
-            history: MoveHistory::Change(change),
+            edit: change,
             root: merged.root,
             engine,
         },
@@ -722,18 +721,25 @@ fn prepare_clean_merge(
     author: &str,
     message: &str,
 ) -> Result<Prepared> {
-    if candidate.unresolved {
+    if candidate.source.merged.unresolved {
         return Err(invalid(
             "merge has unresolved conflicts; no files or selection changed. Use merge --prepare REVISION to save the candidate for resolution",
         ));
     }
-    prepare_authored_move(ctx, key, candidate.move_spec, None, author, message)
+    let files = candidate.source.for_move(&ctx.repo)?;
+    prepare_checked_merge(ctx, key, candidate.here, files, None, author, message)
 }
 
 struct MergeCandidate {
     base: Id,
-    unresolved: bool,
-    move_spec: AuthoredMove,
+    here: MergeHere,
+    source: delta::ComposedSource,
+}
+
+struct MergeHere {
+    from: Selection,
+    target: BranchName,
+    parent: Id,
 }
 
 #[derive(Clone, Copy)]
@@ -742,10 +748,10 @@ enum MoveHistory {
     Change(ChangeEdit),
 }
 
-struct AuthoredMove {
+struct ChangeMove {
     from: Selection,
     target: BranchName,
-    history: MoveHistory,
+    edit: ChangeEdit,
     root: Id,
     engine: Engine,
 }
@@ -782,23 +788,15 @@ fn compose_merge(
             "the requested revision is a fast-forward; use branch advance",
         ));
     }
-    let mut engine = repo.load_roots([base.root, from.root, base.right_root])?;
-    let merged = engine.merge(
-        base.root,
-        from.root,
-        base.right_root,
-        crate::engine::MergeBudget::default(),
-    )?;
+    let source = delta::compose_source(repo, [base.root, from.root, base.right_root], limits())?;
     Ok(Some(MergeCandidate {
         base: base.revision,
-        unresolved: merged.unresolved,
-        move_spec: AuthoredMove {
+        here: MergeHere {
             from,
             target,
-            history: MoveHistory::Merge(parent),
-            root: merged.root,
-            engine,
+            parent,
         },
+        source,
     }))
 }
 
@@ -815,13 +813,34 @@ pub(super) fn draft_merge(project: &Path, parent: Id, key: &str) -> Result<Selec
     }
     let candidate = compose_merge(&ctx, parent, None)?
         .ok_or_else(|| invalid("branch already contains the requested revision"))?;
-    if !candidate.unresolved {
+    if !candidate.source.merged.unresolved {
         return Err(invalid(
             "merge is conflict-free; use merge REVISION -m MESSAGE",
         ));
     }
-    let base = candidate.base;
-    save_draft(&mut ctx, candidate.move_spec, key, Some(base))
+    save_merge_draft(&mut ctx, candidate, key)
+}
+
+fn save_merge_draft(
+    ctx: &mut Context,
+    candidate: MergeCandidate,
+    key: &str,
+) -> Result<SelectionReceipt> {
+    let MergeCandidate { base, here, source } = candidate;
+    let root = source.merged.root;
+    let records = source.for_draft(&ctx.repo)?;
+    ctx.guard(&ctx.repo.connection)?;
+    ctx.repo.publish(
+        here.from.generation,
+        key,
+        records,
+        Mutation::MergePrepare {
+            name: &here.target,
+            base,
+            parent: here.parent,
+            root,
+        },
+    )
 }
 
 pub(super) fn draft_change(
@@ -857,38 +876,28 @@ pub(super) fn draft_change(
         history_limits(),
         |_| Ok(None),
     )?;
-    save_draft(&mut ctx, candidate, key, None)
+    save_change_draft(&mut ctx, candidate, key)
 }
 
-fn save_draft(
+fn save_change_draft(
     ctx: &mut Context,
-    movement: AuthoredMove,
+    movement: ChangeMove,
     key: &str,
-    merge_base: Option<Id>,
 ) -> Result<SelectionReceipt> {
-    let AuthoredMove {
+    let ChangeMove {
         from,
         target,
         root,
         engine,
-        history,
+        edit,
     } = movement;
     let records = collect_closure([root], |id| encode_bounded(engine.object(id)?))?;
     engine.verify(root, limits())?;
     let records = ctx.repo.prepare_objects(records)?;
-    let mutation = match (history, merge_base) {
-        (MoveHistory::Merge(parent), Some(base)) => Mutation::MergePrepare {
-            name: &target,
-            base,
-            parent,
-            root,
-        },
-        (MoveHistory::Change(edit), None) => Mutation::ChangePrepare {
-            name: &target,
-            edit,
-            root,
-        },
-        _ => return Err(invalid("invalid integration preparation inputs")),
+    let mutation = Mutation::ChangePrepare {
+        name: &target,
+        edit,
+        root,
     };
     ctx.guard(&ctx.repo.connection)?;
     ctx.repo.publish(from.generation, key, records, mutation)
@@ -959,19 +968,33 @@ fn prepare_resolution(
         from,
         Some(kind),
     )?;
-    let (target, history) = match draft.operation {
-        Operation::MergePrepare { name, parent, .. } => (name, MoveHistory::Merge(parent)),
-        Operation::PickPrepare { name, picked } => {
-            (name, MoveHistory::Change(ChangeEdit::Pick(picked)))
+    let (target, edit) = match draft.operation {
+        Operation::MergePrepare { name, parent, .. } => {
+            let files = delta::finish_retained_move(
+                &ctx.repo,
+                [draft.before.root, from.root, draft.after.root],
+                limits(),
+                "merge still has unresolved conflicts; inspect with avc show and resolve the saved source",
+            )?;
+            return prepare_checked_merge(
+                ctx,
+                key,
+                MergeHere {
+                    from,
+                    target: name,
+                    parent,
+                },
+                files,
+                Some(preparation.to_owned()),
+                author,
+                message,
+            );
         }
-        Operation::RevertPrepare { name, reverted } => {
-            (name, MoveHistory::Change(ChangeEdit::Revert(reverted)))
-        }
+        Operation::PickPrepare { name, picked } => (name, ChangeEdit::Pick(picked)),
+        Operation::RevertPrepare { name, reverted } => (name, ChangeEdit::Revert(reverted)),
         _ => return Err(invalid("invalid integration preparation kind")),
     };
-    if let MoveHistory::Change(edit) = history
-        && from.root == draft.before.root
-    {
+    if from.root == draft.before.root {
         return Err(invalid(match edit {
             ChangeEdit::Pick(_) => {
                 "cherry-pick would leave the source unchanged; use cherry-pick --cancel"
@@ -980,13 +1003,13 @@ fn prepare_resolution(
         }));
     }
     let engine = ctx.repo.load_roots([draft.before.root, from.root])?;
-    prepare_authored_move(
+    prepare_change_move(
         ctx,
         key,
-        AuthoredMove {
+        ChangeMove {
             from,
             target,
-            history,
+            edit,
             root: from.root,
             engine,
         },
@@ -996,51 +1019,103 @@ fn prepare_resolution(
     )
 }
 
-fn prepare_authored_move(
+fn prepare_checked_merge(
     ctx: &mut Context,
     key: &str,
-    movement: AuthoredMove,
+    here: MergeHere,
+    files: delta::CheckedMove,
     preparation: Option<String>,
     author: &str,
     message: &str,
 ) -> Result<Prepared> {
-    let AuthoredMove {
+    let MergeHere {
         from,
         target,
-        history,
+        parent,
+    } = here;
+    let (tip, raw) = history::prepare(
+        &ctx.repo.connection,
+        Selection {
+            root: files.root,
+            ..from
+        },
+        author,
+        message,
+        Authoring::Merge { parent },
+    )?;
+    let revision = Object::decode(tip, &raw)?;
+    // Verify the complete ordered history. The sorted overlay contains only
+    // new reachable records; everything else must authenticate in the store.
+    ctx.repo.verify_graph([tip], history_limits(), |id| {
+        if id == tip {
+            return Ok(Some(Cow::Borrowed(&revision)));
+        }
+        let Ok(index) = files.records.binary_search_by_key(&id, |row| row.0) else {
+            return Ok(None);
+        };
+        Ok(Some(Cow::Owned(Object::decode(
+            id,
+            &files.records[index].1,
+        )?)))
+    })?;
+    let revision = ctx.repo.prepare_objects(BTreeMap::from([(tip, raw)]))?;
+    prepare_move(
+        ctx,
+        key,
+        MoveSpec {
+            from,
+            to: next(from, tip, files.root)?,
+            previous: Some(target.clone()),
+            target,
+            upstream: None,
+            preparation,
+        },
+        Admission::CheckedMerge {
+            parent,
+            files,
+            revision,
+        },
+    )
+}
+
+fn prepare_change_move(
+    ctx: &mut Context,
+    key: &str,
+    movement: ChangeMove,
+    preparation: Option<String>,
+    author: &str,
+    message: &str,
+) -> Result<Prepared> {
+    let ChangeMove {
+        from,
+        target,
+        edit,
         root,
         engine,
     } = movement;
     let mut records = collect_closure([root], |id| encode_bounded(engine.object(id)?))?;
     if records.keys().any(|id| id.kind == crate::CONFLICT_KIND) {
-        return Err(invalid(match history {
-            MoveHistory::Merge(_) => {
-                "merge still has unresolved conflicts; inspect with avc show and resolve the saved source"
-            }
-            MoveHistory::Change(ChangeEdit::Pick(_)) => {
+        return Err(invalid(match edit {
+            ChangeEdit::Pick(_) => {
                 "cherry-pick still has unresolved conflicts; inspect with avc show and resolve the saved source"
             }
-            MoveHistory::Change(ChangeEdit::Revert(_)) => {
+            ChangeEdit::Revert(_) => {
                 "revert still has unresolved conflicts; inspect with avc show and resolve the saved source"
             }
         }));
     }
-    let (authoring, donor) = match history {
-        MoveHistory::Merge(parent) => (Authoring::Merge { parent }, None),
-        MoveHistory::Change(change) => (Authoring::Commit, Some(change.revision())),
-    };
     let (tip, raw) = history::prepare(
         &ctx.repo.connection,
         Selection { root, ..from },
         author,
         message,
-        authoring,
+        Authoring::Commit,
     )?;
     // Verify both complete input histories without loading unrelated file data
     // into RAM. A picked revision is evidence, not a parent of the result.
     let revision = Object::decode(tip, &raw)?;
     ctx.repo
-        .verify_graph(std::iter::once(tip).chain(donor), history_limits(), |id| {
+        .verify_graph([tip, edit.revision()], history_limits(), |id| {
             if id == tip {
                 return Ok(Some(Cow::Borrowed(&revision)));
             }
@@ -1064,7 +1139,7 @@ fn prepare_authored_move(
             preparation,
         },
         Admission::Authored {
-            history,
+            history: MoveHistory::Change(edit),
             engine,
             records,
         },
@@ -1711,7 +1786,12 @@ enum Admission {
     },
     CheckedShelfApply {
         source: String,
-        files: delta::ShelfMove,
+        files: delta::CheckedMove,
+    },
+    CheckedMerge {
+        parent: Id,
+        files: delta::CheckedMove,
+        revision: Vec<(Id, Vec<u8>)>,
     },
     Git(git_update::AdvanceHere),
     GitRebase(git_update::PreparedReplayHere),
@@ -1900,10 +1980,31 @@ fn prepare_move(
             Some(ShelfPlan::Apply { source, root }),
             Install::None,
         ),
+        Admission::CheckedMerge {
+            parent,
+            mut files,
+            revision,
+        } => {
+            if files.basis != live_basis
+                || files.root != to.root
+                || preparation.is_some() && files.root != from.root
+            {
+                return Err(invalid("checked merge does not match its selection"));
+            }
+            files.records.extend(revision);
+            (
+                MoveSource::Affected(files.engine, files.changes),
+                Some(MoveHistory::Merge(parent)),
+                None,
+                None,
+                None,
+                Install::Records(files.records),
+            )
+        }
         Admission::CheckedShelfApply {
             source,
             files:
-                delta::ShelfMove {
+                delta::CheckedMove {
                     basis,
                     root,
                     engine,

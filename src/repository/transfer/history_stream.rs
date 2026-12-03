@@ -108,9 +108,8 @@ impl Export {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn descriptor(&self) -> Result<blake3::Hash> {
-        if self.format != Format::History {
-            return Err(invalid("native peer requires legacy history framing"));
-        }
+        // Custody describes the checked canonical graph, not its archive
+        // framing. Each caller has already applied the negotiated profile.
         let revision = self
             .revision
             .ok_or_else(|| invalid("expected authored history"))?;

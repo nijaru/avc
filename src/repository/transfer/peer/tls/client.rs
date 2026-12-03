@@ -106,16 +106,14 @@ impl TlsPeer {
             revision: revision.map(|id| id.to_string()),
         };
         let body = encode(&query)?;
-        let (route, wire_have) = if self.format == Format::LargeHistory {
-            // AVCHIS04 transfers are full archives. Keep the authored basis
-            // for local admission even though it is not sent as a delta offer.
-            (LARGE_ROUTE, None)
+        let route = if self.format == Format::LargeHistory {
+            LARGE_ROUTE
         } else {
-            (ROUTE, have)
+            ROUTE
         };
         runtime()?.block_on(async {
             timeout(SESSION, async {
-                let response = self.exchange(route, body, None, wire_have).await?;
+                let response = self.exchange(route, body, None, have).await?;
                 read_history(
                     response,
                     name,
@@ -511,9 +509,13 @@ impl TlsPeer {
             request = request.header("avc-store", store);
         }
         if let Some(have) = have {
-            request = request
-                .header("avc-have", have.to_string())
-                .header("avc-delta", "1");
+            request = if route == LARGE_ROUTE {
+                request.header(LARGE_HAVE, have.to_string())
+            } else {
+                request
+                    .header("avc-have", have.to_string())
+                    .header("avc-delta", "1")
+            };
         }
         if let Some((_, length, format)) = &upload {
             let meta = URL_SAFE_NO_PAD.encode(&body);
@@ -648,8 +650,8 @@ async fn read_history(
             };
             (pin, body)
         }
-        (Format::History, CONTROL) if offered.is_some() => {
-            let tip: VerifiedTip = read_json(headers, stream).await?;
+        (Format::History, CONTROL) | (Format::LargeHistory, LARGE_CUSTODY) if offered.is_some() => {
+            let tip: VerifiedTip = read_json_as(headers, stream, content_type).await?;
             let pin = RefValue::try_from(tip.tip)?;
             check_store(&tip.store)?;
             if store.is_some_and(|store| store != tip.store) {
@@ -663,7 +665,7 @@ async fn read_history(
             }
             let digest = blake3::Hash::from_hex(tip.custody_v1)
                 .map_err(|_| invalid("invalid native history custody digest"))?;
-            (pin, HistoryBody::Verified(digest))
+            (pin, HistoryBody::Verified(digest, format))
         }
         _ => return Err(invalid("invalid native peer response type")),
     };

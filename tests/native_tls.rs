@@ -336,6 +336,41 @@ fn explicit_large_archives_keep_native_tls_pins_roles_and_publication_receipts()
         .unwrap();
     assert_eq!(checked.revision, Some(tip));
     assert!(fs::read(destination.join("tracked")).unwrap() == bytes);
+    let incoming = "incoming/current".parse().unwrap();
+    let received = NativeFetchTarget::pin(&destination)
+        .unwrap()
+        .receive_pull(
+            reader.download_for_pull(&name, tip).unwrap(),
+            &incoming,
+            None,
+            "equal-tip",
+        )
+        .unwrap();
+    let db = rusqlite::Connection::open(destination.join(".avc/store.sqlite")).unwrap();
+    db.execute_batch("DROP TRIGGER objects_no_delete").unwrap();
+    let blob = Id::hash(avc::BLOB_KIND, &bytes)
+        .unwrap()
+        .to_bytes()
+        .unwrap();
+    assert_eq!(
+        db.execute("DELETE FROM objects WHERE id=?1", [&blob[..]])
+            .unwrap(),
+        1
+    );
+    drop(db);
+    assert!(matches!(
+        NativeFetchTarget::pin(&destination).unwrap().receive_pull(
+            reader.download_for_pull(&name, tip).unwrap(),
+            &incoming,
+            Some(received.after),
+            "damaged-tip"
+        ),
+        Err(avc::repository::Error::MissingObject(_))
+    ));
+    let repo = Repository::open(&destination).unwrap();
+    assert_eq!(repo.status().unwrap(), checked);
+    assert_eq!(repo.reference(&incoming).unwrap(), Some(received.after));
+    assert!(repo.receipt("damaged-tip").unwrap().is_none());
 }
 
 #[test]

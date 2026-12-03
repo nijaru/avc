@@ -40,6 +40,8 @@ const STATUS: &str = "/v1/publication";
 const CONTROL: &str = "application/json";
 const HISTORY: &str = "application/octet-stream";
 const LARGE_HISTORY: &str = "application/vnd.avc.history.v4";
+const LARGE_CUSTODY: &str = "application/vnd.avc.custody.v4+json";
+const LARGE_HAVE: &str = "avc-large-have";
 const PUBLISH_LARGE_HISTORY: &str = "avc-publish-history-v4";
 const DELTA: &str = "application/vnd.avc.history-delta.v1";
 const PUBLISH_DELTA: &str = "avc-publish-delta";
@@ -657,9 +659,17 @@ fn content_length(headers: &http::HeaderMap, max: u64) -> Result<u64> {
 
 async fn read_json<T: serde::de::DeserializeOwned>(
     headers: &http::HeaderMap,
-    mut stream: h2::RecvStream,
+    stream: h2::RecvStream,
 ) -> Result<T> {
-    if header_str(headers, "content-type")? != CONTROL {
+    read_json_as(headers, stream, CONTROL).await
+}
+
+async fn read_json_as<T: serde::de::DeserializeOwned>(
+    headers: &http::HeaderMap,
+    mut stream: h2::RecvStream,
+    content_type: &str,
+) -> Result<T> {
+    if header_str(headers, "content-type")? != content_type {
         return Err(invalid("invalid native peer control type"));
     }
     let length = content_length(headers, MAX_CONTROL as u64)? as usize;

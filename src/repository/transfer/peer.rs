@@ -23,7 +23,7 @@ fn spool(write: impl FnOnce(&mut File) -> Result<()>) -> Result<File> {
 enum HistoryBody {
     Archive(File, Format),
     Delta(File, Id),
-    Verified(blake3::Hash),
+    Verified(blake3::Hash, Format),
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -36,7 +36,7 @@ impl HistoryBody {
     ) -> Result<Self> {
         if let Some(offered) = offered {
             if offered == revision {
-                return Ok(Self::Verified(history.descriptor()?));
+                return Ok(Self::Verified(history.descriptor()?, Format::History));
             }
             if let Some(base) = history.delta_base(sender, offered)? {
                 let file = spool(|file| history.write_delta(sender, file, base))?;
@@ -83,12 +83,13 @@ impl HistoryBody {
                 check_endpoint()?;
                 delta.receive(repo, name, expected, key)
             }
-            Self::Verified(digest) => {
+            Self::Verified(digest, format) => {
                 check_request_key(key)?;
                 if expected.is_some_and(|tip| tip.revision != revision) {
                     return Err(invalid("verified peer history does not own the leased tip"));
                 }
-                let local = history_stream::Export::authored(repo, revision)?.descriptor()?;
+                let local =
+                    history_stream::Export::authored_as(repo, revision, format)?.descriptor()?;
                 if local != digest {
                     return Err(invalid("peer history custody differs from local custody"));
                 }
@@ -439,7 +440,10 @@ mod tests {
             )
             .unwrap()
         };
-        assert!(matches!(stage(base, Some(base)), HistoryBody::Verified(_)));
+        assert!(matches!(
+            stage(base, Some(base)),
+            HistoryBody::Verified(_, Format::History)
+        ));
         assert!(
             matches!(stage(base, None), HistoryBody::Archive(file, Format::History) if file.metadata().unwrap().len() > asset.len() as u64)
         );

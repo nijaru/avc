@@ -502,14 +502,20 @@ impl Service {
         slot: Arc<OwnedSemaphorePermit>,
         format: Format,
     ) -> Result<()> {
-        if format == Format::LargeHistory
+        let have_header = if format == Format::LargeHistory {
+            LARGE_HAVE
+        } else {
+            "avc-have"
+        };
+        if (format == Format::LargeHistory
             && (request.headers().contains_key("avc-have")
-                || request.headers().contains_key("avc-delta"))
+                || request.headers().contains_key("avc-delta")))
+            || (format == Format::History && request.headers().contains_key(LARGE_HAVE))
         {
             return send_error(&mut respond, StatusCode::BAD_REQUEST);
         }
-        let have = if request.headers().contains_key("avc-have") {
-            match header_str(request.headers(), "avc-have").and_then(|s| Ok(s.parse::<Id>()?)) {
+        let have = if request.headers().contains_key(have_header) {
+            match header_str(request.headers(), have_header).and_then(|s| Ok(s.parse::<Id>()?)) {
                 Ok(id) if id.kind == crate::REVISION_KIND => Some(id),
                 _ => return send_error(&mut respond, StatusCode::BAD_REQUEST),
             }
@@ -589,6 +595,9 @@ impl Service {
         })
         .await;
         let (pin, file, length, content_type) = match result {
+            Ok(Ok(HistoryResponse::Verified(tip))) if format == Format::LargeHistory => {
+                return send_json_as(&mut respond, &tip, LARGE_CUSTODY, |response| response);
+            }
             Ok(Ok(HistoryResponse::Verified(tip))) => return send_json(&mut respond, &tip),
             Ok(Ok(HistoryResponse::File(pin, file, length, content_type))) => {
                 (pin, file, length, content_type)
@@ -634,9 +643,18 @@ fn send_json_with(
     value: &impl Serialize,
     headers: impl FnOnce(http::response::Builder) -> http::response::Builder,
 ) -> Result<()> {
+    send_json_as(respond, value, CONTROL, headers)
+}
+
+fn send_json_as(
+    respond: &mut Responder,
+    value: &impl Serialize,
+    content_type: &str,
+    headers: impl FnOnce(http::response::Builder) -> http::response::Builder,
+) -> Result<()> {
     let bytes = encode(value)?;
     let response = headers(Response::builder())
-        .header(header::CONTENT_TYPE, CONTROL)
+        .header(header::CONTENT_TYPE, content_type)
         .header(header::CONTENT_LENGTH, bytes.len())
         .body(())
         .map_err(|_| invalid("invalid native control response"))?;

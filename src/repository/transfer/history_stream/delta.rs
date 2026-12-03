@@ -7,6 +7,16 @@ mod tests;
 
 const MAGIC: &[u8; 8] = b"AVCDLT01";
 const END: &[u8; 8] = b"AVCDEND1";
+
+fn markers(format: Format) -> Result<(&'static [u8; 8], &'static [u8; 8])> {
+    format.require_supported()?;
+    match format {
+        Format::History => Ok((MAGIC, END)),
+        Format::LargeHistory => Ok((b"AVCDLT02", b"AVCDEND2")),
+        Format::Source => Err(invalid("history delta requires a history profile")),
+    }
+}
+
 const HEADER_BYTES: u64 = 8 + 3 * 33 + 1 + 8;
 
 pub(in crate::repository::transfer) struct DeltaBase {
@@ -61,9 +71,7 @@ impl Export {
         mut writer: impl Write,
         base: DeltaBase,
     ) -> Result<()> {
-        if self.format != Format::History {
-            return Err(invalid("native delta requires legacy history framing"));
-        }
+        let (magic, end) = markers(self.format)?;
         let revision = self
             .revision
             .ok_or_else(|| invalid("delta requires an authored tip"))?;
@@ -75,7 +83,7 @@ impl Export {
             return Err(invalid("delta requires a strict ancestor"));
         }
         let mut hash = blake3::Hasher::new();
-        write_hashed(&mut writer, &mut hash, MAGIC)?;
+        write_hashed(&mut writer, &mut hash, magic)?;
         for id in [base.revision, revision, self.root] {
             write_hashed(&mut writer, &mut hash, &id.to_bytes()?)?;
         }
@@ -86,14 +94,15 @@ impl Export {
             &mut writer,
             &mut hash,
             self.ids.difference(&base.ids).copied(),
-            Format::History,
+            self.format,
         )?;
         origins::write(&mut writer, &mut hash, self.claims, &repo.connection)?;
-        write_completion(writer, hash, END)
+        write_completion(writer, hash, end)
     }
 }
 
 pub(in crate::repository::transfer) struct Delta {
+    format: Format,
     file: File,
     index: BTreeMap<Id, (u64, usize)>,
     root: Id,
@@ -110,11 +119,13 @@ impl Delta {
         mut file: File,
         base: Id,
         revision: Id,
+        format: Format,
     ) -> Result<Self> {
+        let (magic, end) = markers(format)?;
         file.rewind()?;
         let mut reader = BufReader::new(file);
         let mut hash = blake3::Hasher::new();
-        if read_hashed::<8>(&mut reader, &mut hash)? != *MAGIC {
+        if read_hashed::<8>(&mut reader, &mut hash)? != *magic {
             return Err(invalid("history delta version/magic"));
         }
         let mut id =
@@ -143,8 +154,7 @@ impl Delta {
         let mut previous = None;
         let mut offset = HEADER_BYTES;
         for _ in 0..count {
-            let (id, payload) =
-                read_record(&mut reader, &mut hash, &mut previous, Format::History, None)?;
+            let (id, payload) = read_record(&mut reader, &mut hash, &mut previous, format, None)?;
             offset += RECORD_HEADER_BYTES;
             index.insert(id, (offset, payload.len()));
             offset += payload.len() as u64;
@@ -153,8 +163,9 @@ impl Delta {
             .then(|| origins::read(&mut reader, &mut hash))
             .transpose()?;
         let digest = hash.finalize();
-        read_completion(&mut reader, hash, END)?;
+        read_completion(&mut reader, hash, end)?;
         Ok(Self {
+            format,
             file: reader.into_inner(),
             index,
             root,
@@ -187,7 +198,7 @@ impl Delta {
         };
         // Verify local custody by itself, before admitting the incoming bytes
         // to any graph loader. A duplicate never stands in for retained bytes.
-        let base = Export::authored(repo, self.base)?;
+        let base = Export::authored_as(repo, self.base, self.format)?;
         self.verify(&repo.connection, &base)?;
         let prepared = Prepared::for_records(self.file, self.index, &repo.connection)?;
         repo.publish_reference(update, |tx| {
@@ -210,7 +221,7 @@ impl Delta {
         }
         // Even stale or repeated requests must be structurally valid deltas.
         // This reads the retained base alone before loading any uploaded bytes.
-        let base = Export::authored(repo, self.base)?;
+        let base = Export::authored_as(repo, self.base, self.format)?;
         self.verify(&repo.connection, &base)?;
         let intent = request.intent(self.digest)?;
         if let Some(prior) = request.recover(repo, intent)? {
@@ -229,6 +240,7 @@ impl Delta {
             root,
             revision,
             origins,
+            format,
             ..
         } = self;
         if index.keys().any(|id| base.ids.contains(id)) {
@@ -250,7 +262,7 @@ impl Delta {
             }
         };
         let mut origin_ids = BTreeSet::new();
-        let visited = verify_graph(*root, Some(*revision), |id| {
+        let visited = verify_history(*root, Some(*revision), format.blob_limit(), |id| {
             let record = load(id)?;
             if let Object::Revision(r) = record.object() {
                 if id == *revision && r.root != *root {

@@ -12,15 +12,6 @@ pub(super) mod delta;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn verify_graph(
-    root: Id,
-    revision: Option<Id>,
-    load: impl FnMut(Id) -> Result<DecodedObject>,
-) -> Result<BTreeSet<Id>> {
-    verify_history(root, revision, MAX_OBJECT_BYTES, load)
-}
-
 fn verify_history(
     root: Id,
     revision: Option<Id>,

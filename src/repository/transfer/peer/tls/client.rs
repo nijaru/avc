@@ -150,6 +150,10 @@ impl TlsPeer {
                     .headers()
                     .get(PUBLISH_LARGE_HISTORY)
                     .is_some_and(|v| v == "1");
+                let large_delta = response
+                    .headers()
+                    .get(PUBLISH_LARGE_DELTA)
+                    .is_some_and(|v| v == "1");
                 let answer: RefReply = read_json_response(response).await?;
                 self.require_store(&answer.store)?;
                 if self.format == Format::LargeHistory && !supports_large {
@@ -158,7 +162,11 @@ impl TlsPeer {
                 Ok((
                     answer.store,
                     answer.tip.map(TryInto::try_into).transpose()?,
-                    delta && self.format == Format::History,
+                    if self.format == Format::LargeHistory {
+                        large_delta
+                    } else {
+                        delta
+                    },
                 ))
             })
             .await?
@@ -392,12 +400,10 @@ impl TlsPeer {
         let (expected, content_type) = match upload {
             Upload::Archive(lease) if self.format == Format::LargeHistory => (lease, LARGE_HISTORY),
             Upload::Archive(lease) => (lease, HISTORY),
-            Upload::Delta(lease) if self.format == Format::History => (Some(lease), DELTA),
-            Upload::Delta(_) => {
-                return Err(invalid(
-                    "large-blob exchanges do not support the legacy delta format",
-                ));
+            Upload::Delta(lease) if self.format == Format::LargeHistory => {
+                (Some(lease), LARGE_DELTA)
             }
+            Upload::Delta(lease) => (Some(lease), DELTA),
         };
         let query = encode(&PublishQuery {
             store: store.into(),
@@ -418,7 +424,7 @@ impl TlsPeer {
                     repo.write_authored_history(revision, &mut limited, self.format)
                 }
                 Upload::Delta(lease) => {
-                    let export = history_stream::Export::authored(&repo, revision)?;
+                    let export = history_stream::Export::authored_as(&repo, revision, self.format)?;
                     let base = export.delta_base(&repo, lease.revision)?.ok_or_else(|| {
                         invalid("not a fast-forward: authored history does not own the peer's leased tip")
                     })?;
@@ -510,7 +516,9 @@ impl TlsPeer {
         }
         if let Some(have) = have {
             request = if route == LARGE_ROUTE {
-                request.header(LARGE_HAVE, have.to_string())
+                request
+                    .header(LARGE_HAVE, have.to_string())
+                    .header(LARGE_DELTA_OFFER, "1")
             } else {
                 request
                     .header("avc-have", have.to_string())
@@ -624,7 +632,8 @@ async fn read_history(
     let headers = &parts.headers;
     let content_type = header_str(headers, "content-type")?;
     let (pin, body) = match (format, content_type) {
-        (Format::History, HISTORY | DELTA) | (Format::LargeHistory, LARGE_HISTORY) => {
+        (Format::History, HISTORY | DELTA)
+        | (Format::LargeHistory, LARGE_HISTORY | LARGE_DELTA) => {
             if let Some(store) = store
                 && header_str(headers, "avc-store").ok() != Some(store)
             {
@@ -640,11 +649,11 @@ async fn read_history(
             if revision.is_some_and(|id| id != pin.revision) {
                 return Err(invalid("native peer responded with the wrong history pin"));
             }
-            let body = if content_type == DELTA {
+            let body = if matches!(content_type, DELTA | LARGE_DELTA) {
                 let base = offered
                     .filter(|&id| id != pin.revision)
                     .ok_or_else(|| invalid("unsolicited history delta"))?;
-                HistoryBody::Delta(receive_file(stream, length).await?, base)
+                HistoryBody::Delta(receive_file(stream, length).await?, base, format)
             } else {
                 HistoryBody::Archive(receive_file(stream, length).await?, format)
             };

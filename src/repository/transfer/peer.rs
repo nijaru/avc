@@ -22,7 +22,7 @@ fn spool(write: impl FnOnce(&mut File) -> Result<()>) -> Result<File> {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 enum HistoryBody {
     Archive(File, Format),
-    Delta(File, Id),
+    Delta(File, Id, Format),
     Verified(blake3::Hash, Format),
 }
 
@@ -40,7 +40,7 @@ impl HistoryBody {
             }
             if let Some(base) = history.delta_base(sender, offered)? {
                 let file = spool(|file| history.write_delta(sender, file, base))?;
-                return Ok(Self::Delta(file, offered));
+                return Ok(Self::Delta(file, offered, Format::History));
             }
         }
         Ok(Self::Archive(
@@ -78,8 +78,8 @@ impl HistoryBody {
                 check_endpoint()?;
                 staged.receive_peer(repo, header, name, revision, expected, key)
             }
-            Self::Delta(file, base) => {
-                let delta = history_stream::delta::Delta::read(file, base, revision)?;
+            Self::Delta(file, base, format) => {
+                let delta = history_stream::delta::Delta::read(file, base, revision, format)?;
                 check_endpoint()?;
                 delta.receive(repo, name, expected, key)
             }
@@ -461,7 +461,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            matches!(delta, HistoryBody::Delta(file, id) if id == base && file.metadata().unwrap().len() < 2048)
+            matches!(delta, HistoryBody::Delta(file, id, Format::History) if id == base && file.metadata().unwrap().len() < 2048)
         );
         let push = |id, key| {
             Repository::push_native(&source, &destination, &name, id, Some(seeded.after), key)

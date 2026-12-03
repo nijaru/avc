@@ -296,7 +296,7 @@ fn explicit_large_archives_keep_native_tls_pins_roles_and_publication_receipts()
     let writer = TlsPeer::new(&endpoint, &writer_config).unwrap();
     let (store, absent, delta) = writer.observe_for_push(&name).unwrap();
     assert_eq!(absent, None);
-    assert!(!delta);
+    assert!(delta);
     let writer = writer.bind_store(&store).unwrap();
     let reader = TlsPeer::new(&endpoint, &reader_config)
         .unwrap()
@@ -371,6 +371,41 @@ fn explicit_large_archives_keep_native_tls_pins_roles_and_publication_receipts()
     assert_eq!(repo.status().unwrap(), checked);
     assert_eq!(repo.reference(&incoming).unwrap(), Some(received.after));
     assert!(repo.receipt("damaged-tip").unwrap().is_none());
+
+    let next_tip = commit(&work, b"changed after large authored base", "successor");
+    let pinned = NativeFetchTarget::pin(&work).unwrap();
+    let publish_delta = || {
+        writer.push_delta_from(
+            &pinned,
+            &store,
+            &name,
+            next_tip,
+            published.after,
+            "delta-publication",
+        )
+    };
+    let next = match publish_delta().unwrap() {
+        NativePublication::Published(receipt) => receipt,
+        _ => panic!("expected large delta publication"),
+    };
+    assert_eq!(next.before, Some(published.after));
+    assert_eq!(next.after.revision, next_tip);
+    assert!(matches!(publish_delta().unwrap(), NativePublication::Published(r) if r == next));
+    assert!(
+        writer
+            .push_history(
+                &work,
+                &store,
+                &name,
+                next_tip,
+                Some(published.after),
+                "delta-publication"
+            )
+            .is_err()
+    );
+    assert!(
+        matches!(writer.publication(&store, "delta-publication").unwrap(), NativePublication::Published(r) if r == next)
+    );
 }
 
 #[test]

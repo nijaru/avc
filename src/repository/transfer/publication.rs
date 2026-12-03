@@ -36,13 +36,14 @@ impl Repository {
         &mut self,
         file: File,
         request: &Publication<'_>,
+        format: Format,
     ) -> Result<Outcome> {
         self.ensure_idle()?;
         request.validate()?;
         let base = request
             .expected
             .ok_or_else(|| invalid("publication delta needs an exact lease"))?;
-        history_stream::delta::Delta::read(file, base.revision, request.revision)?
+        history_stream::delta::Delta::read(file, base.revision, request.revision, format)?
             .publish(self, request)
     }
 

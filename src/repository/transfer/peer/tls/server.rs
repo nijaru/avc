@@ -48,6 +48,11 @@ pub fn serve_native(
     })
 }
 
+enum PublicationBody {
+    Archive(Format),
+    Delta(Format),
+}
+
 struct Service {
     project: ProjectPin,
     readers: BTreeSet<[u8; 32]>,
@@ -205,7 +210,9 @@ impl Service {
             Ok(Ok(reply)) => send_json_with(&mut respond, &reply, |response| {
                 let response = response.header(PUBLISH_DELTA, "1");
                 if self.large_blob_history {
-                    response.header(PUBLISH_LARGE_HISTORY, "1")
+                    response
+                        .header(PUBLISH_LARGE_HISTORY, "1")
+                        .header(PUBLISH_LARGE_DELTA, "1")
                 } else {
                     response
                 }
@@ -426,10 +433,15 @@ impl Service {
     ) -> Result<()> {
         let (parts, body) = request.into_parts();
         let parsed = (|| {
-            let format = match header_str(&parts.headers, "content-type")? {
-                HISTORY => Some(Format::History),
-                LARGE_HISTORY if self.large_blob_history => Some(Format::LargeHistory),
-                DELTA => None,
+            let encoding = match header_str(&parts.headers, "content-type")? {
+                HISTORY => PublicationBody::Archive(Format::History),
+                LARGE_HISTORY if self.large_blob_history => {
+                    PublicationBody::Archive(Format::LargeHistory)
+                }
+                DELTA => PublicationBody::Delta(Format::History),
+                LARGE_DELTA if self.large_blob_history => {
+                    PublicationBody::Delta(Format::LargeHistory)
+                }
                 _ => return Err(invalid("invalid native publication type")),
             };
             let meta = header_str(&parts.headers, "avc-intent")?;
@@ -444,12 +456,14 @@ impl Service {
                 return Err(invalid("invalid native publication revision"));
             }
             let expected = query.expected.map(TryInto::try_into).transpose()?;
-            if format.is_none() && expected.is_none_or(|base: RefValue| base.revision == rev) {
+            if matches!(encoding, PublicationBody::Delta(_))
+                && expected.is_none_or(|base: RefValue| base.revision == rev)
+            {
                 return Err(invalid("publication delta needs a strict leased base"));
             }
-            Ok((query.store, query.key, name, rev, expected, format))
+            Ok((query.store, query.key, name, rev, expected, encoding))
         })();
-        let Ok((store, key, name, revision, expected, format)) = parsed else {
+        let Ok((store, key, name, revision, expected, encoding)) = parsed else {
             return send_error(&mut respond, StatusCode::BAD_REQUEST);
         };
         if store != self.project.store {
@@ -478,10 +492,13 @@ impl Service {
                 expected,
             };
             let mut repo = project.open(true)?;
-            if let Some(format) = format {
-                repo.receive_publication(file, &request, format)
-            } else {
-                repo.receive_publication_delta(file, &request)
+            match encoding {
+                PublicationBody::Archive(format) => {
+                    repo.receive_publication(file, &request, format)
+                }
+                PublicationBody::Delta(format) => {
+                    repo.receive_publication_delta(file, &request, format)
+                }
             }
         })
         .await;
@@ -507,10 +524,17 @@ impl Service {
         } else {
             "avc-have"
         };
+        let delta_header = if format == Format::LargeHistory {
+            LARGE_DELTA_OFFER
+        } else {
+            "avc-delta"
+        };
         if (format == Format::LargeHistory
             && (request.headers().contains_key("avc-have")
                 || request.headers().contains_key("avc-delta")))
-            || (format == Format::History && request.headers().contains_key(LARGE_HAVE))
+            || (format == Format::History
+                && (request.headers().contains_key(LARGE_HAVE)
+                    || request.headers().contains_key(LARGE_DELTA_OFFER)))
         {
             return send_error(&mut respond, StatusCode::BAD_REQUEST);
         }
@@ -522,8 +546,8 @@ impl Service {
         } else {
             None
         };
-        let delta = if request.headers().contains_key("avc-delta") {
-            if have.is_none() || !matches!(header_str(request.headers(), "avc-delta"), Ok("1")) {
+        let delta = if request.headers().contains_key(delta_header) {
+            if have.is_none() || !matches!(header_str(request.headers(), delta_header), Ok("1")) {
                 return send_error(&mut respond, StatusCode::BAD_REQUEST);
             }
             have
@@ -574,6 +598,9 @@ impl Service {
                 .map_err(failed)?
                 .flatten();
             let (content_type, written) = match base {
+                Some(base) if format == Format::LargeHistory => {
+                    (LARGE_DELTA, history.write_delta(&repo, &mut limited, base))
+                }
                 Some(base) => (DELTA, history.write_delta(&repo, &mut limited, base)),
                 None if format == Format::LargeHistory => {
                     (LARGE_HISTORY, history.write(&repo, &mut limited))

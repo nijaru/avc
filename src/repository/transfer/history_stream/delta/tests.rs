@@ -35,7 +35,32 @@ fn bytes(repo: &Repository, base: Id, revision: Id) -> Vec<u8> {
 fn parse(bytes: &[u8], base: Id, revision: Id) -> Result<Delta> {
     let mut file = tempfile::tempfile()?;
     file.write_all(bytes)?;
-    Delta::read(file, base, revision)
+    Delta::read(file, base, revision, Format::History)
+}
+
+#[cfg(feature = "experimental-large-blobs")]
+#[test]
+fn history_delta_profiles_cannot_be_interchanged() {
+    let project = tempfile::tempdir().unwrap();
+    let source = project.path().canonicalize().unwrap();
+    let mut repo = Repository::init(&source).unwrap();
+    let base = edit(&mut repo, &source, "file", b"before", "base");
+    let tip = edit(&mut repo, &source, "file", b"after", "tip");
+    let target = Export::authored_as(&repo, tip, Format::LargeHistory).unwrap();
+    let basis = target.delta_base(&repo, base).unwrap().unwrap();
+    let mut large = Vec::new();
+    target.write_delta(&repo, &mut large, basis).unwrap();
+    assert_eq!(&large[..8], b"AVCDLT02");
+    assert_eq!(&large[large.len() - 40..large.len() - 32], b"AVCDEND2");
+    assert!(parse(&large, base, tip).is_err());
+    let legacy = bytes(&repo, base, tip);
+    let read = |data: &[u8]| {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(data).unwrap();
+        Delta::read(file, base, tip, Format::LargeHistory)
+    };
+    assert!(read(&legacy).is_err());
+    assert!(read(&large).is_ok());
 }
 
 #[test]
@@ -146,7 +171,7 @@ fn publication_delta_validates_retained_history_and_commits_its_outcome_atomical
     let publish = |holder: &mut Repository, request: &Publication<'_>, bytes: &[u8]| {
         let mut file = tempfile::tempfile()?;
         file.write_all(bytes)?;
-        holder.receive_publication_delta(file, request)
+        holder.receive_publication_delta(file, request, Format::History)
     };
     let status = |holder: &Repository, request: &Publication<'_>| {
         holder

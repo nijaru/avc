@@ -109,11 +109,6 @@ impl ComposedSource {
         })
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(super) fn into_generated(self) -> BTreeMap<Id, DecodedObject> {
-        self.generated
-    }
-
     pub(super) fn stage(&self, connection: &Connection, objects: &mut StagedObjects) -> Result<()> {
         let checked = self.qualify()?;
         for (id, object) in self.new_records(&checked) {

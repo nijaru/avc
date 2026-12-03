@@ -14,12 +14,16 @@ struct Seed {
 
 impl Seed {
     fn new() -> Self {
+        Self::with_a(b"before a", b"after a")
+    }
+
+    fn with_a(before: &[u8], after: &[u8]) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path().canonicalize().unwrap();
         let project = base.join("project");
         let sibling = base.join("sibling");
         fs::create_dir(&project).unwrap();
-        fs::write(project.join("a"), b"before a").unwrap();
+        fs::write(project.join("a"), before).unwrap();
         fs::write(project.join("b"), b"before b").unwrap();
         let mut repo = Repository::init(&project).unwrap();
         let scope = CaptureScope::recursive(&project, vec![vec![]]).unwrap();
@@ -32,7 +36,7 @@ impl Seed {
         let mut peer = Repository::open(&sibling).unwrap();
         peer.change_branch(BranchAction::New, &"topic".parse().unwrap(), 0, "topic")
             .unwrap();
-        fs::write(sibling.join("a"), b"after a").unwrap();
+        fs::write(sibling.join("a"), after).unwrap();
         fs::write(sibling.join("b"), b"after b").unwrap();
         let to = peer
             .commit_worktree(
@@ -1237,13 +1241,18 @@ fn finishing_merge_refuses_a_damaged_discarded_conflict_candidate() {
 
 #[test]
 fn interrupted_merge_resumes_exact_candidate_without_advancing_either_parent_early() {
-    let seed = Seed::new();
+    let seed = Seed::with_a(b"first\nsecond\nthird\n", b"FIRST\nsecond\nthird\n");
     let tip = seed.to.revision.unwrap();
+    fs::write(seed.project.join("a"), b"first\nsecond\nTHIRD\n").unwrap();
     fs::write(seed.project.join("local"), b"editor addition").unwrap();
     let mut repo = Repository::open(&seed.project).unwrap();
     let local = repo
         .commit_worktree(
-            &CaptureScope::new(&seed.project, vec![vec![b"local".to_vec()]]).unwrap(),
+            &CaptureScope::new(
+                &seed.project,
+                vec![vec![b"a".to_vec()], vec![b"local".to_vec()]],
+            )
+            .unwrap(),
             "Ada",
             "local",
             seed.from.generation,
@@ -1251,10 +1260,23 @@ fn interrupted_merge_resumes_exact_candidate_without_advancing_either_parent_ear
         )
         .unwrap()
         .after;
+    let merged = b"FIRST\nsecond\nTHIRD\n";
+    let blob = Id::hash(crate::BLOB_KIND, merged).unwrap();
+    assert!(
+        read_object_optional(&repo.connection, blob)
+            .unwrap()
+            .is_none()
+    );
     seed.simulate_exit("merge-exchanged");
     assert_eq!(repo.status().unwrap(), local);
     assert!(repo.receipt(KEY).unwrap().is_none());
-    assert_eq!(fs::read(seed.project.join("a")).unwrap(), b"after a");
+    assert_eq!(fs::read(seed.project.join("a")).unwrap(), merged);
+    assert_eq!(
+        read_object_optional(&repo.connection, blob)
+            .unwrap()
+            .as_deref(),
+        Some(merged.as_slice())
+    );
     assert_eq!(fs::read(seed.project.join("b")).unwrap(), b"before b");
 
     let (plan, state) = Plan::read(&repo.connection, KEY).unwrap();

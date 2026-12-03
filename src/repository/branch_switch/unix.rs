@@ -561,7 +561,7 @@ fn save_native_replay_checkpoint(
         key,
         &draft,
         candidate,
-        Install::Replay(objects, None),
+        Install::Staged(objects, None),
     )
 }
 
@@ -1010,7 +1010,7 @@ fn prepare_checked_authored(
     ctx: &mut Context,
     key: &str,
     here: AuthoredHere,
-    files: delta::CheckedMove,
+    mut files: delta::CheckedMove,
     preparation: Option<String>,
     author: &str,
     message: &str,
@@ -1034,23 +1034,20 @@ fn prepare_checked_authored(
         message,
         authoring,
     )?;
-    let revision = Object::decode(tip, &raw)?;
-    // A pick donor is evidence, not a parent. Only new reachable records
-    // use the overlay; the rest of the history must authenticate in SQLite.
-    ctx.repo
-        .verify_graph(std::iter::once(tip).chain(donor), history_limits(), |id| {
-            if id == tip {
-                return Ok(Some(Cow::Borrowed(&revision)));
-            }
-            let Ok(index) = files.records.binary_search_by_key(&id, |row| row.0) else {
-                return Ok(None);
-            };
-            Ok(Some(Cow::Owned(Object::decode(
-                id,
-                &files.records[index].1,
-            )?)))
-        })?;
-    let revision = ctx.repo.prepare_objects(BTreeMap::from([(tip, raw)]))?;
+    files.objects.stage(&ctx.repo.connection, tip, &raw)?;
+    // A pick donor is evidence, not a parent. Check both the authored graph
+    // and any donor, without letting scratch fill holes in retained history.
+    let tx = ctx.repo.connection.unchecked_transaction()?;
+    {
+        let mut row = tx.prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
+        crate::engine::verify_graph_records(
+            std::iter::once(tip).chain(donor),
+            history_limits(),
+            MAX_BLOB_BYTES,
+            |id| retained_materialize::overlay_record(&tx, &mut row, &files.objects, id),
+        )?;
+    }
+    tx.commit()?;
     prepare_move(
         ctx,
         key,
@@ -1062,11 +1059,7 @@ fn prepare_checked_authored(
             upstream: None,
             preparation,
         },
-        Admission::CheckedAuthored {
-            history,
-            files,
-            revision,
-        },
+        Admission::CheckedAuthored { history, files },
     )
 }
 
@@ -1380,7 +1373,7 @@ fn save_git_replay_checkpoint(
         key,
         &draft,
         candidate,
-        Install::Replay(objects, origins),
+        Install::Staged(objects, origins),
     )
 }
 
@@ -1487,7 +1480,7 @@ pub(super) fn continue_replay(
                 key,
                 &draft,
                 candidate,
-                Install::Replay(objects, None),
+                Install::Staged(objects, None),
             )
         }
         restack::ReplayProgress::Complete(replay) => prepare_replay_move(
@@ -1713,7 +1706,6 @@ enum Admission {
     CheckedAuthored {
         history: MoveHistory,
         files: delta::CheckedMove,
-        revision: Vec<(Id, Vec<u8>)>,
     },
     Git(git_update::AdvanceHere),
     GitRebase(git_update::PreparedReplayHere),
@@ -1732,7 +1724,7 @@ enum Admission {
 
 enum MoveSource {
     Captured(Engine),
-    Affected(Engine, Vec<Difference>),
+    Affected(MoveData, Vec<Difference>),
     CheckedRows,
 }
 
@@ -1740,13 +1732,13 @@ enum Install {
     None,
     Records(Vec<(Id, Vec<u8>)>),
     Git(git_update::AdvanceHere),
-    Replay(StagedObjects, Option<git_bridge::StagedOrigins>),
+    Staged(StagedObjects, Option<git_bridge::StagedOrigins>),
 }
 
 impl Install {
     fn staged(&self) -> Option<&StagedObjects> {
         match self {
-            Self::Replay(objects, _) => Some(objects),
+            Self::Staged(objects, _) => Some(objects),
             _ => None,
         }
     }
@@ -1756,7 +1748,7 @@ impl Install {
             Self::None => Ok(()),
             Self::Records(records) => insert_objects(tx, records),
             Self::Git(continuation) => continuation.install(tx),
-            Self::Replay(mut objects, mut origins) => {
+            Self::Staged(mut objects, mut origins) => {
                 git_update::install_continuation(tx, &mut objects, &mut origins)
             }
         }
@@ -1881,7 +1873,7 @@ fn prepare_move(
             Some(replay.scope),
             git_base,
             None,
-            Install::Replay(replay.objects, origins),
+            Install::Staged(replay.objects, origins),
         ),
         Admission::NativeReplay(replay) => (
             MoveSource::CheckedRows,
@@ -1889,7 +1881,7 @@ fn prepare_move(
             Some(replay.scope),
             None,
             None,
-            Install::Replay(replay.objects, None),
+            Install::Staged(replay.objects, None),
         ),
         Admission::Retained => (
             MoveSource::CheckedRows,
@@ -1907,48 +1899,36 @@ fn prepare_move(
             Some(ShelfPlan::Apply { source, root }),
             Install::None,
         ),
-        Admission::CheckedAuthored {
-            history,
-            mut files,
-            revision,
-        } => {
+        Admission::CheckedAuthored { history, files } => {
             if files.basis != live_basis
                 || files.root != to.root
                 || preparation.is_some() && files.root != from.root
             {
                 return Err(invalid("checked integration does not match its selection"));
             }
-            files.records.extend(revision);
             (
-                MoveSource::Affected(files.engine, files.changes),
+                MoveSource::Affected(files.data, files.changes),
                 Some(history),
                 None,
                 None,
                 None,
-                Install::Records(files.records),
+                Install::Staged(files.objects, None),
             )
         }
-        Admission::CheckedShelfApply {
-            source,
-            files:
-                delta::CheckedMove {
-                    basis,
-                    root,
-                    engine,
-                    changes,
-                    records,
-                },
-        } => {
-            if basis != live_basis || preparation.is_some() && root != from.root {
+        Admission::CheckedShelfApply { source, files } => {
+            if files.basis != live_basis || preparation.is_some() && files.root != from.root {
                 return Err(invalid("checked shelf move does not match its selection"));
             }
             (
-                MoveSource::Affected(engine, changes),
+                MoveSource::Affected(files.data, files.changes),
                 None,
                 None,
                 None,
-                Some(ShelfPlan::Apply { source, root }),
-                Install::Records(records),
+                Some(ShelfPlan::Apply {
+                    source,
+                    root: files.root,
+                }),
+                Install::Staged(files.objects, None),
             )
         }
     };
@@ -1960,7 +1940,7 @@ fn prepare_move(
             let (engine, changes) = delta::captured_delta(engine, before_root, after_root)?;
             (MoveData::Owned(engine), changes)
         }
-        MoveSource::Affected(engine, changes) => (MoveData::Owned(engine), changes),
+        MoveSource::Affected(data, changes) => (data, changes),
         MoveSource::CheckedRows => {
             delta::checked_delta(&ctx.repo, [before_root, after_root], install.staged())?
         }

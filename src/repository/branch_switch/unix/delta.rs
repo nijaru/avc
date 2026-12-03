@@ -4,7 +4,6 @@ use crate::engine::{CheckedSources, DecodedObject, GraphRecord, diff_verified_ma
 use crate::engine::{MergeBudget, merge_graph_records};
 #[cfg(test)]
 use crate::repository::source_inventory::source_inventory;
-use crate::repository::source_merge::SourceRows;
 pub(super) use crate::repository::source_merge::{ComposedSource, compose_source};
 use crate::repository::{retained_materialize::overlay_record, source_inventory::verify_sources};
 use std::borrow::Borrow;
@@ -110,18 +109,35 @@ pub(super) fn checked_delta(
     [before, after]: [Id; 2],
     staged: Option<&StagedObjects>,
 ) -> Result<(MoveData, Vec<Difference>)> {
+    let checked = verify_move_sources(repo, [before, after], limits(), staged)?;
+    affected_delta(repo, [before, after], checked.into_records())
+}
+
+fn verify_move_sources<const N: usize>(
+    repo: &Repository,
+    roots: [Id; N],
+    bounds: Limits,
+    staged: Option<&StagedObjects>,
+) -> Result<CheckedSources<Object, N>> {
     repo.ensure_idle()?;
     let tx = repo.connection.unchecked_transaction()?;
     let checked = {
         let mut row = tx.prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
-        verify_sources([before, after], limits(), |id| match staged {
+        verify_sources(roots, bounds, |id| match staged {
             Some(staged) => overlay_record(&tx, &mut row, staged, id),
             None => read_graph_record(&mut row, id),
         })?
     };
     tx.commit()?;
-    let mut changes = diff_inventory(before, after, checked.records())?;
-    let mut inventory = checked.into_records();
+    Ok(checked)
+}
+
+fn affected_delta(
+    repo: &Repository,
+    [before, after]: [Id; 2],
+    mut inventory: BTreeMap<Id, GraphRecord<Object>>,
+) -> Result<(MoveData, Vec<Difference>)> {
+    let mut changes = diff_inventory(before, after, &inventory)?;
     // The checked inventory does not buffer the affected blob union.
     // The default profile keeps its shared cap.
     let affected_limit = if cfg!(feature = "experimental-large-blobs") {
@@ -149,9 +165,9 @@ pub(super) fn checked_delta(
 pub(super) struct CheckedMove {
     pub basis: Id,
     pub root: Id,
-    pub engine: Engine,
+    pub data: MoveData,
     pub changes: Vec<Difference>,
-    pub records: Vec<(Id, Vec<u8>)>,
+    pub objects: StagedObjects,
 }
 
 impl ComposedSource {
@@ -181,21 +197,21 @@ impl ComposedSource {
             return Err(invalid("composed source contains unresolved conflicts"));
         }
         let (basis, root) = (self.before, self.merged.root);
-        let changes = diff_inventory(basis, root, checked.records())?;
-        let records = self.prepare_records(repo, &checked)?;
+        let mut objects = StagedObjects::default();
+        for (id, object) in self.new_records(&checked) {
+            objects.stage_object(&repo.connection, id, object)?;
+        }
         drop(checked);
-        let mut generated = self.into_generated();
-        let mut rows = SourceRows::new(repo, None)?;
-        let (engine, changes) = materialize(changes, |id| match generated.remove(&id) {
-            Some(row) => Ok(row),
-            None => rows.decoded(id),
-        })?;
+        drop(self);
+        // Check the union of SQLite and authenticated scratch, including any
+        // preexisting rows that won deduplication during staging.
+        let (data, changes) = checked_delta(repo, [basis, root], Some(&objects))?;
         Ok(CheckedMove {
             basis,
             root,
-            engine,
+            data,
             changes,
-            records,
+            objects,
         })
     }
 }
@@ -209,20 +225,17 @@ pub(super) fn finish_retained_move<const N: usize>(
     conflict: &'static str,
 ) -> Result<CheckedMove> {
     let &[basis, root] = roots.first_chunk().expect("live basis and resolution");
-    let mut rows = SourceRows::new(repo, None)?;
-    let checked = verify_sources(roots, bounds, |id| rows.record(id))?;
+    let checked = verify_move_sources(repo, roots, bounds, None)?;
     if checked.unresolved[0] || checked.unresolved[1] {
         return Err(invalid(conflict));
     }
-    let changes = diff_inventory(basis, root, checked.records())?;
-    drop(checked);
-    let (engine, changes) = materialize(changes, |id| rows.decoded(id))?;
+    let (data, changes) = affected_delta(repo, [basis, root], checked.into_records())?;
     Ok(CheckedMove {
         basis,
         root,
-        engine,
+        data,
         changes,
-        records: Vec::new(),
+        objects: StagedObjects::default(),
     })
 }
 
@@ -387,9 +400,17 @@ mod tests {
         let prepared = composed.for_move(&repo).unwrap();
         assert_eq!(prepared.root, expected.root);
         assert_eq!(prepared.changes, engine.diff(left, expected.root).unwrap());
-        assert_eq!(prepared.engine.object_count(), 2);
-        assert_eq!(prepared.records.len(), 1);
-        assert_eq!(prepared.records[0].0, expected.root);
+        let MoveData::Checked(affected) = prepared.data else {
+            panic!("composed move buffered payloads");
+        };
+        assert_eq!(
+            affected.keys().copied().collect::<BTreeSet<_>>(),
+            BTreeSet::from([a, new_a])
+        );
+        assert_eq!(
+            prepared.objects.ids().copied().collect::<Vec<_>>(),
+            [expected.root]
+        );
     }
 
     #[test]
@@ -486,8 +507,14 @@ mod tests {
         assert_eq!(files.basis, basis);
         assert_eq!(files.root, root);
         assert_eq!(files.changes, engine.diff(basis, root).unwrap());
-        assert_eq!(files.engine.object_count(), 2);
-        assert!(files.records.is_empty());
+        let MoveData::Checked(affected) = files.data else {
+            panic!("resolution move buffered payloads");
+        };
+        assert_eq!(
+            affected.keys().copied().collect::<BTreeSet<_>>(),
+            BTreeSet::from([authored, resolved])
+        );
+        assert_eq!(files.objects.ids().count(), 0);
 
         // Only the original and unresolved roots own these bytes. A clean
         // resolution must not stand in for their exact retained payload.

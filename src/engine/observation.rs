@@ -5,6 +5,7 @@ use super::*;
 /// The sink can report I/O or storage errors without weakening tree checks.
 pub(crate) trait ObservationTree {
     type BlobError;
+    const MAX_OBSERVED_BYTES: usize;
 
     fn read(&self, root: Id, path: &[Vec<u8>]) -> Result<Entry>;
     fn list(&self, root: Id) -> Result<Vec<(Vec<u8>, Entry)>>;
@@ -16,6 +17,7 @@ pub(crate) trait ObservationTree {
 
 impl ObservationTree for Engine {
     type BlobError = Error;
+    const MAX_OBSERVED_BYTES: usize = crate::repository::MAX_CLOSURE_BYTES;
 
     fn read(&self, root: Id, path: &[Vec<u8>]) -> Result<Entry> {
         Engine::read(self, root, path)
@@ -74,7 +76,11 @@ impl ObservationView {
             observed: BTreeMap::new(),
             limits,
             max_object_bytes,
-            remaining_metadata: Some(limits.bytes),
+            remaining_metadata: Some(
+                limits
+                    .bytes
+                    .min(crate::repository::MAX_SOURCE_METADATA_BYTES),
+            ),
         }
     }
 
@@ -155,9 +161,18 @@ impl ObservationView {
 
     pub(crate) fn verify_candidate(&self, root: Id) -> Result<BTreeSet<Id>> {
         // The candidate pays its own full limits, including untouched paths.
-        verify_graph_records([root], self.limits, self.max_object_bytes, |id| {
+        let ids = verify_graph_records([root], self.limits, self.max_object_bytes, |id| {
             Ok::<_, Error>(self.record(id)?.as_ref())
-        })
+        })?;
+        if self.limits.bytes > crate::repository::MAX_SOURCE_METADATA_BYTES {
+            let mut remaining = crate::repository::MAX_SOURCE_METADATA_BYTES;
+            for &id in ids.iter().filter(|id| id.kind != crate::BLOB_KIND) {
+                remaining = remaining
+                    .checked_sub(self.record(id)?.bytes)
+                    .ok_or(Error::Limit("verification metadata bytes"))?;
+            }
+        }
+        Ok(ids)
     }
 
     pub(crate) fn observed_metadata(&self) -> impl Iterator<Item = (Id, &Object)> {
@@ -243,6 +258,7 @@ impl Structure for ObservationView {
 
 impl ObservationTree for ObservationView {
     type BlobError = Error;
+    const MAX_OBSERVED_BYTES: usize = crate::capture::MAX_OBSERVED_BYTES;
 
     fn read(&self, root: Id, path: &[Vec<u8>]) -> Result<Entry> {
         self.read_binding(root, path)

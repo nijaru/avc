@@ -695,7 +695,7 @@ fn compose_change(
     } else {
         (parent_root, revision.root)
     };
-    let source = delta::compose_source(repo, [before, from.root, after], limits())?;
+    let source = delta::compose_source(repo, [before, from.root, after], source_limits())?;
     if source.merged.root == from.root {
         return Err(invalid(match change {
             ChangeEdit::Pick(_) => "cherry-pick would leave the source unchanged",
@@ -785,7 +785,11 @@ fn compose_merge(
             "the requested revision is a fast-forward; use branch advance",
         ));
     }
-    let source = delta::compose_source(repo, [base.root, from.root, base.right_root], limits())?;
+    let source = delta::compose_source(
+        repo,
+        [base.root, from.root, base.right_root],
+        source_limits(),
+    )?;
     Ok(Some(MergeCandidate {
         base: base.revision,
         parent,
@@ -988,7 +992,7 @@ fn prepare_resolution(
     let files = delta::finish_retained_move(
         &ctx.repo,
         [draft.before.root, from.root, draft.after.root],
-        limits(),
+        source_limits(),
         conflict,
     )?;
     prepare_checked_authored(

@@ -142,7 +142,7 @@ impl Repository {
         }
         // Validate the source being authored, not every ancestor's source again.
         // Retained parents are immutable and were admitted when first authored.
-        self.load_root(current.root)?;
+        self.verify(current.root)?;
         self.publish(expected_generation, request_key, Vec::new(), mutation)
     }
 
@@ -175,7 +175,7 @@ impl Repository {
         let target = self.revision(revision)?;
         // Verify the destination's current source, not its accumulated history
         // or the departing source. Metadata retention is not a health certificate.
-        self.load_root(target.root)?;
+        self.verify(target.root)?;
         self.publish(expected_generation, request_key, Vec::new(), mutation)
     }
 

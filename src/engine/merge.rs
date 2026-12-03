@@ -391,7 +391,7 @@ pub(crate) fn merge_graph_records<T: Borrow<Object>, E: From<Error>>(
         records,
         summaries,
         generated: BTreeMap::new(),
-        remaining_bytes: limits.bytes,
+        remaining_bytes: limits.bytes.min(crate::repository::MAX_CLOSURE_BYTES),
         max_generated: limits.objects,
         max_object_bytes,
         read_blob,

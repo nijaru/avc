@@ -46,15 +46,22 @@ pub const MAX_BLOB_BYTES: usize = if cfg!(feature = "experimental-large-blobs") 
     MAX_OBJECT_BYTES
 };
 pub const MAX_CLOSURE_BYTES: usize = 256 * 1024 * 1024;
+/// Canonical owning payload budget for a source checked without buffering blobs.
+pub const MAX_SOURCE_BYTES: usize = if cfg!(feature = "experimental-large-blobs") {
+    512 * 1024 * 1024
+} else {
+    MAX_CLOSURE_BYTES
+};
+pub(crate) const MAX_SOURCE_METADATA_BYTES: usize = MAX_CLOSURE_BYTES;
 pub const MAX_OBJECTS: usize = 100_000;
 const MAX_REQUEST_BYTES: usize = 1024;
 const APPLICATION_ID: i64 = 0x41564331;
 // Native peer receipts do not change the portable history framing.
 #[cfg(not(feature = "experimental-large-blobs"))]
 const SCHEMA_VERSION: i64 = 68;
-// Older workspace recovery cannot finish moves past its expanded limits.
+// Older recovery cannot verify the larger sources of a pending move.
 #[cfg(feature = "experimental-large-blobs")]
-const SCHEMA_VERSION: i64 = 72;
+const SCHEMA_VERSION: i64 = 73;
 const PRIMARY_WORKTREE: i64 = 1;
 
 mod backup;
@@ -329,6 +336,13 @@ pub(crate) fn limits() -> Limits {
         objects: MAX_OBJECTS,
         bindings: 1_000_000,
         bytes: MAX_CLOSURE_BYTES,
+    }
+}
+
+pub(crate) fn source_limits() -> Limits {
+    Limits {
+        bytes: MAX_SOURCE_BYTES,
+        ..limits()
     }
 }
 
@@ -959,7 +973,7 @@ impl Repository {
     /// or remote Git availability. Source-only verification retains its byte bound.
     pub fn verify(&self, root: Id) -> Result<()> {
         self.ensure_idle()?;
-        let mut limits = limits();
+        let mut limits = source_limits();
         if root.kind == crate::REVISION_KIND {
             // A materialized closure's byte budget is not a history lifetime
             // limit. Object and graph-work bounds, including row size, remain.

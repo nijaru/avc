@@ -52,20 +52,26 @@ impl RetainedReview {
                 }
                 // Each walk charges all reachable bytes and objects, even
                 // if some rows were already authenticated for the other root.
-                walk_closure([root], MAX_CLOSURE_BYTES, |id| {
+                let mut metadata = MAX_SOURCE_METADATA_BYTES;
+                walk_closure([root], MAX_SOURCE_BYTES, |id| {
                     use std::collections::btree_map::Entry as Slot;
                     let row = match records.entry(id) {
                         Slot::Occupied(slot) => slot.into_mut(),
                         Slot::Vacant(slot) => slot.insert(read_graph_record(&mut statement, id)?),
                     };
+                    if id.kind != crate::BLOB_KIND {
+                        metadata = metadata
+                            .checked_sub(row.encoded_len())
+                            .ok_or(Error::Limit("closure metadata bytes"))?;
+                    }
                     Ok((
                         row.encoded_len(),
                         row.object().map_or_else(Vec::new, owning_refs),
                     ))
                 })?;
             }
-            CheckedSources::verify_independently(roots, records, limits(), MAX_BLOB_BYTES)?
-                .into_observation(limits(), MAX_BLOB_BYTES)
+            CheckedSources::verify_independently(roots, records, source_limits(), MAX_BLOB_BYTES)?
+                .into_observation(source_limits(), MAX_BLOB_BYTES)
         };
         Ok(Self { repo, roots, view })
     }

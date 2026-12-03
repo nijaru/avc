@@ -60,7 +60,7 @@ impl Repository {
         let composed = source_merge::compose_source(
             self,
             [changed.root, current.root, original.root],
-            limits(),
+            source_limits(),
         )?;
         let root = composed.merged.root;
         if root == current.root {

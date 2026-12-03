@@ -11,7 +11,7 @@ impl Repository {
     /// See [`materialize::restore`] for destination rules and failure behavior.
     pub fn restore_source(&self, root: Id, destination: &Path) -> Result<()> {
         with_snapshot_source(self, root, None, |source| {
-            materialize::restore_checked_to(source, root, destination, limits())
+            materialize::restore_checked_to(source, root, destination, fresh_checkout_limits())
         })
     }
 }
@@ -24,7 +24,7 @@ pub(super) fn restore_retained_at(
     name: &std::ffi::OsStr,
 ) -> Result<()> {
     with_snapshot_source(repo, root, None, |source| {
-        materialize::restore_checked_at(source, root, parent, name, limits())
+        materialize::restore_checked_at(source, root, parent, name, fresh_checkout_limits())
     })
 }
 
@@ -37,8 +37,22 @@ pub(super) fn restore_staged_at(
     name: &std::ffi::OsStr,
 ) -> Result<()> {
     with_snapshot_source(repo, root, Some(staged), |source| {
-        materialize::restore_checked_at(source, root, parent, name, limits())
+        materialize::restore_checked_at(source, root, parent, name, fresh_checkout_limits())
     })
+}
+
+/// A fresh checkout pays for every expanded occurrence. This does not set
+/// the affected-byte budget of a move in an existing worktree.
+fn fresh_checkout_limits() -> Limits {
+    const MAX_EXPANDED_BYTES: usize = if cfg!(feature = "experimental-large-blobs") {
+        512 * 1024 * 1024
+    } else {
+        MAX_CLOSURE_BYTES
+    };
+    Limits {
+        bytes: MAX_EXPANDED_BYTES,
+        ..limits()
+    }
 }
 
 fn with_snapshot_source(
@@ -51,7 +65,7 @@ fn with_snapshot_source(
     let tx = repo.connection.unchecked_transaction()?;
     let checked = {
         let mut row = tx.prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
-        source_inventory::verify_sources([root], limits(), |id| match staged {
+        source_inventory::verify_sources([root], source_limits(), |id| match staged {
             Some(staged) => overlay_record(&tx, &mut row, staged, id),
             None => read_graph_record(&mut row, id),
         })?

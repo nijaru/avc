@@ -300,6 +300,7 @@ struct CaptureTree<'a, F> {
 
 impl<F: FnMut(&Path, Id, Vec<u8>) -> Result<()>> ObservationTree for CaptureTree<'_, F> {
     type BlobError = Error;
+    const MAX_OBSERVED_BYTES: usize = crate::capture::MAX_OBSERVED_BYTES;
 
     fn read(&self, root: Id, path: &[Vec<u8>]) -> crate::Result<Entry> {
         self.view.read(root, path)
@@ -408,7 +409,7 @@ impl Repository {
         let preparation = branch_switch::active_draft(&tx, repo.worktree, selected)?;
         tx.commit()?;
         let head = history::authored_root(&repo.connection, selected.revision)?;
-        let mut view = repo.inspect_sources([head, selected.root], limits())?;
+        let mut view = repo.inspect_sources([head, selected.root], source_limits())?;
         let saved = view.diff(head, selected.root)?;
         let live = if let Some(scope) = live {
             let basis = if preparation.is_some() {
@@ -470,7 +471,7 @@ impl Repository {
     pub fn inspect_worktree(project: &Path, scope: &CaptureScope) -> Result<WorktreeStatus> {
         let repo = Self::open_for_inspection(project)?;
         let (selected, basis) = repo.live_basis()?;
-        let mut view = repo.inspect_sources([basis], limits())?;
+        let mut view = repo.inspect_sources([basis], source_limits())?;
         let LiveStatus {
             differences,
             observed,
@@ -753,7 +754,7 @@ impl Repository {
         scope: &CaptureScope,
         record: impl FnMut(&Path, Id, Vec<u8>) -> Result<()>,
     ) -> Result<ScopedObservation> {
-        let view = self.inspect_sources([base], limits())?.for_capture();
+        let view = self.inspect_sources([base], source_limits())?.for_capture();
         // Only the explicitly trusted root may pass through canonicalize.
         let directory = scope.directory().canonicalize()?;
         let mut tree = CaptureTree {

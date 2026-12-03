@@ -18,9 +18,9 @@
 //! component, canonical paths <=256 components/4096 bytes, names <=255 bytes.
 //! Expanded entries: <=100,000 (live names, scanned directories, old-only
 //! preserved exclusions and absences),
-//! 16 MiB per Blob, 256 MiB captured bytes. The entire resulting closure,
-//! including unselected Base, is checked at
-//! 100,000 objects/256 MiB/16 MiB per payload. Metadata has MAX_WITNESS_BYTES limit.
+//! Each observed leaf pays the per-Blob limit and the scan's physical byte
+//! budget. Separately, the caller checks the complete candidate source,
+//! including unselected Base. Witnesses have their own MAX_WITNESS_BYTES limit.
 //!
 //! Evidence detects observed races, NOT a simultaneous or complete filesystem
 //! snapshot. File/link pre-open lstat, open fstat, post-read fstat/lstat agree.
@@ -167,6 +167,13 @@ pub struct UntrackedPath {
     pub path: crate::engine::Path,
     pub directory: bool,
 }
+
+/// Physical bytes read from all observed paths, including repeated bodies.
+pub(crate) const MAX_OBSERVED_BYTES: usize = if cfg!(feature = "experimental-large-blobs") {
+    512 * 1024 * 1024
+} else {
+    crate::repository::MAX_CLOSURE_BYTES
+};
 
 pub(crate) fn observe_tree<T: ObservationTree>(
     tree: &mut T,
@@ -423,7 +430,7 @@ pub fn report(witnesses: &[u8]) -> Result<CaptureReport> {
                     return Err(refused("witnesses", "invalid observed size"));
                 }
                 payload_bytes += size;
-                if payload_bytes > 256 * 1024 * 1024 {
+                if payload_bytes > MAX_OBSERVED_BYTES as u64 {
                     return Err(refused("witnesses", "payload byte limit"));
                 }
                 if kind == 1 {
@@ -537,10 +544,7 @@ pub(crate) use unix::workspace;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix {
     use super::*;
-    use crate::{
-        Entry,
-        repository::{MAX_BLOB_BYTES, MAX_CLOSURE_BYTES},
-    };
+    use crate::{Entry, repository::MAX_BLOB_BYTES};
     use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
     use std::{
         ffi::OsStr,
@@ -1200,7 +1204,7 @@ mod unix {
                 &chain.last().expect("root directory present").fd,
                 path.last().expect("leaf path is nonempty"),
                 &context,
-                MAX_CLOSURE_BYTES - self.captured,
+                T::MAX_OBSERVED_BYTES - self.captured,
             )?;
             guard(chain, &context)?;
             self.evidence.reserved -= reserve;

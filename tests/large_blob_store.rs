@@ -5,7 +5,13 @@
 
 use avc::{BLOB_KIND, Id, REVISION_KIND, repository::MAX_BLOB_BYTES};
 use rusqlite::{Connection, params};
-use std::{fs, io::Read, path::Path, process::Command};
+use std::{
+    fs,
+    io::{Read, Seek, SeekFrom, Write},
+    os::unix::fs::MetadataExt,
+    path::Path,
+    process::Command,
+};
 
 fn cli(project: &Path, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_avc"))
@@ -25,6 +31,54 @@ fn ok(project: &Path, args: &[&str]) {
 }
 
 #[test]
+fn a_large_source_can_be_edited_and_restored_without_buffering_or_moving_unchanged_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("editor");
+    let other = temp.path().join("other");
+    fs::create_dir(&project).unwrap();
+    ok(&project, &["init"]);
+    let names: Vec<_> = (0..9).map(|i| format!("asset-{i}")).collect();
+    for (i, name) in names.iter().enumerate() {
+        let mut file = fs::File::create(project.join(name)).unwrap();
+        file.seek(SeekFrom::Start(MAX_BLOB_BYTES as u64 - 1))
+            .unwrap();
+        file.write_all(&[i as u8 + 1]).unwrap();
+    }
+    let note = project.join("note");
+    fs::write(&note, b"before\n").unwrap();
+    for (message, paths) in [("base", &names[..5]), ("grow", &names[5..])] {
+        let mut args = vec!["commit", "-m", message, "note"];
+        args.extend(paths.iter().map(String::as_str));
+        ok(&project, &args);
+    }
+    ok(&project, &["branch", "new", "main"]);
+    ok(&project, &["status"]);
+    let first = cli(&project, &["show", "note"]);
+    assert!(first.status.success());
+    assert_eq!(first.stdout, b"before\n");
+    ok(&project, &["worktree", "add", other.to_str().unwrap()]);
+    ok(&other, &["branch", "new", "topic"]);
+    fs::write(other.join("note"), b"after\n").unwrap();
+    ok(&other, &["diff"]);
+    ok(&other, &["commit", "-m", "edit the large source"]);
+    ok(&other, &["branch", "detach"]);
+    let unchanged_inode = fs::metadata(project.join("asset-8")).unwrap().ino();
+    ok(&project, &["branch", "switch", "topic"]);
+    assert_eq!(fs::read(&note).unwrap(), b"after\n");
+    ok(&project, &["branch", "switch", "main"]);
+    assert_eq!(fs::read(&note).unwrap(), b"before\n");
+    assert_eq!(
+        fs::metadata(project.join("asset-8")).unwrap().ino(),
+        unchanged_inode
+    );
+    let bytes = fs::read(other.join("asset-8")).unwrap();
+    assert_eq!(bytes.len(), MAX_BLOB_BYTES);
+    assert_eq!(bytes[MAX_BLOB_BYTES - 1], 9);
+    assert!(bytes[..MAX_BLOB_BYTES - 1].iter().all(|&byte| byte == 0));
+    ok(&project, &["verify", "--storage"]);
+}
+
+#[test]
 fn large_local_blob_has_exact_identity_and_does_not_enter_legacy_streams() {
     let temp = tempfile::tempdir().unwrap();
     let project = temp.path().join("project");
@@ -39,7 +93,7 @@ fn large_local_blob_has_exact_identity_and_does_not_enter_legacy_streams() {
     let version: i64 = db
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 72);
+    assert_eq!(version, 73);
     let id: Id = "avc1-k01-6b0cb74e70eb8068cf09126ed4d9fb91294c9483bb9f4a7c873d776c3fb2bf79"
         .parse()
         .unwrap();

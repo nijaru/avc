@@ -83,8 +83,11 @@ impl Repository {
             // any owning input rather than masking a damaged stored row.
             None => Engine::new().empty()?,
         };
-        let composed =
-            source_merge::compose_source(self, [base, target_root, revision.root], limits())?;
+        let composed = source_merge::compose_source(
+            self,
+            [base, target_root, revision.root],
+            source_limits(),
+        )?;
         let mut objects = StagedObjects::default();
         composed.stage(&self.connection, &mut objects)?;
         let root = composed.merged.root;

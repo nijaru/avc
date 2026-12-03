@@ -89,11 +89,11 @@ impl Repository {
         let selected = self.status()?;
         // Verification is the only consumer. Bound each complete source
         // separately without retaining its file bodies in an Engine.
-        self.verify_graph([selected.root], limits(), |_| Ok(None))?;
+        self.verify(selected.root)?;
         if let Some(head) = selected.revision {
             let head = self.revision(head)?;
             if head.root != selected.root {
-                self.verify_graph([head.root], limits(), |_| Ok(None))?;
+                self.verify(head.root)?;
             }
         }
         Ok(selected)

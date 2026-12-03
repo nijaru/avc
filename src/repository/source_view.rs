@@ -35,10 +35,10 @@ impl Repository {
         let root = root_at(&tx, self.worktree, at)?;
         let inspected = {
             let mut row = tx.prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
-            let checked = source_inventory::verify_sources([root], limits(), |id| {
+            let checked = source_inventory::verify_sources([root], source_limits(), |id| {
                 read_graph_record(&mut row, id)
             })?;
-            let view = checked.into_observation(limits(), MAX_BLOB_BYTES);
+            let view = checked.into_observation(source_limits(), MAX_BLOB_BYTES);
             let entry = view.read(root, path)?;
             if variant.is_some() && !matches!(entry, Entry::Conflict(_)) {
                 return Err(invalid("--variant requires a conflict at this path"));

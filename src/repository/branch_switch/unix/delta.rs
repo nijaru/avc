@@ -108,7 +108,7 @@ pub(super) fn checked_delta(
     [before, after]: [Id; 2],
     staged: Option<&StagedObjects>,
 ) -> Result<(MoveData, Vec<Difference>)> {
-    let checked = verify_move_sources(repo, [before, after], limits(), staged)?;
+    let checked = verify_move_sources(repo, [before, after], source_limits(), staged)?;
     affected_delta(repo, [before, after], checked.into_records())
 }
 

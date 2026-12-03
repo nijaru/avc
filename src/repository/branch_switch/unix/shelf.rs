@@ -76,8 +76,11 @@ pub(super) fn prepare_shelf(
                         "the current revision does not descend from the shelf's exact authored base",
                     ));
                 }
-                let composition =
-                    delta::compose_source(&ctx.repo, [base_root, from.root, saved.root], limits())?;
+                let composition = delta::compose_source(
+                    &ctx.repo,
+                    [base_root, from.root, saved.root],
+                    source_limits(),
+                )?;
                 let merged = composition.merged;
                 if merged.unresolved {
                     return Err(invalid(
@@ -176,7 +179,8 @@ pub(in crate::repository::branch_switch) fn draft(
     let name = attached.ok_or_else(|| invalid("attach a branch before applying a shelf"))?;
     history::require_clean_selection(&ctx.repo.connection, from)?;
     let (shelf, base) = require_shelf_descendant(&ctx.repo.connection, source, from)?;
-    let composition = delta::compose_source(&ctx.repo, [base, from.root, shelf.root], limits())?;
+    let composition =
+        delta::compose_source(&ctx.repo, [base, from.root, shelf.root], source_limits())?;
     let merged = composition.merged;
     if !merged.unresolved {
         return Err(invalid(
@@ -220,7 +224,7 @@ fn prepare_finish(ctx: &mut Context, preparation: &str, key: &str) -> Result<Pre
     let files = delta::finish_retained_move(
         &ctx.repo,
         [basis, from.root, base, saved.root, draft.after.root],
-        limits(),
+        source_limits(),
         "resolve all saved shelf conflicts before finishing",
     )?;
     prepare_move(

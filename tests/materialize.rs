@@ -401,14 +401,21 @@ mod unix {
         let empty = engine.empty().unwrap();
         let value = file(&mut engine, &vec![0xab; 1024 * 1024], false);
         let mut root = put(&mut engine, empty, b"file", value);
-        // A single 1 MiB retained blob, but 512 MiB of output.
-        for _ in 0..3 {
+        // One 1 MiB blob shared at the profile's exact expanded byte bound.
+        let top_width = if cfg!(feature = "experimental-large-blobs") {
+            8
+        } else {
+            4
+        };
+        for width in [8, 8, top_width] {
             let child = root;
             root = empty;
-            for name in [b"a", b"b", b"c", b"d", b"e", b"f", b"g", b"h"] {
-                root = put(&mut engine, root, name, Entry::Directory(child));
+            for name in (b'a'..).take(width) {
+                root = put(&mut engine, root, &[name], Entry::Directory(child));
             }
         }
+        let extra = file(&mut engine, b"!", false);
+        root = put(&mut engine, root, b"one-byte-over", extra);
         let mut repo = Repository::init(&path).unwrap();
         let saved = repo
             .commit_source(&engine, root, 0, "aliases")

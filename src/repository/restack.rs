@@ -361,12 +361,16 @@ impl Repository {
             rewrites.extend_from_slice(&checkpoint.prefix);
             resolved = Some(resolution.root);
         }
+        let source_bounds = match mode {
+            ReplayMode::Git | ReplayMode::GitHere => limits(),
+            _ => source_limits(),
+        };
         let mut root = target_revision(&mut objects, tip)?.root;
         for (before, comparison) in range.into_iter().skip(rewrites.len()) {
             let mut rewritten = self.revision(before)?;
             let composition = if let Some(selected) = resolved.take() {
                 let mut rows = SourceRows::new(self, None)?;
-                let checked = verify_sources([selected], limits(), |id| rows.record(id))?;
+                let checked = verify_sources([selected], source_bounds, |id| rows.record(id))?;
                 if checked.unresolved[0] {
                     return Err(invalid(
                         "resolve all conflicts before continuing the replay",
@@ -382,7 +386,7 @@ impl Repository {
                 }
                 let mut rows = SourceRows::new(self, Some(&mut objects))?;
                 let composed =
-                    compose_sources([comparison, root, rewritten.root], limits(), &mut rows)?;
+                    compose_sources([comparison, root, rewritten.root], source_bounds, &mut rows)?;
                 rewritten.root = composed.merged.root;
                 Some(composed)
             };

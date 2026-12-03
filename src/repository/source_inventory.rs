@@ -32,7 +32,7 @@ pub(super) fn source_inventory<T: Borrow<Object>, const N: usize>(
     mut read: impl FnMut(Id) -> Result<GraphRecord<T>>,
 ) -> Result<BTreeMap<Id, GraphRecord<T>>> {
     let mut records = BTreeMap::<Id, GraphRecord<T>>::new();
-    let mut metadata_remaining = bounds.bytes;
+    let mut metadata_remaining = bounds.bytes.min(MAX_SOURCE_METADATA_BYTES);
     // Each root pays for every owning record it reaches. Sharing saves row
     // reads and hashing, not either root's budget. The union can exceed one
     // root's byte cap because we retain no blob payloads in this inventory.

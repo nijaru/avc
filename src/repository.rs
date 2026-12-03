@@ -85,6 +85,8 @@ mod restack;
 mod review;
 pub use review::{RetainedReview, ReviewSource, ScopedLiveReview};
 mod restack_scope;
+#[cfg(unix)]
+mod retained_materialize;
 pub use replay_draft::{ReplayDraft, ReplayGitPin};
 pub use restack::ReplayCheckpoint;
 mod revert;
@@ -901,6 +903,13 @@ impl Repository {
 
     pub fn load_root(&self, root: Id) -> Result<Engine> {
         self.load_roots([root])
+    }
+
+    /// Fresh-directory restore requires Unix dirfd operations.
+    #[cfg(not(unix))]
+    pub fn restore_source(&self, root: Id, destination: &Path) -> Result<()> {
+        let engine = self.load_root(root)?;
+        crate::materialize::restore(&engine, root, destination).map_err(Error::Materialize)
     }
 
     /// Load both exact sources for review. Every shared payload is decoded and

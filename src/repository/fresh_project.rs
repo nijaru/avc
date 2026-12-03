@@ -1,11 +1,8 @@
 //! Install a private, complete project into an unused directory.
 use super::{
+    retained_materialize::restore_retained_at,
     worktree::{check_administration_names, rename_error},
     *,
-};
-use crate::{
-    engine::CheckedSources,
-    materialize::{self, RestoreSource},
 };
 use rustix::fs::{RenameFlags, renameat_with};
 use std::{
@@ -86,81 +83,5 @@ impl FreshProject {
         stage.close()?;
         self.parent_fd.sync_all()?;
         Ok(saved)
-    }
-}
-
-/// Prove all retained bytes before creating the source directory, then use
-/// the same read snapshot to supply file bodies without retaining them all.
-/// Release it before registration or publication starts.
-pub(super) fn restore_retained_at(
-    repo: &Repository,
-    root: Id,
-    parent: &File,
-    name: &OsStr,
-) -> Result<()> {
-    repo.ensure_idle()?;
-    let tx = repo.connection.unchecked_transaction()?;
-    {
-        let mut row = tx.prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
-        let checked = source_inventory::verify_sources([root], limits(), |id| {
-            read_graph_record(&mut row, id)
-        })?;
-        let source = RetainedSource {
-            checked,
-            connection: &tx,
-        };
-        materialize::restore_checked_at(&source, root, parent, name, limits())
-            .map_err(Error::Materialize)?;
-    }
-    tx.commit()?;
-    Ok(())
-}
-
-struct RetainedSource<'a> {
-    checked: CheckedSources<Object, 1>,
-    connection: &'a Connection,
-}
-
-impl RestoreSource for RetainedSource<'_> {
-    fn metadata(&self, id: Id) -> materialize::Result<&Object> {
-        self.checked
-            .records()
-            .get(&id)
-            .and_then(|record| record.object())
-            .ok_or_else(|| crate::Error::NeedObjects(id).into())
-    }
-
-    fn blob_len(&self, id: Id) -> materialize::Result<usize> {
-        if id.kind != crate::BLOB_KIND {
-            return Err(crate::Error::Invalid("expected source blob".to_owned()).into());
-        }
-        self.checked
-            .records()
-            .get(&id)
-            .map(|record| record.encoded_len())
-            .ok_or_else(|| crate::Error::NeedObjects(id).into())
-    }
-
-    fn with_blob<T>(
-        &self,
-        id: Id,
-        use_blob: impl FnOnce(&[u8]) -> materialize::Result<T>,
-    ) -> materialize::Result<T> {
-        let len = self.blob_len(id)?;
-        // The snapshot already authenticated this exact object. Borrow its
-        // bytes from the checked row rather than copying or rehashing them.
-        let load = || -> Result<_> {
-            let mut row = self
-                .connection
-                .prepare_cached("SELECT length, payload FROM objects WHERE id = ?1")?;
-            query_payload(&mut row, id, |payload| {
-                if payload.len() != len {
-                    return Err(invalid("unexpected length in verified source snapshot"));
-                }
-                Ok(use_blob(payload))
-            })?
-            .ok_or(Error::MissingObject(id))
-        };
-        load().map_err(|error| materialize::Error::SourceRead(Box::new(error)))?
     }
 }

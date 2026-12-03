@@ -1526,11 +1526,14 @@ fn selected(repo: &Repository, root: Option<Id>) -> Result<Id> {
     Ok(root.unwrap_or(repo.status()?.root))
 }
 fn materialize_source(repo: &Repository, root: Id, to: &Path) -> Result<()> {
-    let engine = repo.load_root(root)?;
-    avc::materialize::restore(&engine, root, to).map_err(|error| {
-        format!("{error}; source remains retained; destination may be incomplete—use a different fresh directory")
-    })?;
-    Ok(())
+    match repo.restore_source(root, to) {
+        Ok(()) => Ok(()),
+        Err(avc::repository::Error::Materialize(error)) => Err(format!(
+            "{error}; source remains retained; destination may be incomplete—use a different fresh directory"
+        )
+        .into()),
+        Err(error) => Err(error.into()),
+    }
 }
 fn print_blob(engine: &Engine, id: Id) -> Result<()> {
     let Object::Blob(bytes) = engine.object(id)? else {

@@ -494,7 +494,7 @@ fn install(
         update.root
     } else {
         let root = repo.revision(revision)?.root;
-        super::fresh_project::restore_retained_at(repo, root, &stage_fd, name_in_stage)?;
+        super::retained_materialize::restore_retained_at(repo, root, &stage_fd, name_in_stage)?;
         root
     };
     let project = staging.path().join(name_in_stage);

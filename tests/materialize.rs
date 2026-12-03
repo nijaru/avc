@@ -117,7 +117,7 @@ mod unix {
         let (selection, restored_engine) = imported.load().unwrap();
         assert_eq!(selection.root, root);
         let fresh = path.join("fresh");
-        restore(&restored_engine, root, &fresh).unwrap();
+        imported.restore_source(root, &fresh).unwrap();
         assert_eq!(fs::read(fresh.join("binary")).unwrap(), binary);
         assert_eq!(
             fs::read(fresh.join("run")).unwrap(),
@@ -391,6 +391,38 @@ mod unix {
             ));
             assert_absent(&path.join("fresh"));
         }
+    }
+
+    #[test]
+    fn retained_restore_bounds_expanded_bytes_before_creating_destination() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().canonicalize().unwrap();
+        let mut engine = Engine::new();
+        let empty = engine.empty().unwrap();
+        let value = file(&mut engine, &vec![0xab; 1024 * 1024], false);
+        let mut root = put(&mut engine, empty, b"file", value);
+        // A single 1 MiB retained blob, but 512 MiB of output.
+        for _ in 0..3 {
+            let child = root;
+            root = empty;
+            for name in [b"a", b"b", b"c", b"d", b"e", b"f", b"g", b"h"] {
+                root = put(&mut engine, root, name, Entry::Directory(child));
+            }
+        }
+        let mut repo = Repository::init(&path).unwrap();
+        let saved = repo
+            .commit_source(&engine, root, 0, "aliases")
+            .unwrap()
+            .after;
+        let fresh = path.join("fresh");
+        assert!(matches!(
+            repo.restore_source(root, &fresh),
+            Err(avc::repository::Error::Materialize(Error::Source(
+                avc::Error::Limit("restore output bytes")
+            )))
+        ));
+        assert_absent(&fresh);
+        assert_eq!(repo.status().unwrap(), saved);
     }
 
     #[test]

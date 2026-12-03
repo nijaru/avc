@@ -104,8 +104,10 @@ pub fn restore_with_limits(
     }
 }
 
+#[cfg(unix)]
+pub(crate) use unix::{RestoreSource, restore_checked_to};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use unix::{RestoreSource, restore_at, restore_checked_at};
+pub(crate) use unix::{restore_at, restore_checked_at};
 
 #[cfg(unix)]
 mod unix {
@@ -426,9 +428,18 @@ mod unix {
         limits: Limits,
     ) -> Result<()> {
         engine.verify(root, limits)?;
-        preflight(engine, root, limits)?;
+        restore_checked_to(engine, root, destination, limits)
+    }
+
+    pub(crate) fn restore_checked_to(
+        source: &impl RestoreSource,
+        root: Id,
+        destination: &Path,
+        limits: Limits,
+    ) -> Result<()> {
+        preflight(source, root, limits)?;
         let (parent, name) = parent(destination)?;
-        write_at(engine, root, &parent, name, limits)
+        write_at(source, root, &parent, name, limits)
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -443,6 +454,7 @@ mod unix {
         restore_checked_at(engine, root, parent, name, limits)
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn restore_checked_at(
         source: &impl RestoreSource,
         root: Id,

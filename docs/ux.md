@@ -464,6 +464,8 @@ avc --experimental recover capture "$capture_key" --to ../recovered
 
 Recovery verifies the complete source the capture selected, including any previously selected siblings outside the capture scope. It uses the receipt's root even after undo, later edits or removal of the original directory. It cannot recover uncaptured live edits. Only an absent destination with non-symlink parents is allowed. Unresolved conflicts or damaged source refuse before creating it. If output fails partway, AVC leaves the new directory for inspection; it does not overwrite, resume or clean it up on retry. No commit, ref, current selection or workspace changes. The output is ordinary files, not a repository or history export.
 
+Both `restore --to` and `recover capture --to` verify the whole source before creating the output directory, then read each file body from the same SQLite snapshot. The source and expanded-output limits are unchanged. In five alternating warm release trials on an M3 Max, both commands' median peak RSS fell from 262 to 22 MiB for a 240 MiB source. Revision restore took 424 ms median (417–460 ms), down from 519 ms (471–532 ms). Capture recovery took 458 ms (451–479 ms), down from 542 ms (527–682 ms).
+
 If you can no longer open a linked worktree, run these commands from the primary worktree (or a restored backup of its store):
 
 ```sh

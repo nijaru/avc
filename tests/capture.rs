@@ -1,7 +1,7 @@
 #![cfg(unix)]
 use avc::{
     Entry, Object,
-    repository::{CaptureScope, Error, Operation, Repository},
+    repository::{CaptureScope, Error, Operation, Repository, StatusInspection},
 };
 use rusqlite::{Connection, OptionalExtension};
 use std::{
@@ -32,6 +32,32 @@ fn bytes(repo: &Repository, root: avc::Id, name: &str) -> Vec<u8> {
 fn database(dir: &Path) -> Connection {
     Connection::open(dir.join(".avc/store.sqlite")).unwrap()
 }
+#[test]
+fn status_inspection_keeps_its_selection_when_another_connection_commits() {
+    let project = tempfile::tempdir().unwrap();
+    let path = project.path();
+    let mut repo = Repository::init(path).unwrap();
+    fs::write(path.join("note"), b"saved bytes").unwrap();
+    let saved = repo
+        .capture(&scope(path, &["note"]), 0, "save")
+        .unwrap()
+        .after;
+    let inspection = StatusInspection::open(path).unwrap();
+    assert_eq!(inspection.pending_switch(), None);
+    assert_eq!(inspection.pending_file_restore(), None);
+    let committed = repo
+        .commit("Ada", "publish the saved note", saved.generation, "author")
+        .unwrap();
+
+    let pinned = inspection.report(None).unwrap();
+    assert_eq!(pinned.selected, saved);
+    assert_eq!(pinned.saved.len(), 1);
+    assert_eq!(pinned.saved[0].path, paths(&["note"])[0]);
+    let newest = Repository::inspect_status(path, None).unwrap();
+    assert_eq!(newest.selected, committed.after);
+    assert!(newest.saved.is_empty());
+}
+
 #[test]
 fn capture_pins_source_and_scope_retry_never_rereads_files_or_changes_later_selection() {
     let project = tempfile::tempdir().unwrap();

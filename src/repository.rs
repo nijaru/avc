@@ -78,7 +78,9 @@ mod capture;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod fresh_project;
 mod worktree;
-pub use capture::{CaptureScope, CapturedSource, LiveStatus, StatusReport, WorktreeStatus};
+pub use capture::{
+    CaptureScope, CapturedSource, LiveStatus, StatusInspection, StatusReport, WorktreeStatus,
+};
 use worktree::OpenTarget;
 mod git_binding;
 pub use git_binding::GitBranchUpstream;

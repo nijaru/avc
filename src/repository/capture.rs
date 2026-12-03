@@ -217,6 +217,90 @@ pub struct LiveStatus {
     pub untracked: Option<Vec<UntrackedPath>>,
 }
 
+/// One read-only inspection of a worktree. Recovery advice and selection
+/// are pinned together before any live paths are scanned.
+pub struct StatusInspection {
+    repo: Repository,
+    selected: Selection,
+    branch: Option<BranchName>,
+    preparation: Option<SelectionReceipt>,
+    pending_switch: Option<(BranchName, String)>,
+    pending_restore: Option<String>,
+}
+
+impl StatusInspection {
+    pub fn open(project: &Path) -> Result<Self> {
+        let repo = Repository::open_for_inspection(project)?;
+        let tx = repo.connection.unchecked_transaction()?;
+        let selected = selection(&tx, repo.worktree)?;
+        let branch = branch::attached(&tx, repo.worktree)?;
+        let preparation = branch_switch::active_draft(&tx, repo.worktree, selected)?;
+        let pending_switch = branch_switch::read_pending_switch(&tx, repo.worktree)?;
+        let pending_restore = branch_switch::read_pending_restore(&tx, repo.worktree)?;
+        tx.commit()?;
+        Ok(Self {
+            repo,
+            selected,
+            branch,
+            preparation,
+            pending_switch,
+            pending_restore,
+        })
+    }
+
+    pub fn pending_switch(&self) -> Option<(&BranchName, &str)> {
+        self.pending_switch
+            .as_ref()
+            .map(|(branch, key)| (branch, key.as_str()))
+    }
+
+    pub fn pending_file_restore(&self) -> Option<&str> {
+        self.pending_restore.as_deref()
+    }
+
+    /// Compare the pinned saved source with the authored revision. If a live
+    /// scope is supplied, also observe that scope against the pinned basis.
+    pub fn report(self, live: Option<&CaptureScope>) -> Result<StatusReport> {
+        self.compare(live, false)
+    }
+
+    /// Compare tracked files and discover untracked names in this directory.
+    pub fn project_report(self, directory: &Path) -> Result<StatusReport> {
+        let scope = CaptureScope::tracked(directory)?;
+        self.compare(Some(&scope), true)
+    }
+
+    fn compare(self, live: Option<&CaptureScope>, discover: bool) -> Result<StatusReport> {
+        let Self {
+            repo,
+            selected,
+            branch,
+            preparation,
+            ..
+        } = self;
+        let head = history::authored_root(&repo.connection, selected.revision)?;
+        let mut view = repo.inspect_sources([head, selected.root], source_limits())?;
+        let saved = view.diff(head, selected.root)?;
+        let live = if let Some(scope) = live {
+            let basis = if preparation.is_some() {
+                head
+            } else {
+                selected.root
+            };
+            Some(compare_live(&mut view, basis, scope, discover)?)
+        } else {
+            None
+        };
+        Ok(StatusReport {
+            selected,
+            branch,
+            preparation,
+            saved,
+            live,
+        })
+    }
+}
+
 fn observe_scope(
     engine: &mut Engine,
     base: Id,
@@ -384,50 +468,14 @@ impl Repository {
         Ok(checked.into_observation(bounds, MAX_BLOB_BYTES))
     }
 
-    /// Compare selected source to the authored head (or empty source at init),
-    /// and optionally inspect live paths against the live basis (saved source
-    /// normally, authored root during integration preparation). Verify both retained roots.
+    /// Compare pinned saved and optionally live source, verifying both retained roots.
     pub fn inspect_status(project: &Path, live: Option<&CaptureScope>) -> Result<StatusReport> {
-        Self::inspect_status_inner(project, live, false)
+        StatusInspection::open(project)?.report(live)
     }
 
     /// Inspect tracked edits and discover untracked names against one selection.
     pub fn inspect_project_status(project: &Path, directory: &Path) -> Result<StatusReport> {
-        let scope = CaptureScope::tracked(directory)?;
-        Self::inspect_status_inner(project, Some(&scope), true)
-    }
-
-    fn inspect_status_inner(
-        project: &Path,
-        live: Option<&CaptureScope>,
-        discover: bool,
-    ) -> Result<StatusReport> {
-        let repo = Self::open_for_inspection(project)?;
-        let tx = repo.connection.unchecked_transaction()?;
-        let selected = selection(&tx, repo.worktree)?;
-        let branch = branch::attached(&tx, repo.worktree)?;
-        let preparation = branch_switch::active_draft(&tx, repo.worktree, selected)?;
-        tx.commit()?;
-        let head = history::authored_root(&repo.connection, selected.revision)?;
-        let mut view = repo.inspect_sources([head, selected.root], source_limits())?;
-        let saved = view.diff(head, selected.root)?;
-        let live = if let Some(scope) = live {
-            let basis = if preparation.is_some() {
-                head
-            } else {
-                selected.root
-            };
-            Some(compare_live(&mut view, basis, scope, discover)?)
-        } else {
-            None
-        };
-        Ok(StatusReport {
-            selected,
-            branch,
-            preparation,
-            saved,
-            live,
-        })
+        StatusInspection::open(project)?.project_report(directory)
     }
 
     /// Read the exact authored and saved sources for review, without a live

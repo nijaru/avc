@@ -10,7 +10,7 @@ use avc::repository::{
     GitPushObservation, GitPushReceipt, GitPushRequest, GitPushResult, GitUpdateMode,
     HunkSelection, InspectedSource, RefName, RefOperation, RefReceipt, RefState, RefValue,
     Repository, RetainedReview, ReviewSource, ScopedLiveReview, Selection, SelectionReceipt,
-    SourceAt, SourceEdit, SourceInputKind, SourceResolution, WorkspacePathState,
+    SourceAt, SourceEdit, SourceInputKind, SourceResolution, StatusInspection, WorkspacePathState,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use avc::repository::{NativeFetchTarget, NativePublication, TlsPeer, serve_native};
@@ -1810,7 +1810,8 @@ fn print_diff(tree: &impl DiffTree, changes: Vec<Difference>, text: bool) -> Res
 
 fn status(location: &Project, args: StatusArgs) -> Result<()> {
     let project = &location.root;
-    if let Some((target, key)) = Repository::pending_switch(project)? {
+    let inspection = StatusInspection::open(project)?;
+    if let Some((target, key)) = inspection.pending_switch() {
         outln!(
             "Workspace changes for branch {} are incomplete. Some files may already have changed.",
             target.as_str().escape_debug()
@@ -1822,7 +1823,7 @@ fn status(location: &Project, args: StatusArgs) -> Result<()> {
             "Copy a displaced regular file: `avc --experimental recover displaced {key} PATH --to NEW_DIR`\n"
         )?;
     }
-    if let Some(key) = Repository::pending_file_restore(project)? {
+    if let Some(key) = inspection.pending_file_restore() {
         outln!("File restore {key} is incomplete; the file may already have changed.")?;
         outln!(
             "Use `avc --experimental restore --resume` or `avc --experimental restore --abort`."
@@ -1855,9 +1856,9 @@ fn status(location: &Project, args: StatusArgs) -> Result<()> {
         )
     };
     let report = if discover {
-        Repository::inspect_project_status(project, directory)?
+        inspection.project_report(directory)?
     } else {
-        Repository::inspect_status(project, scope.as_ref())?
+        inspection.report(scope.as_ref())?
     };
     let prepared_operation = if let Some(draft) = &report.preparation {
         use avc::repository::Operation;

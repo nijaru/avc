@@ -560,10 +560,9 @@ mod tests {
                 },
                 None,
             );
-            assert_eq!(
-                Repository::pending_file_restore(&root).unwrap().as_deref(),
-                Some(KEY)
-            );
+            let inspection = StatusInspection::open(&root).unwrap();
+            assert_eq!(inspection.pending_file_restore(), Some(KEY));
+            assert!(inspection.pending_switch().is_none());
             assert_eq!(
                 repo.file_before_restore(KEY).unwrap().as_deref(),
                 Some(b"live before".as_slice())
@@ -603,6 +602,8 @@ mod tests {
             );
             assert_eq!(repo.status().unwrap(), saved);
             assert!(Repository::pending_file_restore(&root).unwrap().is_none());
+            assert_eq!(inspection.pending_file_restore(), Some(KEY));
+            assert_eq!(inspection.report(None).unwrap().selected, saved);
             if point == "raced-save" {
                 Repository::backup_to(&root, &backup).unwrap();
                 let recovered = root.join("recovered");

@@ -16,6 +16,41 @@ const MAX_FILES: usize = if cfg!(feature = "experimental-large-blobs") {
 };
 pub(super) const MAX_WITNESS_BYTES: usize = MAX_FILES * FILE_WITNESS;
 
+pub(super) fn read_pending_restore(
+    connection: &Connection,
+    worktree: i64,
+) -> Result<Option<String>> {
+    let key: Option<String> = connection
+        .query_row(
+            "SELECT request_key FROM file_restores WHERE worktree = ?1 AND state = 0",
+            [worktree],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(key) = &key {
+        check_key(key)?;
+    }
+    Ok(key)
+}
+
+pub(super) fn read_pending_switch(
+    connection: &Connection,
+    worktree: i64,
+) -> Result<Option<(BranchName, String)>> {
+    connection
+        .query_row(
+            "SELECT target, request_key FROM branch_switches WHERE worktree = ?1 AND state = 0",
+            [worktree],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?
+        .map(|(name, key)| {
+            check_key(&key)?;
+            Ok((name.parse()?, key))
+        })
+        .transpose()
+}
+
 pub(super) fn require_no_pending(connection: &Connection, worktree: Option<i64>) -> Result<()> {
     let pending: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM branch_switches WHERE state = 0 AND (?1 IS NULL OR worktree = ?1))",
@@ -340,18 +375,7 @@ impl Repository {
     /// Inspect a pending file restore without opening live source or escrow.
     pub fn pending_file_restore(project: &Path) -> Result<Option<String>> {
         let repo = Self::open_for_inspection(project)?;
-        let key: Option<String> = repo
-            .connection
-            .query_row(
-                "SELECT request_key FROM file_restores WHERE worktree = ?1 AND state = 0",
-                [repo.worktree],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(key) = &key {
-            check_key(key)?;
-        }
-        Ok(key)
+        read_pending_restore(&repo.connection, repo.worktree)
     }
 
     /// Restore one regular file from the exact revision or current saved source.
@@ -410,18 +434,7 @@ impl Repository {
     /// Inspect the pending operation without accessing source files or escrow.
     pub fn pending_switch(project: &Path) -> Result<Option<(BranchName, String)>> {
         let repo = Self::open_for_inspection(project)?;
-        repo.connection
-            .query_row(
-                "SELECT target, request_key FROM branch_switches WHERE worktree = ?1 AND state = 0",
-                [repo.worktree],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-            )
-            .optional()?
-            .map(|(name, key)| {
-                check_key(&key)?;
-                Ok((name.parse()?, key))
-            })
-            .transpose()
+        read_pending_switch(&repo.connection, repo.worktree)
     }
 
     /// Switch to a frozen branch in this physical worktree. Nothing is discarded:

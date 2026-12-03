@@ -3,7 +3,7 @@ use super::*;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::git::GitHistorySource;
 
-// Bounds both the native range walk and the remote ancestry probes.
+// Bound local workspace replay independently of imported Git successors.
 use restack::{MAX_WORKSPACE_REPLAY as MAX_REPLAY, MAX_WORKSPACE_SCOPE as MAX_REPLAY_SCOPE};
 
 /// Reachability of an exact native revision's Git projection at one checked
@@ -336,8 +336,12 @@ fn verify_corridor(
 ) -> Result<crate::git::GitOid> {
     let mut expected = original.oid;
     let mut cursor = onto;
-    for index in 0..MAX_REPLAY {
+    let mut bytes = crate::git::MAX_LINEAR_COMMIT_BYTES;
+    for index in 0..crate::git::MAX_LINEAR_SUCCESSORS {
         let (revision, commit) = read(cursor)?;
+        bytes = bytes
+            .checked_sub(commit.raw.len() as u64)
+            .ok_or_else(&mismatch)?;
         if expected != commit.oid
             || (index == 0 && (*original != commit || observed.root != revision.root))
         {
@@ -736,7 +740,7 @@ fn stage_continuation(
         origins: git_bridge::OriginSpool::default(),
         seen: BTreeSet::new(),
     };
-    store.import_linear(base, &original, root, MAX_REPLAY, &mut staging)?;
+    store.import_linear(base, &original, root, &mut staging)?;
     Ok(AdvanceHere {
         revision: staging.parent,
         root,

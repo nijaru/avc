@@ -32,6 +32,11 @@ const MAX_ENTRIES: usize = 100_000;
 const MAX_AUTHOR: usize = 4096;
 const MAX_MESSAGE: usize = 1024 * 1024;
 
+// Import and offline receipt verification must admit the same corridor.
+// Keep the commit-byte ceiling of the old 64-commit window.
+pub(crate) const MAX_LINEAR_SUCCESSORS: usize = 256;
+pub(crate) const MAX_LINEAR_COMMIT_BYTES: u64 = 64 * MAX_OBJECT_BYTES as u64;
+
 mod foreign;
 pub use foreign::edit::{ForeignCandidate, ForeignChange, ForeignCommitMetadata, GitBinding};
 pub use foreign::publish::push_foreign;
@@ -504,9 +509,11 @@ impl GitStore {
         base: GitOid,
         tip: &GitCommit,
         tip_root: Id,
-        max_commits: usize,
         staging: &mut impl LinearSink,
     ) -> Result<()> {
+        // Preserve the old total work bound for independently reconstructed
+        // intermediate sources. The tip source is already retained.
+        const SOURCE_BYTES: u64 = 63 * MAX_CLOSURE_BYTES as u64;
         if base == tip.oid {
             return Err(invalid("branch already matches the observed Git tip"));
         }
@@ -517,7 +524,7 @@ impl GitStore {
             let mut raw_commits = tempfile::tempfile()?;
             let mut offset = 0;
             while cursor != base {
-                if commits.len() == max_commits {
+                if commits.len() == MAX_LINEAR_SUCCESSORS {
                     return Err(Error::Limit("linear Git update commits"));
                 }
                 import.git_budget = Budget::default();
@@ -530,13 +537,19 @@ impl GitStore {
                 if cursor == tip.oid && commit != *tip {
                     return Err(invalid("Git observation does not match original commit"));
                 }
+                let end = offset + commit.raw.len() as u64;
+                if end > MAX_LINEAR_COMMIT_BYTES {
+                    return Err(Error::Limit("linear Git update commit bytes"));
+                }
                 let digest = blake3::hash(&commit.raw);
                 raw_commits.write_all(&commit.raw)?;
                 commits.push((cursor, offset, commit.raw.len(), digest));
-                offset += commit.raw.len() as u64;
+                offset = end;
                 cursor = *parent;
             }
             let mut trees = BTreeMap::new();
+            let mut git_bytes = SOURCE_BYTES;
+            let mut native_bytes = SOURCE_BYTES;
             let mut parent = base;
             for (oid, offset, length, digest) in commits.into_iter().rev() {
                 raw_commits.seek(SeekFrom::Start(offset))?;
@@ -563,6 +576,24 @@ impl GitStore {
                     if reached.len() != import.native.object_count() {
                         return Err(invalid("Git snapshot contains non-owning objects"));
                     }
+                    // Reused blobs pay for each reconstructed source; an
+                    // already verified whole tree does not reconstruct one.
+                    let used = reached
+                        .iter()
+                        .map(|id| {
+                            import
+                                .native
+                                .admitted_object(*id)
+                                .expect("verified owning record")
+                                .encoded_len() as u64
+                        })
+                        .sum::<u64>();
+                    git_bytes = git_bytes
+                        .checked_sub(import.git_budget.bytes as u64)
+                        .ok_or(Error::Limit("linear Git update Git source bytes"))?;
+                    native_bytes = native_bytes
+                        .checked_sub(used)
+                        .ok_or(Error::Limit("linear Git update native source bytes"))?;
                     trees.insert(commit.tree, root);
                     staging.stage(commit, root, Some(&import.native))?;
                     import.reset_snapshot();

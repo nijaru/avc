@@ -3620,6 +3620,111 @@ fn same_folder_update_keeps_more_than_a_buffer_of_peer_history() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
+fn linear_git_import_window_matches_linked_receipt_verification() {
+    let f = Fixture::with_raw_name(false);
+    let home = f._temp.path().canonicalize().unwrap();
+    let editor = home.join("editor");
+    let destination = home.join("linked");
+    let remote = f.git.canonicalize().unwrap();
+    let upstream = GitUpstream::new(remote.to_str().unwrap(), "refs/heads/main").unwrap();
+    let options = avc::git::GitHttpsOptions::default();
+    Repository::clone_git(&upstream, Some(f.commit), &options, &editor).unwrap();
+    let mut repo = Repository::open(&editor).unwrap();
+    let name: RefName = "origin/main".parse().unwrap();
+    let base = author(&mut repo, "AVC <avc@example.test>", "native-parent");
+    assert!(matches!(
+        repo.push_git(&name, 1, f.commit, base, "publish").unwrap(),
+        GitPushResult::Acknowledged(_)
+    ));
+    let initial = repo.status().unwrap();
+    let published = text(git(&remote, &["rev-parse", "refs/heads/main"], b""));
+    let mut parent = published.clone();
+    let blob = hash(&remote, "blob", b"long peer advance\n");
+    let tree = text(git(
+        &remote,
+        &["mktree"],
+        format!("100644 blob {blob}\tREADME\n").as_bytes(),
+    ));
+    let mut exact = Vec::new();
+    for i in 0..=256 {
+        let raw = commit_bytes(&tree, Some(&parent), format!("Peer {i}\n").as_bytes());
+        parent = hash(&remote, "commit", &raw);
+        exact.push((parent.parse::<GitOid>().unwrap(), raw));
+    }
+    let (overflow, _) = exact.pop().unwrap();
+    git(
+        &remote,
+        &["update-ref", "refs/heads/main", &parent, &published],
+        b"",
+    );
+    repo.refresh_git(&name, 1, overflow, "fetch-overflow")
+        .unwrap();
+    let before = fs::read(editor.join("README")).unwrap();
+    fs::write(editor.join("private"), b"untracked note").unwrap();
+    let update = |key| {
+        cli(
+            &editor,
+            &[
+                "--experimental",
+                "git",
+                "update",
+                "--upstream",
+                "origin/main",
+                "--to",
+                destination.to_str().unwrap(),
+                "--request-key",
+                key,
+            ],
+        )
+    };
+    let overflow_key = "local-00000000000000000000000000000a01";
+    let update_key = "local-00000000000000000000000000000a02";
+    let failure = update(overflow_key);
+    assert!(!failure.status.success());
+    let error = text(failure.stderr);
+    assert!(error.contains("linear Git update commits"), "{error}");
+    assert_eq!(repo.status().unwrap(), initial);
+    assert_eq!(fs::read(editor.join("README")).unwrap(), before);
+    assert!(repo.receipt(overflow_key).unwrap().is_none());
+    assert!(!destination.exists());
+
+    let tip = exact.last().unwrap().0;
+    git(
+        &remote,
+        &[
+            "update-ref",
+            "refs/heads/main",
+            &tip.to_string().replace("sha1:", ""),
+            &parent,
+        ],
+        b"",
+    );
+    repo.refresh_git(&name, 2, tip, "fetch-window").unwrap();
+    let output = success(update(update_key));
+    let updated = repo_head(&destination);
+    let mut id = updated;
+    for (oid, raw) in exact.into_iter().rev() {
+        let origin = repo.git_origin(id).unwrap().unwrap();
+        assert_eq!((origin.commit, origin.raw_commit), (oid, raw));
+        let revision = repo.revision(id).unwrap();
+        assert_eq!(revision.parents.len(), 1);
+        id = revision.parents[0];
+    }
+    assert_eq!(id, base);
+    repo.verify(updated).unwrap();
+    assert_eq!(
+        fs::read(destination.join("README")).unwrap(),
+        b"long peer advance\n"
+    );
+    assert_eq!(repo_head(&editor), base);
+    assert_eq!(fs::read(editor.join("README")).unwrap(), before);
+    assert_eq!(fs::read(editor.join("private")).unwrap(), b"untracked note");
+    fs::rename(&remote, home.join("offline.git")).unwrap();
+    assert_eq!(success(update(update_key)), output);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
 fn linked_update_retains_each_successor_and_leaves_old_edits_in_place() {
     use avc::repository::GitUpdateMode;
 

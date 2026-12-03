@@ -125,6 +125,10 @@ impl ObservationView {
         Ok(id)
     }
 
+    pub(crate) fn has_conflicts(&self, root: Id) -> Result<bool> {
+        Ok(self.root(root)?.unresolved)
+    }
+
     pub(crate) fn diff(&self, before: Id, after: Id) -> Result<Vec<Difference>> {
         self.root(before)?;
         self.root(after)?;

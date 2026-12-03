@@ -79,7 +79,8 @@ mod capture;
 mod fresh_project;
 mod worktree;
 pub use capture::{
-    CaptureScope, CapturedSource, LiveStatus, StatusInspection, StatusReport, WorktreeStatus,
+    CaptureScope, CapturedSource, LiveComparison, LiveStatus, StatusInspection, StatusReport,
+    WorktreeStatus,
 };
 use worktree::OpenTarget;
 mod git_binding;

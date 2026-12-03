@@ -198,15 +198,35 @@ pub struct WorktreeStatus {
 }
 
 /// Both comparisons use one pinned worktree state. During integration preparation,
-/// live files are compared with the prior authored root. `live` is absent
-/// when no filesystem observation was requested.
+/// live files are compared with the prior authored root. The saved comparison
+/// and conflict flags come from verified roots regardless of the live scan.
 #[derive(Debug)]
 pub struct StatusReport {
     pub selected: Selection,
     pub branch: Option<BranchName>,
     pub preparation: Option<SelectionReceipt>,
     pub saved: Vec<Difference>,
-    pub live: Option<LiveStatus>,
+    pub authored_has_conflicts: bool,
+    pub saved_has_conflicts: bool,
+    pub live: LiveComparison,
+}
+
+/// A live failure is not an empty or partial comparison. Consumers can show
+/// the independently verified saved status and still report the failure.
+#[derive(Debug)]
+pub enum LiveComparison {
+    NotRequested,
+    Compared(LiveStatus),
+    Failed(Error),
+}
+
+impl StatusReport {
+    fn require_live_success(self) -> Result<Self> {
+        match self.live {
+            LiveComparison::Failed(error) => Err(error),
+            _ => Ok(self),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -280,22 +300,32 @@ impl StatusInspection {
         } = self;
         let head = history::authored_root(&repo.connection, selected.revision)?;
         let mut view = repo.inspect_sources([head, selected.root], source_limits())?;
+        let authored_has_conflicts = view.has_conflicts(head)?;
+        let saved_has_conflicts = view.has_conflicts(selected.root)?;
         let saved = view.diff(head, selected.root)?;
         let live = if let Some(scope) = live {
-            let basis = if preparation.is_some() {
-                head
+            let (basis, conflicted) = if preparation.is_some() {
+                (head, authored_has_conflicts)
             } else {
-                selected.root
+                (selected.root, saved_has_conflicts)
             };
-            Some(compare_live(&mut view, basis, scope, discover)?)
+            match compare_live(&mut view, basis, scope, discover) {
+                Ok(comparison) => LiveComparison::Compared(comparison),
+                // A conflicted basis may block the scan. Keep the verified
+                // saved report, but don't present partial live results.
+                Err(error) if conflicted => LiveComparison::Failed(error),
+                Err(error) => return Err(error),
+            }
         } else {
-            None
+            LiveComparison::NotRequested
         };
         Ok(StatusReport {
             selected,
             branch,
             preparation,
             saved,
+            authored_has_conflicts,
+            saved_has_conflicts,
             live,
         })
     }
@@ -470,12 +500,16 @@ impl Repository {
 
     /// Compare pinned saved and optionally live source, verifying both retained roots.
     pub fn inspect_status(project: &Path, live: Option<&CaptureScope>) -> Result<StatusReport> {
-        StatusInspection::open(project)?.report(live)
+        StatusInspection::open(project)?
+            .report(live)?
+            .require_live_success()
     }
 
     /// Inspect tracked edits and discover untracked names against one selection.
     pub fn inspect_project_status(project: &Path, directory: &Path) -> Result<StatusReport> {
-        StatusInspection::open(project)?.project_report(directory)
+        StatusInspection::open(project)?
+            .project_report(directory)?
+            .require_live_success()
     }
 
     /// Read the exact authored and saved sources for review, without a live

@@ -393,6 +393,33 @@ fn same_path_binary_conflicts_are_authored_as_exact_signed_source_not_fake_clean
         String::from_utf8_lossy(&retry.stderr).contains("Unresolved source conflicts preserved")
     );
     assert_eq!(repo.status().unwrap(), replay.after);
+
+    std::fs::write(dir.path().join("f"), b"newer editor bytes").unwrap();
+    let status = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_avc"))
+            .current_dir(dir.path())
+            .arg("status")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let saved = status(&["--no-worktree"]);
+    assert!(saved.status.success(), "{saved:?}");
+    let live = status(&[]);
+    for output in [&saved.stdout, &live.stdout] {
+        let text = String::from_utf8_lossy(output);
+        assert!(text.contains("Authored revision: unresolved source conflicts."));
+        assert!(text.contains("Saved source: unresolved conflicts."));
+        assert!(text.contains("Saved but uncommitted:\nNone."));
+    }
+    assert!(!live.status.success());
+    assert!(String::from_utf8_lossy(&live.stdout).contains("scan failed (no live comparison)"));
+    assert!(!String::from_utf8_lossy(&live.stdout).contains("No differences in observed scopes."));
+    assert_eq!(
+        std::fs::read(dir.path().join("f")).unwrap(),
+        b"newer editor bytes"
+    );
+    assert_eq!(repo.status().unwrap(), replay.after);
     let engine = repo.load_root(replay.after.root).unwrap();
     let entry = engine.read(replay.after.root, &[b"f".to_vec()]).unwrap();
     let Entry::Conflict(id) = entry else {

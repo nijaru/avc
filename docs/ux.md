@@ -198,6 +198,8 @@ In 24 alternating warm release pairs on the same machine, the large-blob test bu
 
 `--worktree PATH` inspects an explicit addition or a change between a directory and a file or symlink; without paths, `--worktree` scans the entire directory including new files. These explicit scopes do not apply ignore rules. Paths are relative to `--from`, which defaults to the project directory. A path scope limits the live comparison, not the saved section.
 
+Status identifies unresolved conflicts in the authored revision and the saved source separately. If the source used for a live comparison contains conflicts and the scan fails, status still prints the verified saved comparison, reports that there are no live results, and exits with the scan error. Use `status --no-worktree` to inspect just the saved state or `show PATH` to inspect an exact conflict.
+
 Status never captures or writes live files. It reports skipped paths such as `.avc` and `.git`, and refuses unreadable, unsupported, or detectably changing input instead of reporting it as clean. It is not an atomic snapshot. A later capture reads live bytes anew; use `diff --text --capture KEY` to review the exact proposed commit.
 
 ## 3. Exact authoring and change editing

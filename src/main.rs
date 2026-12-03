@@ -8,9 +8,10 @@ use avc::repository::BranchAdvanceBasis;
 use avc::repository::{
     BranchAction, BranchLocation, BranchName, BranchNameChange, BranchNameReceipt, CaptureScope,
     GitPushObservation, GitPushReceipt, GitPushRequest, GitPushResult, GitUpdateMode,
-    HunkSelection, InspectedSource, RefName, RefOperation, RefReceipt, RefState, RefValue,
-    Repository, RetainedReview, ReviewSource, ScopedLiveReview, Selection, SelectionReceipt,
-    SourceAt, SourceEdit, SourceInputKind, SourceResolution, StatusInspection, WorkspacePathState,
+    HunkSelection, InspectedSource, LiveComparison, RefName, RefOperation, RefReceipt, RefState,
+    RefValue, Repository, RetainedReview, ReviewSource, ScopedLiveReview, Selection,
+    SelectionReceipt, SourceAt, SourceEdit, SourceInputKind, SourceResolution, StatusInspection,
+    WorkspacePathState,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use avc::repository::{NativeFetchTarget, NativePublication, TlsPeer, serve_native};
@@ -1905,16 +1906,26 @@ fn status(location: &Project, args: StatusArgs) -> Result<()> {
         None
     };
     let comparison;
-    let description = if let Some(command) = prepared_operation.filter(|_| report.live.is_some()) {
-        comparison =
-            format!("compared live files with pre-{command} source (not an atomic snapshot)");
-        comparison.as_str()
-    } else {
-        description
+    let description = match (&report.live, prepared_operation) {
+        (LiveComparison::Failed(_), _) => "scan failed (no live comparison)",
+        (LiveComparison::Compared(_), Some(command)) => {
+            comparison =
+                format!("compared live files with pre-{command} source (not an atomic snapshot)");
+            comparison.as_str()
+        }
+        _ => description,
     };
     print_status(report.selected, description)?;
     if let Some(name) = report.branch {
         outln!("Branch: {}", name.as_str().escape_debug())?;
+    }
+    if report.authored_has_conflicts {
+        outln!("Authored revision: unresolved source conflicts.")?;
+    }
+    if report.saved_has_conflicts {
+        outln!(
+            "Saved source: unresolved conflicts. Inspect with `avc show PATH` (omit PATH for a whole-source conflict)."
+        )?;
     }
     outln!("\nSaved but uncommitted:")?;
     if report.saved.is_empty() {
@@ -1922,7 +1933,7 @@ fn status(location: &Project, args: StatusArgs) -> Result<()> {
     } else {
         print_status_changes(&report.saved, false)?;
     }
-    if let Some(live) = report.live {
+    if let LiveComparison::Compared(live) = report.live {
         if let Some(command) = prepared_operation {
             outln!("\nOn disk, relative to the pre-{command} source:")?;
         } else {
@@ -1973,6 +1984,8 @@ fn status(location: &Project, args: StatusArgs) -> Result<()> {
                 )?;
             }
         }
+    } else if let LiveComparison::Failed(error) = report.live {
+        return Err(error.into());
     }
     Ok(())
 }

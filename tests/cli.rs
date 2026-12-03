@@ -75,8 +75,19 @@ fn show_exact_file_checks_the_scope_it_names_without_scanning_live_files() {
         b"authored\0bytes\xff"
     );
     assert_eq!(ok(&["show", "nested/file", "--path-only"]), b"saved bytes");
+    assert_eq!(ok(&["show", "nested/file"]), b"saved bytes");
+    let listing = ok(&["show", "nested"]);
+    assert!(listing.starts_with(b"file\tfile "));
+    assert!(
+        !listing
+            .windows(b"unrelated".len())
+            .any(|raw| raw == b"unrelated")
+    );
     #[cfg(unix)]
-    assert_eq!(ok(&["show", "nested/link", "--path-only"]), b"../unrelated");
+    {
+        assert_eq!(ok(&["show", "nested/link", "--path-only"]), b"../unrelated");
+        assert_eq!(ok(&["show", "nested/link"]), b"../unrelated");
+    }
     refuse(&["show", "--path-only"], "needs a file or symlink path");
     refuse(
         &["show", "nested", "--path-only"],
@@ -110,6 +121,7 @@ fn show_exact_file_checks_the_scope_it_names_without_scanning_live_files() {
         &["show", "nested/file", "--revision", &revision],
         "hash mismatch",
     );
+    refuse(&["show", "nested", "--root", &root_id], "hash mismatch");
     refuse(&["verify", "--root", &root_id], "hash mismatch");
     damage(avc::Id::hash(avc::BLOB_KIND, b"authored\0bytes\xff").unwrap());
     refuse(&exact, "hash mismatch");

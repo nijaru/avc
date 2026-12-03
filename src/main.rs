@@ -8,9 +8,9 @@ use avc::repository::BranchAdvanceBasis;
 use avc::repository::{
     BranchAction, BranchLocation, BranchName, BranchNameChange, BranchNameReceipt, CaptureScope,
     GitPushObservation, GitPushReceipt, GitPushRequest, GitPushResult, GitUpdateMode,
-    HunkSelection, RefName, RefOperation, RefReceipt, RefState, RefValue, Repository,
-    RetainedReview, ReviewSource, ScopedLiveReview, Selection, SelectionReceipt, SourceAt,
-    WorkspacePathState,
+    HunkSelection, InspectedSource, RefName, RefOperation, RefReceipt, RefState, RefValue,
+    Repository, RetainedReview, ReviewSource, ScopedLiveReview, Selection, SelectionReceipt,
+    SourceAt, WorkspacePathState,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use avc::repository::{NativeFetchTarget, NativePublication, TlsPeer, serve_native};
@@ -1556,13 +1556,6 @@ fn materialize_source(repo: &Repository, root: Id, to: &Path) -> Result<()> {
         .into()),
         Err(error) => Err(error.into()),
     }
-}
-fn print_blob(engine: &Engine, id: Id) -> Result<()> {
-    let Object::Blob(bytes) = engine.object(id)? else {
-        return Err("corrupt blob type".into());
-    };
-    std::io::stdout().lock().write_all(bytes)?;
-    Ok(())
 }
 fn entry_text(entry: &Entry) -> String {
     match entry {
@@ -4808,45 +4801,23 @@ fn run(cli: CommandLine) -> Result<()> {
             }
         }
         Command::Show(args) => {
-            let root = repo.source_at(args.at())?;
-            let engine = repo.load_root(root)?;
             let path = source_path(args.path.as_deref())?;
-            let entry = engine.read(root, &path)?;
-            if args.variant.is_some() && !matches!(entry, Entry::Conflict(_)) {
-                return Err("--variant requires a conflict at this path".into());
-            }
-            match entry {
-                Entry::File { blob, .. } | Entry::Symlink(blob) => print_blob(&engine, blob)?,
-                Entry::Directory(_) => {
-                    for (name, entry) in engine.list(root, &path)? {
+            match repo.inspect_source(args.at(), &path, args.variant)? {
+                InspectedSource::Bytes(bytes) => std::io::stdout().lock().write_all(&bytes)?,
+                InspectedSource::Directory(entries) => {
+                    for (name, entry) in entries {
                         outln!("{}\t{}", name.escape_ascii(), entry_text(&entry))?;
                     }
                 }
-                Entry::Conflict(id) => {
-                    let Object::Conflict(c) = engine.object(id)? else {
-                        return Err("corrupt conflict type".into());
-                    };
-                    if let Some(variant) = args.variant {
-                        let present = c.positive.iter().chain(&c.negative).any(|(entry, _)| {
-                            matches!(*entry, Entry::File { blob, .. } | Entry::Symlink(blob) if blob == variant)
-                        });
-                        if !present {
-                            return Err(
-                                "this conflict has no file or symlink term with that blob ID"
-                                    .into(),
-                            );
-                        }
-                        return print_blob(&engine, variant);
-                    }
+                InspectedSource::Conflict(id, conflict) => {
                     outln!("Conflict {id}")?;
-                    for (index, (entry, count)) in c.positive.iter().enumerate() {
+                    for (index, (entry, count)) in conflict.positive.iter().enumerate() {
                         outln!("take={} +{count} {}", index + 1, entry_text(entry))?;
                     }
-                    for (entry, count) in &c.negative {
+                    for (entry, count) in &conflict.negative {
                         outln!("-{count} {}", entry_text(entry))?;
                     }
                 }
-                Entry::Absent => return Err("path is absent in exact source".into()),
             }
         }
         Command::Verify(args) => {

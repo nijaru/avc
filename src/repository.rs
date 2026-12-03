@@ -106,7 +106,7 @@ mod revert;
 mod source_inventory;
 mod source_merge;
 mod source_view;
-pub use source_view::SourceAt;
+pub use source_view::{InspectedSource, SourceAt};
 mod staged_objects;
 use restack_scope::RestackScope;
 pub use restack_scope::RevisionRewrite;

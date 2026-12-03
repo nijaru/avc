@@ -22,6 +22,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::str::FromStr;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::engine::SnapshotAssembly;
 use crate::engine::{Engine, Limits};
 use crate::repository::{Error, MAX_CLOSURE_BYTES, MAX_OBJECT_BYTES, MAX_OBJECTS, Result};
 use crate::{Entry, Id, Node, Object, Revision};
@@ -494,9 +496,9 @@ impl GitStore {
     /// plumbing exchange and structured Git syntax checks precede return.
     pub(crate) fn read_source(&self, tree: GitOid) -> Result<(Id, Engine)> {
         self.import_batch(|import| {
-            Ok(import
-                .tree(tree, 0, &mut |id| Err(Error::MissingObject(id)))?
-                .0)
+            let mut source = Engine::new();
+            let (root, _) = import.tree(tree, 0, &mut source)?;
+            Ok((root, source))
         })
     }
 
@@ -548,6 +550,7 @@ impl GitStore {
                 cursor = *parent;
             }
             let mut trees = BTreeMap::new();
+            let mut known_blobs = BTreeMap::new();
             let mut git_bytes = SOURCE_BYTES;
             let mut native_bytes = SOURCE_BYTES;
             let mut parent = base;
@@ -563,52 +566,42 @@ impl GitStore {
                     return Err(invalid("unexpected Git continuation parent"));
                 }
                 parent = oid;
-                if oid == tip.oid {
-                    staging.stage(commit, tip_root, None)?;
+                let root = if oid == tip.oid {
+                    tip_root
                 } else if let Some(&root) = trees.get(&commit.tree) {
-                    staging.stage(commit, root, None)?;
+                    root
                 } else {
-                    let root = import.tree(commit.tree, 0, &mut |id| staging.blob(id))?.0;
-                    let reached =
-                        import
-                            .native
-                            .verify_bounded_closure(root, limits(), MAX_OBJECT_BYTES)?;
-                    if reached.len() != import.native.object_count() {
-                        return Err(invalid("Git snapshot contains non-owning objects"));
-                    }
+                    let mut source = LinearSource {
+                        native: SnapshotAssembly::default(),
+                        known_blobs: &mut known_blobs,
+                        staging,
+                    };
+                    let (root, _) = import.tree(commit.tree, 0, &mut source)?;
+                    let (used, metadata) =
+                        source.native.finish(root, limits(), MAX_OBJECT_BYTES)?;
                     // Reused blobs pay for each reconstructed source; an
                     // already verified whole tree does not reconstruct one.
-                    let used = reached
-                        .iter()
-                        .map(|id| {
-                            import
-                                .native
-                                .admitted_object(*id)
-                                .expect("verified owning record")
-                                .encoded_len() as u64
-                        })
-                        .sum::<u64>();
                     git_bytes = git_bytes
                         .checked_sub(import.git_budget.bytes as u64)
                         .ok_or(Error::Limit("linear Git update Git source bytes"))?;
                     native_bytes = native_bytes
                         .checked_sub(used)
                         .ok_or(Error::Limit("linear Git update native source bytes"))?;
+                    for (id, object) in metadata {
+                        source.staging.stage_object(id, &object)?;
+                    }
                     trees.insert(commit.tree, root);
-                    staging.stage(commit, root, Some(&import.native))?;
                     import.reset_snapshot();
-                }
+                    root
+                };
+                staging.stage_commit(commit, root)?;
             }
             Ok(())
-        })?;
-        Ok(())
+        })
     }
 
-    fn import_batch<T>(
-        &self,
-        read: impl FnOnce(&mut Import<'_>) -> Result<T>,
-    ) -> Result<(T, Engine)> {
-        let ((output, native, syntax), status) = self.run_io(
+    fn import_batch<T>(&self, read: impl FnOnce(&mut Import<'_>) -> Result<T>) -> Result<T> {
+        let ((output, syntax), status) = self.run_io(
             &["cat-file", "--batch", "--no-use-mailmap"],
             |stdin, stdout| {
                 let mut import = Import {
@@ -616,7 +609,6 @@ impl GitStore {
                     syntax: SyntaxBatch::default(),
                     stdin,
                     stdout,
-                    native: Engine::new(),
                     entries: 0,
                     git_budget: Budget::default(),
                     history: None,
@@ -627,14 +619,14 @@ impl GitStore {
                 let output = read(&mut import)?;
                 drop(import.stdin);
                 require_batch_eof(&mut import.stdout)?;
-                Ok((output, import.native, import.syntax))
+                Ok((output, import.syntax))
             },
         )?;
         if !status.success() {
             return Err(invalid("Git plumbing subprocess failed"));
         }
         syntax.finish(self)?;
-        Ok((output, native))
+        Ok(output)
     }
 }
 
@@ -746,18 +738,68 @@ impl Bounds {
     }
 }
 
-/// A sink owns the checked native copies of snapshots already staged. Blob
-/// reuse reads those copies, never an unchecked cache of foreign bytes.
+/// A sink owns temporary native records, comparing repeated or retained IDs
+/// against exact bytes. Nothing can publish before the entire import succeeds.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) trait LinearSink {
-    fn stage(&mut self, commit: GitCommit, root: Id, source: Option<&Engine>) -> Result<()>;
+    fn stage_commit(&mut self, commit: GitCommit, root: Id) -> Result<()>;
+    fn stage_object(&mut self, id: Id, object: &Object) -> Result<()>;
     fn blob(&mut self, id: Id) -> Result<Vec<u8>>;
+}
+
+trait TreeSource {
+    fn blob(&mut self, import: &mut Import<'_>, oid: GitOid) -> Result<Id>;
+    fn directory(&mut self, entries: Vec<(Vec<u8>, Entry)>) -> Result<Id>;
+}
+
+impl TreeSource for Engine {
+    fn blob(&mut self, import: &mut Import<'_>, oid: GitOid) -> Result<Id> {
+        Ok(Engine::blob(self, import.read(oid, Kind::Blob)?)?)
+    }
+
+    fn directory(&mut self, entries: Vec<(Vec<u8>, Entry)>) -> Result<Id> {
+        Ok(Engine::directory(self, entries)?)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct LinearSource<'a, S> {
+    native: SnapshotAssembly,
+    known_blobs: &'a mut BTreeMap<GitOid, (Id, usize)>,
+    staging: &'a mut S,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl<S: LinearSink> TreeSource for LinearSource<'_, S> {
+    fn blob(&mut self, import: &mut Import<'_>, oid: GitOid) -> Result<Id> {
+        if let Some(&(id, length)) = self.known_blobs.get(&oid) {
+            // The Git object was SHA1CD-checked on its first read. Count the
+            // full bytes in this snapshot and authenticate the native copy.
+            import.git_budget.add(length)?;
+            let bytes = self.staging.blob(id)?;
+            if bytes.len() != length {
+                return Err(invalid("Git blob differs from its staged native copy"));
+            }
+            self.native.blob(id, &bytes)?;
+            return Ok(id);
+        }
+        let bytes = import.read(oid, Kind::Blob)?;
+        let id = Id::hash(crate::BLOB_KIND, &bytes)?;
+        self.native.blob(id, &bytes)?;
+        let length = bytes.len();
+        self.staging.stage_object(id, &Object::Blob(bytes))?;
+        self.known_blobs.insert(oid, (id, length));
+        Ok(id)
+    }
+
+    fn directory(&mut self, entries: Vec<(Vec<u8>, Entry)>) -> Result<Id> {
+        Ok(self.native.directory(entries)?)
+    }
 }
 
 #[derive(Default)]
 struct ImportHistory {
     objects: BTreeMap<GitOid, (Kind, blake3::Hash)>,
-    blobs: BTreeMap<GitOid, (Id, usize)>,
     bindings: usize,
 }
 
@@ -766,7 +808,6 @@ struct Import<'a> {
     syntax: SyntaxBatch,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
-    native: Engine,
     entries: usize,
     git_budget: Budget,
     history: Option<ImportHistory>,
@@ -777,7 +818,6 @@ struct Import<'a> {
 impl Import<'_> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn reset_snapshot(&mut self) {
-        self.native = Engine::new();
         self.entries = 0;
         self.git_budget = Budget::default();
         self.trees.clear();
@@ -823,41 +863,20 @@ impl Import<'_> {
         Ok(raw)
     }
 
-    fn blob(&mut self, oid: GitOid, load: &mut impl FnMut(Id) -> Result<Vec<u8>>) -> Result<Id> {
+    fn blob(&mut self, oid: GitOid, source: &mut impl TreeSource) -> Result<Id> {
         if let Some(id) = self.blobs.get(&oid) {
             return Ok(*id);
         }
-        let prior = self
-            .history
-            .as_ref()
-            .and_then(|h| h.blobs.get(&oid))
-            .copied();
-        let id = if let Some((id, length)) = prior {
-            // The Git object was SHA1CD-checked on its first read. Count the
-            // full bytes in this snapshot, then verify the native witness.
-            self.git_budget.add(length)?;
-            let bytes = load(id)?;
-            if bytes.len() != length || self.native.blob(bytes)? != id {
-                return Err(invalid("Git blob differs from its staged native copy"));
-            }
-            id
-        } else {
-            let data = self.read(oid, Kind::Blob)?;
-            let length = data.len();
-            let id = self.native.blob(data)?;
-            if let Some(history) = &mut self.history {
-                history.blobs.insert(oid, (id, length));
-            }
-            id
-        };
+        let id = source.blob(self, oid)?;
         self.blobs.insert(oid, id);
         Ok(id)
     }
+
     fn tree(
         &mut self,
         oid: GitOid,
         depth: usize,
-        load: &mut impl FnMut(Id) -> Result<Vec<u8>>,
+        source: &mut impl TreeSource,
     ) -> Result<(Id, Bounds)> {
         if depth > 256 {
             return Err(Error::Limit("Git tree nesting"));
@@ -894,23 +913,23 @@ impl Import<'_> {
         {
             let (entry, child_bounds) = match mode {
                 Mode::Directory => {
-                    let (id, bounds) = self.tree(child, depth + 1, load)?;
+                    let (id, bounds) = self.tree(child, depth + 1, source)?;
                     (Entry::Directory(id), bounds)
                 }
                 Mode::File | Mode::Executable => (
                     Entry::File {
-                        blob: self.blob(child, load)?,
+                        blob: self.blob(child, source)?,
                         executable: mode == Mode::Executable,
                     },
                     Bounds::default(),
                 ),
-                Mode::Symlink => (Entry::Symlink(self.blob(child, load)?), Bounds::default()),
+                Mode::Symlink => (Entry::Symlink(self.blob(child, source)?), Bounds::default()),
                 Mode::Gitlink => return Err(invalid("unsupported Git mode (including gitlinks)")),
             };
             bounds.entry(&name, child_bounds)?;
             bindings.push((name, entry));
         }
-        let id = self.native.directory(bindings)?;
+        let id = source.directory(bindings)?;
         self.active.remove(&oid);
         self.trees.insert(oid, (id, bounds));
         Ok((id, bounds))

@@ -759,7 +759,7 @@ struct Continuation<'a> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-impl Continuation<'_> {
+impl crate::git::LinearSink for Continuation<'_> {
     fn stage_object(&mut self, id: Id, object: &Object) -> Result<()> {
         // Count all exact native candidates, not just currently missing rows.
         if self.seen.insert(id) && self.seen.len() > MAX_OBJECTS {
@@ -767,21 +767,8 @@ impl Continuation<'_> {
         }
         self.objects.stage_object(&self.repo.connection, id, object)
     }
-}
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-impl crate::git::LinearSink for Continuation<'_> {
-    fn stage(
-        &mut self,
-        commit: crate::git::GitCommit,
-        root: Id,
-        source: Option<&Engine>,
-    ) -> Result<()> {
-        if let Some(source) = source {
-            for (id, object) in source.objects() {
-                self.stage_object(id, object)?;
-            }
-        }
+    fn stage_commit(&mut self, commit: crate::git::GitCommit, root: Id) -> Result<()> {
         let object = Object::Revision(git_bridge::imported_revision(
             &commit,
             root,

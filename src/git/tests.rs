@@ -1,5 +1,112 @@
 use super::*;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn linear_import_matches_eager_sources_and_authenticates_shared_blob_copies() {
+    #[derive(Default)]
+    struct Scratch {
+        objects: BTreeMap<Id, Vec<u8>>,
+        commits: Vec<(GitOid, Id)>,
+        damaged_copy: bool,
+        reads: usize,
+    }
+    impl LinearSink for Scratch {
+        fn stage_commit(&mut self, commit: GitCommit, root: Id) -> Result<()> {
+            self.commits.push((commit.oid, root));
+            Ok(())
+        }
+        fn stage_object(&mut self, id: Id, object: &Object) -> Result<()> {
+            let bytes = object.encode()?;
+            if let Some(old) = self.objects.insert(id, bytes.clone()) {
+                assert_eq!(old, bytes);
+            }
+            Ok(())
+        }
+        fn blob(&mut self, id: Id) -> Result<Vec<u8>> {
+            self.reads += 1;
+            let mut bytes = self.objects[&id].clone();
+            if self.damaged_copy {
+                bytes[0] ^= 1;
+            }
+            Ok(bytes)
+        }
+    }
+
+    let repo = StagedGit::init().unwrap();
+    let store = &repo.store;
+    let empty = store.hash(Kind::Tree, b"", true).unwrap();
+    let data = store.hash(Kind::Blob, b"\0\xff\x80\n", true).unwrap();
+    let link = store.hash(Kind::Blob, b"asset", true).unwrap();
+    let snapshot = |mode| {
+        let entries = [
+            (b"alias".as_slice(), Mode::File, data),
+            (b"asset", mode, data),
+            (b"empty", Mode::Directory, empty),
+            (b"link", Mode::Symlink, link),
+        ]
+        .map(|(name, mode, oid)| GitTreeEntry {
+            name: name.to_vec(),
+            mode,
+            oid,
+        });
+        store
+            .hash(Kind::Tree, &encode_tree(&entries).unwrap(), true)
+            .unwrap()
+    };
+    let commit = |tree: GitOid, previous: Option<GitOid>| {
+        let parent = previous.map_or_else(String::new, |oid| format!("parent {}\n", oid.hex()));
+        let identity = "Author <author@example.test> 1700000000 +0000";
+        let raw = format!(
+            "tree {}\n{parent}author {identity}\ncommitter {identity}\n\nSnapshot\n",
+            tree.hex()
+        )
+        .into_bytes();
+        let oid = store.hash(Kind::Commit, &raw, true).unwrap();
+        GitCommit::decode(oid, raw).unwrap()
+    };
+    let base = commit(empty, None);
+    let one_tree = snapshot(Mode::File);
+    let two_tree = snapshot(Mode::Executable);
+    let one = commit(one_tree, Some(base.oid));
+    let same = commit(one_tree, Some(one.oid));
+    let two = commit(two_tree, Some(same.oid));
+    let tip = commit(empty, Some(two.oid));
+
+    let mut expected = BTreeMap::new();
+    let [one_root, two_root] = [one_tree, two_tree].map(|tree| {
+        let (root, source) = store.read_source(tree).unwrap();
+        expected.extend(source.objects().map(|(id, o)| (id, o.encode().unwrap())));
+        root
+    });
+    let tip_root = store.read_source(empty).unwrap().0;
+    assert_ne!(one_root, two_root);
+    let mut scratch = Scratch::default();
+    store
+        .import_linear(base.oid, &tip, tip_root, &mut scratch)
+        .unwrap();
+    assert_eq!(scratch.objects, expected);
+    assert_eq!(scratch.reads, 2); // Each Git blob once in the second distinct tree.
+    assert_eq!(
+        scratch.commits,
+        [
+            (one.oid, one_root),
+            (same.oid, one_root),
+            (two.oid, two_root),
+            (tip.oid, tip_root),
+        ]
+    );
+
+    let mut scratch = Scratch {
+        damaged_copy: true,
+        ..Scratch::default()
+    };
+    let err = store
+        .import_linear(base.oid, &tip, tip_root, &mut scratch)
+        .unwrap_err();
+    assert!(err.to_string().contains("object hash mismatch"), "{err}");
+    assert_eq!(scratch.commits, [(one.oid, one_root), (same.oid, one_root)]);
+}
+
 #[test]
 fn exact_budget_boundaries_do_not_mutate_on_refusal() {
     let mut budget = Budget {

@@ -6,11 +6,15 @@ mod merge;
 mod observation;
 mod proof;
 pub(crate) use observation::{ObservationTree, ObservationView};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod snapshot;
 mod structure;
 pub(crate) use merge::merge_graph_records;
 pub use merge::{Candidate, MergeBudget, Merged};
 pub use proof::{ConditionalFileRoot, VerifiedFilePath, verify_absent_path};
 pub(crate) use proof::{decode_path_node, read_history_binding, read_path_scoped};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use snapshot::SnapshotAssembly;
 use structure::Structure;
 
 pub type Path = Vec<Vec<u8>>;

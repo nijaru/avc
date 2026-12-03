@@ -998,14 +998,6 @@ impl Repository {
     }
 
     fn load_roots<const N: usize>(&self, roots: [Id; N]) -> Result<Engine> {
-        self.load_roots_with(roots, |_| Ok(None))
-    }
-
-    fn load_roots_with<const N: usize>(
-        &self,
-        roots: [Id; N],
-        mut staged: impl FnMut(Id) -> Result<Option<Vec<u8>>>,
-    ) -> Result<Engine> {
         self.ensure_idle()?;
         // This walk reads every owning dependency, so a separate existence
         // query for each edge would be redundant. Decode the borrowed SQLite
@@ -1018,9 +1010,6 @@ impl Repository {
         let objects = gather_closure(
             roots,
             |id| {
-                if let Some(payload) = staged(id)? {
-                    return decode(id, &payload);
-                }
                 query_payload(&mut statement, id, |payload| decode(id, payload))?
                     .ok_or(Error::MissingObject(id))
             },

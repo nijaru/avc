@@ -1170,8 +1170,8 @@ impl GitTreeHasher {
         }
     }
 
-    /// Only use with an already verified, immutable transfer closure.
-    pub(crate) fn history_tree(
+    /// Only use with an already verified, immutable closure.
+    pub(crate) fn verified_tree(
         &mut self,
         load: impl FnMut(Id) -> Result<Object>,
         root: Id,

@@ -15,6 +15,11 @@ impl StagedObjects {
         self.index.keys()
     }
 
+    #[cfg(unix)]
+    pub(super) fn contains(&self, id: Id) -> bool {
+        self.index.contains_key(&id)
+    }
+
     pub(super) fn stage_object(
         &mut self,
         connection: &Connection,
@@ -63,11 +68,22 @@ impl StagedObjects {
             return Ok(None);
         };
         let file = self.file.as_mut().expect("indexed objects have scratch");
-        let payload = read_at(file, offset, length)?;
-        if Id::hash(id.kind, &payload)? != id {
-            return Err(invalid("object hash mismatch"));
-        }
-        Ok(Some(payload))
+        verify_staged_payload(id, read_at(file, offset, length)?).map(Some)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn read_shared(&self, id: Id) -> Result<Option<Vec<u8>>> {
+        use std::os::unix::fs::FileExt;
+
+        let Some(&(offset, length)) = self.index.get(&id) else {
+            return Ok(None);
+        };
+        let mut payload = vec![0; length];
+        self.file
+            .as_ref()
+            .expect("indexed objects have scratch")
+            .read_exact_at(&mut payload, offset)?;
+        verify_staged_payload(id, payload).map(Some)
     }
 
     pub(super) fn install(&mut self, tx: &Connection) -> Result<()> {
@@ -100,6 +116,13 @@ impl StagedObjects {
         }
         Ok(())
     }
+}
+
+fn verify_staged_payload(id: Id, payload: Vec<u8>) -> Result<Vec<u8>> {
+    if Id::hash(id.kind, &payload)? != id {
+        return Err(invalid("object hash mismatch"));
+    }
+    Ok(payload)
 }
 
 pub(super) fn read_at(file: &mut File, offset: u64, length: usize) -> Result<Vec<u8>> {

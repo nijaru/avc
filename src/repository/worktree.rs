@@ -487,7 +487,7 @@ fn install(
         .tempdir_in(parent)?;
     let stage_fd = File::open(staging.path())?;
     let name_in_stage = std::ffi::OsStr::new("project");
-    let root = if let Some(update) = &mut update {
+    let root = if let Some(update) = &update {
         update.restore_source_at(repo, &stage_fd, name_in_stage)?;
         update.root
     } else {

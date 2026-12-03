@@ -36,7 +36,7 @@ pub(super) fn qualify(
         };
         let original = read_origin(id, &native)?;
         git_bridge::verify_imported_revision(id, &native, &original)?;
-        if hasher.history_tree(&mut load, native.root, false)? != original.tree {
+        if hasher.verified_tree(&mut load, native.root, false)? != original.tree {
             return Err(invalid("Git origin does not match original source tree"));
         }
         if !native.parents.is_empty() {
@@ -89,7 +89,7 @@ fn project_parent(
             .iter()
             .map(|id| projected[id])
             .collect::<Vec<_>>();
-        let tree = hasher.history_tree(&mut *load, native.root, true)?;
+        let tree = hasher.verified_tree(&mut *load, native.root, true)?;
         projected.insert(
             id,
             crate::git::project_native_commit(id, &native, tree, &parents)?,

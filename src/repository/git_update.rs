@@ -485,7 +485,7 @@ impl<'a> PreparedUpdate<'a> {
     }
 
     pub(super) fn restore_source_at(
-        &mut self,
+        &self,
         repo: &Repository,
         parent: &File,
         name: &std::ffi::OsStr,
@@ -493,9 +493,7 @@ impl<'a> PreparedUpdate<'a> {
         if self.objects.ids().next().is_none() {
             return retained_materialize::restore_retained_at(repo, self.root, parent, name);
         }
-        let engine = repo.load_roots_with([self.root], |id| self.objects.read(id))?;
-        crate::materialize::restore_at(&engine, self.root, parent, name, limits())
-            .map_err(Error::Materialize)
+        retained_materialize::restore_staged_at(repo, self.root, &self.objects, parent, name)
     }
 
     pub(super) fn install_objects(&mut self, tx: &Connection) -> Result<()> {
@@ -710,8 +708,10 @@ fn checked_observation(
         return Err(invalid("upstream observation differs from its Git anchor"));
     }
     git_bridge::verify_imported_revision(pinned, &tip, &original)?;
-    if crate::git::GitTreeHasher::new().tree(&repo.load_root(tip.root)?, tip.root)? != original.tree
-    {
+    let tree = with_verified_source_objects(repo, tip.root, |load| {
+        crate::git::GitTreeHasher::new().verified_tree(load, tip.root, false)
+    })?;
+    if tree != original.tree {
         return Err(invalid(
             "upstream observation source differs from its original Git tree",
         ));
@@ -1192,35 +1192,41 @@ fn prepare_snapshot_advance(
                 "Git origin does not match the retained import anchor",
             ));
         }
-        verify_anchor_source(repo, root, &commit)?;
+        with_verified_source_objects(repo, root, |mut load| {
+            crate::git::GitPlan::source_projection().plan_original_loaded(&mut load, root, &commit)
+        })?;
     }
     source.verify_advance(&observed.upstream, old.commit, new.commit)?;
     Ok((revision, target))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn verify_anchor_source(repo: &Repository, root: Id, commit: &crate::git::GitCommit) -> Result<()> {
+fn with_verified_source_objects<T>(
+    repo: &Repository,
+    root: Id,
+    check: impl FnOnce(&mut dyn FnMut(Id) -> Result<Object>) -> Result<T>,
+) -> Result<T> {
     use crate::engine::{DecodedObject, verify_graph_records};
 
     repo.ensure_idle()?;
     let tx = repo.connection.unchecked_transaction()?;
-    {
+    let checked = {
         let mut row = tx.prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
         verify_graph_records([root], limits(), MAX_OBJECT_BYTES, |id| {
             read_graph_record(&mut row, id)
         })?;
-        // The same snapshot supplies authenticated objects to the bounded,
-        // non-installable Git proof. It's safe to discard each blob after hashing.
+        // The same snapshot supplies exact objects to the Git proof without
+        // loading unrelated bodies into a buffered Engine.
         let mut load = |id| {
             query_payload(&mut row, id, |raw| {
                 Ok(DecodedObject::decode(id, raw)?.into_object())
             })?
             .ok_or(Error::MissingObject(id))
         };
-        crate::git::GitPlan::source_projection().plan_original_loaded(&mut load, root, commit)?;
-    }
+        check(&mut load)?
+    };
     tx.commit()?;
-    Ok(())
+    Ok(checked)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

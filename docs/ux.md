@@ -292,7 +292,7 @@ avc --experimental cherry-pick REVISION -m 'Backport the parser fix'
 
 Use an exact native revision with one parent. AVC applies the source difference from that parent to the chosen revision, against the branch you're working on. The result has a new ChangeId and only your previous head as parent. Earlier commits on the incoming branch aren't brought in. Use `--author` or set `AVC_AUTHOR`.
 
-The command keeps the editor folder and unrelated live edits. It refuses pending saved edits, overlapping live edits, and a no-op. On a conflict, it leaves the branch and files alone. To save and resolve the candidate:
+The command keeps the editor folder and unrelated live edits. Like editor `revert`, it gives each source its own 256 MiB budget and separately bounds the files it will move. It refuses pending saved edits, overlapping live edits, and a no-op. On a conflict, it leaves the branch and files alone. To save and resolve the candidate:
 
 ```sh
 avc --experimental cherry-pick --prepare REVISION

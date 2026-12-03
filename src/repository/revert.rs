@@ -55,31 +55,26 @@ impl Repository {
             ));
         };
         let original = self.revision(*parent)?;
-        let mut engine = self.load_roots([changed.root, current.root, original.root])?;
         // Swap the authored change's before/after roles, not the current
         // snapshot's role. Current changes since target remain on the left.
-        let result = engine.merge(
-            changed.root,
-            current.root,
-            original.root,
-            crate::engine::MergeBudget::default(),
+        let composed = source_merge::compose_source(
+            self,
+            [changed.root, current.root, original.root],
+            limits(),
         )?;
-        if result.root == current.root {
+        let root = composed.merged.root;
+        if root == current.root {
             return Err(invalid(
                 "reverted change would leave the selected source unchanged",
             ));
         }
-        let records = collect_closure([result.root], |id| encode_bounded(engine.object(id)?))?;
-        engine.verify_bounded_closure(result.root, limits(), MAX_OBJECT_BYTES)?;
-        let prepared = self.prepare_objects(records)?;
-        self.publish(
+        let mut objects = StagedObjects::default();
+        composed.stage(&self.connection, &mut objects)?;
+        self.publish_with(
             expected_generation,
             request_key,
-            prepared,
-            Mutation::RevertSource {
-                root: result.root,
-                target,
-            },
+            Mutation::RevertSource { root, target },
+            move |tx| objects.install(tx),
         )
     }
 }

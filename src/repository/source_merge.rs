@@ -50,7 +50,6 @@ pub(super) struct ComposedSource {
     generated: BTreeMap<Id, DecodedObject>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn compose_source(
     repo: &Repository,
     roots: [Id; 3],

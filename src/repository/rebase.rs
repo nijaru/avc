@@ -2,31 +2,6 @@
 //! the existing selection CAS and typed receipt own its atomic visibility.
 use super::*;
 
-/// Replay against the original comparison source, retaining all authored metadata.
-/// Source-only scratch engines need not own the replacement parent revision.
-pub(super) fn replay(
-    engine: &mut Engine,
-    mut revision: crate::Revision,
-    base: Id,
-    onto: Id,
-    onto_root: Id,
-) -> Result<(crate::Revision, bool)> {
-    if revision.git_origin.is_some() {
-        return Err(invalid(
-            "cannot replay an exact Git import as an authored change",
-        ));
-    }
-    let merged = engine.merge(
-        base,
-        onto_root,
-        revision.root,
-        crate::engine::MergeBudget::default(),
-    )?;
-    revision.root = merged.root;
-    revision.parents = vec![onto];
-    Ok((revision, merged.unresolved))
-}
-
 impl Repository {
     /// Replay the selected change onto an exact native revision. Requires clean
     /// selected source and at most one original parent. Preserves ChangeId and
@@ -63,7 +38,12 @@ impl Repository {
                 "cannot rebase a foreign import anchor as a Git change; author a native child first",
             ));
         }
-        let revision = self.revision(head)?;
+        let mut revision = self.revision(head)?;
+        if revision.git_origin.is_some() {
+            return Err(invalid(
+                "cannot replay an exact Git import as an authored change",
+            ));
+        }
         if current.root != revision.root {
             return Err(invalid("rebase refuses selected-but-uncommitted source"));
         }
@@ -97,36 +77,43 @@ impl Repository {
             .map(|id| self.revision(*id))
             .transpose()?;
         let target_root = self.revision(onto)?.root;
-        let mut engine = match &comparison {
-            Some(parent) => self.load_roots([parent.root, target_root, revision.root])?,
-            None => self.load_roots([target_root, revision.root])?,
-        };
         let base = match comparison {
             Some(parent) => parent.root,
-            None => engine.empty()?,
+            // Initialization retains the canonical empty map. Read it like
+            // any owning input rather than masking a damaged stored row.
+            None => Engine::new().empty()?,
         };
-        let (revision, _) = replay(&mut engine, revision, base, onto, target_root)?;
-        let root = revision.root;
-        let id = engine.store(Object::Revision(revision))?;
-        // The new revision owns the entire target ancestry. Verify its exact
-        // output graph, but admit only its source and the new revision record.
-        let mut records = collect_closure([root], |id| encode_bounded(engine.object(id)?))?;
-        self.verify_graph([id], history_limits, |id| match engine.object(id) {
-            Ok(object) => Ok(Some(Cow::Borrowed(object))),
-            Err(crate::Error::NeedObjects(_)) => Ok(None),
-            Err(err) => Err(err.into()),
+        let composed =
+            source_merge::compose_source(self, [base, target_root, revision.root], limits())?;
+        let mut objects = StagedObjects::default();
+        composed.stage(&self.connection, &mut objects)?;
+        let root = composed.merged.root;
+        revision.root = root;
+        revision.parents = vec![onto];
+        let object = Object::Revision(revision);
+        let id = object.id()?;
+        objects.stage_object(&self.connection, id, &object)?;
+        // The new revision owns the target ancestry. Verify the graph with
+        // only newly admitted records overlaid on retained history.
+        self.verify_graph([id], history_limits, |id| {
+            objects
+                .read(id)?
+                .map(|raw| {
+                    Object::decode(id, &raw)
+                        .map(Cow::Owned)
+                        .map_err(Error::from)
+                })
+                .transpose()
         })?;
-        records.insert(id, encode_bounded(engine.object(id)?)?);
-        let prepared = self.prepare_objects(records)?;
-        self.publish(
+        self.publish_with(
             expected_generation,
             request_key,
-            prepared,
             Mutation::Rebase {
                 onto,
                 root,
                 revision: id,
             },
+            move |tx| objects.install(tx),
         )
     }
 

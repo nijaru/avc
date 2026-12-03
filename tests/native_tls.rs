@@ -406,6 +406,41 @@ fn explicit_large_archives_keep_native_tls_pins_roles_and_publication_receipts()
     assert!(
         matches!(writer.publication(&store, "delta-publication").unwrap(), NativePublication::Published(r) if r == next)
     );
+    let checkpoint = "checkpoint".parse().unwrap();
+    let mut holder_repo = Repository::open(&holder).unwrap();
+    holder_repo
+        .set_reference(&checkpoint, tip, 0, "checkpoint-pin")
+        .unwrap();
+    let dest = root.join("checkpoint-clone");
+    assert!(
+        reader
+            .clone_history_from_checkpoint(
+                &name,
+                Some(next_tip),
+                &checkpoint,
+                Some(next_tip),
+                &dest
+            )
+            .is_err()
+    );
+    assert!(!dest.exists());
+    let not_ancestor = reader
+        .clone_history_from_checkpoint(&checkpoint, Some(tip), &name, Some(next_tip), &dest)
+        .unwrap_err();
+    assert!(not_ancestor.to_string().contains("did not supply a delta"));
+    assert!(!dest.exists());
+    let ready = reader
+        .clone_history_from_checkpoint(&name, Some(next_tip), &checkpoint, Some(tip), &dest)
+        .unwrap();
+    assert_eq!(ready.revision, Some(next_tip));
+    assert_eq!(
+        fs::read(dest.join("tracked")).unwrap(),
+        b"changed after large authored base"
+    );
+    let cloned = Repository::open(&dest).unwrap();
+    assert_eq!(cloned.revision(next_tip).unwrap().parents, [tip]);
+    assert!(cloned.reference(&checkpoint).unwrap().is_none());
+    assert_eq!(cloned.status().unwrap(), ready);
 }
 
 #[test]

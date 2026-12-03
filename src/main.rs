@@ -110,6 +110,12 @@ struct NativeClone {
     /// Require this exact TLS peer store ID, as printed by ref list --peer.
     #[usage(long, requires("--tls-config"))]
     store: Option<String>,
+    /// Clone a separate published checkpoint, then require a delta to the requested tip.
+    #[usage(long, requires("--tls-config"))]
+    base_ref: Option<RefName>,
+    /// Require the checkpoint reference to point to this exact revision.
+    #[usage(long, requires("--base-ref"))]
+    base_revision: Option<Id>,
 }
 /// Fetch a native reference without touching working files.
 #[derive(Args)]
@@ -3989,7 +3995,17 @@ fn run(cli: CommandLine) -> Result<()> {
                 } else {
                     peer
                 };
-                peer.clone_history(&args.name, args.revision, &args.destination)?
+                if let Some(base) = &args.base_ref {
+                    peer.clone_history_from_checkpoint(
+                        &args.name,
+                        args.revision,
+                        base,
+                        args.base_revision,
+                        &args.destination,
+                    )?
+                } else {
+                    peer.clone_history(&args.name, args.revision, &args.destination)?
+                }
             }
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             {

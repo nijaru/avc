@@ -207,6 +207,29 @@ impl Delta {
         })
     }
 
+    /// Advance a detached checkpoint inside an unpublished fresh project.
+    /// No remote-tracking name or live files are needed for the base.
+    pub(in crate::repository::transfer) fn select_in_clone(
+        mut self,
+        repo: &mut Repository,
+        checkpoint: Selection,
+    ) -> Result<Selection> {
+        if checkpoint.revision != Some(self.base) || repo.status()? != checkpoint {
+            return Err(invalid("clone delta lost its exact checkpoint"));
+        }
+        let base = Export::authored_as(repo, self.base, self.format)?;
+        self.verify(&repo.connection, &base)?;
+        let prepared = Prepared::for_records(self.file, self.index, &repo.connection)?;
+        let mutation = Mutation::Select {
+            revision: self.revision,
+        };
+        Ok(repo
+            .publish_with(checkpoint.generation, "clone-target", mutation, |tx| {
+                prepared.install_with_origins(tx, self.origins)
+            })?
+            .after)
+    }
+
     pub(in crate::repository::transfer) fn publish(
         mut self,
         repo: &mut Repository,

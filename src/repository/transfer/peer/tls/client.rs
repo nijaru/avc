@@ -1,6 +1,7 @@
 use super::*;
 
 /// The explicitly authenticated endpoint for one service, not a public URL or Git remote.
+#[derive(Clone)]
 pub struct TlsPeer {
     address: http::uri::Authority,
     server: ServerName<'static>,
@@ -12,6 +13,22 @@ pub struct TlsPeer {
 enum Upload {
     Archive(Option<RefValue>),
     Delta(RefValue),
+}
+
+#[derive(Clone, Copy)]
+enum Have {
+    None,
+    Offer(Id),
+    RequireDelta(Id),
+}
+
+impl Have {
+    fn revision(self) -> Option<Id> {
+        match self {
+            Self::None => None,
+            Self::Offer(id) | Self::RequireDelta(id) => Some(id),
+        }
+    }
 }
 
 impl TlsPeer {
@@ -77,13 +94,78 @@ impl TlsPeer {
         clone_pinned(project, name, pin, file, self.format)
     }
 
+    /// Clone through a named checkpoint and a strict delta from the same
+    /// authenticated store. Only the verified target becomes visible.
+    pub fn clone_history_from_checkpoint(
+        &self,
+        name: &RefName,
+        revision: Option<Id>,
+        checkpoint_name: &RefName,
+        checkpoint_revision: Option<Id>,
+        dest: &Path,
+    ) -> Result<Selection> {
+        if name == checkpoint_name {
+            return Err(invalid("clone checkpoint must name a separate reference"));
+        }
+        let project = fresh_project::FreshProject::new(dest)?;
+        let branch = name.as_str().parse()?;
+        let (store, checkpoint) = self.observe(checkpoint_name)?;
+        let checkpoint = checkpoint.ok_or_else(|| invalid("no such clone checkpoint"))?;
+        if checkpoint_revision.is_some_and(|id| id != checkpoint.revision) {
+            return Err(invalid(
+                "clone checkpoint does not match the required revision",
+            ));
+        }
+        let peer = self.clone().bind_store(&store)?;
+        let (_, pin) = peer.observe(name)?;
+        let pin = pin.ok_or_else(|| invalid("no such native reference on the peer"))?;
+        if revision.is_some_and(|id| id != pin.revision) || pin.revision == checkpoint.revision {
+            return Err(invalid(
+                "clone requires a pinned tip distinct from the checkpoint",
+            ));
+        }
+
+        let (base_pin, archive) = peer.download(checkpoint_name, Some(checkpoint.revision))?;
+        if base_pin != checkpoint {
+            return Err(invalid("clone checkpoint changed after observation"));
+        }
+        let (header, base) = history_stream::Import::read_staged(archive, self.format)?;
+        base.require_pin(&header, checkpoint.revision)?;
+        let target = peer.download_history(
+            name,
+            Some(pin.revision),
+            Have::RequireDelta(checkpoint.revision),
+        )?;
+        if target.pin != pin {
+            return Err(invalid("clone target changed after observation"));
+        }
+        let HistoryBody::Delta(file, offered, format) = target.body else {
+            return Err(invalid(
+                "peer did not supply a delta from the exact clone checkpoint",
+            ));
+        };
+        let delta = history_stream::delta::Delta::read(file, offered, pin.revision, format)?;
+        project.publish(".avc-clone-", |repo| {
+            let checkpoint = base.publish(repo, header, "clone-checkpoint", None)?.after;
+            let selected = delta.select_in_clone(repo, checkpoint)?;
+            Ok(repo
+                .change_branch(
+                    BranchAction::New,
+                    &branch,
+                    selected.generation,
+                    "clone-branch",
+                )?
+                .after)
+        })
+    }
+
     /// Download a complete pinned history for admission into an independent store.
     pub fn download_for_fetch(&self, name: &RefName, revision: Option<Id>) -> Result<PullHistory> {
-        self.download_history(name, revision, None)
+        self.download_history(name, revision, Have::None)
     }
 
     pub fn download(&self, name: &RefName, revision: Option<Id>) -> Result<(RefValue, File)> {
-        let history = self.download_history(name, revision, None)?;
+        let history = self.download_history(name, revision, Have::None)?;
         match history.body {
             HistoryBody::Archive(file, _) => Ok((history.pin, file)),
             _ => Err(invalid("unsolicited conditional history response")),
@@ -92,14 +174,14 @@ impl TlsPeer {
 
     /// Offer an exact locally held revision, not proof that its bytes are intact.
     pub fn download_for_pull(&self, name: &RefName, have: Id) -> Result<PullHistory> {
-        self.download_history(name, None, Some(have))
+        self.download_history(name, None, Have::Offer(have))
     }
 
     fn download_history(
         &self,
         name: &RefName,
         revision: Option<Id>,
-        have: Option<Id>,
+        have: Have,
     ) -> Result<PullHistory> {
         let query = HistoryQuery {
             name: name.as_str().into(),
@@ -113,7 +195,7 @@ impl TlsPeer {
         };
         runtime()?.block_on(async {
             timeout(SESSION, async {
-                let response = self.exchange(route, body, None, have).await?;
+                let response = self.exchange(route, body, None, have.revision()).await?;
                 read_history(
                     response,
                     name,
@@ -623,7 +705,7 @@ async fn read_history(
     response: Response<h2::RecvStream>,
     name: &RefName,
     revision: Option<Id>,
-    offered: Option<Id>,
+    have: Have,
     store: Option<&str>,
     format: Format,
 ) -> Result<PullHistory> {
@@ -631,6 +713,17 @@ async fn read_history(
     let (parts, stream) = response.into_parts();
     let headers = &parts.headers;
     let content_type = header_str(headers, "content-type")?;
+    if matches!(have, Have::RequireDelta(_))
+        && !matches!(
+            (format, content_type),
+            (Format::History, DELTA) | (Format::LargeHistory, LARGE_DELTA)
+        )
+    {
+        return Err(invalid(
+            "peer did not supply a delta from the exact clone checkpoint",
+        ));
+    }
+    let offered = have.revision();
     let (pin, body) = match (format, content_type) {
         (Format::History, HISTORY | DELTA)
         | (Format::LargeHistory, LARGE_HISTORY | LARGE_DELTA) => {

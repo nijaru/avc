@@ -1,6 +1,7 @@
 //! Guarded file effects for a pinned worktree. The SQLite lease is owned by
 //! the caller. A rename is never a compare-and-swap against editor saves.
 use super::*;
+use crate::materialize::RestoreSource;
 use rustix::fs::{FlockOperation, RenameFlags};
 use std::io::Write;
 
@@ -242,7 +243,7 @@ impl Stage {
         &self,
         name: &str,
         observed: Binding,
-        engine: &Engine,
+        source: &impl RestoreSource,
         entry: &Entry,
     ) -> Result<()> {
         verify(
@@ -250,7 +251,7 @@ impl Stage {
             name.as_bytes(),
             "switch escrow",
             observed,
-            engine,
+            source,
             entry,
         )
     }
@@ -280,13 +281,18 @@ impl Destination<'_> {
         binding(self.parent(), self.name, &self.context, true)
     }
 
-    pub(crate) fn verify(&self, found: Binding, engine: &Engine, entry: &Entry) -> Result<()> {
+    pub(crate) fn verify(
+        &self,
+        found: Binding,
+        source: &impl RestoreSource,
+        entry: &Entry,
+    ) -> Result<()> {
         verify(
             self.parent(),
             self.name,
             &self.context,
             found,
-            engine,
+            source,
             entry,
         )?;
         self.guard()

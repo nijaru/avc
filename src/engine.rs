@@ -998,6 +998,11 @@ impl<T: Borrow<Object>, const N: usize> CheckedSources<T, N> {
 }
 
 impl<const N: usize> CheckedSources<Object, N> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn into_records(self) -> BTreeMap<Id, GraphRecord<Object>> {
+        self.records
+    }
+
     pub(crate) fn into_observation(
         self,
         limits: Limits,

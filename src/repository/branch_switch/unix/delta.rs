@@ -9,15 +9,98 @@ use crate::repository::source_merge::SourceRows;
 pub(super) use crate::repository::source_merge::{ComposedSource, compose_source};
 use std::borrow::Borrow;
 
-/// Check the full retained union before trusting an equal tree or blob ID.
-/// Then load owning bytes only for the entries that will move. This engine
-/// contains complete affected subtrees, not either full workspace root.
+pub(super) enum MoveData {
+    Owned(Engine),
+    Retained(BTreeMap<Id, GraphRecord<Object>>),
+}
+
+pub(super) struct MoveView<'a> {
+    data: &'a MoveData,
+    connection: &'a Connection,
+}
+
+impl MoveData {
+    pub(super) fn view<'a>(&'a self, connection: &'a Connection) -> MoveView<'a> {
+        MoveView {
+            data: self,
+            connection,
+        }
+    }
+}
+
+impl RestoreSource for MoveView<'_> {
+    fn metadata(&self, id: Id) -> crate::materialize::Result<&Object> {
+        match self.data {
+            MoveData::Owned(engine) => engine.metadata(id),
+            MoveData::Retained(rows) => rows
+                .get(&id)
+                .and_then(GraphRecord::object)
+                .ok_or_else(|| crate::Error::NeedObjects(id).into()),
+        }
+    }
+
+    fn blob_len(&self, id: Id) -> crate::materialize::Result<usize> {
+        match self.data {
+            MoveData::Owned(engine) => engine.blob_len(id),
+            MoveData::Retained(rows) if id.kind == crate::BLOB_KIND => rows
+                .get(&id)
+                .map(GraphRecord::encoded_len)
+                .ok_or_else(|| crate::Error::NeedObjects(id).into()),
+            _ => Err(crate::Error::Invalid("expected source blob".to_owned()).into()),
+        }
+    }
+
+    fn with_blob<T>(
+        &self,
+        id: Id,
+        use_blob: impl FnOnce(&[u8]) -> crate::materialize::Result<T>,
+    ) -> crate::materialize::Result<T> {
+        if let MoveData::Owned(engine) = self.data {
+            return engine.with_blob(id, use_blob);
+        }
+        let len = self.blob_len(id)?;
+        // Preparation, lease acquisition and completion are separate. Do not
+        // rely on a read snapshot spanning them: authenticate the current row
+        // before handing its borrowed bytes to the filesystem code.
+        let read = || -> Result<_> {
+            let mut row = self
+                .connection
+                .prepare_cached("SELECT length, payload FROM objects WHERE id = ?1")?;
+            query_payload(&mut row, id, |raw| {
+                if raw.len() != len {
+                    return Err(invalid("unexpected length in verified move source"));
+                }
+                GraphRecord::<Object>::blob(id, raw)?;
+                Ok(use_blob(raw))
+            })?
+            .ok_or(Error::MissingObject(id))
+        };
+        read().map_err(|err| crate::materialize::Error::SourceRead(Box::new(err)))?
+    }
+}
+
+/// Verify both complete retained roots before trusting equal IDs; keep only
+/// affected metadata and authenticated blob lengths for the filesystem move.
 pub(super) fn retained_delta(
     repo: &Repository,
     before: Id,
     after: Id,
-) -> Result<(Engine, Vec<Difference>)> {
-    staged_delta(repo, [before, after], None)
+) -> Result<(MoveData, Vec<Difference>)> {
+    let mut rows = SourceRows::new(repo, None)?;
+    let checked = verify_sources([before, after], limits(), |id| rows.record(id))?;
+    let mut changes = diff_inventory(before, after, checked.records())?;
+    let mut inventory = checked.into_records();
+    let affected = gather_closure(
+        affected_entries(&changes).filter_map(entry_ref),
+        |id| {
+            let row = inventory.remove(&id).ok_or(Error::MissingObject(id))?;
+            Ok((row.encoded_len(), row))
+        },
+        |_, row| Ok(row.object().map_or_else(Vec::new, owning_refs)),
+    )?;
+    let data = MoveData::Retained(affected);
+    check_changes(&data.view(&repo.connection), &mut changes)?;
+    Ok((data, changes))
 }
 
 pub(super) fn staged_delta(
@@ -160,15 +243,17 @@ fn diff_inventory<T: Borrow<Object>>(
     )?)
 }
 
+fn affected_entries(changes: &[Difference]) -> impl Iterator<Item = &Entry> {
+    changes
+        .iter()
+        .flat_map(|change| [&change.before, &change.after])
+}
+
 fn materialize(
     mut changes: Vec<Difference>,
     mut read: impl FnMut(Id) -> Result<DecodedObject>,
 ) -> Result<(Engine, Vec<Difference>)> {
-    let entries = || {
-        changes
-            .iter()
-            .flat_map(|change| [&change.before, &change.after])
-    };
+    let entries = || affected_entries(&changes);
     if entries().any(|entry| matches!(entry, Entry::Conflict(_))) {
         return Err(invalid("branch switch cannot move unresolved source"));
     }
@@ -573,6 +658,16 @@ mod tests {
         let (retained, resumed) = retained_delta(&repo, after, before).unwrap();
         assert_eq!(save, resumed);
         assert_eq!(captured.object_count(), 2);
-        assert!(captured.objects().eq(retained.objects()));
+        let view = retained.view(&repo.connection);
+        for (id, object) in captured.objects() {
+            let Object::Blob(expected) = object else {
+                panic!("fixture should move only files");
+            };
+            view.with_blob(id, |bytes| {
+                assert_eq!(bytes, expected);
+                Ok(())
+            })
+            .unwrap();
+        }
     }
 }

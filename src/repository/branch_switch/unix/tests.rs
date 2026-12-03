@@ -107,7 +107,7 @@ fn prepare_test(ctx: &mut Context) -> Prepared {
 }
 
 #[test]
-fn retained_delta_keeps_only_complete_affected_entries_in_memory() {
+fn retained_delta_keeps_only_affected_metadata_and_reads_exact_blobs() {
     let temp = tempfile::tempdir().unwrap();
     let mut repo = Repository::init(temp.path()).unwrap();
     let mut engine = Engine::new();
@@ -140,21 +140,58 @@ fn retained_delta_keeps_only_complete_affected_entries_in_memory() {
         let (affected, changes) = delta::retained_delta(&repo, from, to).unwrap();
         assert_eq!(changes, engine.diff(from, to).unwrap());
         assert_eq!(changes.len(), 1);
-        assert_eq!(affected.object_count(), 3);
-        assert!(affected.object(shared).is_err());
+        let MoveData::Retained(rows) = &affected else {
+            panic!("retained move buffered payloads");
+        };
+        assert_eq!(rows.len(), 3);
+        assert!(!rows.contains_key(&shared));
+        let view = affected.view(&repo.connection);
         assert_eq!(
-            affected.object(replaced).unwrap(),
-            engine.object(replaced).unwrap()
+            view.metadata(directory).unwrap(),
+            engine.object(directory).unwrap()
         );
-        assert_eq!(
-            affected.list(directory, &[]).unwrap(),
-            vec![(b"child".to_vec(), file(child))]
-        );
-        assert_eq!(
-            affected.object(child).unwrap(),
-            engine.object(child).unwrap()
-        );
+        for id in [replaced, child] {
+            assert!(rows[&id].object().is_none());
+            view.with_blob(id, |payload| {
+                engine.with_blob(id, |expected| {
+                    assert_eq!(payload, expected);
+                    Ok(())
+                })
+            })
+            .unwrap();
+        }
     }
+}
+
+#[test]
+fn retained_payload_changed_after_preparation_blocks_before_any_rename() {
+    let seed = Seed::new();
+    let mut ctx = Context::open(&seed.project).unwrap();
+    let prepared = prepare_test(&mut ctx);
+    let Entry::File { blob, .. } = prepared.changes[0].after else {
+        panic!("fixture must replace a file");
+    };
+    ctx.repo
+        .connection
+        .execute_batch("DROP TRIGGER objects_no_update")
+        .unwrap();
+    ctx.repo
+        .connection
+        .execute(
+            "UPDATE objects SET payload = zeroblob(length) WHERE id = ?1",
+            [blob.to_bytes().unwrap()],
+        )
+        .unwrap();
+    let err = prepared.apply(&mut ctx).unwrap_err();
+    assert!(err.to_string().contains("hash mismatch"), "{err}");
+    assert_eq!(fs::read(seed.project.join("a")).unwrap(), b"before a");
+    assert_eq!(fs::read(seed.project.join("b")).unwrap(), b"before b");
+    assert_eq!(
+        fs::read(seed.project.join(".avc").join(stage_name(KEY)).join("0")).unwrap(),
+        b"after a"
+    );
+    assert_eq!(ctx.pending_plan().unwrap().unwrap().key, KEY);
+    assert!(ctx.repo.selection_receipt(KEY).unwrap().is_none());
 }
 
 #[test]
@@ -616,7 +653,7 @@ fn concurrent_atomic_save_is_escrowed_and_later_live_edits_block_resume() {
             &prepared.stage,
             "0",
             witness,
-            &prepared.engine,
+            &prepared.data.view(&ctx.repo.connection),
             &prepared.changes[0],
         )
     };
@@ -672,7 +709,7 @@ fn a_concurrent_creation_is_never_replaced_and_an_abort_does_not_need_escrow() {
             &prepared.stage,
             "2",
             &prepared.files[2],
-            &prepared.engine,
+            &prepared.data.view(&ctx.repo.connection),
             change
         )
         .unwrap()
@@ -712,7 +749,8 @@ fn raced_creation_inside_a_removed_directory_survives_in_escrow() {
     let change = &p.changes[3];
     assert_eq!(change.path, vec![b"modules".to_vec()]);
     let dest = ctx.workspace.destination(&change.path).unwrap();
-    assert!(!orientation(&dest, &p.stage, "3", &p.files[3], &p.engine, change).unwrap());
+    let source = p.data.view(&ctx.repo.connection);
+    assert!(!orientation(&dest, &p.stage, "3", &p.files[3], &source, change).unwrap());
     fs::write(
         seed.project.join("modules/empty/new"),
         b"editor stayed in this directory",
@@ -721,7 +759,7 @@ fn raced_creation_inside_a_removed_directory_survives_in_escrow() {
     dest.effect(&p.stage, "3", true, false).unwrap();
     dest.sync(&p.stage).unwrap();
     assert!(
-        orientation(&dest, &p.stage, "3", &p.files[3], &p.engine, change)
+        orientation(&dest, &p.stage, "3", &p.files[3], &source, change)
             .unwrap_err()
             .to_string()
             .contains("unexpected entry new")
@@ -1774,7 +1812,11 @@ fn applying_a_shelf_at_its_exact_base_materializes_only_the_move() {
     let from = ctx.repo.status().unwrap();
     let prepared = shelf::prepare_shelf(&mut ctx, KEY, shelf::Request::Apply(DRAFT)).unwrap();
     assert_eq!(prepared.changes.len(), 1);
-    assert_eq!(prepared.engine.object_count(), 2);
+    let MoveData::Retained(rows) = &prepared.data else {
+        panic!("exact-base move buffered payloads");
+    };
+    assert_eq!(rows.len(), 2);
+    assert!(rows.values().all(|row| row.object().is_none()));
     assert_eq!(fs::read(seed.project.join("a")).unwrap(), b"before a");
     let receipt = prepared.apply(&mut ctx).unwrap();
     assert!(

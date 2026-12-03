@@ -3,7 +3,9 @@ use crate::{
     capture::workspace::{Binding, DeltaBudget, Destination, Identity, Stage, Workspace},
     engine::Difference,
     git::GitHistorySource,
+    materialize::RestoreSource,
 };
+use delta::MoveData;
 use std::fmt::Write as _;
 
 mod delta;
@@ -1757,7 +1759,7 @@ impl Install {
 struct Prepared {
     plan: Plan,
     stage: Stage,
-    engine: Engine,
+    data: MoveData,
     changes: Vec<Difference>,
     files: Vec<Witness>,
 }
@@ -1768,7 +1770,7 @@ impl Prepared {
             ctx,
             &self.plan,
             &self.stage,
-            &self.engine,
+            &self.data,
             &self.changes,
             &self.files,
         )
@@ -1947,11 +1949,15 @@ fn prepare_move(
     let [before_root, after_root] = shelf
         .as_ref()
         .map_or([live_basis, to.root], |plan| plan.file_roots(live_basis));
-    let (engine, changes) = match source {
-        MoveSource::Captured(engine) => delta::captured_delta(engine, before_root, after_root)?,
-        MoveSource::Affected(engine, changes) => (engine, changes),
+    let (data, changes) = match source {
+        MoveSource::Captured(engine) => {
+            let (engine, changes) = delta::captured_delta(engine, before_root, after_root)?;
+            (MoveData::Owned(engine), changes)
+        }
+        MoveSource::Affected(engine, changes) => (MoveData::Owned(engine), changes),
         MoveSource::Retained => delta::retained_delta(&ctx.repo, before_root, after_root)?,
     };
+    let source = data.view(&ctx.repo.connection);
     // Verify every affected path before creating the lease or doing any live
     // effects. The later post-rename checks remain essential, not redundant.
     let mut files = Vec::with_capacity(changes.len());
@@ -1965,7 +1971,7 @@ fn prepare_move(
                 if !seen.insert(binding.id) {
                     return Err(invalid("switch paths alias the same file"));
                 }
-                dest.verify(binding, &engine, entry)?;
+                dest.verify(binding, &source, entry)?;
             }
             (None, Entry::Absent) => {
                 let name = change.path.last().expect("validated file path");
@@ -2012,7 +2018,7 @@ fn prepare_move(
                 _ => None,
             };
             let mode = staged_mode(prior_file, exec);
-            witness.after = Some(stage.write_entry(&slot, &engine, &change.after, mode)?);
+            witness.after = Some(stage.write_entry(&slot, &source, &change.after, mode)?);
         }
         writeln!(manifest, "{slot}: {}", display_path(&change.path)).expect("writing to String");
     }
@@ -2047,7 +2053,7 @@ fn prepare_move(
     Ok(Prepared {
         plan,
         stage,
-        engine,
+        data,
         changes,
         files,
     })
@@ -2057,16 +2063,16 @@ pub(super) fn resume(project: &Path) -> Result<SelectionReceipt> {
     let mut ctx = Context::open(project)?;
     let plan = ctx.pending()?;
     let stage = ctx.open_plan_stage(&plan)?;
-    let (engine, changes, files) = checked_delta(&ctx.repo, &plan)?;
-    apply(&mut ctx, &plan, &stage, &engine, &changes, &files)
+    let (data, changes, files) = checked_delta(&ctx.repo, &plan)?;
+    apply(&mut ctx, &plan, &stage, &data, &changes, &files)
 }
 
 fn checked_delta(
     repo: &Repository,
     plan: &Plan,
-) -> Result<(Engine, Vec<Difference>, Vec<Witness>)> {
+) -> Result<(MoveData, Vec<Difference>, Vec<Witness>)> {
     let [before, after] = plan.live_roots();
-    let (engine, changes) = delta::retained_delta(repo, before, after)?;
+    let (data, changes) = delta::retained_delta(repo, before, after)?;
     let files = plan
         .files
         .as_chunks::<FILE_WITNESS>()
@@ -2079,7 +2085,7 @@ fn checked_delta(
             "branch switch plan does not cover its source delta",
         ));
     }
-    Ok((engine, changes, files))
+    Ok((data, changes, files))
 }
 
 pub(super) fn inspect_pending(project: &Path) -> Result<Option<WorkspaceMoveReport>> {
@@ -2088,14 +2094,15 @@ pub(super) fn inspect_pending(project: &Path) -> Result<Option<WorkspaceMoveRepo
         return Ok(None);
     };
     let stage = ctx.open_plan_stage(&plan)?;
-    let (engine, changes, files) = checked_delta(&ctx.repo, &plan)?;
+    let (data, changes, files) = checked_delta(&ctx.repo, &plan)?;
+    let source = data.view(&ctx.repo.connection);
     let mut paths = Vec::with_capacity(changes.len());
     for (index, (change, witness)) in changes.into_iter().zip(files).enumerate() {
         let slot = index.to_string();
         let state = match ctx
             .workspace
             .destination(&change.path)
-            .and_then(|dest| orientation(&dest, &stage, &slot, &witness, &engine, &change))
+            .and_then(|dest| orientation(&dest, &stage, &slot, &witness, &source, &change))
         {
             Ok(false) => WorkspacePathState::Ready,
             Ok(true) => WorkspacePathState::Applied,
@@ -2295,7 +2302,7 @@ impl Plan {
     }
 }
 
-fn check_changes(engine: &Engine, changes: &mut [Difference]) -> Result<()> {
+fn check_changes(source: &impl RestoreSource, changes: &mut [Difference]) -> Result<()> {
     // Retained witness slots are indexed by sorted raw paths, independent of
     // the engine's traversal order.
     changes.sort_unstable_by(|left, right| left.path.cmp(&right.path));
@@ -2305,8 +2312,8 @@ fn check_changes(engine: &Engine, changes: &mut [Difference]) -> Result<()> {
     for change in changes {
         // A kind change stops the diff at this path. Charge both complete
         // entries: exchange will move the old and new inode as a unit.
-        budget.check(engine, &change.before, false)?;
-        budget.check(engine, &change.after, true)?;
+        budget.check(source, &change.before, false)?;
+        budget.check(source, &change.after, true)?;
     }
     Ok(())
 }
@@ -2398,7 +2405,7 @@ fn orientation(
     stage: &Stage,
     slot: &str,
     witness: &Witness,
-    engine: &Engine,
+    source: &impl RestoreSource,
     change: &Difference,
 ) -> Result<bool> {
     let (before, after) = (&change.before, &change.after);
@@ -2429,10 +2436,10 @@ fn orientation(
         (before, after)
     };
     if let Some(binding) = live {
-        dest.verify(binding, engine, live_entry)?;
+        dest.verify(binding, source, live_entry)?;
     }
     if let Some(binding) = escrow {
-        stage.verify(slot, binding, engine, escrow_entry)?;
+        stage.verify(slot, binding, source, escrow_entry)?;
     }
     Ok(applied)
 }
@@ -2441,21 +2448,22 @@ fn apply(
     ctx: &mut Context,
     plan: &Plan,
     stage: &Stage,
-    engine: &Engine,
+    data: &MoveData,
     changes: &[Difference],
     files: &[Witness],
 ) -> Result<SelectionReceipt> {
+    let source = data.view(&ctx.repo.connection);
     let paths = || changes.iter().zip(files).enumerate();
     // Resume only from a completely classified mixed state. No more paths are
     // touched if any editor/rename/other process has left an unknown binding.
     for (index, (change, witness)) in paths() {
         let dest = ctx.workspace.destination(&change.path)?;
-        orientation(&dest, stage, &index.to_string(), witness, engine, change)?;
+        orientation(&dest, stage, &index.to_string(), witness, &source, change)?;
     }
     for (index, (change, witness)) in paths() {
         let dest = ctx.workspace.destination(&change.path)?;
         let slot = index.to_string();
-        if !orientation(&dest, stage, &slot, witness, engine, change)? {
+        if !orientation(&dest, stage, &slot, witness, &source, change)? {
             ctx.guard(&ctx.repo.connection)?;
             dest.effect(
                 stage,
@@ -2467,13 +2475,13 @@ fn apply(
         // Sync before classifying the result, including an unexpected
         // displaced entry and any rename recovered after process death.
         dest.sync(stage)?;
-        if !orientation(&dest, stage, &slot, witness, engine, change)? {
+        if !orientation(&dest, stage, &slot, witness, &source, change)? {
             return Err(invalid("file move did not reach the planned state"));
         }
     }
     for (index, (change, witness)) in paths() {
         let dest = ctx.workspace.destination(&change.path)?;
-        if !orientation(&dest, stage, &index.to_string(), witness, engine, change)? {
+        if !orientation(&dest, stage, &index.to_string(), witness, &source, change)? {
             return Err(invalid("branch switch files changed before completion"));
         }
     }

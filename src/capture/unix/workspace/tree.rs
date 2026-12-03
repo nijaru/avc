@@ -1,7 +1,11 @@
 //! A moved directory is checked as a whole. In particular, ignored names
 //! are not excluded: they would also move with the directory.
 use super::*;
-use crate::{Id, Object, engine::Limits};
+use crate::{
+    Id, Node, Object,
+    engine::{Limits, bytes_from_nibbles, visit_bindings},
+    materialize,
+};
 use std::collections::BTreeSet;
 
 // Preparation, staging and recovery must agree on this bound. The
@@ -19,17 +23,58 @@ pub(crate) struct DeltaBudget {
     bytes: usize,
 }
 
-fn blob(engine: &Engine, id: Id) -> Result<&[u8]> {
-    match engine.object(id)? {
-        Object::Blob(bytes) => Ok(bytes),
-        _ => Err(refused("branch switch", "expected a source blob")),
+fn source_error(error: materialize::Error) -> Error {
+    match error {
+        materialize::Error::Source(error) => error.into(),
+        error => refused("branch switch source", error),
     }
+}
+
+fn with_blob<T>(
+    source: &impl RestoreSource,
+    id: Id,
+    use_blob: impl FnOnce(&[u8]) -> Result<T>,
+) -> Result<T> {
+    source
+        .with_blob(id, |bytes| Ok(use_blob(bytes)))
+        .map_err(source_error)?
+}
+
+fn directory_bindings(
+    source: &impl RestoreSource,
+    id: Id,
+    limit: usize,
+) -> Result<Vec<(Vec<u8>, Entry)>> {
+    let count = match source.metadata(id).map_err(source_error)? {
+        Object::Map(Node::Leaf(entries)) => entries.len(),
+        Object::Map(Node::Branch { count, .. }) => *count as usize,
+        _ => return Err(refused("branch switch", "expected a source directory")),
+    };
+    if count > limit {
+        return Err(crate::Error::Limit("directory bindings").into());
+    }
+    let mut children = Vec::with_capacity(count);
+    visit_bindings(
+        id,
+        &[],
+        |id| source.metadata(id).map_err(source_error),
+        |key, entry| {
+            children.push((bytes_from_nibbles(key)?, entry.clone()));
+            Ok::<_, Error>(())
+        },
+    )?;
+    Ok(children)
 }
 
 impl DeltaBudget {
     // Charge expanded occurrences, not unique CAS objects. The immutable
     // graph has already been verified with its own depth and closure bounds.
-    pub(crate) fn check(&mut self, engine: &Engine, entry: &Entry, incoming: bool) -> Result<()> {
+    pub(crate) fn check(
+        &mut self,
+        source: &impl RestoreSource,
+        entry: &Entry,
+        incoming: bool,
+    ) -> Result<()> {
         if matches!(entry, Entry::Absent) {
             return Ok(());
         }
@@ -37,14 +82,13 @@ impl DeltaBudget {
             return Err(crate::Error::Limit("expanded branch switch entries").into());
         }
         self.bindings += 1;
-        self.visit(engine, entry, incoming)
+        self.visit(source, entry, incoming)
     }
 
-    fn visit(&mut self, engine: &Engine, entry: &Entry, incoming: bool) -> Result<()> {
+    fn visit(&mut self, source: &impl RestoreSource, entry: &Entry, incoming: bool) -> Result<()> {
         match *entry {
             Entry::Directory(root) => {
-                let children =
-                    engine.list_directory_with_limit(root, MAX_BINDINGS - self.bindings)?;
+                let children = directory_bindings(source, root, MAX_BINDINGS - self.bindings)?;
                 // Charge siblings before descending to bound the number of
                 // entries simultaneously held by the recursive walk.
                 self.bindings += children.len();
@@ -64,30 +108,32 @@ impl DeltaBudget {
                             "ambiguous name in incoming directory; use worktree add --branch",
                         ));
                     }
-                    self.visit(engine, child, incoming)?;
+                    self.visit(source, child, incoming)?;
                 }
             }
             Entry::File { blob: id, .. } | Entry::Symlink(id) => {
-                let bytes = blob(engine, id)?;
+                let length = source.blob_len(id).map_err(source_error)?;
                 self.bytes = self
                     .bytes
-                    .checked_add(bytes.len())
+                    .checked_add(length)
                     .ok_or(crate::Error::Limit("branch switch bytes"))?;
                 if self.bytes > MAX_BYTES {
                     return Err(crate::Error::Limit("branch switch bytes").into());
                 }
-                if incoming
-                    && matches!(entry, Entry::Symlink(_))
-                    && (bytes.is_empty()
-                        || bytes.contains(&0)
-                        || bytes.len()
-                            >= if cfg!(target_os = "macos") {
-                                1024
-                            } else {
-                                4096
-                            })
-                {
-                    return Err(refused("branch switch", "unsupported symlink target"));
+                if incoming && matches!(entry, Entry::Symlink(_)) {
+                    let supported = with_blob(source, id, |bytes| {
+                        Ok(!bytes.is_empty()
+                            && !bytes.contains(&0)
+                            && bytes.len()
+                                < if cfg!(target_os = "macos") {
+                                    1024
+                                } else {
+                                    4096
+                                })
+                    })?;
+                    if !supported {
+                        return Err(refused("branch switch", "unsupported symlink target"));
+                    }
                 }
             }
             _ => return Err(refused("branch switch", "cannot move unresolved source")),
@@ -100,20 +146,24 @@ impl Stage {
     pub(crate) fn write_entry(
         &self,
         name: &str,
-        engine: &Engine,
+        source: &impl RestoreSource,
         entry: &Entry,
         file_mode: u32,
     ) -> Result<Binding> {
         let context = "switch escrow";
         match *entry {
-            Entry::File { blob: id, .. } => return self.write(name, blob(engine, id)?, file_mode),
-            Entry::Symlink(id) => checked(
-                context,
-                "create staged symlink",
-                fs::symlinkat(OsStr::from_bytes(blob(engine, id)?), &self.0.fd, name),
-            )?,
-            Entry::Directory(id) => crate::materialize::restore_at(
-                engine,
+            Entry::File { blob: id, .. } => {
+                return with_blob(source, id, |bytes| self.write(name, bytes, file_mode));
+            }
+            Entry::Symlink(id) => with_blob(source, id, |bytes| {
+                checked(
+                    context,
+                    "create staged symlink",
+                    fs::symlinkat(OsStr::from_bytes(bytes), &self.0.fd, name),
+                )
+            })?,
+            Entry::Directory(id) => materialize::restore_checked_at(
+                source,
                 id,
                 &self.0.fd,
                 OsStr::new(name),
@@ -136,17 +186,19 @@ pub(super) fn verify(
     name: &[u8],
     context: &str,
     observed: Binding,
-    engine: &Engine,
+    source: &impl RestoreSource,
     entry: &Entry,
 ) -> Result<()> {
     match *entry {
         Entry::File {
             blob: id,
             executable,
-        } if (observed.mode & 0o100 != 0) == executable => {
-            verify_leaf(parent, name, context, observed, blob(engine, id)?, false)
-        }
-        Entry::Symlink(id) => verify_leaf(parent, name, context, observed, blob(engine, id)?, true),
+        } if (observed.mode & 0o100 != 0) == executable => with_blob(source, id, |bytes| {
+            verify_leaf(parent, name, context, observed, bytes, false)
+        }),
+        Entry::Symlink(id) => with_blob(source, id, |bytes| {
+            verify_leaf(parent, name, context, observed, bytes, true)
+        }),
         Entry::Directory(root) => {
             let dir = open_directory(&parent.fd, name, context)?;
             if observed.id != dir.identity()
@@ -155,7 +207,7 @@ pub(super) fn verify(
             {
                 return Err(refused(context, "directory binding changed"));
             }
-            let children = engine.list_directory_with_limit(root, MAX_BINDINGS)?;
+            let children = directory_bindings(source, root, MAX_BINDINGS)?;
             let actual = checked(
                 context,
                 "read moved directory names",
@@ -192,7 +244,7 @@ pub(super) fn verify(
                 let child_context = format!("{context}/{}", child.escape_ascii());
                 let found = binding(&dir, child, &child_context, false)?
                     .ok_or_else(|| refused(&child_context, "directory entry disappeared"))?;
-                verify(&dir, child, &child_context, found, engine, value)?;
+                verify(&dir, child, &child_context, found, source, value)?;
             }
             require_same(&dir.opened, &stat(&dir.fd, context)?, context)?;
             require_same(
@@ -218,7 +270,7 @@ fn mode(st: &Stat) -> u32 {
 #[cfg(test)]
 #[test]
 fn repeated_directory_maps_consume_the_shared_expanded_budget() {
-    let mut engine = Engine::new();
+    let mut engine = crate::engine::Engine::new();
     let mut tree = Entry::Directory(engine.empty().unwrap());
     for _ in 1..MAX_BINDINGS.ilog2() {
         tree = Entry::Directory(

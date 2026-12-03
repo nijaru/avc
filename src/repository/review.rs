@@ -1,6 +1,7 @@
-//! Retained source review authenticates both roots without keeping file bodies.
+//! Source review authenticates both roots before rendering file changes.
 use super::*;
 use crate::engine::{CheckedSources, Difference, GraphRecord, ObservationView};
+use std::borrow::Cow;
 
 pub enum ReviewSource<'a> {
     Roots(Id, Id),
@@ -87,18 +88,70 @@ impl RetainedReview {
 
     pub fn file_bytes(&self, id: Id) -> Result<Vec<u8>> {
         // Do not turn this API into a reader of unrelated retained payloads.
-        let len = self.file_len(id)?;
-        let mut statement = self
-            .repo
-            .connection
-            .prepare_cached("SELECT length, payload FROM objects WHERE id = ?1")?;
-        query_payload(&mut statement, id, |raw| {
-            if raw.len() != len {
-                return Err(invalid("review payload length changed"));
-            }
-            Object::verify_blob(id, raw)?;
-            Ok(raw.to_vec())
-        })?
-        .ok_or(Error::MissingObject(id))
+        read_review_blob(&self.repo, id, self.file_len(id)?)
     }
+}
+
+/// Read-only comparison of one named path with its pinned live basis. Retains
+/// new bytes from the original guarded observation, never rereads live files.
+pub struct ScopedLiveReview {
+    repo: Repository,
+    view: ObservationView,
+    bodies: BTreeMap<Id, Vec<u8>>,
+}
+
+impl ScopedLiveReview {
+    pub fn open(project: &Path, path: &[Vec<u8>]) -> Result<(Self, Vec<Difference>)> {
+        let scope = CaptureScope::recursive_removing_missing(project, vec![path.to_vec()])?;
+        let repo = Repository::open_for_inspection(project)?;
+        let (_, basis) = repo.live_basis()?;
+        let capture::ScopedObservation {
+            observed,
+            view,
+            bodies,
+            ..
+        } = repo.observe_named_paths(basis, &scope)?;
+        let changes = view.diff_at(basis, observed.root, path)?;
+        Ok((Self { repo, view, bodies }, changes))
+    }
+
+    pub fn list_directory_with_limit(
+        &self,
+        id: Id,
+        limit: usize,
+    ) -> crate::Result<Vec<(Vec<u8>, Entry)>> {
+        self.view.list_directory_with_limit(id, limit)
+    }
+
+    pub fn file_len(&self, id: Id) -> Result<usize> {
+        match self.bodies.get(&id) {
+            Some(bytes) => Ok(bytes.len()),
+            None => Ok(self.view.retained_blob_len(id)?),
+        }
+    }
+
+    pub fn file_bytes(&self, id: Id) -> Result<Cow<'_, [u8]>> {
+        match self.bodies.get(&id) {
+            Some(bytes) => Ok(Cow::Borrowed(bytes)),
+            None => Ok(Cow::Owned(read_review_blob(
+                &self.repo,
+                id,
+                self.view.retained_blob_len(id)?,
+            )?)),
+        }
+    }
+}
+
+fn read_review_blob(repo: &Repository, id: Id, len: usize) -> Result<Vec<u8>> {
+    let mut statement = repo
+        .connection
+        .prepare_cached("SELECT length, payload FROM objects WHERE id = ?1")?;
+    query_payload(&mut statement, id, |raw| {
+        if raw.len() != len {
+            return Err(invalid("review payload length changed"));
+        }
+        Object::verify_blob(id, raw)?;
+        Ok(raw.to_vec())
+    })?
+    .ok_or(Error::MissingObject(id))
 }

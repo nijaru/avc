@@ -2,7 +2,7 @@
 
 use avc::{
     Id, Object,
-    repository::{CaptureScope, Repository},
+    repository::{CaptureScope, Repository, ScopedLiveReview},
 };
 use rusqlite::Connection;
 use std::{
@@ -184,12 +184,82 @@ fn reviews_exact_captured_lines_without_reading_later_edits_or_rendering_termina
         .unwrap(),
         1
     );
-    for left in [before, after.root] {
-        let status = diff(project, left, after.root, &["--text", "--path", "text"]);
+    for status in [
+        diff(project, before, after.root, &["--text", "--path", "text"]),
+        diff(
+            project,
+            after.root,
+            after.root,
+            &["--text", "--path", "text"],
+        ),
+        cli(project)
+            .args(["diff", "--path", "text"])
+            .output()
+            .unwrap(),
+    ] {
         assert!(!status.status.success());
         assert!(status.stdout.is_empty());
         assert!(String::from_utf8_lossy(&status.stderr).contains("object hash mismatch"));
     }
+}
+
+#[test]
+fn named_live_review_matches_the_same_retained_comparison() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let mut repo = Repository::init(&root).unwrap();
+    let dir = root.join("src");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("removed"), b"removed line\n").unwrap();
+    fs::write(dir.join("replaced"), b"old leaf\n").unwrap();
+    fs::write(root.join("copy-from"), b"retained line\n").unwrap();
+    let base = repo
+        .capture(
+            &CaptureScope::recursive(&root, vec![vec![]]).unwrap(),
+            0,
+            "base",
+        )
+        .unwrap()
+        .after;
+    fs::remove_file(dir.join("removed")).unwrap();
+    let replaced = dir.join("replaced");
+    fs::remove_file(&replaced).unwrap();
+    fs::create_dir(&replaced).unwrap();
+    fs::write(replaced.join("fresh"), b"new line\n").unwrap();
+    fs::write(dir.join("copy"), b"retained line\n").unwrap();
+    let modified = fs::metadata(&dir).unwrap().modified().unwrap();
+    let live = ok(cli(&root)
+        .env("TMPDIR", &dir)
+        .args(["diff", "--path", "src"])
+        .output()
+        .unwrap());
+    assert_eq!(repo.status().unwrap(), base);
+    assert_eq!(fs::metadata(&dir).unwrap().modified().unwrap(), modified);
+    for fragment in [
+        "-removed line\n",
+        "-old leaf\n",
+        "+retained line\n",
+        "+new line\n",
+    ] {
+        assert!(live.contains(fragment), "{live}");
+    }
+    let path = [b"src".to_vec()];
+    let (review, _) = ScopedLiveReview::open(&root, &path).unwrap();
+    let fresh = Object::Blob(b"new line\n".to_vec()).id().unwrap();
+    fs::write(replaced.join("fresh"), b"unseen later save\n").unwrap();
+    assert_eq!(review.file_bytes(fresh).unwrap().as_ref(), b"new line\n");
+    fs::write(replaced.join("fresh"), b"new line\n").unwrap();
+    let scope = CaptureScope::recursive_removing_missing(&root, vec![path.to_vec()]).unwrap();
+    let captured = repo.capture(&scope, base.generation, "capture").unwrap();
+    assert_eq!(
+        live,
+        ok(diff(
+            &root,
+            base.root,
+            captured.after.root,
+            &["--text", "--path", "src"]
+        ))
+    );
 }
 
 #[test]

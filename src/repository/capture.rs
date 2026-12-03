@@ -244,6 +244,14 @@ struct PreparedObservation {
     objects: Vec<(Id, Vec<u8>)>,
 }
 
+/// One finished scan with a checked base and independently checked candidate.
+pub(super) struct ScopedObservation {
+    pub observed: Observation,
+    pub view: ObservationView,
+    pub bodies: BTreeMap<Id, Vec<u8>>,
+    owning: BTreeSet<Id>,
+}
+
 fn check_observation(
     base: Id,
     observed: &Observation,
@@ -435,7 +443,7 @@ impl Repository {
         Ok((engine, [basis, observed.root]))
     }
 
-    fn live_basis(&self) -> Result<(Selection, Id)> {
+    pub(super) fn live_basis(&self) -> Result<(Selection, Id)> {
         let tx = self.connection.unchecked_transaction()?;
         let selected = selection(&tx, self.worktree)?;
         let basis = branch_switch::active_draft(&tx, self.worktree, selected)?
@@ -716,6 +724,34 @@ impl Repository {
                 objects: self.prepare_objects(records)?,
             });
         }
+        let ScopedObservation {
+            observed,
+            view,
+            mut bodies,
+            owning,
+        } = self.observe_named_paths(base, scope)?;
+        check_observation(base, &observed, &owning, committing)?;
+        for (id, object) in view.observed_metadata() {
+            if owning.contains(&id) {
+                bodies.insert(id, encode_bounded(object)?);
+            }
+        }
+        Ok(PreparedObservation {
+            observed,
+            objects: self.prepare_objects(bodies)?,
+        })
+    }
+
+    pub(super) fn observe_named_paths(
+        &self,
+        base: Id,
+        scope: &CaptureScope,
+    ) -> Result<ScopedObservation> {
+        if scope.paths().iter().any(Vec::is_empty) {
+            return Err(invalid(
+                "named observation requires paths below the project root",
+            ));
+        }
         let mut tree = CaptureTree {
             view: self.inspect_sources([base], limits())?.for_capture(),
             bodies: BTreeMap::new(),
@@ -732,16 +768,12 @@ impl Repository {
             false,
         )?;
         let owning = tree.view.verify_candidate(observed.root)?;
-        check_observation(base, &observed, &owning, committing)?;
         tree.bodies.retain(|id, _| owning.contains(id));
-        for (id, object) in tree.view.observed_metadata() {
-            if owning.contains(&id) {
-                tree.bodies.insert(id, encode_bounded(object)?);
-            }
-        }
-        Ok(PreparedObservation {
+        Ok(ScopedObservation {
             observed,
-            objects: self.prepare_objects(tree.bodies)?,
+            view: tree.view,
+            bodies: tree.bodies,
+            owning,
         })
     }
     pub(super) fn reconcile_capture(

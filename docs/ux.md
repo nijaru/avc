@@ -252,7 +252,9 @@ History rewrites create immutable new revisions; a no-op rebase can retain the e
 
 ### Review changes
 
-`avc diff` shows unsaved changes to tracked paths. `avc diff --path PATH` reads only that live scope and can show a new file; a scoped scan still verifies the full retained source. `avc diff --saved` shows everything saved for the next commit without reading live files. Both show changed lines by default, and neither changes the selection.
+`avc diff` shows unsaved changes to tracked paths. `avc diff --path PATH` reads only that live scope and can show a new file. A named-path review checks the full retained source and live candidate, keeps the new bytes it observed, and looks up old file bodies only for text review. `avc diff --saved` shows everything saved for the next commit without reading live files. These commands show changed lines by default and do not change the selection.
+
+In five alternating warm release runs on an M3 Max with a small named edit and 64 MiB of unchanged assets, `diff --path FILE` had the same output and median peak RSS fell from 85.7 to 21.9 MiB. Elapsed ranges overlapped. Plain `diff` still uses the whole tracked scan and peaked at about 86 MiB in both builds.
 
 On a local M3 Max, a small text edit followed by `status`, `diff --path FILE`, and `commit … FILE` took 207 ms (205–209) with 64 MiB of unchanged tracked assets, down from 302 ms (299–304) on `08ef625`. The commands still check every retained source object they use and verify the candidate's complete owning graph. The candidate check no longer rehashes immutable bytes already checked in the same command. At 64 KiB of assets the medians were 34.7 and 35.1 ms, with overlapping ranges. These are seven alternating warm trials per build. Each trial checked the review output, committed bytes, unrelated live note and editor directory. Final verification checked the history and unchanged assets. The test did not include a network or compare against Git.
 

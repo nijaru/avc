@@ -9,7 +9,8 @@ use avc::repository::{
     BranchAction, BranchLocation, BranchName, BranchNameChange, BranchNameReceipt, CaptureScope,
     GitPushObservation, GitPushReceipt, GitPushRequest, GitPushResult, GitUpdateMode,
     HunkSelection, RefName, RefOperation, RefReceipt, RefState, RefValue, Repository,
-    RetainedReview, ReviewSource, Selection, SelectionReceipt, SourceAt, WorkspacePathState,
+    RetainedReview, ReviewSource, ScopedLiveReview, Selection, SelectionReceipt, SourceAt,
+    WorkspacePathState,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use avc::repository::{NativeFetchTarget, NativePublication, TlsPeer, serve_native};
@@ -1583,6 +1584,20 @@ impl DiffTree for RetainedReview {
     }
 }
 
+impl DiffTree for ScopedLiveReview {
+    fn file_len(&self, id: Id) -> Result<usize> {
+        Ok(self.file_len(id)?)
+    }
+
+    fn file_bytes(&self, id: Id) -> Result<Cow<'_, [u8]>> {
+        Ok(self.file_bytes(id)?)
+    }
+
+    fn directory(&self, id: Id, limit: usize) -> avc::Result<Vec<(Vec<u8>, Entry)>> {
+        self.list_directory_with_limit(id, limit)
+    }
+}
+
 fn print_text_review(
     tree: &impl DiffTree,
     review: &mut avc::text::Review,
@@ -1693,6 +1708,10 @@ fn diff(location: &Project, args: Diff) -> Result<()> {
     let (source, text) = match selection {
         (None, None, None, false, Some(shelf)) => (ReviewSource::Shelf(shelf), args.text),
         (None, None, None, false, None) => {
+            if let Some(path) = path.as_deref().filter(|p| !p.is_empty()) {
+                let (review, changes) = ScopedLiveReview::open(project, path)?;
+                return print_diff(&review, changes, true);
+            }
             let scope = if let Some(path) = &path {
                 CaptureScope::recursive_removing_missing(project, vec![path.clone()])?
             } else {

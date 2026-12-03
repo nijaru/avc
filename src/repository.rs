@@ -83,7 +83,7 @@ mod rebase;
 mod replay_draft;
 mod restack;
 mod review;
-pub use review::{RetainedReview, ReviewSource};
+pub use review::{RetainedReview, ReviewSource, ScopedLiveReview};
 mod restack_scope;
 pub use replay_draft::{ReplayDraft, ReplayGitPin};
 pub use restack::ReplayCheckpoint;

@@ -122,6 +122,7 @@ fn a_large_source_can_be_edited_and_restored_without_buffering_or_moving_unchang
     assert_eq!(selected().revision, authored.revision);
     assert_eq!(fs::read(&note).unwrap(), b"overlap\0");
     assert_eq!(cli(&project, &["show", "note"]).stdout, b"resolved\0");
+    let merge_base = selected().root;
     ok(
         &project,
         &[
@@ -161,6 +162,28 @@ fn a_large_source_can_be_edited_and_restored_without_buffering_or_moving_unchang
     );
     assert_eq!(selected().revision, authored.revision);
     assert!(!project.join("saved").exists() && !project.join("relocated").exists());
+    let left = selected();
+    let merge = [
+        "source",
+        "merge",
+        &merge_base.to_string(),
+        &left.root.to_string(),
+        &authored.root.to_string(),
+        "--expected-generation",
+        &left.generation.to_string(),
+        "--request-key",
+        "large-merge",
+    ];
+    let first = cli(&project, &merge);
+    assert!(first.status.success(), "{:?}", first.stderr);
+    let retry = cli(&project, &merge);
+    assert!(retry.status.success(), "{:?}", retry.stderr);
+    assert_eq!(retry.stdout, first.stdout);
+    assert_eq!(cli(&project, &["show", "note"]).stdout, b"overlap\0");
+    assert_eq!(cli(&project, &["show", "relocated"]).stdout, b"resolved\0");
+    assert_eq!(selected().revision, authored.revision);
+    assert_eq!(fs::read(&note).unwrap(), b"overlap\0");
+    assert!(!project.join("relocated").exists());
     assert_eq!(
         fs::metadata(project.join("asset-8")).unwrap().ino(),
         unchanged_inode

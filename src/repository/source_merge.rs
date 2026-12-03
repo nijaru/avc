@@ -5,6 +5,35 @@ use crate::engine::{
     CheckedSources, DecodedObject, GraphRecord, MergeBudget, Merged, merge_graph_records,
 };
 
+impl Repository {
+    /// Compose three exact retained sources and save the result at the pinned
+    /// generation, without changing authored history or working files.
+    pub fn merge_saved_source(
+        &mut self,
+        base: Id,
+        left: Id,
+        right: Id,
+        generation: u64,
+        key: &str,
+    ) -> Result<(SelectionReceipt, bool)> {
+        self.preparation_base(generation, key)?;
+        let composed = compose_source(self, [base, left, right], source_limits())?;
+        let mutation = Mutation::Source {
+            root: composed.merged.root,
+            empty_only: false,
+        };
+        let unresolved = composed.merged.unresolved;
+        if let Some(prior) = self.selection_receipt(key)? {
+            return Ok((self.reconcile(prior, generation, mutation)?, unresolved));
+        }
+        let mut objects = StagedObjects::default();
+        composed.stage(&self.connection, &mut objects)?;
+        let receipt =
+            self.publish_with(generation, key, mutation, move |tx| objects.install(tx))?;
+        Ok((receipt, unresolved))
+    }
+}
+
 /// A source read borrows SQLite payloads in place. Scratch rows, when present,
 /// have passed the same missing-only admission as rows destined for SQLite.
 pub(super) struct SourceRows<'a> {

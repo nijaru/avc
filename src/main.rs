@@ -1,5 +1,5 @@
 //! Thin experimental CLI; source selection and authored history are explicit.
-use avc::engine::{Difference, Edit, Engine, Limits, MergeBudget};
+use avc::engine::{Difference, Edit, Engine};
 use avc::git::{
     ForeignChange, ForeignCommitMetadata, ForeignView, GitBinding, GitHttpsOptions, GitUpstream,
     push_foreign,
@@ -3534,26 +3534,14 @@ fn source(repo: &mut Repository, command: SourceCommand) -> Result<()> {
             receipt
         }
         SourceCommand::Merge(args) => {
-            let mut engine = repo.load_root(args.base)?;
-            for root in [args.left, args.right] {
-                let other = repo.load_root(root)?;
-                engine.import(
-                    other
-                        .objects()
-                        .map(|(id, o)| Ok((id, o.encode()?)))
-                        .collect::<avc::Result<Vec<_>>>()?,
-                    root,
-                    Limits::default(),
-                )?;
-            }
-            let merged = engine.merge(args.base, args.left, args.right, MergeBudget::default())?;
-            let receipt = repo.commit_source(
-                &engine,
-                merged.root,
+            let (receipt, unresolved) = repo.merge_saved_source(
+                args.base,
+                args.left,
+                args.right,
                 args.expected_generation,
                 &args.request_key,
             )?;
-            if merged.unresolved {
+            if unresolved {
                 errln!("Unresolved typed source; no marker text was substituted.")?;
             }
             receipt

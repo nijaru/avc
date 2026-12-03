@@ -4069,6 +4069,8 @@ fn git_update_replays_local_commits_without_overwriting_work_or_duplicating_upst
         &prefix,
         &["--experimental", "git", "push", "--upstream", "origin/main"],
     ));
+    let shared = replay.rewrites[0].after;
+    let unpublished = replay.rewrites[1].after;
     let published = text(git(&f.git, &["rev-parse", "refs/heads/main"], b""));
     assert_eq!(
         git(&f.git, &["show", "refs/heads/main:README"], b""),
@@ -4091,13 +4093,66 @@ fn git_update_replays_local_commits_without_overwriting_work_or_duplicating_upst
     );
     fetch(&next);
     let before = counts(&native);
+    fs::write(
+        next.join("guide"),
+        b"later edit stays in the detached folder",
+    )
+    .unwrap();
+    db.execute_batch("CREATE TRIGGER test_deny_registration BEFORE INSERT ON worktrees BEGIN SELECT RAISE(ABORT, 'deny registration'); END").unwrap();
     refuses(
-        update(&next, &rejected, "shared-prefix", true),
-        "already contains a local commit",
+        update(&next, &rejected, "rollback-prefix", true),
+        "deny registration",
     );
     assert_eq!(next_repo.status().unwrap(), selection);
     assert_eq!(counts(&native), before);
     assert!(!rejected.exists());
+    db.execute_batch("DROP TRIGGER test_deny_registration")
+        .unwrap();
+
+    let output = success(update(&next, &rejected, "shared-prefix", true));
+    let Some(Receipt::Selection(receipt)) = next_repo.receipt("shared-prefix").unwrap() else {
+        panic!("missing shared-prefix update receipt");
+    };
+    let Operation::GitBranchUpdate(update_receipt) = receipt.operation else {
+        panic!("wrong update receipt");
+    };
+    let replay = update_receipt.replay.unwrap();
+    assert_eq!(replay.base, shared);
+    assert_eq!(next_repo.revision(replay.onto).unwrap().parents, [shared]);
+    let origin = next_repo.git_origin(replay.onto).unwrap().unwrap();
+    assert_eq!(origin.commit, advanced.parse().unwrap());
+    assert_eq!(origin.parents, [published.parse().unwrap()]);
+    assert_eq!(replay.rewrites.len(), 1);
+    assert_eq!(replay.rewrites[0].before, unpublished);
+    let rewritten = replay.rewrites[0].after;
+    assert_eq!(
+        next_repo.revision(rewritten).unwrap().parents,
+        [replay.onto]
+    );
+    assert_eq!(repo_head(&rejected), rewritten);
+    assert_eq!(repo_head(&next), unpublished);
+    assert!(next_repo.branch_context().unwrap().1.is_none());
+    assert_eq!(fs::read(rejected.join("guide")).unwrap(), b"new guide\n");
+    assert_eq!(
+        fs::read(next.join("guide")).unwrap(),
+        b"later edit stays in the detached folder"
+    );
+    fs::rename(&f.git, &parked).unwrap();
+    assert_eq!(
+        success(update(&next, &rejected, "shared-prefix", true)),
+        output
+    );
+    db.execute_batch("DROP TRIGGER git_origins_no_delete")
+        .unwrap();
+    db.execute(
+        "DELETE FROM git_origins WHERE revision = ?1",
+        [replay.onto.to_bytes().unwrap().as_slice()],
+    )
+    .unwrap();
+    refuses(
+        update(&next, &rejected, "shared-prefix", true),
+        "missing retained Git origin",
+    );
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -5346,6 +5401,7 @@ fn git_update_obtains_ancestry_over_authenticated_https_without_pushing() {
     assert_eq!(server.receives(), 0);
     assert!(!server.saw_webdav());
 
+    let mut shared = None;
     for (message, bytes) in [
         ("Shared", b"first".as_slice()),
         ("Local", b"second".as_slice()),
@@ -5363,6 +5419,7 @@ fn git_update_obtains_ancestry_over_authenticated_https_without_pushing() {
             ],
         ));
         if message == "Shared" {
+            shared = Some(repo_head(&next));
             run(&[
                 "push",
                 "--upstream",
@@ -5391,8 +5448,10 @@ fn git_update_obtains_ancestry_over_authenticated_https_without_pushing() {
         "--repository",
         next.to_str().unwrap(),
     ]);
-    let denied = root.join("denied-https");
-    let refused = invoke(&[
+    let replayed = root.join("replayed-https");
+    let old = repo_head(&next);
+    let before = objects(&f.git);
+    let args = [
         "update",
         "--rebase",
         "--upstream",
@@ -5400,13 +5459,31 @@ fn git_update_obtains_ancestry_over_authenticated_https_without_pushing() {
         "--repository",
         next.to_str().unwrap(),
         "--to",
-        denied.to_str().unwrap(),
-    ]);
-    assert!(!refused.status.success());
-    let error = String::from_utf8(refused.stderr).unwrap();
-    assert!(error.contains("already contains a local commit"), "{error}");
-    assert!(!denied.exists());
+        replayed.to_str().unwrap(),
+        "--request-key",
+        "https-linked-replay",
+    ];
+    fs::write(next.join("README"), b"later editor bytes").unwrap();
+    let output = run(&args);
+    assert!(output.contains(&format!("Rewrite: {old} ->")));
+    let repo = Repository::open(&replayed).unwrap();
+    let head = repo_head(&replayed);
+    let [parent] = repo.revision(head).unwrap().parents.try_into().unwrap();
+    assert_eq!(repo.revision(parent).unwrap().parents, [shared.unwrap()]);
+    let origin = repo.git_origin(parent).unwrap().unwrap();
+    assert_eq!(origin.commit, newer.parse().unwrap());
+    assert_eq!(origin.parents, [published.parse().unwrap()]);
+    assert_eq!(repo_head(&next), old);
+    assert_eq!(
+        fs::read(next.join("README")).unwrap(),
+        b"later editor bytes"
+    );
+    assert_eq!(fs::read(replayed.join("README")).unwrap(), b"second");
+    assert_eq!(objects(&f.git), before);
     assert_eq!(server.receives(), 1);
+    assert!(!server.saw_webdav());
+    fs::rename(&f.git, root.join("offline.git")).unwrap();
+    assert_eq!(run(&args), output);
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -7013,6 +7090,10 @@ fn git_update_merges_the_shared_prefix_and_replays_only_unpublished_commits() {
         "would conflict when replaying",
     );
     refuses(
+        update(&rebase, "linked-rebase-conflict"),
+        "would conflict when replaying",
+    );
+    refuses(
         mix_here(&native, &both, in_place_key),
         "would conflict when replaying",
     );
@@ -7026,10 +7107,6 @@ fn git_update_merges_the_shared_prefix_and_replays_only_unpublished_commits() {
     fetch();
     let prior = counts(&native);
     refuses(update(&merge, "merge-only"), "not a proven fast-forward");
-    refuses(
-        update(&rebase, "rebase-only"),
-        "already contains a local commit",
-    );
     assert_eq!(counts(&native), prior);
     assert!(!next.exists());
     let pinned = Repository::open(&native)

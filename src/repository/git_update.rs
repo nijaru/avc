@@ -139,8 +139,7 @@ pub(super) fn read_update(
             }
             let scope = RestackScope::decode(bytes)?;
             let rewrites = scope.rewrites();
-            if (!merged && scope.onto() != observed)
-                || scope.base() == observed
+            if scope.base() == observed
                 || rewrites.last().map(|pair| (pair.before, pair.after))
                     != Some((previous, revision))
                 || rewrites.iter().any(|pair| pair.before == pair.after)
@@ -160,8 +159,10 @@ pub(super) fn read_update(
                         "Git update merge-and-replay does not match its receipt",
                     ));
                 }
-                restack::verify_replay_lineage(connection, &scope, Id::from_bytes(&root)?)?;
+            } else if scope.onto() != observed {
+                verify_linked_corridor(connection, scope.base(), scope.onto(), observed, commit)?;
             }
+            restack::verify_replay_lineage(connection, &scope, Id::from_bytes(&root)?)?;
             (
                 Some(Box::new(GitUpdateReplay {
                     base: scope.base(),
@@ -186,26 +187,10 @@ pub(super) fn read_update(
         }
         (None, false) => {
             if observed != revision {
-                let mismatch = || invalid("Git branch update does not match its observation");
-                let claims = OriginScope::load(connection)?;
-                let read =
-                    |id| checked_origin(connection, id, claims.as_ref())?.ok_or_else(mismatch);
-                let (anchor, original) = read(observed)?;
-                if !anchor.parents.is_empty()
-                    || anchor.root != Id::from_bytes(&root)?
-                    || original.oid != commit
-                {
-                    return Err(mismatch());
-                }
-                // Preparation proved the exact projection of `previous`. The
-                // receipt checks custody of that admitted corridor, not the
-                // remote or a later observation of its branch.
-                let base_oid =
-                    verify_corridor(previous, revision, &anchor, &original, read, mismatch)?;
-                if let Some((_, parent)) = checked_origin(connection, previous, claims.as_ref())?
-                    && parent.oid != base_oid
-                {
-                    return Err(mismatch());
+                let imported_root =
+                    verify_linked_corridor(connection, previous, revision, observed, commit)?;
+                if imported_root != Id::from_bytes(&root)? {
+                    return Err(invalid("Git branch update does not match its observation"));
                 }
             }
             (None, None)
@@ -225,6 +210,32 @@ pub(super) fn read_update(
         merge_parent,
         destination_argument,
     })
+}
+
+// A linked receipt records the exact native endpoints and observation. The
+// original admission checked the Git projection of `base`; offline recovery
+// authenticates the retained corridor, not the remote or a later observation.
+fn verify_linked_corridor(
+    connection: &Connection,
+    base: Id,
+    onto: Id,
+    observed: Id,
+    commit: crate::git::GitOid,
+) -> Result<Id> {
+    let mismatch = || invalid("Git branch update does not match its observation");
+    let claims = OriginScope::load(connection)?;
+    let read = |id| checked_origin(connection, id, claims.as_ref())?.ok_or_else(mismatch);
+    let (anchor, original) = read(observed)?;
+    if !anchor.parents.is_empty() || original.oid != commit {
+        return Err(mismatch());
+    }
+    let base_oid = verify_corridor(base, onto, &anchor, &original, read, mismatch)?;
+    if let Some((_, parent)) = checked_origin(connection, base, claims.as_ref())?
+        && parent.oid != base_oid
+    {
+        return Err(mismatch());
+    }
+    Ok(anchor.root)
 }
 
 /// How a replay builds on the observed Git snapshot rather than using it directly.
@@ -435,14 +446,15 @@ impl<'a> PreparedUpdate<'a> {
                 )
             }
             GitUpdateMode::Rebase => {
-                let (onto, _, base) = prepare_advance(repo, previous, &observed, source, true)?;
-                let prepared = repo.prepare_restack(previous, base, onto, true, None)?;
+                let PreparedReplayHere {
+                    replay, origins, ..
+                } = prepare_rebase_here(repo, previous, &observed, source)?;
                 (
-                    prepared.tip,
-                    prepared.root,
-                    Some(prepared.scope),
-                    prepared.objects,
-                    None,
+                    replay.tip,
+                    replay.root,
+                    Some(replay.scope),
+                    replay.objects,
+                    origins,
                 )
             }
             GitUpdateMode::Advance => {
@@ -650,7 +662,7 @@ pub(super) fn prepare_advance_here(
     }
     // Keep the existing snapshot-only fast-forward for zero-parent anchors.
     if before.git_origin.is_some() && before.parents.is_empty() {
-        let (revision, root, _) = prepare_advance(repo, previous, observed, source, false)?;
+        let (revision, root) = prepare_snapshot_advance(repo, previous, observed, source)?;
         return Ok(Some(AdvanceHere {
             revision,
             root,
@@ -1142,14 +1154,15 @@ fn shared_replay_base(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn prepare_advance(
+fn prepare_snapshot_advance(
     repo: &Repository,
     previous: Id,
     observed: &TrackedGit,
     source: GitHistorySource<'_>,
-    rebase: bool,
-) -> Result<(Id, Id, Id)> {
-    let (base, old) = find_base(repo, previous, rebase)?;
+) -> Result<(Id, Id)> {
+    let old = repo
+        .git_origin(previous)?
+        .ok_or_else(|| invalid("branch head has no verified Git origin"))?;
     let revision = observed.tip.revision;
     let new = repo
         .git_origin(revision)?
@@ -1157,7 +1170,7 @@ fn prepare_advance(
     if observed.commit != new.commit {
         return Err(invalid("upstream observation differs from its Git origin"));
     }
-    let base_root = repo.revision(base)?.root;
+    let base_root = repo.revision(previous)?.root;
     let target = repo.revision(revision)?.root;
     for (origin, root) in [(&old, base_root), (&new, target)] {
         let commit = crate::git::GitCommit::decode(origin.commit, origin.raw_commit.clone())?;
@@ -1171,27 +1184,8 @@ fn prepare_advance(
         }
         crate::git::GitPlan::new().original(&repo.load_root(root)?, root, &commit)?;
     }
-    if base == revision {
-        return Err(invalid(
-            "branch is already based on the observed Git snapshot; fetch first to see newer commits",
-        ));
-    }
-    let local = if rebase {
-        let scratch = crate::git::StagedGit::init()?;
-        repo.git_projection(&scratch.store, previous)
-            .map_err(|error| {
-                invalid(&format!(
-                    "cannot verify the local commits' Git projections: {error}"
-                ))
-            })?
-            .translations
-            .into_values()
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
-    source.verify_advance(&observed.upstream, old.commit, new.commit, &local)?;
-    Ok((revision, target, base))
+    source.verify_advance(&observed.upstream, old.commit, new.commit)?;
+    Ok((revision, target))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1551,35 +1545,4 @@ fn shared_native_base(
         id = *parent;
     }
     Err(Error::Limit("git update unpublished commits (64)"))
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn find_base(repo: &Repository, head: Id, rebase: bool) -> Result<(Id, GitOrigin)> {
-    let mut id = head;
-    for _ in 0..=MAX_REPLAY {
-        if let Some(origin) = repo.git_origin(id)? {
-            if !repo.revision(id)?.parents.is_empty() {
-                return Err(invalid(
-                    "use same-folder git update to continue shared Git history without dropping native parents",
-                ));
-            }
-            if id == head && rebase {
-                return Err(invalid("no local commits to replay; omit --rebase"));
-            }
-            return Ok((id, origin));
-        }
-        if !rebase {
-            return Err(invalid(
-                "git update only advances an imported Git snapshot by default; use --rebase to replay local commits or --merge if upstream contains your head",
-            ));
-        }
-        let revision = repo.revision(id)?;
-        let [parent] = revision.parents.as_slice() else {
-            return Err(invalid(
-                "git update --rebase needs a linear range from an imported Git snapshot",
-            ));
-        };
-        id = *parent;
-    }
-    Err(Error::Limit("git update --rebase local commits (64)"))
 }

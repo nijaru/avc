@@ -344,17 +344,11 @@ impl<'a> GitHistorySource<'a> {
         upstream: &GitUpstream,
         previous: GitOid,
         next: GitOid,
-        replayed: &[GitOid],
     ) -> Result<()> {
         self.inspect_ancestry(upstream, next, |ancestry| {
             if previous == next || !ancestry.contains(&previous) {
                 return Err(invalid(
                     "observed tip is not a proven fast-forward of the branch's Git base",
-                ));
-            }
-            if replayed.iter().any(|oid| ancestry.contains(oid)) {
-                return Err(invalid(
-                    "observed upstream already contains a local commit; git update will not replay it or drop its native history",
                 ));
             }
             Ok(())

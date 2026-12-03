@@ -131,6 +131,7 @@ pub(super) fn read_update(
         return Err(invalid("invalid Git branch update destination"));
     }
     let observed = Id::from_bytes(&observed)?;
+    let commit = crate::git::GitOid::from_bytes(&oid)?;
     let (replay, merge_parent) = match (replay, merged) {
         (Some(bytes), merged) => {
             if bytes.len() > MAX_REPLAY_SCOPE {
@@ -183,8 +184,32 @@ pub(super) fn read_update(
             }
             (None, Some(observed))
         }
-        (None, false) if observed == revision => (None, None),
-        _ => return Err(invalid("Git branch update does not match its observation")),
+        (None, false) => {
+            if observed != revision {
+                let mismatch = || invalid("Git branch update does not match its observation");
+                let claims = OriginScope::load(connection)?;
+                let read =
+                    |id| checked_origin(connection, id, claims.as_ref())?.ok_or_else(mismatch);
+                let (anchor, original) = read(observed)?;
+                if !anchor.parents.is_empty()
+                    || anchor.root != Id::from_bytes(&root)?
+                    || original.oid != commit
+                {
+                    return Err(mismatch());
+                }
+                // Preparation proved the exact projection of `previous`. The
+                // receipt checks custody of that admitted corridor, not the
+                // remote or a later observation of its branch.
+                let base_oid =
+                    verify_corridor(previous, revision, &anchor, &original, read, mismatch)?;
+                if let Some((_, parent)) = checked_origin(connection, previous, claims.as_ref())?
+                    && parent.oid != base_oid
+                {
+                    return Err(mismatch());
+                }
+            }
+            (None, None)
+        }
     };
     Ok(GitBranchUpdate {
         branch: branch.parse()?,
@@ -193,7 +218,7 @@ pub(super) fn read_update(
             .map_err(|_| invalid("invalid Git observation generation"))?,
         previous,
         revision,
-        commit: crate::git::GitOid::from_bytes(&oid)?,
+        commit,
         destination,
         arrival,
         replay,
@@ -247,17 +272,7 @@ pub(super) fn verify_replay_observation(
         return Err(mismatch());
     }
     let claims = OriginScope::load(connection)?;
-    let read = |id| -> Result<_> {
-        let revision = history::read_revision(connection, id)?;
-        let origin = git_bridge::read_origin(connection, id, &revision, claims.as_ref())?
-            .ok_or_else(mismatch)?;
-        let original = crate::git::GitCommit::decode(origin.commit, origin.raw_commit)?;
-        if original.tree != origin.tree || original.parents != origin.parents {
-            return Err(mismatch());
-        }
-        git_bridge::verify_imported_revision(id, &revision, &original)?;
-        Ok((revision, original))
-    };
+    let read = |id| checked_origin(connection, id, claims.as_ref())?.ok_or_else(mismatch);
     let (observed, original) = read(pinned)?;
     if !observed.parents.is_empty() {
         return Err(mismatch());
@@ -275,12 +290,45 @@ pub(super) fn verify_replay_observation(
             Err(mismatch())
         };
     };
+    if verify_corridor(base, onto, &observed, &original, read, mismatch)? != base_oid {
+        return Err(mismatch());
+    }
+    Ok(())
+}
+
+fn checked_origin(
+    connection: &Connection,
+    id: Id,
+    scope: Option<&OriginScope>,
+) -> Result<Option<(Revision, crate::git::GitCommit)>> {
+    let revision = history::read_revision(connection, id)?;
+    let Some(origin) = git_bridge::read_origin(connection, id, &revision, scope)? else {
+        return Ok(None);
+    };
+    let original = crate::git::GitCommit::decode(origin.commit, origin.raw_commit)?;
+    if original.tree != origin.tree || original.parents != origin.parents {
+        return Err(invalid(
+            "retained Git origin differs from its original commit",
+        ));
+    }
+    git_bridge::verify_imported_revision(id, &revision, &original)?;
+    Ok(Some((revision, original)))
+}
+
+fn verify_corridor(
+    base: Id,
+    onto: Id,
+    observed: &Revision,
+    original: &crate::git::GitCommit,
+    read: impl Fn(Id) -> Result<(Revision, crate::git::GitCommit)>,
+    mismatch: impl Fn() -> Error,
+) -> Result<crate::git::GitOid> {
     let mut expected = original.oid;
     let mut cursor = onto;
     for index in 0..MAX_REPLAY {
         let (revision, commit) = read(cursor)?;
         if expected != commit.oid
-            || (index == 0 && (original != commit || observed.root != revision.root))
+            || (index == 0 && (*original != commit || observed.root != revision.root))
         {
             return Err(mismatch());
         }
@@ -289,11 +337,7 @@ pub(super) fn verify_replay_observation(
             return Err(mismatch());
         };
         if *parent == base {
-            return if *parent_oid == base_oid {
-                Ok(())
-            } else {
-                Err(mismatch())
-            };
+            return Ok(*parent_oid);
         }
         cursor = *parent;
         expected = *parent_oid;
@@ -306,6 +350,7 @@ pub(super) struct PreparedUpdate<'a> {
     pub revision: Id,
     pub root: Id,
     objects: StagedObjects,
+    origins: Option<git_bridge::StagedOrigins>,
     scope: Option<RestackScope>,
     merged: bool,
     from: Selection,
@@ -370,13 +415,13 @@ impl<'a> PreparedUpdate<'a> {
             .revision
             .ok_or_else(|| invalid("git update requires an authored revision"))?;
         let source = GitHistorySource::fresh(https);
-        let (revision, root, scope, objects) = match mode {
+        let (revision, root, scope, objects, origins) = match mode {
             GitUpdateMode::Merge { author, message } => {
                 let PreparedIntegration { object, root } =
                     prepare_merge(repo, from, &observed, source, author, message)?;
                 let mut objects = StagedObjects::default();
                 objects.stage(&repo.connection, object.0, &object.1)?;
-                (object.0, root, None, objects)
+                (object.0, root, None, objects, None)
             }
             GitUpdateMode::MergeRebase { author, message } => {
                 let prepared =
@@ -386,6 +431,7 @@ impl<'a> PreparedUpdate<'a> {
                     prepared.root,
                     Some(prepared.scope),
                     prepared.objects,
+                    None,
                 )
             }
             GitUpdateMode::Rebase => {
@@ -396,18 +442,22 @@ impl<'a> PreparedUpdate<'a> {
                     prepared.root,
                     Some(prepared.scope),
                     prepared.objects,
+                    None,
                 )
             }
             GitUpdateMode::Advance => {
-                let (revision, root, _) =
-                    prepare_advance(repo, previous, &observed, source, false)?;
-                (revision, root, None, StagedObjects::default())
+                let AdvanceHere { revision, root, objects, origins } =
+                    prepare_advance_here(repo, previous, &observed, source)?.ok_or_else(|| {
+                        invalid("branch is already based on the observed Git snapshot; fetch first to see newer commits")
+                    })?;
+                (revision, root, None, objects, origins)
             }
         };
         Ok(Self {
             revision,
             root,
             objects,
+            origins,
             scope,
             merged: matches!(
                 mode,
@@ -427,7 +477,7 @@ impl<'a> PreparedUpdate<'a> {
     }
 
     pub(super) fn install_objects(&mut self, tx: &Connection) -> Result<()> {
-        self.objects.install(tx)
+        install_continuation(tx, &mut self.objects, &mut self.origins)
     }
 
     pub(super) fn finish(

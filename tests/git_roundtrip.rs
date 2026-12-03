@@ -3033,7 +3033,7 @@ fn git_update_moves_the_branch_only_after_a_verified_worktree_is_visible() {
     ));
     let local = new_repo.branch_context().unwrap();
     let other = root.join("other");
-    rejects(
+    let update_local = || {
         cli(
             &destination,
             &[
@@ -3045,9 +3045,15 @@ fn git_update_moves_the_branch_only_after_a_verified_worktree_is_visible() {
                 "--to",
                 other.to_str().unwrap(),
             ],
-        ),
-        "use --rebase to replay local commits",
-    );
+        )
+    };
+    assert!(!update_local().status.success());
+    assert!(!other.exists());
+    // A new request needs the remote even though an existing receipt does
+    // not. When available, it still cannot advance over unpublished work.
+    fs::rename(&away, &f.git).unwrap();
+    rejects(update_local(), "requires an exact linear advance");
+    fs::rename(&f.git, &away).unwrap();
     assert!(!other.exists());
     assert_eq!(new_repo.branch_context().unwrap(), local);
 
@@ -3457,6 +3463,160 @@ fn same_folder_update_keeps_more_than_a_buffer_of_peer_history() {
     );
     fs::rename(&remote, dir.join("offline.git")).unwrap();
     assert_eq!(success(update()), receipt);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn linked_update_retains_each_successor_and_leaves_old_edits_in_place() {
+    use avc::repository::GitUpdateMode;
+
+    let fixture = Fixture::with_raw_name(false);
+    let dir = fixture._temp.path().canonicalize().unwrap();
+    let editor = dir.join("editor");
+    let next = dir.join("next");
+    let latest = dir.join("latest");
+    let remote = fixture.git.canonicalize().unwrap();
+    let options = avc::git::GitHttpsOptions::default();
+    let upstream = GitUpstream::new(remote.to_str().unwrap(), "refs/heads/main").unwrap();
+    let name: RefName = "origin/main".parse().unwrap();
+    Repository::clone_git(&upstream, Some(fixture.commit), &options, &editor).unwrap();
+    let mut repo = Repository::open(&editor).unwrap();
+    let base = repo
+        .commit(
+            "AVC <avc@example.test>",
+            "Published native change",
+            repo.status().unwrap().generation,
+            "author",
+        )
+        .unwrap()
+        .after
+        .revision
+        .unwrap();
+    assert!(matches!(
+        repo.push_git(&name, 1, fixture.commit, base, "push")
+            .unwrap(),
+        GitPushResult::Acknowledged(_)
+    ));
+    let published = text(git(&remote, &["rev-parse", "refs/heads/main"], b""));
+    let mut peer_commit = |parent: &str, message: &str| {
+        let raw = commit_bytes(&fixture.tree, Some(parent), message.as_bytes());
+        let oid = hash(&remote, "commit", &raw);
+        git(
+            &remote,
+            &["update-ref", "refs/heads/main", &oid, parent],
+            b"",
+        );
+        let generation = repo.git_upstream(&name).unwrap().unwrap().tip.generation;
+        repo.refresh_git(&name, generation, oid.parse().unwrap(), message)
+            .unwrap();
+        (oid, raw)
+    };
+    let (one, raw_one) = peer_commit(&published, "peer-one");
+    let (two, raw_two) = peer_commit(&one, "peer-two");
+
+    fs::write(editor.join("README"), b"not part of either revision").unwrap();
+    let old = fs::metadata(editor.join("README")).unwrap();
+    let update = |from: &Path, to: &Path, key| {
+        Repository::update_git_worktree(from, &name, to, key, &options, GitUpdateMode::Advance)
+    };
+    let before = counts(&editor);
+    let db = rusqlite::Connection::open(editor.join(".avc/store.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER deny_link BEFORE INSERT ON worktrees
+                      BEGIN SELECT RAISE(ABORT, 'denied linked registration'); END;",
+    )
+    .unwrap();
+    let error = update(&editor, &next, "denied").unwrap_err();
+    assert!(error.to_string().contains("denied linked registration"));
+    assert_eq!(counts(&editor), before);
+    assert!(!next.exists());
+    db.execute_batch("DROP TRIGGER deny_link").unwrap();
+
+    let receipt = update(&editor, &next, "first-link").unwrap();
+    let Operation::GitBranchUpdate(advance) = &receipt.operation else {
+        panic!("missing departure receipt");
+    };
+    let next_repo = Repository::open(&next).unwrap();
+    let head = next_repo.status().unwrap().revision.unwrap();
+    assert_eq!(
+        (advance.previous, advance.revision, advance.commit),
+        (base, head, two.parse().unwrap())
+    );
+    assert_eq!(advance.merge_parent, None);
+    assert!(advance.replay.is_none());
+    let [middle] = next_repo
+        .revision(head)
+        .unwrap()
+        .parents
+        .try_into()
+        .unwrap();
+    assert_eq!(next_repo.revision(middle).unwrap().parents, [base]);
+    for (id, oid, raw) in [(head, &two, raw_two), (middle, &one, raw_one)] {
+        let origin = next_repo.git_origin(id).unwrap().unwrap();
+        assert_eq!(
+            (origin.commit, origin.raw_commit),
+            (oid.parse().unwrap(), raw)
+        );
+    }
+    let after = fs::metadata(editor.join("README")).unwrap();
+    assert_eq!(
+        (old.ino(), old.modified().unwrap()),
+        (after.ino(), after.modified().unwrap())
+    );
+    assert_eq!(
+        fs::read(editor.join("README")).unwrap(),
+        b"not part of either revision"
+    );
+    assert_eq!(
+        fs::read(next.join("README")).unwrap(),
+        b"line one\r\nline two\n"
+    );
+    assert_eq!(repo_head(&editor), base);
+    assert!(
+        Repository::open(&editor)
+            .unwrap()
+            .branch_context()
+            .unwrap()
+            .1
+            .is_none()
+    );
+    assert_eq!(
+        Repository::branch_path(&editor, &"main".parse().unwrap()).unwrap(),
+        next
+    );
+
+    let error = update(&next, &latest, "unchanged").unwrap_err();
+    assert!(error.to_string().contains("already based on"));
+    assert!(!latest.exists());
+    let (three, raw_three) = peer_commit(&two, "peer-three");
+    let second = update(&next, &latest, "second-link").unwrap();
+    let current = Repository::open(&latest).unwrap();
+    let new_head = current.status().unwrap().revision.unwrap();
+    assert_eq!(current.revision(new_head).unwrap().parents, [head]);
+    let origin = current.git_origin(new_head).unwrap().unwrap();
+    assert_eq!(
+        (origin.commit, origin.raw_commit),
+        (three.parse().unwrap(), raw_three)
+    );
+    assert_eq!(
+        Repository::branch_path(&editor, &"main".parse().unwrap()).unwrap(),
+        latest
+    );
+    fs::rename(&remote, dir.join("offline.git")).unwrap();
+    assert_eq!(update(&editor, &next, "first-link").unwrap(), receipt);
+    assert_eq!(update(&next, &latest, "second-link").unwrap(), second);
+
+    // The anchor survives, but it cannot substitute for a missing retained
+    // intermediate in the receipt's owning corridor.
+    db.execute_batch("DROP TRIGGER git_origins_no_delete")
+        .unwrap();
+    db.execute(
+        "DELETE FROM git_origins WHERE revision = ?1",
+        [middle.to_bytes().unwrap().as_slice()],
+    )
+    .unwrap();
+    let error = update(&editor, &next, "first-link").unwrap_err();
+    assert!(error.to_string().contains("missing retained Git origin"));
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

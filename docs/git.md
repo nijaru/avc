@@ -164,7 +164,7 @@ The default leaves your editor in the same folder and uses the same file checks 
 
 ### Fast-forward into a fresh working directory
 
-For a snapshot fast-forward, add `--to ../project-updated` to leave the old files untouched and move the updated branch to an unused directory. Linear continuation from a native commit currently runs only in the same folder. A combined `--merge --rebase` defaults to the current folder; add `--to NEW_DIR` to that `git update` command to leave the current folder's live files unchanged.
+Add `--to ../project-updated` to move the branch you’re working on to an unused directory without touching your old files. This works for both a snapshot fast-forward and a linear advance from a native-authored commit or a previously imported continuation. A combined `--merge --rebase` also accepts `--to NEW_DIR`.
 
 AVC first publishes a complete detached worktree at the unused destination. Then it moves the branch there in one database transaction if both selections, attachment, and upstream observation are still current. The old worktree stays at its previous revision, detached, with all live files unchanged. Keep the primary directory: the new worktree shares its store. Older Git history stays foreign, and nothing is sent to the remote.
 
@@ -172,7 +172,7 @@ If the command is interrupted, check `status` in both directories. The printed r
 
 ### Design gate: continue shared history
 
-When AVC has published A and a Git peer adds X and B, the same-folder update keeps native A reachable and records X and B as imported continuations. The next local commit exports with B as its sole Git parent. No Git identity is inferred from source equality, audit headers, a branch setting, or an importer cache. The old workspace attachment, the upstream observation, and the exact resulting native revision are pinned separately in the recovery plan.
+When AVC has published A and a Git peer adds X and B, updating in place or into a fresh folder keeps native A reachable and records X and B as imported continuations. The next local commit exports with B as its sole Git parent. AVC checks the exact Git projection rather than inferring identity from equal files, audit headers, a branch setting, or an importer cache. The update pins the old workspace attachment, the upstream observation, and the resulting native revision separately.
 
 An imported snapshot anchor and a continuation can both project to B while representing different native histories. AVC keeps them distinct. A portable archive verifies exact commit and source identities, then checks each continuation's Git parent against the deterministic projection of its owning native parent. Missing evidence fails closed. Restoring and exporting the archive reconstructs the represented Git commits, even in an empty object store. It does not fill older opaque Git ancestry at a zero-parent anchor. Publication still requires Git connectivity at the receiver, and distinct native parents cannot silently collapse into one Git parent.
 

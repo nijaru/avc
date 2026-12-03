@@ -148,9 +148,8 @@ impl Id {
     }
 }
 
-fn hash_payload(hasher: &mut blake3::Hasher, _kind: u8, payload: &[u8]) {
-    #[cfg(feature = "experimental-large-blobs")]
-    if _kind == BLOB_KIND && payload.len() >= 4 * 1024 * 1024 {
+fn hash_payload(hasher: &mut blake3::Hasher, kind: u8, payload: &[u8]) {
+    if kind == BLOB_KIND && payload.len() >= 4 * 1024 * 1024 {
         use rayon_core::{ThreadPool, ThreadPoolBuilder};
         use std::sync::OnceLock;
 

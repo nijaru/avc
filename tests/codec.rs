@@ -189,7 +189,6 @@ fn typed_hash_domain_and_streaming() {
     assert!(matches!(Id::hash_reader(1, 0, Broken), Err(Error::Io(_))));
 }
 
-#[cfg(feature = "experimental-large-blobs")]
 #[test]
 fn large_blob_hash_matches_the_serial_stream_at_unaligned_lengths() {
     let limit = 4 * 1024 * 1024;

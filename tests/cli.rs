@@ -220,6 +220,65 @@ fn cli_discovers_nearest_project_and_scopes_paths_from_subdirectories() {
 }
 
 #[test]
+fn saved_edit_refuses_to_discard_a_damaged_binding() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    success(root, &["--experimental", "init"]);
+    fs::write(root.join("file"), b"original live bytes").unwrap();
+    success(
+        root,
+        &[
+            "--experimental",
+            "commit",
+            "-m",
+            "base",
+            "--author",
+            "Ada",
+            "file",
+        ],
+    );
+    let repo = Repository::open(root).unwrap();
+    let before = repo.status().unwrap();
+    let db = rusqlite::Connection::open(root.join(".avc/store.sqlite")).unwrap();
+    db.execute_batch("DROP TRIGGER objects_no_update").unwrap();
+    let blob = avc::Id::hash(avc::BLOB_KIND, b"original live bytes").unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE objects SET payload = zeroblob(length) WHERE id = ?1",
+            [blob.to_bytes().unwrap().as_slice()]
+        )
+        .unwrap(),
+        1
+    );
+    let count = || {
+        db.query_row("SELECT count(*) FROM objects", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    let rows = count();
+    let result = run(
+        root,
+        &[
+            "--experimental",
+            "source",
+            "remove",
+            "file",
+            "--expected-generation",
+            &before.generation.to_string(),
+            "--request-key",
+            "discard",
+        ],
+    );
+    assert!(!result.status.success() && result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("hash mismatch"));
+    assert_eq!(count(), rows);
+    assert_eq!(repo.status().unwrap(), before);
+    assert!(repo.receipt("discard").unwrap().is_none());
+    assert_eq!(fs::read(root.join("file")).unwrap(), b"original live bytes");
+}
+
+#[test]
 fn cli_source_edit_reopen_export_and_independent_restore() {
     let project = tempfile::tempdir().unwrap();
     fs::create_dir(project.path().join(".git")).unwrap();

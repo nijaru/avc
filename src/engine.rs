@@ -426,61 +426,7 @@ impl Engine {
     }
 
     pub fn transform(&mut self, root: Id, moves: &[Relocate], edits: &[Edit]) -> Result<Id> {
-        self.root(root)?;
-        if root.kind == 4 {
-            return Err(Error::Conflict(root));
-        }
-        for action in moves {
-            validate_nonempty(&action.source)?;
-            validate_nonempty(&action.destination)?;
-            if overlaps(&action.source, &action.destination) {
-                return Err(invalid("self/ancestor relocation"));
-            }
-            if self.read(root, &action.source)? != action.expected_source
-                || action.expected_source == Entry::Absent
-                || self.read(root, &action.destination)? != action.expected_destination
-            {
-                return Err(Error::Stale);
-            }
-            if action.expected_destination != Entry::Absent && !action.overwrite {
-                return Err(invalid("explicit overwrite required"));
-            }
-            self.check_entry(&action.expected_source, &action.destination)?;
-        }
-        for (i, a) in moves.iter().enumerate() {
-            for b in &moves[..i] {
-                if overlaps(&a.source, &b.source)
-                    || overlaps(&a.destination, &b.destination)
-                    || strict_overlap(&a.source, &b.destination)
-                    || strict_overlap(&a.destination, &b.source)
-                {
-                    return Err(invalid("overlapping structural requests"));
-                }
-                // Exact sibling source/destination aliases are simultaneous swaps.
-            }
-        }
-        let mut next = root;
-        for action in moves.iter().filter(|m| !m.copy) {
-            next = self.update_path(next, &action.source, Entry::Absent)?;
-        }
-        for action in moves {
-            next = self.update_path(next, &action.destination, action.expected_source.clone())?;
-        }
-        // All leaf witnesses are against this exact post-structural view.
-        for (i, edit) in edits.iter().enumerate() {
-            validate_nonempty(&edit.path)?;
-            if edits[..i].iter().any(|e| overlaps(&e.path, &edit.path)) {
-                return Err(invalid("overlapping leaf edits"));
-            }
-            if self.read(next, &edit.path)? != edit.expected {
-                return Err(Error::Stale);
-            }
-            self.check_entry(&edit.value, &edit.path)?;
-        }
-        for edit in edits {
-            next = self.update_path(next, &edit.path, edit.value.clone())?;
-        }
-        Ok(next)
+        self.transform_bindings(root, moves, edits)
     }
 
     /// Immediate bindings only; conflict endpoints remain exact opaque values.

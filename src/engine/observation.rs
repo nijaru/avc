@@ -175,6 +175,25 @@ impl ObservationView {
         Ok(ids)
     }
 
+    pub(crate) fn relocate(
+        &mut self,
+        root: Id,
+        source: &[Vec<u8>],
+        destination: &[Vec<u8>],
+        copy: bool,
+        overwrite: bool,
+    ) -> Result<Id> {
+        let action = Relocate {
+            expected_source: self.read_binding(root, source)?,
+            expected_destination: self.read_binding(root, destination)?,
+            source: source.to_vec(),
+            destination: destination.to_vec(),
+            copy,
+            overwrite,
+        };
+        self.transform_bindings(root, &[action], &[])
+    }
+
     pub(crate) fn resolve_positive(
         &mut self,
         root: Id,

@@ -1,5 +1,5 @@
 //! Thin experimental CLI; source selection and authored history are explicit.
-use avc::engine::{Difference, Edit, Engine, Limits, MergeBudget, Relocate};
+use avc::engine::{Difference, Edit, Engine, Limits, MergeBudget};
 use avc::git::{
     ForeignChange, ForeignCommitMetadata, ForeignView, GitBinding, GitHttpsOptions, GitUpstream,
     push_foreign,
@@ -10,7 +10,7 @@ use avc::repository::{
     GitPushObservation, GitPushReceipt, GitPushRequest, GitPushResult, GitUpdateMode,
     HunkSelection, InspectedSource, RefName, RefOperation, RefReceipt, RefState, RefValue,
     Repository, RetainedReview, ReviewSource, ScopedLiveReview, Selection, SelectionReceipt,
-    SourceAt, SourceResolution, WorkspacePathState,
+    SourceAt, SourceEdit, SourceInputKind, SourceResolution, WorkspacePathState,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use avc::repository::{NativeFetchTarget, NativePublication, TlsPeer, serve_native};
@@ -3467,16 +3467,6 @@ fn rewrite_diagnostics(repo: &Repository, receipt: &SelectionReceipt) -> Result<
     }
     Ok(())
 }
-fn mutation_base(
-    repo: &Repository,
-    base: Option<Id>,
-    expected: u64,
-    key: &str,
-) -> Result<(Id, Engine)> {
-    let previous = repo.preparation_base(expected, key)?;
-    let root = base.unwrap_or(previous.root);
-    Ok((root, repo.load_root(root)?))
-}
 fn read_file_bytes(path: &Path, limit: usize) -> Result<Vec<u8>> {
     // Input is an explicitly named byte supplier, not a simultaneous workspace
     // snapshot. Read bound applies even when metadata changes or is misleading.
@@ -3490,69 +3480,34 @@ fn read_file_bytes(path: &Path, limit: usize) -> Result<Vec<u8>> {
 }
 fn source(repo: &mut Repository, command: SourceCommand) -> Result<()> {
     let receipt = match command {
-        SourceCommand::Put(args) => {
-            let (base, mut engine) =
-                mutation_base(repo, args.base, args.expected_generation, &args.request_key)?;
-            let path = source_path(Some(&args.path))?;
-            let expected = engine.read(base, &path)?;
-            let blob = engine.blob(read_file_bytes(
-                &args.file,
-                avc::repository::MAX_BLOB_BYTES,
-            )?)?;
-            let value = if args.symlink {
-                Entry::Symlink(blob)
-            } else {
-                Entry::File {
-                    blob,
-                    executable: args.executable,
-                }
-            };
-            let root = engine.edit(
-                base,
-                &[Edit {
-                    path,
-                    expected,
-                    value,
-                }],
-            )?;
-            repo.commit_source(&engine, root, args.expected_generation, &args.request_key)?
-        }
-        SourceCommand::Mkdir(args) => {
-            let (base, mut engine) =
-                mutation_base(repo, args.base, args.expected_generation, &args.request_key)?;
-            let path = source_path(Some(&args.path))?;
-            if engine.read(base, &path)? != Entry::Absent {
-                return Err("mkdir requires an absent entry".into());
-            }
-            let empty = engine.empty()?;
-            let root = engine.edit(
-                base,
-                &[Edit {
-                    path,
-                    expected: Entry::Absent,
-                    value: Entry::Directory(empty),
-                }],
-            )?;
-            repo.commit_source(&engine, root, args.expected_generation, &args.request_key)?
-        }
-        SourceCommand::Remove(args) => {
-            let (base, mut engine) =
-                mutation_base(repo, args.base, args.expected_generation, &args.request_key)?;
-            let path = source_path(Some(&args.path))?;
-            let expected = engine.read(base, &path)?;
-            if expected == Entry::Absent {
-                return Err("path is already absent".into());
-            }
-            let root = engine.edit(
-                base,
-                &[Edit {
-                    path,
-                    expected,
-                    value: Entry::Absent,
-                }],
-            )?;
-            repo.commit_source(&engine, root, args.expected_generation, &args.request_key)?
-        }
+        SourceCommand::Put(args) => repo.edit_source(
+            args.base,
+            SourceEdit::Put {
+                path: &source_path(Some(&args.path))?,
+                input: &args.file,
+                kind: if args.symlink {
+                    SourceInputKind::Symlink
+                } else {
+                    SourceInputKind::File {
+                        executable: args.executable,
+                    }
+                },
+            },
+            args.expected_generation,
+            &args.request_key,
+        )?,
+        SourceCommand::Mkdir(args) => repo.edit_source(
+            args.base,
+            SourceEdit::Mkdir(&source_path(Some(&args.path))?),
+            args.expected_generation,
+            &args.request_key,
+        )?,
+        SourceCommand::Remove(args) => repo.edit_source(
+            args.base,
+            SourceEdit::Remove(&source_path(Some(&args.path))?),
+            args.expected_generation,
+            &args.request_key,
+        )?,
         SourceCommand::Move(args) => relocate(repo, args, false)?,
         SourceCommand::Copy(args) => relocate(repo, args, true)?,
         SourceCommand::Resolve(args) => {
@@ -3608,20 +3563,17 @@ fn source(repo: &mut Repository, command: SourceCommand) -> Result<()> {
     Ok(())
 }
 fn relocate(repo: &mut Repository, args: Move, copy: bool) -> Result<SelectionReceipt> {
-    let (base, mut engine) =
-        mutation_base(repo, args.base, args.expected_generation, &args.request_key)?;
-    let source = source_path(Some(&args.source))?;
-    let destination = source_path(Some(&args.destination))?;
-    let action = Relocate {
-        expected_source: engine.read(base, &source)?,
-        expected_destination: engine.read(base, &destination)?,
-        source,
-        destination,
-        copy,
-        overwrite: args.overwrite,
-    };
-    let root = engine.transform(base, &[action], &[])?;
-    Ok(repo.commit_source(&engine, root, args.expected_generation, &args.request_key)?)
+    Ok(repo.edit_source(
+        args.base,
+        SourceEdit::Relocate {
+            source: &source_path(Some(&args.source))?,
+            destination: &source_path(Some(&args.destination))?,
+            copy,
+            overwrite: args.overwrite,
+        },
+        args.expected_generation,
+        &args.request_key,
+    )?)
 }
 const NO_GIT_DEFAULT: &str = "no Git upstream configured for this branch; run `avc --experimental git upstream use NAME` or pass --upstream";
 

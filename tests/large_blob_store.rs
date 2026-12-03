@@ -122,6 +122,49 @@ fn a_large_source_can_be_edited_and_restored_without_buffering_or_moving_unchang
     assert_eq!(selected().revision, authored.revision);
     assert_eq!(fs::read(&note).unwrap(), b"overlap\0");
     assert_eq!(cli(&project, &["show", "note"]).stdout, b"resolved\0");
+    ok(
+        &project,
+        &[
+            "source",
+            "put",
+            "saved",
+            "--file",
+            input.to_str().unwrap(),
+            "--executable",
+            "--expected-generation",
+            &selected().generation.to_string(),
+            "--request-key",
+            "large-put",
+        ],
+    );
+    ok(
+        &project,
+        &[
+            "source",
+            "move",
+            "saved",
+            "relocated",
+            "--expected-generation",
+            &selected().generation.to_string(),
+            "--request-key",
+            "large-move",
+        ],
+    );
+    assert_eq!(cli(&project, &["show", "relocated"]).stdout, b"resolved\0");
+    let tree = cli(&project, &["show"]);
+    assert!(tree.status.success(), "{:?}", tree.stderr);
+    assert!(
+        String::from_utf8(tree.stdout)
+            .unwrap()
+            .lines()
+            .any(|line| line.starts_with("relocated\tfile+x "))
+    );
+    assert_eq!(selected().revision, authored.revision);
+    assert!(!project.join("saved").exists() && !project.join("relocated").exists());
+    assert_eq!(
+        fs::metadata(project.join("asset-8")).unwrap().ino(),
+        unchanged_inode
+    );
     ok(&project, &["verify", "--storage"]);
 }
 

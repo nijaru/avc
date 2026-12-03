@@ -1711,10 +1711,9 @@ enum Admission {
     GitRebase(git_update::PreparedReplayHere),
     NativeReplay(restack::PreparedRestack),
     ShelfSave {
-        engine: Engine,
         root: Id,
         scope: [u8; 32],
-        records: Vec<(Id, Vec<u8>)>,
+        objects: StagedObjects,
     },
     GitMerge {
         parent: Id,
@@ -1723,7 +1722,6 @@ enum Admission {
 }
 
 enum MoveSource {
-    Captured(Engine),
     Affected(MoveData, Vec<Difference>),
     CheckedRows,
 }
@@ -1841,17 +1839,16 @@ fn prepare_move(
             Install::Records(records),
         ),
         Admission::ShelfSave {
-            engine,
             root,
             scope,
-            records,
+            objects,
         } => (
-            MoveSource::Captured(engine),
+            MoveSource::CheckedRows,
             None,
             None,
             None,
             Some(ShelfPlan::Save { root, scope }),
-            Install::Records(records),
+            Install::Staged(objects, None),
         ),
         // The final source is the already checked, retained observation;
         // only continuation history and its provenance may need installation.
@@ -1936,10 +1933,6 @@ fn prepare_move(
         .as_ref()
         .map_or([live_basis, to.root], |plan| plan.file_roots(live_basis));
     let (data, changes) = match source {
-        MoveSource::Captured(engine) => {
-            let (engine, changes) = delta::captured_delta(engine, before_root, after_root)?;
-            (MoveData::Owned(engine), changes)
-        }
         MoveSource::Affected(data, changes) => (data, changes),
         MoveSource::CheckedRows => {
             delta::checked_delta(&ctx.repo, [before_root, after_root], install.staged())?

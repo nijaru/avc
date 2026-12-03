@@ -144,9 +144,7 @@ fn retained_delta_keeps_only_affected_metadata_and_reads_exact_blobs() {
         let (affected, changes) = delta::checked_delta(&repo, [from, to], None).unwrap();
         assert_eq!(changes, engine.diff(from, to).unwrap());
         assert_eq!(changes.len(), 1);
-        let MoveData::Checked(rows) = &affected else {
-            panic!("retained move buffered payloads");
-        };
+        let rows = affected.records();
         assert_eq!(rows.len(), 3);
         assert!(!rows.contains_key(&shared));
         let view = affected.view(&repo.connection);
@@ -1970,9 +1968,7 @@ fn applying_a_shelf_at_its_exact_base_materializes_only_the_move() {
     let from = ctx.repo.status().unwrap();
     let prepared = shelf::prepare_shelf(&mut ctx, KEY, shelf::Request::Apply(DRAFT)).unwrap();
     assert_eq!(prepared.changes.len(), 1);
-    let MoveData::Checked(rows) = &prepared.data else {
-        panic!("exact-base move buffered payloads");
-    };
+    let rows = prepared.data.records();
     assert_eq!(rows.len(), 2);
     assert!(rows.values().all(|row| row.object().is_none()));
     assert_eq!(fs::read(seed.project.join("a")).unwrap(), b"before a");
@@ -2155,7 +2151,20 @@ fn shelved_bytes_survive_process_exit_before_and_after_a_reset() {
         fs::write(seed.project.join("a"), b"shelved a").unwrap();
         fs::write(seed.project.join("b"), b"shelved b").unwrap();
         let repo = Repository::open(&seed.project).unwrap();
+        let body = b"shelved a";
+        let blob = Id::hash(crate::BLOB_KIND, body).unwrap();
+        assert!(
+            read_object_optional(&repo.connection, blob)
+                .unwrap()
+                .is_none()
+        );
         seed.simulate_exit(point);
+        assert_eq!(
+            read_object_optional(&repo.connection, blob)
+                .unwrap()
+                .as_deref(),
+            Some(body.as_slice())
+        );
         assert_eq!(repo.status().unwrap(), seed.from);
         assert!(repo.receipt(KEY).unwrap().is_none());
         let [shelf] = Repository::list_shelves(&seed.project)

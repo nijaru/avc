@@ -57,15 +57,7 @@ impl ObservedPayloads {
         } else {
             let file = match &mut self.spill {
                 Some(file) => file,
-                slot @ None => {
-                    let scratch = std::env::temp_dir().canonicalize()?;
-                    if scratch.starts_with(directory) {
-                        return Err(invalid(
-                            "large observation needs TMPDIR outside the workspace",
-                        ));
-                    }
-                    slot.insert(RefCell::new(tempfile::tempfile_in(scratch)?))
-                }
+                slot @ None => slot.insert(RefCell::new(scratch_outside(directory)?)),
             };
             let file = file.get_mut();
             let offset = file.seek(std::io::SeekFrom::End(0))?;
@@ -94,6 +86,17 @@ impl ObservedPayloads {
             }
         })
     }
+}
+
+/// Scratch must not appear among the names the observer is attesting.
+pub(super) fn scratch_outside(directory: &Path) -> Result<File> {
+    let scratch = std::env::temp_dir().canonicalize()?;
+    if scratch.starts_with(directory) {
+        return Err(invalid(
+            "large observation needs TMPDIR outside the workspace",
+        ));
+    }
+    Ok(tempfile::tempfile_in(scratch)?)
 }
 
 #[cfg(test)]

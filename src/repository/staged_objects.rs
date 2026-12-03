@@ -33,6 +33,34 @@ impl StagedObjects {
     }
 
     pub(super) fn stage(&mut self, connection: &Connection, id: Id, payload: &[u8]) -> Result<()> {
+        self.stage_with(connection, id, payload, || Ok(tempfile::tempfile()?))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn stage_observed(
+        &mut self,
+        connection: &Connection,
+        directory: &Path,
+        id: Id,
+        payload: &[u8],
+    ) -> Result<()> {
+        self.stage_with(connection, id, payload, || {
+            observed_payloads::scratch_outside(directory)
+        })
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn retain_owning(&mut self, owning: &BTreeSet<Id>) {
+        self.index.retain(|id, _| owning.contains(id));
+    }
+
+    fn stage_with(
+        &mut self,
+        connection: &Connection,
+        id: Id,
+        payload: &[u8],
+        scratch: impl FnOnce() -> Result<File>,
+    ) -> Result<()> {
         bounded_object_length(id.kind, payload.len() as u64)?;
         if let Some(existing) = self.read(id)? {
             if existing != payload {
@@ -55,7 +83,7 @@ impl StagedObjects {
         }
         let file = match &mut self.file {
             Some(file) => file,
-            slot @ None => slot.insert(tempfile::tempfile()?),
+            slot @ None => slot.insert(scratch()?),
         };
         let offset = file.seek(SeekFrom::End(0))?;
         file.write_all(payload)?;

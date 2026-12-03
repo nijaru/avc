@@ -1,4 +1,5 @@
 use super::*;
+use crate::repository::capture::ScopedObservation;
 
 pub(in crate::repository::branch_switch) enum Request<'a> {
     Save(&'a CaptureScope),
@@ -96,15 +97,16 @@ pub(super) fn prepare_shelf(
         }
         Request::Finish(_) => unreachable!("handled before requiring an authored selection"),
         Request::Save(scope) => {
-            let mut engine = ctx.repo.load_root(from.root)?;
-            let retained: BTreeSet<_> = engine.objects().map(|(id, _)| id).collect();
-            let (observed, owning) = crate::capture::observe_verified(
-                &mut engine,
-                from.root,
-                &ctx.directory,
-                scope.paths(),
-                scope.mode(),
-            )?;
+            let mut objects = StagedObjects::default();
+            let ScopedObservation {
+                observed,
+                view,
+                owning,
+            } = ctx
+                .repo
+                .observe_changed_payloads(from.root, scope, |directory, id, bytes| {
+                    objects.stage_observed(&ctx.repo.connection, directory, id, &bytes)
+                })?;
             if observed.root == from.root {
                 use crate::capture::CaptureMode;
                 return Err(invalid(match scope.mode() {
@@ -115,12 +117,25 @@ pub(super) fn prepare_shelf(
                     _ => "no changes to shelve in the selected paths",
                 }));
             }
-            let records = prepare_shelf_objects(&ctx.repo, &engine, &retained, owning)?;
+            if owning.iter().any(|id| id.kind == crate::CONFLICT_KIND) {
+                return Err(invalid("shelf source contains unresolved conflicts"));
+            }
+            objects.retain_owning(&owning);
+            for (id, object) in view
+                .observed_metadata()
+                .filter(|(id, _)| owning.contains(id))
+            {
+                objects.stage_observed(
+                    &ctx.repo.connection,
+                    &ctx.directory,
+                    id,
+                    &encode_bounded(object)?,
+                )?;
+            }
             Admission::ShelfSave {
-                engine,
                 root: observed.root,
                 scope: scope.shelf_scope(),
-                records,
+                objects,
             }
         }
     };
@@ -221,20 +236,4 @@ fn prepare_finish(ctx: &mut Context, preparation: &str, key: &str) -> Result<Pre
         },
         Admission::CheckedShelfApply { source, files },
     )
-}
-
-fn prepare_shelf_objects(
-    repo: &Repository,
-    engine: &Engine,
-    retained: &BTreeSet<Id>,
-    owning: BTreeSet<Id>,
-) -> Result<Vec<(Id, Vec<u8>)>> {
-    if owning.iter().any(|id| id.kind == crate::CONFLICT_KIND) {
-        return Err(invalid("shelf source contains unresolved conflicts"));
-    }
-    let records = owning
-        .difference(retained)
-        .map(|&id| Ok((id, encode_bounded(engine.object(id)?)?)))
-        .collect::<Result<_>>()?;
-    repo.prepare_objects(records)
 }

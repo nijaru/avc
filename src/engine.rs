@@ -192,11 +192,6 @@ enum InstallScope {
     ExtendExact,
 }
 
-enum CheckedStart<'a> {
-    Root(Id),
-    Entry(&'a Entry),
-}
-
 impl Engine {
     pub fn new() -> Self {
         Self::default()
@@ -280,12 +275,7 @@ impl Engine {
                 }
             }
         }
-        self.install_objects(
-            objects,
-            roots.into_iter().map(CheckedStart::Root),
-            limits,
-            InstallScope::Import,
-        )
+        self.install_objects(objects, roots, limits, InstallScope::Import)
     }
 
     /// Check the context and exact membership of a decoded owning graph.
@@ -295,34 +285,8 @@ impl Engine {
         limits: Limits,
     ) -> Result<Self> {
         let mut engine = Self::new();
-        engine.install_objects(
-            objects,
-            roots.into_iter().map(CheckedStart::Root),
-            limits,
-            InstallScope::Exact,
-        )?;
+        engine.install_objects(objects, roots, limits, InstallScope::Exact)?;
         Ok(engine)
-    }
-
-    /// Materialize the exact owning closure of changed entries, not their
-    /// surrounding source roots. Each directory still needs rooted bounds.
-    pub(crate) fn from_decoded_entries<'a>(
-        objects: BTreeMap<Id, DecodedObject>,
-        entries: impl IntoIterator<Item = &'a Entry>,
-        limits: Limits,
-    ) -> Result<Self> {
-        let mut engine = Self::new();
-        engine.install_objects(
-            objects,
-            entries.into_iter().map(CheckedStart::Entry),
-            limits,
-            InstallScope::Exact,
-        )?;
-        Ok(engine)
-    }
-
-    pub(crate) fn into_decoded_objects(self) -> BTreeMap<Id, DecodedObject> {
-        self.objects
     }
 
     /// Independently qualify the next root under the same limits, reusing
@@ -333,18 +297,13 @@ impl Engine {
         root: Id,
         limits: Limits,
     ) -> Result<()> {
-        self.install_objects(
-            objects,
-            [CheckedStart::Root(root)],
-            limits,
-            InstallScope::ExtendExact,
-        )
+        self.install_objects(objects, [root], limits, InstallScope::ExtendExact)
     }
 
-    fn install_objects<'a>(
+    fn install_objects(
         &mut self,
         objects: BTreeMap<Id, DecodedObject>,
-        starts: impl IntoIterator<Item = CheckedStart<'a>>,
+        roots: impl IntoIterator<Item = Id>,
         limits: Limits,
         scope: InstallScope,
     ) -> Result<()> {
@@ -361,15 +320,8 @@ impl Engine {
             }
             bounds.check(decoded.bytes)
         });
-        for start in starts {
-            match start {
-                CheckedStart::Root(root) => verifier.verify(root)?,
-                CheckedStart::Entry(entry) => {
-                    if let Some(child) = verifier.entry_source(entry)? {
-                        verifier.source(child, 0)?;
-                    }
-                }
-            }
+        for root in roots {
+            verifier.verify(root)?;
         }
         let surplus = match scope {
             InstallScope::Import => false,

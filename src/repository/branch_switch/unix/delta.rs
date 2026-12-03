@@ -1,16 +1,15 @@
 use super::*;
-use crate::engine::{CheckedSources, DecodedObject, GraphRecord, diff_verified_maps};
+use crate::engine::{CheckedSources, GraphRecord, diff_verified_maps};
 #[cfg(test)]
-use crate::engine::{MergeBudget, merge_graph_records};
+use crate::engine::{DecodedObject, MergeBudget, merge_graph_records};
 #[cfg(test)]
 use crate::repository::source_inventory::source_inventory;
 pub(super) use crate::repository::source_merge::{ComposedSource, compose_source};
 use crate::repository::{retained_materialize::overlay_record, source_inventory::verify_sources};
 use std::borrow::Borrow;
 
-pub(super) enum MoveData {
-    Owned(Engine),
-    Checked(BTreeMap<Id, GraphRecord<Object>>),
+pub(super) struct MoveData {
+    rows: BTreeMap<Id, GraphRecord<Object>>,
 }
 
 pub(super) struct MoveView<'a> {
@@ -20,6 +19,11 @@ pub(super) struct MoveView<'a> {
 }
 
 impl MoveData {
+    #[cfg(test)]
+    pub(super) fn records(&self) -> &BTreeMap<Id, GraphRecord<Object>> {
+        &self.rows
+    }
+
     pub(super) fn view<'a>(&'a self, connection: &'a Connection) -> MoveView<'a> {
         self.preparation_view(connection, None)
     }
@@ -39,24 +43,22 @@ impl MoveData {
 
 impl RestoreSource for MoveView<'_> {
     fn metadata(&self, id: Id) -> crate::materialize::Result<&Object> {
-        match self.data {
-            MoveData::Owned(engine) => engine.metadata(id),
-            MoveData::Checked(rows) => rows
-                .get(&id)
-                .and_then(GraphRecord::object)
-                .ok_or_else(|| crate::Error::NeedObjects(id).into()),
-        }
+        self.data
+            .rows
+            .get(&id)
+            .and_then(GraphRecord::object)
+            .ok_or_else(|| crate::Error::NeedObjects(id).into())
     }
 
     fn blob_len(&self, id: Id) -> crate::materialize::Result<usize> {
-        match self.data {
-            MoveData::Owned(engine) => engine.blob_len(id),
-            MoveData::Checked(rows) if id.kind == crate::BLOB_KIND => rows
-                .get(&id)
-                .map(GraphRecord::encoded_len)
-                .ok_or_else(|| crate::Error::NeedObjects(id).into()),
-            _ => Err(crate::Error::Invalid("expected source blob".to_owned()).into()),
+        if id.kind != crate::BLOB_KIND {
+            return Err(crate::Error::Invalid("expected source blob".to_owned()).into());
         }
+        self.data
+            .rows
+            .get(&id)
+            .map(GraphRecord::encoded_len)
+            .ok_or_else(|| crate::Error::NeedObjects(id).into())
     }
 
     fn with_blob<T>(
@@ -64,9 +66,6 @@ impl RestoreSource for MoveView<'_> {
         id: Id,
         use_blob: impl FnOnce(&[u8]) -> crate::materialize::Result<T>,
     ) -> crate::materialize::Result<T> {
-        if let MoveData::Owned(engine) = self.data {
-            return engine.with_blob(id, use_blob);
-        }
         let len = self.blob_len(id)?;
         // Preparation, lease acquisition and completion are separate. Do not
         // rely on a read snapshot spanning them: authenticate the current row
@@ -157,7 +156,7 @@ fn affected_delta(
             Ok((length, refs))
         },
     )?;
-    let data = MoveData::Checked(affected);
+    let data = MoveData { rows: affected };
     check_changes(&data.view(&repo.connection), &mut changes)?;
     Ok((data, changes))
 }
@@ -239,34 +238,6 @@ pub(super) fn finish_retained_move<const N: usize>(
     })
 }
 
-/// A shelf save has a checked base and an observed candidate in memory, but
-/// no durable rows for new objects yet. Use the same workspace bounds as
-/// resume, transferring the checked affected records without another copy.
-pub(super) fn captured_delta(
-    engine: Engine,
-    before: Id,
-    after: Id,
-) -> Result<(Engine, Vec<Difference>)> {
-    let changes = verified_diff([before, after], |id| {
-        engine
-            .admitted_object(id)
-            .map(GraphRecord::from)
-            .ok_or(Error::MissingObject(id))
-    })?;
-    let mut objects = engine.into_decoded_objects();
-    materialize(changes, |id| {
-        objects.remove(&id).ok_or(Error::MissingObject(id))
-    })
-}
-
-fn verified_diff<T: Borrow<Object>>(
-    [before, after]: [Id; 2],
-    read: impl FnMut(Id) -> Result<GraphRecord<T>>,
-) -> Result<Vec<Difference>> {
-    let checked = verify_sources([before, after], limits(), read)?;
-    diff_inventory(before, after, checked.records())
-}
-
 fn diff_inventory<T: Borrow<Object>>(
     before: Id,
     after: Id,
@@ -291,27 +262,6 @@ fn affected_entries(changes: &[Difference]) -> impl Iterator<Item = &Entry> {
     changes
         .iter()
         .flat_map(|change| [&change.before, &change.after])
-}
-
-fn materialize(
-    mut changes: Vec<Difference>,
-    mut read: impl FnMut(Id) -> Result<DecodedObject>,
-) -> Result<(Engine, Vec<Difference>)> {
-    let entries = || affected_entries(&changes);
-    if entries().any(|entry| matches!(entry, Entry::Conflict(_))) {
-        return Err(invalid("branch switch cannot move unresolved source"));
-    }
-    let affected = gather_closure(
-        entries().filter_map(entry_ref),
-        |id| {
-            let row = read(id)?;
-            Ok((row.encoded_len(), row))
-        },
-        |_, row| Ok(owning_refs(row.object())),
-    )?;
-    let engine = Engine::from_decoded_entries(affected, entries(), limits())?;
-    check_changes(&engine, &mut changes)?;
-    Ok((engine, changes))
 }
 
 #[cfg(test)]
@@ -400,9 +350,7 @@ mod tests {
         let prepared = composed.for_move(&repo).unwrap();
         assert_eq!(prepared.root, expected.root);
         assert_eq!(prepared.changes, engine.diff(left, expected.root).unwrap());
-        let MoveData::Checked(affected) = prepared.data else {
-            panic!("composed move buffered payloads");
-        };
+        let affected = prepared.data.records();
         assert_eq!(
             affected.keys().copied().collect::<BTreeSet<_>>(),
             BTreeSet::from([a, new_a])
@@ -507,9 +455,7 @@ mod tests {
         assert_eq!(files.basis, basis);
         assert_eq!(files.root, root);
         assert_eq!(files.changes, engine.diff(basis, root).unwrap());
-        let MoveData::Checked(affected) = files.data else {
-            panic!("resolution move buffered payloads");
-        };
+        let affected = files.data.records();
         assert_eq!(
             affected.keys().copied().collect::<BTreeSet<_>>(),
             BTreeSet::from([authored, resolved])
@@ -702,28 +648,19 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("verification bindings"), "{err}");
 
-        // Admission sees captured records not yet in the store. The same
-        // owning budgets apply to that view as to recovery's stored rows.
-        let admitted = verify_sources([after, before], bounds, |id| {
-            engine
-                .admitted_object(id)
-                .map(GraphRecord::from)
-                .ok_or(Error::MissingObject(id))
-        })
-        .unwrap();
-        assert!(admitted.records().keys().eq(rows.keys()));
-        let (captured, save) = captured_delta(engine, after, before).unwrap();
         let (retained, resumed) = checked_delta(&repo, [after, before], None).unwrap();
-        assert_eq!(save, resumed);
-        assert_eq!(captured.object_count(), 2);
+        assert_eq!(resumed, engine.diff(after, before).unwrap());
+        assert_eq!(
+            retained.records().keys().copied().collect::<BTreeSet<_>>(),
+            BTreeSet::from([old, new])
+        );
         let view = retained.view(&repo.connection);
-        for (id, object) in captured.objects() {
-            let Object::Blob(expected) = object else {
-                panic!("fixture should move only files");
-            };
+        for id in [old, new] {
             view.with_blob(id, |bytes| {
-                assert_eq!(bytes, expected);
-                Ok(())
+                engine.with_blob(id, |expected| {
+                    assert_eq!(bytes, expected);
+                    Ok(())
+                })
             })
             .unwrap();
         }

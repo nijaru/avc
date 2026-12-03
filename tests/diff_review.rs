@@ -264,6 +264,68 @@ fn named_live_review_matches_the_same_retained_comparison() {
 }
 
 #[test]
+fn live_review_spills_large_edits_without_changing_workspace_or_observed_bytes() {
+    let fixture = tempfile::tempdir().unwrap();
+    let project = fixture.path().join("project");
+    let scratch = fixture.path().join("scratch");
+    fs::create_dir(&project).unwrap();
+    fs::create_dir(&scratch).unwrap();
+    let mut repo = Repository::init(&project).unwrap();
+    for name in ["asset", "alias", "text"] {
+        fs::write(project.join(name), b"old\n").unwrap();
+    }
+    let scope = CaptureScope::recursive(&project, vec![vec![]]).unwrap();
+    let base = repo.capture(&scope, 0, "base").unwrap().after;
+    let bytes = vec![0; 9 * 1024 * 1024];
+    let id = Object::Blob(bytes.clone()).id().unwrap();
+    for name in ["asset", "alias"] {
+        fs::write(project.join(name), &bytes).unwrap();
+    }
+    fs::write(project.join("text"), b"new\n").unwrap();
+    let directory_mtime = fs::metadata(&project).unwrap().modified().unwrap();
+    let output = ok(cli(&project)
+        .env("TMPDIR", &scratch)
+        .arg("diff")
+        .output()
+        .unwrap());
+    assert_eq!(
+        output.matches("exceeds the text review size limit").count(),
+        2
+    );
+    assert!(output.contains("-old\n+new\n"));
+    assert_eq!(fs::read_dir(scratch).unwrap().count(), 0);
+
+    let inside = cli(&project)
+        .env("TMPDIR", &project)
+        .arg("diff")
+        .output()
+        .unwrap();
+    assert!(!inside.status.success());
+    assert!(inside.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&inside.stderr).contains("TMPDIR outside the workspace"));
+    assert_eq!(
+        fs::metadata(&project).unwrap().modified().unwrap(),
+        directory_mtime
+    );
+    assert_eq!(repo.status().unwrap(), base);
+
+    let (review, changes) = ScopedLiveReview::tracked(&project).unwrap();
+    assert_eq!(changes.len(), 3);
+    fs::write(project.join("asset"), b"later edit\n").unwrap();
+    assert_eq!(review.file_len(id).unwrap(), bytes.len());
+    assert_eq!(review.file_bytes(id).unwrap(), bytes);
+    fs::write(project.join("asset"), &bytes).unwrap();
+    let after = repo
+        .capture(&scope, base.generation, "changed")
+        .unwrap()
+        .after;
+    assert_eq!(
+        output,
+        ok(diff(&project, base.root, after.root, &["--text"]))
+    );
+}
+
+#[test]
 fn whole_live_review_preserves_tracked_and_explicit_root_scopes() {
     let temp = tempfile::tempdir().unwrap();
     let project = temp.path();

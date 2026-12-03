@@ -248,8 +248,7 @@ struct PreparedObservation {
 pub(super) struct ScopedObservation {
     pub observed: Observation,
     pub view: ObservationView,
-    pub bodies: BTreeMap<Id, Vec<u8>>,
-    owning: BTreeSet<Id>,
+    pub owning: BTreeSet<Id>,
 }
 
 fn check_observation(
@@ -274,15 +273,16 @@ fn check_observation(
     Ok(())
 }
 
-/// Keep the checked base's metadata and only the new file bodies observed
-/// in a named scope. Never create scratch files in or around the live scan.
-struct CaptureTree<'a> {
+/// Keep the checked base's metadata. Send new bodies to the caller only
+/// after the guarded read; the observer never reopens a path for its payload.
+struct CaptureTree<'a, F> {
     view: ObservationView,
-    bodies: BTreeMap<Id, Vec<u8>>,
+    record: F,
     connection: &'a Connection,
+    directory: &'a Path,
 }
 
-impl ObservationTree for CaptureTree<'_> {
+impl<F: FnMut(&Path, Id, Vec<u8>) -> Result<()>> ObservationTree for CaptureTree<'_, F> {
     type BlobError = Error;
 
     fn read(&self, root: Id, path: &[Vec<u8>]) -> crate::Result<Entry> {
@@ -321,16 +321,7 @@ impl ObservationTree for CaptureTree<'_> {
             })?
             .ok_or(Error::MissingObject(id))?;
         } else {
-            use std::collections::btree_map::Entry;
-            match self.bodies.entry(id) {
-                Entry::Occupied(prior) if prior.get() != &bytes => {
-                    return Err(invalid("object collision"));
-                }
-                Entry::Occupied(_) => {}
-                Entry::Vacant(slot) => {
-                    slot.insert(bytes);
-                }
-            }
+            (self.record)(self.directory, id, bytes)?;
         }
         Ok(id)
     }
@@ -711,13 +702,26 @@ impl Repository {
         scope: &CaptureScope,
         committing: bool,
     ) -> Result<PreparedObservation> {
+        let mut bodies = BTreeMap::new();
         let ScopedObservation {
             observed,
             view,
-            mut bodies,
             owning,
-        } = self.observe_changed_payloads(base, scope)?;
+        } = self.observe_changed_payloads(base, scope, |_, id, bytes| {
+            use std::collections::btree_map::Entry;
+            match bodies.entry(id) {
+                Entry::Occupied(prior) if prior.get() != &bytes => {
+                    return Err(invalid("object collision"));
+                }
+                Entry::Occupied(_) => {}
+                Entry::Vacant(slot) => {
+                    slot.insert(bytes);
+                }
+            }
+            Ok(())
+        })?;
         check_observation(base, &observed, &owning, committing)?;
+        bodies.retain(|id, _| owning.contains(id));
         for (id, object) in view.observed_metadata() {
             if owning.contains(&id) {
                 bodies.insert(id, encode_bounded(object)?);
@@ -733,14 +737,17 @@ impl Repository {
         &self,
         base: Id,
         scope: &CaptureScope,
+        record: impl FnMut(&Path, Id, Vec<u8>) -> Result<()>,
     ) -> Result<ScopedObservation> {
-        let mut tree = CaptureTree {
-            view: self.inspect_sources([base], limits())?.for_capture(),
-            bodies: BTreeMap::new(),
-            connection: &self.connection,
-        };
+        let view = self.inspect_sources([base], limits())?.for_capture();
         // Only the explicitly trusted root may pass through canonicalize.
         let directory = scope.directory().canonicalize()?;
+        let mut tree = CaptureTree {
+            view,
+            record,
+            connection: &self.connection,
+            directory: &directory,
+        };
         let (observed, _) = crate::capture::observe_tree(
             &mut tree,
             base,
@@ -750,11 +757,9 @@ impl Repository {
             false,
         )?;
         let owning = tree.view.verify_candidate(observed.root)?;
-        tree.bodies.retain(|id, _| owning.contains(id));
         Ok(ScopedObservation {
             observed,
             view: tree.view,
-            bodies: tree.bodies,
             owning,
         })
     }

@@ -501,7 +501,7 @@ A fork verifies the complete transferred history and materializes the exact sour
 
 On Linux and macOS, choose an unused path outside the source project under an existing trusted local parent. AVC prepares the files and database together and publishes them by a single no-replace directory rename. Existing paths, including symlinks and empty directories, are refused. Conflicts, damaged history and top-level administration bindings (`.avc` or `.git`) refuse without publishing. If interrupted, the destination is either absent or a complete project with an uncertain acknowledgement. Check its exact selection with `status` and verify the expected root before using it; a retry never replaces it. A leftover private `.avc-fork-*` directory can be removed after confirming the command is no longer running. This is not a linked workspace or power-loss qualification.
 
-To move the capture between machines, use `export --history --capture KEY`, then initialize a fresh store, `import --history` and `restore` separately. That sequence has the usual export, import and restore failure boundaries.
+A local fork copies verified records into a fresh store of the same schema, without a temporary history archive. A disposable [large-blob build](storage.md#fresh-store-large-blob-experiment) forked nine revisions containing 288 MiB of distinct blob payloads and verified all nine in the new store. To move the capture between machines, use `export --history --capture KEY`, then initialize a fresh store, `import --history` and `restore` separately. The portable stream limits still apply. That sequence has the usual export, import and restore failure boundaries.
 
 ### Return a finished native revision
 

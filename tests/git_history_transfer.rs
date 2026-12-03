@@ -596,6 +596,20 @@ fn damaged_origin_custody_never_becomes_native_root_or_writes_outputs() {
         let history = fresh.path().join("must-not-create.avc");
         assert!(repo.export_history_file(&history).is_err(), "{damage}");
         assert!(!history.exists());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let fork = f.temp.path().join("must-not-fork");
+            assert!(
+                Repository::fork_to(
+                    fresh.path(),
+                    avc::repository::ForkPoint::Revision(f.anchor),
+                    &fork
+                )
+                .is_err(),
+                "{damage}"
+            );
+            assert!(!fork.exists());
+        }
         let target = bare(fresh.path(), "target.git");
         assert!(repo.export_git(&target, f.anchor).is_err(), "{damage}");
         assert!(objects(&target).is_empty());
@@ -1534,6 +1548,38 @@ fn origin_history_transfers_offline_and_exits_exactly_to_git_beyond_the_buffer_l
     assert!(text(refused.stderr).contains("hash mismatch"));
     assert_eq!(objects(&target), target_before);
     assert_eq!(repo.status().unwrap(), before);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn local_fork_preserves_git_origin_history_and_its_exact_portable_form() {
+    let f = Fixture::new();
+    let child = f.temp.path().join("fork");
+    let before = f.repo.status().unwrap();
+    Repository::fork_to(
+        &f.native,
+        avc::repository::ForkPoint::Revision(f.head),
+        &child,
+    )
+    .unwrap();
+    let forked = Repository::open(&child).unwrap();
+    assert_eq!(
+        forked.git_origins(f.head).unwrap(),
+        f.repo.git_origins(f.head).unwrap()
+    );
+    let root = f.repo.revision(f.head).unwrap().root;
+    assert_ne!(root, before.root, "fixture also has a saved edit");
+    let mut wire = Vec::new();
+    forked.export_history(&mut wire).unwrap();
+    assert!(
+        wire == literal(
+            root,
+            Some(f.head),
+            &origin_records(&f.repo, root, Some(f.head)),
+            Some(&[fixture_claim(&f)]),
+        )
+    );
+    assert_eq!(f.repo.status().unwrap(), before);
 }
 
 #[test]

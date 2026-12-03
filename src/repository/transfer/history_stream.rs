@@ -17,15 +17,67 @@ fn verify_graph(
     revision: Option<Id>,
     load: impl FnMut(Id) -> Result<DecodedObject>,
 ) -> Result<BTreeSet<Id>> {
+    verify_history(root, revision, MAX_OBJECT_BYTES, load)
+}
+
+fn verify_history(
+    root: Id,
+    revision: Option<Id>,
+    max_object_bytes: usize,
+    load: impl FnMut(Id) -> Result<DecodedObject>,
+) -> Result<BTreeSet<Id>> {
     verify_decoded(
         revision.into_iter().chain([root]),
         Limits {
             bytes: usize::MAX,
             ..limits()
         },
-        MAX_OBJECT_BYTES,
+        max_object_bytes,
         load,
     )
+}
+
+/// Complete owning history and origin evidence, independent of how the
+/// verified records will be copied. Portable callers still use the wire cap.
+pub(super) struct CheckedHistory {
+    pub(super) ids: BTreeSet<Id>,
+    pub(super) claims: BTreeMap<Id, (GitOid, [u8; 32])>,
+}
+
+pub(super) fn check_history(
+    repo: &Repository,
+    selection: Selection,
+    max_object_bytes: usize,
+) -> Result<CheckedHistory> {
+    repo.ensure_idle()?;
+    let Selection { root, revision, .. } = selection;
+    check_roots(root, revision)?;
+    let mut row = repo
+        .connection
+        .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
+    let mut load = |id| {
+        query_payload(&mut row, id, |raw| Ok(DecodedObject::decode(id, raw)?))?
+            .ok_or(Error::MissingObject(id))
+    };
+    let mut origin_ids = BTreeSet::new();
+    let ids = verify_history(root, revision, max_object_bytes, |id| {
+        let record = load(id)?;
+        if matches!(record.object(), Object::Revision(r) if r.git_origin.is_some()) {
+            origin_ids.insert(id);
+        }
+        Ok(record)
+    })?;
+    let scope = if revision.is_some() {
+        OriginScope::load(&repo.connection)?
+    } else {
+        None
+    };
+    let claims = origins::qualify(
+        &origin_ids,
+        |id| Ok(load(id)?.into_object()),
+        |id, value| origins::decoded(&repo.connection, id, value, scope.as_ref()),
+    )?;
+    Ok(CheckedHistory { ids, claims })
 }
 
 pub(super) struct Export {
@@ -71,37 +123,10 @@ impl Export {
     // Rows are immutable and never deleted by AVC. Re-read the exact IDs in
     // sorted order for output, without holding a SQLite snapshot across I/O.
     pub(super) fn prepare(repo: &Repository, selection: Selection) -> Result<Self> {
-        repo.ensure_idle()?;
-        let Selection { root, revision, .. } = selection;
-        check_roots(root, revision)?;
-        let mut row = repo
-            .connection
-            .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
-        let mut load = |id| {
-            query_payload(&mut row, id, |raw| Ok(DecodedObject::decode(id, raw)?))?
-                .ok_or(Error::MissingObject(id))
-        };
-        let mut origin_ids = BTreeSet::new();
-        let ids = verify_graph(root, revision, |id| {
-            let record = load(id)?;
-            if matches!(record.object(), Object::Revision(r) if r.git_origin.is_some()) {
-                origin_ids.insert(id);
-            }
-            Ok(record)
-        })?;
-        let scope = if revision.is_some() {
-            OriginScope::load(&repo.connection)?
-        } else {
-            None
-        };
-        let claims = origins::qualify(
-            &origin_ids,
-            |id| Ok(load(id)?.into_object()),
-            |id, value| origins::decoded(&repo.connection, id, value, scope.as_ref()),
-        )?;
+        let CheckedHistory { ids, claims } = check_history(repo, selection, MAX_OBJECT_BYTES)?;
         Ok(Self {
-            root,
-            revision,
+            root: selection.root,
+            revision: selection.revision,
             ids,
             claims,
         })

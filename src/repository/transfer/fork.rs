@@ -56,12 +56,79 @@ fn publish(source: &Path, point: ForkPoint<'_>, destination: &Path) -> Result<Se
             (repo, selected)
         }
     };
-    let export = history_stream::Export::prepare(&source, selected)?;
-    let mut archive = tempfile::tempfile()?;
-    export.write(&source, &mut archive)?;
-    std::io::Seek::rewind(&mut archive)?;
-    drop(source);
+    let checked = history_stream::check_history(&source, selected, MAX_BLOB_BYTES)?;
+    let scope = OriginScope::from_claims(
+        checked
+            .claims
+            .iter()
+            .map(|(&id, &(commit, digest))| (id, commit, digest)),
+    )?;
     project.publish(".avc-fork-", |repo| {
-        Ok(repo.import_history(archive, "fork")?.after)
+        let mutation = Mutation::ImportHistory {
+            root: selected.root,
+            revision: selected.revision,
+            scope: &scope,
+        };
+        Ok(repo
+            .publish_with(0, "fork", mutation, |tx| {
+                copy_checked_history(&source.connection, tx, checked)
+            })?
+            .after)
     })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn copy_checked_history(
+    source: &Connection,
+    destination: &Connection,
+    checked: history_stream::CheckedHistory,
+) -> Result<()> {
+    // The destination is a private, freshly initialized store, not an
+    // existing recipient. Reauthenticate the immutable source rows as we
+    // copy them, and require exact equality for any preexisting row (the
+    // empty map). No portable stream or whole-history payload buffer is used.
+    let mut read = source.prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
+    let mut existing = destination.prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
+    let mut insert = destination.prepare("INSERT INTO objects VALUES (?1, ?2, ?3)")?;
+    for id in checked.ids {
+        query_payload(&mut read, id, |payload| {
+            if Id::hash(id.kind, payload)? != id {
+                return Err(invalid("object hash mismatch"));
+            }
+            if query_payload(&mut existing, id, |retained| {
+                if payload != retained {
+                    return Err(invalid("object collision"));
+                }
+                Ok(())
+            })?
+            .is_none()
+            {
+                insert.execute(params![
+                    id.to_bytes()?.as_slice(),
+                    payload.len() as i64,
+                    payload
+                ])?;
+            }
+            Ok(())
+        })?
+        .ok_or(Error::MissingObject(id))?;
+    }
+    for (id, (commit, digest)) in checked.claims {
+        let revision = history::read_revision(source, id)?;
+        let record = origins::decoded(source, id, &revision, None)?;
+        if record.oid != commit || *blake3::hash(&record.raw).as_bytes() != digest {
+            return Err(invalid("Git origin changed after verification"));
+        }
+        git_bridge::insert_origin(
+            destination,
+            &GitOrigin {
+                revision: id,
+                commit,
+                tree: record.tree,
+                parents: record.parents,
+                raw_commit: record.raw,
+            },
+        )?;
+    }
+    Ok(())
 }

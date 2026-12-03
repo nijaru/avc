@@ -59,6 +59,23 @@ fn large_local_blob_has_exact_identity_and_does_not_enter_legacy_streams() {
     ok(&project, &["verify", "--storage"]);
     let before = cli(&project, &["status", "--no-worktree"]);
     assert!(before.status.success());
+    let revision: Vec<u8> = db
+        .query_row("SELECT revision FROM selection", [], |row| row.get(0))
+        .unwrap();
+    let fork = temp.path().join("fork");
+    ok(
+        &project,
+        &[
+            "history",
+            "fork",
+            "--revision",
+            &Id::from_bytes(&revision).unwrap().to_string(),
+            "--to",
+            fork.to_str().unwrap(),
+        ],
+    );
+    assert!(fs::read(fork.join("asset")).unwrap() == blob);
+    ok(&fork, &["verify", "--storage"]);
     for args in [
         vec!["export", "--output", "source.avc"],
         vec!["export", "--history", "--output", "history.avc"],

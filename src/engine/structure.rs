@@ -55,6 +55,18 @@ pub(super) trait Structure {
         Ok(entry)
     }
 
+    fn diff_binding(&self, before: Id, after: Id, path: &[Vec<u8>]) -> Result<Vec<Difference>> {
+        let mut output = Vec::new();
+        MapDiff(|id| self.node(id)).diff_entry(
+            self.read_binding(before, path)?,
+            self.read_binding(after, path)?,
+            path,
+            &mut output,
+            1_000_000,
+        )?;
+        Ok(output)
+    }
+
     /// Immediate bindings only; conflict endpoints remain exact opaque values.
     fn list_bindings(&self, root: Id, path: &[Vec<u8>]) -> Result<Vec<(Vec<u8>, Entry)>> {
         let entry = self.read_binding(root, path)?;

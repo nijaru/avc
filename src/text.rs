@@ -125,6 +125,44 @@ impl Review {
             .map_err(review_error)
     }
 
+    /// Read immutable file bodies only after charging their declared lengths.
+    /// Preserve the eager comparison's order of refusals, including rejecting
+    /// a binary left input before reading the right. Read failures are not
+    /// omissions. Repeated bindings cannot bypass the shared work budget.
+    pub fn compare_lazy<B: AsRef<[u8]>, E>(
+        &mut self,
+        before: (usize, impl FnOnce() -> Result<B, E>),
+        after: (usize, impl FnOnce() -> Result<B, E>),
+    ) -> Result<Limited<String>, E> {
+        let compare = || -> Result<String, ReviewFailure<E>> {
+            self.check_output()?;
+            let before = self.load_input(before)?;
+            let before = before.as_ref();
+            let left = review_lines_charged(before, &mut self.work)?;
+            let after = self.load_input(after)?;
+            let after = after.as_ref();
+            let right = review_lines_charged(after, &mut self.work)?;
+            Ok(self.render(&left, &right, after, false)?)
+        };
+        match compare() {
+            Ok(text) => Ok(Ok(text)),
+            Err(ReviewFailure::Omitted(reason)) => Ok(Err(review_error(reason))),
+            Err(ReviewFailure::Read(error)) => Err(error),
+        }
+    }
+
+    fn load_input<B: AsRef<[u8]>, E>(
+        &mut self,
+        (size, load): (usize, impl FnOnce() -> Result<B, E>),
+    ) -> Result<B, ReviewFailure<E>> {
+        charge_review_bytes(size, &mut self.work)?;
+        let bytes = load().map_err(ReviewFailure::Read)?;
+        if bytes.as_ref().len() != size {
+            return Err("text review input length changed".into());
+        }
+        Ok(bytes)
+    }
+
     /// Use per-file, one-based numbers for the exact hunks used by selection.
     pub fn compare_hunks(&mut self, before: &[u8], after: &[u8]) -> Limited<String> {
         self.compare_inner(before, after, true)
@@ -132,12 +170,27 @@ impl Review {
     }
 
     fn compare_inner(&mut self, before: &[u8], after: &[u8], numbered: bool) -> Limited<String> {
+        self.check_output()?;
+        let left = review_lines(before, &mut self.work)?;
+        let right = review_lines(after, &mut self.work)?;
+        self.render(&left, &right, after, numbered)
+    }
+
+    fn check_output(&self) -> Limited<()> {
         if self.remaining == 0 {
             return Err("text review output limit");
         }
-        let left = review_lines(before, &mut self.work)?;
-        let right = review_lines(after, &mut self.work)?;
-        let hunks = diff(&left, &right, after, &mut self.work)?;
+        Ok(())
+    }
+
+    fn render(
+        &mut self,
+        left: &[Line<'_>],
+        right: &[Line<'_>],
+        after: &[u8],
+        numbered: bool,
+    ) -> Limited<String> {
+        let hunks = diff(left, right, after, &mut self.work)?;
         let mut output = ReviewOutput {
             text: String::new(),
             remaining: &mut self.remaining,
@@ -145,7 +198,7 @@ impl Review {
         let (mut i, mut j) = (0, 0);
         for (index, hunk) in hunks.into_iter().enumerate() {
             let new_start = j + (hunk.start - i);
-            let new_end_offset = offset(&right, new_start, after.len()) + hunk.replacement.len();
+            let new_end_offset = offset(right, new_start, after.len()) + hunk.replacement.len();
             let new_end = new_start
                 + right[new_start..]
                     .iter()
@@ -169,11 +222,30 @@ impl Review {
     }
 }
 
-fn review_lines<'a>(bytes: &'a [u8], work: &mut Work) -> Limited<Vec<Line<'a>>> {
-    if bytes.len() > TEXT_LIMIT {
+enum ReviewFailure<E> {
+    Omitted(&'static str),
+    Read(E),
+}
+
+impl<E> From<&'static str> for ReviewFailure<E> {
+    fn from(reason: &'static str) -> Self {
+        Self::Omitted(reason)
+    }
+}
+
+fn charge_review_bytes(size: usize, work: &mut Work) -> Limited<()> {
+    if size > TEXT_LIMIT {
         return Err("file exceeds the text review size limit");
     }
-    work.take(1 + 2 * bytes.len().div_ceil(64))?;
+    work.take(1 + 2 * size.div_ceil(64))
+}
+
+fn review_lines<'a>(bytes: &'a [u8], work: &mut Work) -> Limited<Vec<Line<'a>>> {
+    charge_review_bytes(bytes.len(), work)?;
+    review_lines_charged(bytes, work)
+}
+
+fn review_lines_charged<'a>(bytes: &'a [u8], work: &mut Work) -> Limited<Vec<Line<'a>>> {
     if bytes.contains(&0) || std::str::from_utf8(bytes).is_err() {
         return Err("binary or non-UTF-8 content");
     }
@@ -750,6 +822,57 @@ fn merge_text(base: &[u8], left: &[u8], right: &[u8], budget: Budget) -> Limited
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lazy_review_matches_eager_budget_and_loads_only_eligible_inputs() {
+        let cases: &[(&[u8], &[u8])] = &[
+            (b"one\ntwo\n", b"one\nthree\r\n"),
+            (b"binary\0", b"text\n"),
+            (b"text\n", b"binary\0"),
+            (b"", b"no ending"),
+        ];
+        for remaining in [0, 64, 1024] {
+            for work in [0, 4, 30, 4096] {
+                let setup = || Review {
+                    work: Work(work),
+                    remaining,
+                };
+                let mut eager = setup();
+                let mut lazy = setup();
+                for &(left, right) in cases {
+                    let observed = lazy
+                        .compare_lazy(
+                            (left.len(), || Ok::<_, ()>(left)),
+                            (right.len(), || Ok(right)),
+                        )
+                        .unwrap();
+                    assert_eq!(observed, eager.compare(left, right));
+                    assert_eq!(lazy.work.0, eager.work.0);
+                    assert_eq!(lazy.remaining, eager.remaining);
+                }
+            }
+        }
+        let never = || -> Result<&'static [u8], &'static str> { panic!("unexpected read") };
+        let binary = &b"\0"[..];
+        let mut review = Review::default();
+        assert_eq!(
+            review.compare_lazy((1, || Ok(binary)), (TEXT_LIMIT + 1, never)),
+            Ok(Err("binary or non-UTF-8 content"))
+        );
+        assert_eq!(
+            review.compare_lazy((TEXT_LIMIT + 1, never), (0, never)),
+            Ok(Err("file exceeds the text review size limit"))
+        );
+        assert_eq!(
+            review.compare_lazy((1, || Err("repository read failed")), (0, never)),
+            Err("repository read failed")
+        );
+        review.work = Work(0);
+        assert_eq!(
+            review.compare_lazy((1, never), (0, never)),
+            Ok(Err("text review work limit"))
+        );
+    }
 
     #[test]
     fn review_ranges_account_for_earlier_insertions_and_distinguish_endings() {

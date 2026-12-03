@@ -8,13 +8,14 @@ use avc::repository::BranchAdvanceBasis;
 use avc::repository::{
     BranchAction, BranchLocation, BranchName, BranchNameChange, BranchNameReceipt, CaptureScope,
     GitPushObservation, GitPushReceipt, GitPushRequest, GitPushResult, GitUpdateMode,
-    HunkSelection, RefName, RefOperation, RefReceipt, RefState, RefValue, Repository, Selection,
-    SelectionReceipt, SourceAt, WorkspacePathState,
+    HunkSelection, RefName, RefOperation, RefReceipt, RefState, RefValue, Repository,
+    RetainedReview, ReviewSource, Selection, SelectionReceipt, SourceAt, WorkspacePathState,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use avc::repository::{NativeFetchTarget, NativePublication, TlsPeer, serve_native};
 use avc::{Entry, Id, Object};
 use std::{
+    borrow::Cow,
     io::{Read, Write},
     path::{Path, PathBuf},
 };
@@ -1545,8 +1546,45 @@ fn entry_text(entry: &Entry) -> String {
         Entry::Conflict(id) => format!("conflict {id}"),
     }
 }
+trait DiffTree {
+    fn file_len(&self, id: Id) -> Result<usize>;
+    fn file_bytes(&self, id: Id) -> Result<Cow<'_, [u8]>>;
+    fn directory(&self, id: Id, limit: usize) -> avc::Result<Vec<(Vec<u8>, Entry)>>;
+}
+
+impl DiffTree for Engine {
+    fn file_len(&self, id: Id) -> Result<usize> {
+        Ok(self.file_bytes(id)?.len())
+    }
+
+    fn file_bytes(&self, id: Id) -> Result<Cow<'_, [u8]>> {
+        match self.object(id)? {
+            Object::Blob(bytes) => Ok(Cow::Borrowed(bytes)),
+            _ => Err("non-Blob regular file during review".into()),
+        }
+    }
+
+    fn directory(&self, id: Id, limit: usize) -> avc::Result<Vec<(Vec<u8>, Entry)>> {
+        self.list_directory_with_limit(id, limit)
+    }
+}
+
+impl DiffTree for RetainedReview {
+    fn file_len(&self, id: Id) -> Result<usize> {
+        Ok(self.file_len(id)?)
+    }
+
+    fn file_bytes(&self, id: Id) -> Result<Cow<'_, [u8]>> {
+        Ok(Cow::Owned(self.file_bytes(id)?))
+    }
+
+    fn directory(&self, id: Id, limit: usize) -> avc::Result<Vec<(Vec<u8>, Entry)>> {
+        self.list_directory_with_limit(id, limit)
+    }
+}
+
 fn print_text_review(
-    engine: &Engine,
+    tree: &impl DiffTree,
     review: &mut avc::text::Review,
     before: &Entry,
     after: &Entry,
@@ -1559,17 +1597,20 @@ fn print_text_review(
             return Ok(());
         }
     }
-    fn file_bytes<'a>(engine: &'a Engine, entry: &Entry) -> Result<&'a [u8]> {
+    let file = |entry: &Entry| -> Result<(usize, Option<Id>)> {
         match entry {
-            Entry::Absent => Ok(b""),
-            Entry::File { blob, .. } => match engine.object(*blob)? {
-                Object::Blob(bytes) => Ok(bytes),
-                _ => Err("non-Blob regular file during review".into()),
-            },
+            Entry::Absent => Ok((0, None)),
+            Entry::File { blob, .. } => Ok((tree.file_len(*blob)?, Some(*blob))),
             _ => unreachable!("checked file types"),
         }
-    }
-    match review.compare(file_bytes(engine, before)?, file_bytes(engine, after)?) {
+    };
+    let read = |blob| match blob {
+        None => Ok(Cow::Borrowed(&[][..])),
+        Some(blob) => tree.file_bytes(blob),
+    };
+    let (left, old) = file(before)?;
+    let (right, new) = file(after)?;
+    match review.compare_lazy((left, || read(old)), (right, || read(new)))? {
         Ok(rendered) => std::io::stdout().write_all(rendered.as_bytes())?,
         Err(reason) => outln!("  Text review omitted: {reason}.")?,
     }
@@ -1642,47 +1683,30 @@ fn diff(location: &Project, args: Diff) -> Result<()> {
         std::io::stdout().write_all(review.as_bytes())?;
         return Ok(());
     }
-    let selection = (args.left, args.right, args.capture, args.saved, args.shelf);
-    let (engine, [left, right], text) = match selection {
-        (None, None, None, false, Some(key)) => {
-            let (engine, roots) = Repository::preview_shelf(project, &key)?;
-            (engine, roots, args.text)
-        }
+    let selection = (
+        args.left,
+        args.right,
+        args.capture.as_deref(),
+        args.saved,
+        args.shelf.as_deref(),
+    );
+    let (source, text) = match selection {
+        (None, None, None, false, Some(shelf)) => (ReviewSource::Shelf(shelf), args.text),
         (None, None, None, false, None) => {
             let scope = if let Some(path) = &path {
                 CaptureScope::recursive_removing_missing(project, vec![path.clone()])?
             } else {
                 CaptureScope::tracked(project)?
             };
-            let (engine, roots) = Repository::preview_worktree(project, &scope)?;
-            (engine, roots, true)
+            let (engine, [left, right]) = Repository::preview_worktree(project, &scope)?;
+            let changes = engine.diff_at(left, right, path.as_deref().unwrap_or_default())?;
+            return print_diff(&engine, changes, true);
         }
-        (None, None, None, true, None) => {
-            let (engine, roots) = Repository::preview_saved(project)?;
-            (engine, roots, true)
-        }
+        (None, None, None, true, None) => (ReviewSource::Saved, true),
         (Some(left), Some(right), None, false, None) => {
-            let repo = Repository::open(project)?;
-            (
-                repo.load_review_sources(left, right)?,
-                [left, right],
-                args.text,
-            )
+            (ReviewSource::Roots(left, right), args.text)
         }
-        (None, None, Some(key), false, None) => {
-            let repo = Repository::open(project)?;
-            let captured = repo.captured_source(&key)?;
-            let left = match captured.revision {
-                Some(parent) => repo.revision(parent)?.root,
-                None => Engine::new().empty()?,
-            };
-            let right = captured.root;
-            (
-                repo.load_review_sources(left, right)?,
-                [left, right],
-                args.text,
-            )
-        }
+        (None, None, Some(capture), false, None) => (ReviewSource::Capture(capture), args.text),
         _ => {
             return Err(
                 "specify both exact roots, --capture KEY, --shelf KEY, --saved, or no selector"
@@ -1690,15 +1714,12 @@ fn diff(location: &Project, args: Diff) -> Result<()> {
             );
         }
     };
-    let changes = if let Some(path) = path {
-        engine.diff_at(left, right, &path)?
-    } else {
-        engine.diff(left, right)?
-    };
-    print_diff(&engine, changes, text)
+    let retained = RetainedReview::open(project, source)?;
+    let changes = retained.changes(path.as_deref().unwrap_or_default())?;
+    print_diff(&retained, changes, text)
 }
 
-fn print_diff(engine: &Engine, changes: Vec<Difference>, text: bool) -> Result<()> {
+fn print_diff(tree: &impl DiffTree, changes: Vec<Difference>, text: bool) -> Result<()> {
     const EXPANDED_BINDINGS: usize = 4096;
     let mut remaining = EXPANDED_BINDINGS;
     let mut review = avc::text::Review::default();
@@ -1726,22 +1747,22 @@ fn print_diff(engine: &Engine, changes: Vec<Difference>, text: bool) -> Result<(
             let (directory, added) = match (&before, &after) {
                 (Entry::Directory(id), other) => {
                     if *other != Entry::Absent {
-                        print_text_review(engine, &mut review, &Entry::Absent, other)?;
+                        print_text_review(tree, &mut review, &Entry::Absent, other)?;
                     }
                     (*id, false)
                 }
                 (other, Entry::Directory(id)) => {
                     if *other != Entry::Absent {
-                        print_text_review(engine, &mut review, other, &Entry::Absent)?;
+                        print_text_review(tree, &mut review, other, &Entry::Absent)?;
                     }
                     (*id, true)
                 }
                 _ => {
-                    print_text_review(engine, &mut review, &before, &after)?;
+                    print_text_review(tree, &mut review, &before, &after)?;
                     continue;
                 }
             };
-            let children = match engine.list_directory_with_limit(directory, remaining) {
+            let children = match tree.directory(directory, remaining) {
                 Ok(children) => children,
                 Err(avc::Error::Limit("directory bindings")) => {
                     outln!(

@@ -1,0 +1,104 @@
+//! Retained source review authenticates both roots without keeping file bodies.
+use super::*;
+use crate::engine::{CheckedSources, Difference, GraphRecord, ObservationView};
+
+pub enum ReviewSource<'a> {
+    Roots(Id, Id),
+    Saved,
+    Capture(&'a str),
+    Shelf(&'a str),
+}
+
+/// Exact comparison of two checked sources. Text consumers load matching
+/// immutable payloads on demand; no live file is opened for review.
+pub struct RetainedReview {
+    repo: Repository,
+    roots: [Id; 2],
+    view: ObservationView,
+}
+
+impl RetainedReview {
+    pub fn open(project: &Path, source: ReviewSource<'_>) -> Result<Self> {
+        let repo = match source {
+            ReviewSource::Saved | ReviewSource::Shelf(_) => {
+                Repository::open_for_inspection(project)?
+            }
+            // Keep the capture receipt's durability fence and the explicit
+            // root command's existing open semantics.
+            ReviewSource::Capture(_) | ReviewSource::Roots(_, _) => Repository::open(project)?,
+        };
+        let roots = match source {
+            ReviewSource::Roots(left, right) => [left, right],
+            ReviewSource::Saved => repo.saved_review_roots()?,
+            ReviewSource::Capture(key) => {
+                let captured = repo.captured_source(key)?;
+                [
+                    history::authored_root(&repo.connection, captured.revision)?,
+                    captured.root,
+                ]
+            }
+            ReviewSource::Shelf(key) => repo.shelf_review_roots(key)?,
+        };
+        let view = {
+            let mut statement = repo
+                .connection
+                .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
+            let mut records: BTreeMap<Id, GraphRecord<Object>> = BTreeMap::new();
+            for (i, &root) in roots.iter().enumerate() {
+                if roots[..i].contains(&root) {
+                    continue;
+                }
+                // Each walk charges all reachable bytes and objects, even
+                // if some rows were already authenticated for the other root.
+                walk_closure([root], MAX_CLOSURE_BYTES, |id| {
+                    use std::collections::btree_map::Entry as Slot;
+                    let row = match records.entry(id) {
+                        Slot::Occupied(slot) => slot.into_mut(),
+                        Slot::Vacant(slot) => slot.insert(read_graph_record(&mut statement, id)?),
+                    };
+                    Ok((
+                        row.encoded_len(),
+                        row.object().map_or_else(Vec::new, owning_refs),
+                    ))
+                })?;
+            }
+            CheckedSources::verify_independently(roots, records, limits(), MAX_OBJECT_BYTES)?
+                .into_observation(limits(), MAX_OBJECT_BYTES)
+        };
+        Ok(Self { repo, roots, view })
+    }
+
+    pub fn changes(&self, path: &[Vec<u8>]) -> Result<Vec<Difference>> {
+        let [left, right] = self.roots;
+        Ok(self.view.diff_at(left, right, path)?)
+    }
+
+    pub fn list_directory_with_limit(
+        &self,
+        id: Id,
+        limit: usize,
+    ) -> crate::Result<Vec<(Vec<u8>, Entry)>> {
+        self.view.list_directory_with_limit(id, limit)
+    }
+
+    pub fn file_len(&self, id: Id) -> Result<usize> {
+        Ok(self.view.retained_blob_len(id)?)
+    }
+
+    pub fn file_bytes(&self, id: Id) -> Result<Vec<u8>> {
+        // Do not turn this API into a reader of unrelated retained payloads.
+        let len = self.file_len(id)?;
+        let mut statement = self
+            .repo
+            .connection
+            .prepare_cached("SELECT length, payload FROM objects WHERE id = ?1")?;
+        query_payload(&mut statement, id, |raw| {
+            if raw.len() != len {
+                return Err(invalid("review payload length changed"));
+            }
+            Object::verify_blob(id, raw)?;
+            Ok(raw.to_vec())
+        })?
+        .ok_or(Error::MissingObject(id))
+    }
+}

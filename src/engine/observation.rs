@@ -113,6 +113,30 @@ impl ObservationView {
         diff_verified_maps(before, after, self.limits.bindings, |id| self.node(id))
     }
 
+    pub(crate) fn diff_at(
+        &self,
+        before: Id,
+        after: Id,
+        path: &[Vec<u8>],
+    ) -> Result<Vec<Difference>> {
+        self.diff_binding(before, after, path)
+    }
+
+    pub(crate) fn list_directory_with_limit(
+        &self,
+        id: Id,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Entry)>> {
+        self.directory_bindings(id, limit)
+    }
+
+    pub(crate) fn retained_blob_len(&self, id: Id) -> Result<usize> {
+        if id.kind != crate::BLOB_KIND {
+            return Err(invalid("expected blob"));
+        }
+        Ok(self.retained.get(&id).ok_or(Error::NeedObjects(id))?.bytes)
+    }
+
     fn verify_candidate(&self, root: Id) -> Result<BTreeSet<Id>> {
         // The candidate pays its own full limits, including untouched paths.
         verify_graph_records([root], self.limits, self.max_object_bytes, |id| {
@@ -228,6 +252,75 @@ impl ObservationTree for ObservationView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_review_qualifies_both_sources_without_a_union_limit() {
+        let mut engine = Engine::new();
+        let file = |blob| Entry::File {
+            blob,
+            executable: false,
+        };
+        let old = engine.blob(vec![1; 200]).unwrap();
+        let new = engine.blob(vec![2; 200]).unwrap();
+        let before = engine.directory(vec![(b"f".to_vec(), file(old))]).unwrap();
+        let after = engine.directory(vec![(b"f".to_vec(), file(new))]).unwrap();
+        let records = || -> BTreeMap<Id, GraphRecord<Object>> {
+            [before, after, old, new]
+                .into_iter()
+                .map(|id| {
+                    let object = engine.object(id).unwrap();
+                    let row = match object {
+                        Object::Blob(bytes) => GraphRecord::blob(id, bytes).unwrap(),
+                        _ => DecodedObject::constructed(object.clone()).unwrap().into(),
+                    };
+                    (id, row)
+                })
+                .collect()
+        };
+        let limits = Limits {
+            objects: 2,
+            bindings: 1,
+            bytes: records()[&before].encoded_len() + 200,
+        };
+        let checked =
+            |limits| CheckedSources::verify_independently([before, after], records(), limits, 256);
+        let view = checked(limits).unwrap().into_observation(limits, 256);
+        for path in [vec![], vec![b"f".to_vec()], vec![b"absent".to_vec()]] {
+            assert_eq!(
+                view.diff_at(before, after, &path).unwrap(),
+                engine.diff_at(before, after, &path).unwrap()
+            );
+        }
+        assert_eq!(
+            view.list_directory_with_limit(before, 1).unwrap(),
+            vec![(b"f".to_vec(), file(old))]
+        );
+        assert!(matches!(
+            view.list_directory_with_limit(before, 0),
+            Err(Error::Limit("directory bindings"))
+        ));
+        assert!(
+            checked(Limits {
+                objects: 1,
+                ..limits
+            })
+            .is_err()
+        );
+        assert!(
+            checked(Limits {
+                bindings: 0,
+                ..limits
+            })
+            .is_err()
+        );
+        assert!(
+            checked(Limits {
+                bytes: limits.bytes - 1,
+                ..limits
+            })
+            .is_err()
+        );
+    }
 
     #[test]
     fn observed_blob_facts_preserve_exact_ids_and_candidate_bounds() {

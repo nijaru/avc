@@ -604,15 +604,7 @@ impl Engine {
     /// Compare one exact path or subtree. Absent bindings are allowed, but a
     /// path through a conflict or non-directory ancestor cannot be compared.
     pub fn diff_at(&self, before: Id, after: Id, path: &[Vec<u8>]) -> Result<Vec<Difference>> {
-        let mut output = Vec::new();
-        MapDiff(|id| self.node(id)).diff_entry(
-            self.read(before, path)?,
-            self.read(after, path)?,
-            path,
-            &mut output,
-            1_000_000,
-        )?;
-        Ok(output)
+        self.diff_binding(before, after, path)
     }
 }
 
@@ -969,6 +961,42 @@ impl<T: Borrow<Object>, const N: usize> CheckedSources<T, N> {
                 .map(GraphRecord::as_ref)
                 .ok_or(Error::NeedObjects(id))
         })?;
+        Self::from_proof(roots, records, visited, summaries)
+    }
+
+    /// For retained review, neither source spends the other source's budget.
+    /// Reuse authenticated records, not contextual verifier state.
+    pub(crate) fn verify_independently(
+        roots: [Id; N],
+        records: BTreeMap<Id, GraphRecord<T>>,
+        limits: Limits,
+        max_object_bytes: usize,
+    ) -> Result<Self> {
+        let mut visited = BTreeSet::new();
+        let mut summaries = Summaries::default();
+        for (i, &root) in roots.iter().enumerate() {
+            if roots[..i].contains(&root) {
+                continue;
+            }
+            let (seen, checked) = check_graph_records([root], limits, max_object_bytes, |id| {
+                records
+                    .get(&id)
+                    .map(GraphRecord::as_ref)
+                    .ok_or(Error::NeedObjects(id))
+            })?;
+            visited.extend(seen);
+            summaries.roots.extend(checked.roots);
+            summaries.counts.extend(checked.counts);
+        }
+        Self::from_proof(roots, records, visited, summaries)
+    }
+
+    fn from_proof(
+        roots: [Id; N],
+        records: BTreeMap<Id, GraphRecord<T>>,
+        visited: BTreeSet<Id>,
+        summaries: Summaries,
+    ) -> Result<Self> {
         if visited.len() != records.len() {
             return Err(invalid("surplus objects in decoded closure"));
         }

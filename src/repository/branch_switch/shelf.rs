@@ -145,13 +145,15 @@ impl Repository {
     /// worktree files or asking whether the shelf could be applied here.
     pub fn preview_shelf(project: &Path, key: &str) -> Result<(Engine, [Id; 2])> {
         let repo = Self::open_for_inspection(project)?;
-        let tx = repo.connection.unchecked_transaction()?;
+        let [base, saved] = repo.shelf_review_roots(key)?;
+        Ok((repo.load_review_sources(base, saved)?, [base, saved]))
+    }
+
+    pub(in crate::repository) fn shelf_review_roots(&self, key: &str) -> Result<[Id; 2]> {
+        let tx = self.connection.unchecked_transaction()?;
         let (saved, base) = read_shelf(&tx, key)?;
         tx.commit()?;
-        Ok((
-            repo.load_review_sources(base, saved.root)?,
-            [base, saved.root],
-        ))
+        Ok([base, saved.root])
     }
 
     /// Retain changed tracked bytes, then reset only those paths to the

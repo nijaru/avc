@@ -82,6 +82,8 @@ use origin_scope::OriginScope;
 mod rebase;
 mod replay_draft;
 mod restack;
+mod review;
+pub use review::{RetainedReview, ReviewSource};
 mod restack_scope;
 pub use replay_draft::{ReplayDraft, ReplayGitPin};
 pub use restack::ReplayCheckpoint;

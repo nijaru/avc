@@ -334,12 +334,14 @@ impl Repository {
     /// scan. As with explicit two-source review, each root pays its own limit.
     pub fn preview_saved(project: &Path) -> Result<(Engine, [Id; 2])> {
         let repo = Self::open_for_inspection(project)?;
-        let selected = repo.status()?;
-        let head = history::authored_root(&repo.connection, selected.revision)?;
-        Ok((
-            repo.load_review_sources(head, selected.root)?,
-            [head, selected.root],
-        ))
+        let [head, saved] = repo.saved_review_roots()?;
+        Ok((repo.load_review_sources(head, saved)?, [head, saved]))
+    }
+
+    pub(super) fn saved_review_roots(&self) -> Result<[Id; 2]> {
+        let selected = self.status()?;
+        let head = history::authored_root(&self.connection, selected.revision)?;
+        Ok([head, selected.root])
     }
 
     /// Read the comparison basis and an ephemeral live candidate. The candidate

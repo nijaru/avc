@@ -120,6 +120,81 @@ fn recapture_preserves_authored_head_and_unselected_native_bytes() {
     );
 }
 #[test]
+fn scoped_capture_matches_the_eager_observer_for_reused_and_new_payloads() {
+    let project = tempfile::tempdir().unwrap();
+    let live = tempfile::tempdir().unwrap();
+    let directory = live.path().canonicalize().unwrap();
+    let mut repo = Repository::init(project.path()).unwrap();
+    fs::write(directory.join("known"), b"retained bytes").unwrap();
+    fs::write(directory.join("removed"), b"only old bytes").unwrap();
+    let base = repo
+        .capture(&scope(&directory, &["known", "removed"]), 0, "base")
+        .unwrap()
+        .after;
+    let retained = repo.load_root(base.root).unwrap();
+    fs::remove_file(directory.join("removed")).unwrap();
+    fs::create_dir(directory.join("new")).unwrap();
+    fs::write(directory.join("new/copy"), b"retained bytes").unwrap();
+    fs::write(directory.join("new/first"), b"one new body").unwrap();
+    fs::write(directory.join("new/second"), b"one new body").unwrap();
+    let requested = paths(&["new", "removed"]);
+    let scope = CaptureScope::recursive_removing_missing(&directory, requested.clone()).unwrap();
+    let mut engine = retained;
+    let eager = avc::capture::observe(
+        &mut engine,
+        base.root,
+        &directory,
+        &requested,
+        avc::capture::CaptureMode::RecursiveRemovingMissing,
+    )
+    .unwrap();
+    let capture = repo.capture(&scope, base.generation, "edit").unwrap();
+    assert_eq!(capture.after.root, eager.root);
+    let witnesses = repo.capture_observation("edit").unwrap().unwrap();
+    assert_eq!(
+        avc::capture::report(&witnesses).unwrap(),
+        avc::capture::report(&eager.witnesses).unwrap(),
+    );
+    assert_eq!(
+        bytes(&repo, capture.after.root, "new/copy"),
+        b"retained bytes"
+    );
+    assert_eq!(
+        bytes(&repo, capture.after.root, "new/first"),
+        b"one new body"
+    );
+    assert_eq!(
+        bytes(&repo, capture.after.root, "new/second"),
+        b"one new body"
+    );
+    assert!(!directory.join("removed").exists());
+}
+
+#[test]
+fn scoped_capture_does_not_create_temporary_names_in_the_live_scope() {
+    let project = tempfile::tempdir().unwrap();
+    let directory = project.path().canonicalize().unwrap();
+    Repository::init(&directory).unwrap();
+    let subtree = directory.join("src");
+    fs::create_dir(&subtree).unwrap();
+    fs::write(subtree.join("file"), b"new observed bytes").unwrap();
+    let before = fs::metadata(&subtree).unwrap().modified().unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_avc"))
+        .current_dir(&directory)
+        .env("TMPDIR", &subtree)
+        .args(["--experimental", "capture", "--recursive", "src"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(fs::metadata(&subtree).unwrap().modified().unwrap(), before);
+    let repo = Repository::open(&directory).unwrap();
+    assert_eq!(
+        bytes(&repo, repo.status().unwrap().root, "src/file"),
+        b"new observed bytes"
+    );
+}
+
+#[test]
 fn cli_capture_reuses_only_objects_verified_in_the_current_base() {
     for (damage_bytes, remove, reason) in [
         (b"sibling  ", false, "object hash mismatch"),

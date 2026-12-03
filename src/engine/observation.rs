@@ -1,18 +1,22 @@
 //! Canonical source observation with either retained payloads or identity facts.
 use super::*;
 
-/// Filesystem observation has the same structural operations in both modes.
-/// Status cannot turn an observed blob identity into an admitted payload.
+/// Filesystem observation shares canonical tree operations across payload sinks.
+/// The sink can report I/O or storage errors without weakening tree checks.
 pub(crate) trait ObservationTree {
+    type BlobError;
+
     fn read(&self, root: Id, path: &[Vec<u8>]) -> Result<Entry>;
     fn list(&self, root: Id) -> Result<Vec<(Vec<u8>, Entry)>>;
     fn put(&mut self, root: Id, path: &[Vec<u8>], expected: Entry, value: Entry) -> Result<Id>;
     fn empty(&mut self) -> Result<Id>;
     fn directory(&mut self, entries: Vec<(Vec<u8>, Entry)>) -> Result<Id>;
-    fn blob(&mut self, bytes: Vec<u8>) -> Result<Id>;
+    fn blob(&mut self, bytes: Vec<u8>) -> std::result::Result<Id, Self::BlobError>;
 }
 
 impl ObservationTree for Engine {
+    type BlobError = Error;
+
     fn read(&self, root: Id, path: &[Vec<u8>]) -> Result<Entry> {
         Engine::read(self, root, path)
     }
@@ -48,7 +52,7 @@ pub(crate) struct ObservationView {
     observed: BTreeMap<Id, GraphRecord<Object>>,
     limits: Limits,
     max_object_bytes: usize,
-    remaining_metadata: usize,
+    remaining_metadata: Option<usize>,
 }
 
 impl ObservationView {
@@ -70,8 +74,16 @@ impl ObservationView {
             observed: BTreeMap::new(),
             limits,
             max_object_bytes,
-            remaining_metadata: limits.bytes,
+            remaining_metadata: Some(limits.bytes),
         }
+    }
+
+    /// Capture bounds the final owning graph, not the union with every
+    /// intermediate path edit. Changing which payloads are held is not a
+    /// change to that admission policy.
+    pub(crate) fn for_capture(mut self) -> Self {
+        self.remaining_metadata = None;
+        self
     }
 
     fn record(&self, id: Id) -> Result<&GraphRecord<Object>> {
@@ -92,16 +104,16 @@ impl ObservationView {
         if record.bytes > self.max_object_bytes {
             return Err(Error::Limit("object payload bytes"));
         }
-        if self.observed.len() == self.limits.objects {
-            return Err(Error::Limit("observation objects"));
-        }
-        // The scanner already bounds the bytes it reads. Charge the private
-        // map overlay too, including intermediate roots from explicit paths.
-        if record.object().is_some() {
-            self.remaining_metadata = self
-                .remaining_metadata
-                .checked_sub(record.bytes)
-                .ok_or(Error::Limit("observation metadata bytes"))?;
+        if let Some(remaining) = &mut self.remaining_metadata {
+            if self.observed.len() == self.limits.objects {
+                return Err(Error::Limit("observation objects"));
+            }
+            // Inspection also caps its intermediate private overlay.
+            if record.object().is_some() {
+                *remaining = remaining
+                    .checked_sub(record.bytes)
+                    .ok_or(Error::Limit("observation metadata bytes"))?;
+            }
         }
         self.observed.insert(id, record);
         Ok(id)
@@ -130,6 +142,10 @@ impl ObservationView {
         self.directory_bindings(id, limit)
     }
 
+    pub(crate) fn is_retained(&self, id: Id) -> bool {
+        self.retained.contains_key(&id)
+    }
+
     pub(crate) fn retained_blob_len(&self, id: Id) -> Result<usize> {
         if id.kind != crate::BLOB_KIND {
             return Err(invalid("expected blob"));
@@ -137,10 +153,24 @@ impl ObservationView {
         Ok(self.retained.get(&id).ok_or(Error::NeedObjects(id))?.bytes)
     }
 
-    fn verify_candidate(&self, root: Id) -> Result<BTreeSet<Id>> {
+    pub(crate) fn verify_candidate(&self, root: Id) -> Result<BTreeSet<Id>> {
         // The candidate pays its own full limits, including untouched paths.
         verify_graph_records([root], self.limits, self.max_object_bytes, |id| {
             Ok::<_, Error>(self.record(id)?.as_ref())
+        })
+    }
+
+    pub(crate) fn observed_metadata(&self) -> impl Iterator<Item = (Id, &Object)> {
+        self.observed
+            .iter()
+            .filter_map(|(&id, row)| row.object().map(|object| (id, object)))
+    }
+
+    pub(crate) fn record_blob(&mut self, bytes: &[u8]) -> Result<Id> {
+        self.store_record(GraphRecord {
+            id: Id::hash(crate::BLOB_KIND, bytes)?,
+            bytes: bytes.len(),
+            object: None,
         })
     }
 
@@ -165,11 +195,7 @@ impl ObservationView {
         let Entry::File { executable, .. } = before else {
             return Err(invalid("expected an existing regular file"));
         };
-        let blob = self.store_record(GraphRecord {
-            id: Id::hash(crate::BLOB_KIND, &bytes)?,
-            bytes: bytes.len(),
-            object: None,
-        })?;
+        let blob = self.record_blob(&bytes)?;
         let root = self.put(base, path, before, Entry::File { blob, executable })?;
         let reached = self.verify_candidate(root)?;
         if reached.iter().any(|id| id.kind == crate::CONFLICT_KIND) {
@@ -216,6 +242,8 @@ impl Structure for ObservationView {
 }
 
 impl ObservationTree for ObservationView {
+    type BlobError = Error;
+
     fn read(&self, root: Id, path: &[Vec<u8>]) -> Result<Entry> {
         self.read_binding(root, path)
     }
@@ -241,11 +269,7 @@ impl ObservationTree for ObservationView {
         self.build_directory(entries)
     }
     fn blob(&mut self, bytes: Vec<u8>) -> Result<Id> {
-        self.store_record(GraphRecord {
-            id: Id::hash(crate::BLOB_KIND, &bytes)?,
-            bytes: bytes.len(),
-            object: None,
-        })
+        self.record_blob(&bytes)
     }
 }
 

@@ -58,7 +58,11 @@
 //! `report` validates framing and derives diagnostics, not Source authority.
 //! Payload bytes belong only to Native Blobs and are never repeated in evidence.
 
-use crate::{Id, engine::Engine, repository::Result};
+use crate::{
+    Id,
+    engine::{Engine, ObservationTree},
+    repository::{Error, Result},
+};
 use std::{collections::BTreeSet, path::Path};
 
 pub const MAX_WITNESS_BYTES: usize = 16 * 1024 * 1024 - 4096;
@@ -164,25 +168,27 @@ pub struct UntrackedPath {
     pub directory: bool,
 }
 
-pub(crate) fn observe_for_status(
-    view: &mut crate::engine::ObservationView,
+pub(crate) fn observe_tree<T: ObservationTree>(
+    tree: &mut T,
     base: Id,
     directory: &Path,
     paths: &[Vec<Vec<u8>>],
     mode: CaptureMode,
     discover: bool,
-) -> Result<(Observation, Vec<UntrackedPath>)> {
+) -> Result<(Observation, Vec<UntrackedPath>)>
+where
+    T::BlobError: Into<Error>,
+{
     validate_paths(paths, mode)?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        unix::observe(view, base, directory, paths, mode, discover)
+        unix::observe(tree, base, directory, paths, mode, discover)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = (view, base, directory, discover);
-        Err(refused(
-            "status",
-            "requires Linux or macOS directory descriptors",
+        let _ = (tree, base, directory, discover);
+        Err(Error::Invalid(
+            "observation refused: unsupported platform (requires Linux or macOS dirfds)".into(),
         ))
     }
 }
@@ -210,22 +216,10 @@ pub(crate) fn observe_verified(
     paths: &[Vec<Vec<u8>>],
     mode: CaptureMode,
 ) -> Result<(Observation, BTreeSet<Id>)> {
-    validate_paths(paths, mode)?;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        use crate::repository::{MAX_OBJECT_BYTES, limits};
-        let (observation, _) = unix::observe(engine, base, directory, paths, mode, false)?;
-        let owning =
-            engine.verify_admitted_roots([observation.root], limits(), MAX_OBJECT_BYTES)?;
-        Ok((observation, owning))
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = (engine, base, directory, paths, mode);
-        Err(crate::repository::Error::Invalid(
-            "observation refused: unsupported platform (requires Linux or macOS dirfds)".into(),
-        ))
-    }
+    use crate::repository::{MAX_OBJECT_BYTES, limits};
+    let (observation, _) = observe_tree(engine, base, directory, paths, mode, false)?;
+    let owning = engine.verify_admitted_roots([observation.root], limits(), MAX_OBJECT_BYTES)?;
+    Ok((observation, owning))
 }
 
 /// Open an explicitly supplied regular byte input, not a source observation.
@@ -545,7 +539,6 @@ mod unix {
     use super::*;
     use crate::{
         Entry,
-        engine::ObservationTree,
         repository::{MAX_CLOSURE_BYTES, MAX_OBJECT_BYTES},
     };
     use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
@@ -1017,7 +1010,7 @@ mod unix {
     }
 
     fn put(
-        engine: &mut dyn ObservationTree,
+        engine: &mut impl ObservationTree,
         root: Id,
         path: &[Vec<u8>],
         value: Entry,
@@ -1120,8 +1113,8 @@ mod unix {
         }
     }
 
-    struct Scanner<'a> {
-        engine: &'a mut dyn ObservationTree,
+    struct Scanner<'a, T> {
+        engine: &'a mut T,
         discovery: Option<Discovery>,
         evidence: Evidence,
         captured: usize,
@@ -1169,7 +1162,10 @@ mod unix {
         false
     }
 
-    impl Scanner<'_> {
+    impl<T: ObservationTree> Scanner<'_, T>
+    where
+        T::BlobError: Into<Error>,
+    {
         fn entry_budget(&mut self) -> Result<()> {
             if self.expanded == MAX_ENTRIES {
                 return Err(refused("directory", "expanded entry limit exceeds 100000"));
@@ -1215,7 +1211,7 @@ mod unix {
                 bytes.len(),
             )?;
             self.captured += bytes.len();
-            let blob = self.engine.blob(bytes)?;
+            let blob = self.engine.blob(bytes).map_err(Into::into)?;
             Ok(if symlink {
                 Entry::Symlink(blob)
             } else {
@@ -1570,14 +1566,17 @@ mod unix {
         Ok(())
     }
 
-    pub(super) fn observe(
-        engine: &mut dyn ObservationTree,
+    pub(super) fn observe<T: ObservationTree>(
+        engine: &mut T,
         base: Id,
         directory: &Path,
         paths: &[Vec<Vec<u8>>],
         mode: CaptureMode,
         discover: bool,
-    ) -> Result<(Observation, Vec<UntrackedPath>)> {
+    ) -> Result<(Observation, Vec<UntrackedPath>)>
+    where
+        T::BlobError: Into<Error>,
+    {
         debug_assert!(!discover || mode == CaptureMode::Tracked);
         let request = preflight(directory, paths)?;
         // Resolve only the explicitly trusted root to exclude physical admin
@@ -2001,7 +2000,7 @@ mod unix {
             }
         }
 
-        fn membership_scanner(engine: &mut Engine) -> Scanner<'_> {
+        fn membership_scanner(engine: &mut Engine) -> Scanner<'_, Engine> {
             Scanner {
                 engine,
                 discovery: None,

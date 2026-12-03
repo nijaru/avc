@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     capture::{CaptureMode, CaptureReport, MAX_WITNESS_BYTES, Observation, UntrackedPath},
-    engine::Difference,
+    engine::{Difference, ObservationTree, ObservationView},
 };
 
 /// Exact requested filesystem scope and inclusion/removal policy. Ordinary
@@ -244,14 +244,95 @@ struct PreparedObservation {
     objects: Vec<(Id, Vec<u8>)>,
 }
 
+fn check_observation(
+    base: Id,
+    observed: &Observation,
+    owning: &BTreeSet<Id>,
+    committing: bool,
+) -> Result<()> {
+    if committing {
+        if observed.root == base {
+            return Err(invalid(
+                "nothing to commit in the observed scope; name new paths explicitly",
+            ));
+        }
+        if owning.iter().any(|id| id.kind == crate::CONFLICT_KIND) {
+            return Err(invalid("unresolved conflicts in the proposed source"));
+        }
+    }
+    if observed.witnesses.is_empty() || observed.witnesses.len() > MAX_WITNESS_BYTES {
+        return Err(Error::Limit("capture observation witness bytes"));
+    }
+    Ok(())
+}
+
+/// Keep the checked base's metadata and only the new file bodies observed
+/// in a named scope. Never create scratch files in or around the live scan.
+struct CaptureTree<'a> {
+    view: ObservationView,
+    bodies: BTreeMap<Id, Vec<u8>>,
+    connection: &'a Connection,
+}
+
+impl ObservationTree for CaptureTree<'_> {
+    type BlobError = Error;
+
+    fn read(&self, root: Id, path: &[Vec<u8>]) -> crate::Result<Entry> {
+        self.view.read(root, path)
+    }
+    fn list(&self, root: Id) -> crate::Result<Vec<(Vec<u8>, Entry)>> {
+        self.view.list(root)
+    }
+    fn put(
+        &mut self,
+        root: Id,
+        path: &[Vec<u8>],
+        expected: Entry,
+        value: Entry,
+    ) -> crate::Result<Id> {
+        self.view.put(root, path, expected, value)
+    }
+    fn empty(&mut self) -> crate::Result<Id> {
+        self.view.empty()
+    }
+    fn directory(&mut self, entries: Vec<(Vec<u8>, Entry)>) -> crate::Result<Id> {
+        self.view.directory(entries)
+    }
+    fn blob(&mut self, bytes: Vec<u8>) -> Result<Id> {
+        let id = self.view.record_blob(&bytes)?;
+        // An equal ID in the view is not proof that two payloads are equal.
+        if self.view.is_retained(id) {
+            with_verified_object_payload(self.connection, id, |retained| {
+                if retained != bytes {
+                    return Err(invalid("object collision"));
+                }
+                Ok(())
+            })?
+            .ok_or(Error::MissingObject(id))?;
+        } else {
+            use std::collections::btree_map::Entry;
+            match self.bodies.entry(id) {
+                Entry::Occupied(prior) if prior.get() != &bytes => {
+                    return Err(invalid("object collision"));
+                }
+                Entry::Occupied(_) => {}
+                Entry::Vacant(slot) => {
+                    slot.insert(bytes);
+                }
+            }
+        }
+        Ok(id)
+    }
+}
+
 fn compare_live(
-    view: &mut crate::engine::ObservationView,
+    view: &mut ObservationView,
     root: Id,
     scope: &CaptureScope,
     discover: bool,
 ) -> Result<LiveStatus> {
     let directory = scope.directory().canonicalize()?;
-    let (observation, untracked) = crate::capture::observe_for_status(
+    let (observation, untracked) = crate::capture::observe_tree(
         view,
         root,
         &directory,
@@ -273,7 +354,7 @@ impl Repository {
         &self,
         roots: [Id; N],
         bounds: crate::engine::Limits,
-    ) -> Result<crate::engine::ObservationView> {
+    ) -> Result<ObservationView> {
         self.ensure_idle()?;
         let mut statement = self
             .connection
@@ -619,32 +700,48 @@ impl Repository {
         scope: &CaptureScope,
         committing: bool,
     ) -> Result<PreparedObservation> {
-        let mut engine = self.load_root(base)?;
-        // Only IDs loaded and verified from this store before observation can
-        // bypass admission's retained-row read. The store cannot overwrite or
-        // delete them, and the engine cannot bind their IDs to different bytes.
-        let verified: BTreeSet<_> = engine.objects().map(|(id, _)| id).collect();
-        let (observed, owning) = observe_scope(&mut engine, base, scope)?;
-        if committing {
-            if observed.root == base {
-                return Err(invalid(
-                    "nothing to commit in the observed scope; name new paths explicitly",
-                ));
-            }
-            if owning.iter().any(|id| id.kind == crate::CONFLICT_KIND) {
-                return Err(invalid("unresolved conflicts in the proposed source"));
+        // In a whole-project scan, retaining the base avoids rereading every
+        // unchanged file from SQLite just to compare its exact bytes.
+        if scope.paths().iter().any(Vec::is_empty) {
+            let mut engine = self.load_root(base)?;
+            let verified: BTreeSet<_> = engine.objects().map(|(id, _)| id).collect();
+            let (observed, owning) = observe_scope(&mut engine, base, scope)?;
+            check_observation(base, &observed, &owning, committing)?;
+            let records = owning
+                .difference(&verified)
+                .map(|&id| Ok((id, encode_bounded(engine.object(id)?)?)))
+                .collect::<Result<_>>()?;
+            return Ok(PreparedObservation {
+                observed,
+                objects: self.prepare_objects(records)?,
+            });
+        }
+        let mut tree = CaptureTree {
+            view: self.inspect_sources([base], limits())?.for_capture(),
+            bodies: BTreeMap::new(),
+            connection: &self.connection,
+        };
+        // Only the explicitly trusted root may pass through canonicalize.
+        let directory = scope.directory().canonicalize()?;
+        let (observed, _) = crate::capture::observe_tree(
+            &mut tree,
+            base,
+            &directory,
+            scope.paths(),
+            scope.mode(),
+            false,
+        )?;
+        let owning = tree.view.verify_candidate(observed.root)?;
+        check_observation(base, &observed, &owning, committing)?;
+        tree.bodies.retain(|id, _| owning.contains(id));
+        for (id, object) in tree.view.observed_metadata() {
+            if owning.contains(&id) {
+                tree.bodies.insert(id, encode_bounded(object)?);
             }
         }
-        if observed.witnesses.is_empty() || observed.witnesses.len() > MAX_WITNESS_BYTES {
-            return Err(Error::Limit("capture observation witness bytes"));
-        }
-        let records = owning
-            .difference(&verified)
-            .map(|&id| Ok((id, encode_bounded(engine.object(id)?)?)))
-            .collect::<Result<_>>()?;
         Ok(PreparedObservation {
             observed,
-            objects: self.prepare_objects(records)?,
+            objects: self.prepare_objects(tree.bodies)?,
         })
     }
     pub(super) fn reconcile_capture(

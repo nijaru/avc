@@ -128,7 +128,7 @@ impl ForeignView {
             self.store
                 .optional_object(oid, kind, MAX_CLOSURE_BYTES - budget.bytes)?
         {
-            budget.add(raw.len())?;
+            budget.add(raw.len(), kind.byte_limit())?;
             return Ok(raw);
         }
         let availability =

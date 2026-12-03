@@ -3816,7 +3816,7 @@ fn run_git_foreign(args: &GitForeign) -> Result<()> {
             let change = match (args.remove, args.file.as_deref(), args.mode.as_deref()) {
                 (true, None, None) => ForeignChange::Remove,
                 (false, Some(file), Some(mode @ ("100644" | "100755"))) => {
-                    bytes = read_file_bytes(file, avc::repository::MAX_OBJECT_BYTES)?;
+                    bytes = read_file_bytes(file, avc::repository::MAX_BLOB_BYTES)?;
                     ForeignChange::Put {
                         bytes: &bytes,
                         executable: mode == "100755",

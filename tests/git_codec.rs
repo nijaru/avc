@@ -618,7 +618,11 @@ fn shared_tree_expansion_and_payloads_are_bounded() {
     let mut engine = Engine::new();
     assert!(store.import_source(tree, &mut engine).is_err());
     assert_eq!(engine.object_count(), 0);
-    let large = put(dir.path(), "blob", &vec![0; 16 * 1024 * 1024 + 1]);
+    let large = put(
+        dir.path(),
+        "blob",
+        &vec![0; avc::repository::MAX_BLOB_BYTES + 1],
+    );
     let mut raw = Vec::new();
     tree_entry(&mut raw, b"100644", b"large", large);
     let tree = put(dir.path(), "tree", &raw);

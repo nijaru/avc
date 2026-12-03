@@ -344,7 +344,7 @@ impl Repository {
             objects.stage_object(&self.connection, id, object)
         })?;
         let revision = snapshot.anchor(anchor(&foreign, root))?;
-        let (_, metadata) = snapshot.finish(revision, limits(), MAX_OBJECT_BYTES)?;
+        let (_, metadata) = snapshot.finish(revision, limits(), MAX_BLOB_BYTES)?;
         for (id, object) in metadata {
             objects.stage_object(&self.connection, id, &object)?;
         }
@@ -590,7 +590,7 @@ impl Repository {
                 bytes: usize::MAX,
                 ..limits()
             },
-            MAX_OBJECT_BYTES,
+            MAX_BLOB_BYTES,
             &mut load,
         )?;
         let mut load = |id| load(id).map(DecodedObject::into_object);

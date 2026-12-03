@@ -82,7 +82,7 @@ fn require_parent(raw: &[u8], expected: GitOid) -> Result<()> {
 
 fn read(store: &GitStore, oid: GitOid, kind: Kind, budget: &mut Budget) -> Result<Vec<u8>> {
     let raw = read_available(store, oid, kind, MAX_CLOSURE_BYTES - budget.bytes)?;
-    budget.add(raw.len())?;
+    budget.add(raw.len(), kind.byte_limit())?;
     Ok(raw)
 }
 

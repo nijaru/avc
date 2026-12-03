@@ -39,7 +39,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Non-blob objects, and objects in existing portable stream formats.
 pub const MAX_OBJECT_BYTES: usize = 16 * 1024 * 1024;
 /// Physical payload limit for Blob objects in this build's SQLite schema.
-/// Existing portable streams and the Git adapter use `MAX_OBJECT_BYTES`.
+/// Existing portable native streams use `MAX_OBJECT_BYTES`.
 pub const MAX_BLOB_BYTES: usize = if cfg!(feature = "experimental-large-blobs") {
     32 * 1024 * 1024
 } else {
@@ -2701,13 +2701,15 @@ fn encode_bounded(object: &Object) -> Result<Vec<u8>> {
 fn bounded_length(length: u64) -> Result<usize> {
     check_object_length(length, MAX_OBJECT_BYTES)
 }
-fn bounded_object_length(kind: u8, length: u64) -> Result<usize> {
-    let maximum = if kind == crate::BLOB_KIND {
+pub(crate) const fn object_byte_limit(kind: u8) -> usize {
+    if kind == crate::BLOB_KIND {
         MAX_BLOB_BYTES
     } else {
         MAX_OBJECT_BYTES
-    };
-    check_object_length(length, maximum)
+    }
+}
+fn bounded_object_length(kind: u8, length: u64) -> Result<usize> {
+    check_object_length(length, object_byte_limit(kind))
 }
 fn check_object_length(length: u64, maximum: usize) -> Result<usize> {
     if length > maximum as u64 {

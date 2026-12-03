@@ -113,17 +113,49 @@ fn exact_budget_boundaries_do_not_mutate_on_refusal() {
         bytes: MAX_CLOSURE_BYTES - MAX_OBJECT_BYTES,
         objects: MAX_OBJECTS - 1,
     };
-    budget.add(MAX_OBJECT_BYTES).unwrap();
+    let metadata_limit = Kind::Commit.byte_limit();
+    budget.add(MAX_OBJECT_BYTES, metadata_limit).unwrap();
     assert_eq!(budget.bytes, MAX_CLOSURE_BYTES);
     assert_eq!(budget.objects, MAX_OBJECTS);
-    assert!(budget.add(0).is_err());
-    assert!(Budget::default().add(MAX_OBJECT_BYTES + 1).is_err());
+    assert!(budget.add(0, metadata_limit).is_err());
+    assert!(
+        Budget::default()
+            .add(MAX_OBJECT_BYTES + 1, metadata_limit)
+            .is_err()
+    );
+    assert_eq!(Kind::Tree.byte_limit(), metadata_limit);
+    let mut blobs = Budget::default();
+    blobs.add(MAX_BLOB_BYTES, Kind::Blob.byte_limit()).unwrap();
+    assert!(
+        blobs
+            .add(MAX_BLOB_BYTES + 1, Kind::Blob.byte_limit())
+            .is_err()
+    );
+    assert_eq!((blobs.bytes, blobs.objects), (MAX_BLOB_BYTES, 1));
     let mut budget = Budget {
         bytes: MAX_CLOSURE_BYTES,
         objects: 0,
     };
-    assert!(budget.add(1).is_err());
+    assert!(budget.add(1, metadata_limit).is_err());
     assert_eq!(budget.objects, 0);
+}
+
+#[test]
+fn batch_header_checks_typed_length_before_reading_payload() {
+    let oid = GitOid([13; 20]);
+    for kind in [Kind::Blob, Kind::Tree, Kind::Commit] {
+        let maximum = kind.byte_limit();
+        let cap = format!("{} {} {maximum}\n", oid.hex(), kind.name());
+        let oversize = format!("{} {} {}\n", oid.hex(), kind.name(), maximum + 1);
+        let err = read_object_frame(&mut cap.as_bytes(), oid, kind, maximum).unwrap_err();
+        assert!(matches!(err, Error::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof));
+        for (header, remaining) in [(oversize, usize::MAX), (cap, maximum - 1)] {
+            assert!(matches!(
+                read_object_frame(&mut header.as_bytes(), oid, kind, remaining),
+                Err(Error::Limit("Git payload budget"))
+            ));
+        }
+    }
 }
 
 #[test]

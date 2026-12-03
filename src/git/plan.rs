@@ -93,7 +93,8 @@ impl PlannedObjects {
                 return Err(invalid("Git hash collision"));
             }
         } else {
-            self.budget.add_with_limit(raw.len(), limit)?;
+            self.budget
+                .add_with_limit(raw.len(), kind.byte_limit(), limit)?;
             blobs.insert(oid, id);
         }
         Ok(oid)
@@ -116,7 +117,8 @@ impl PlannedObjects {
             return Ok(oid);
         }
         let limit = self.byte_limit();
-        self.budget.add_with_limit(raw.len(), limit)?;
+        self.budget
+            .add_with_limit(raw.len(), kind.byte_limit(), limit)?;
         let payload = if !self.history || self.budget.bytes <= INLINE_BYTES {
             Payload::Inline(raw.to_vec())
         } else {

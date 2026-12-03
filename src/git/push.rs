@@ -527,7 +527,7 @@ impl GitStore {
                         MAX_CLOSURE_BYTES - budget.bytes,
                     )?
                     .ok_or_else(|| invalid("upstream Git ancestry has a missing commit"))?;
-                    budget.add(raw.len())?;
+                    budget.add(raw.len(), Kind::Commit.byte_limit())?;
                     if hash_object(Kind::Commit, &raw)? != oid {
                         return Err(invalid("upstream Git ancestry has a commit hash mismatch"));
                     }

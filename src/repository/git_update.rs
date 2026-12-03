@@ -1203,7 +1203,7 @@ fn with_verified_source_objects<T>(
     let tx = repo.connection.unchecked_transaction()?;
     let checked = {
         let mut row = tx.prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
-        verify_graph_records([root], limits(), MAX_OBJECT_BYTES, |id| {
+        verify_graph_records([root], limits(), MAX_BLOB_BYTES, |id| {
             read_graph_record(&mut row, id)
         })?;
         // The same snapshot supplies exact objects to the Git proof without

@@ -1276,6 +1276,79 @@ fn success(output: std::process::Output) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+#[cfg(feature = "experimental-large-blobs")]
+#[test]
+fn large_git_blob_keeps_exact_origin_and_exports_against_existing_bytes() {
+    use avc::repository::MAX_BLOB_BYTES;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let upstream = fixture.path().join("upstream.git");
+    let editor = fixture.path().join("editor");
+    git(
+        fixture.path(),
+        &[
+            "init",
+            "--bare",
+            "--object-format=sha1",
+            upstream.to_str().unwrap(),
+        ],
+        b"",
+    );
+    let payload = vec![0xa5; MAX_BLOB_BYTES];
+    let blob = hash(&upstream, "blob", &payload);
+    let tree = text(git(
+        &upstream,
+        &["mktree"],
+        format!("100755 blob {blob}\tasset\n").as_bytes(),
+    ));
+    let base = hash(&upstream, "commit", &commit_bytes(&tree, None, b"base\n"));
+    git(&upstream, &["update-ref", "refs/heads/main", &base], b"");
+    success(
+        Command::new(env!("CARGO_BIN_EXE_avc"))
+            .current_dir(fixture.path())
+            .args([
+                "--experimental",
+                "git",
+                "clone",
+                upstream.to_str().unwrap(),
+                editor.to_str().unwrap(),
+                "--branch",
+                "main",
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert!(fs::read(editor.join("asset")).unwrap() == payload);
+    let mut repo = Repository::open(&editor).unwrap();
+    let anchor = repo.status().unwrap().revision.unwrap();
+    let original: GitOid = format!("sha1:{base}").parse().unwrap();
+    assert_eq!(repo.git_origin(anchor).unwrap().unwrap().commit, original);
+    assert_eq!(
+        repo.export_git_connected(&upstream, anchor).unwrap(),
+        original
+    );
+
+    // Exercise the native history projection and stock Git write path with
+    // the large blob shared by both the anchored and the authored snapshot.
+    fs::write(editor.join("note"), b"local\n").unwrap();
+    success(
+        cli_command(
+            &editor,
+            &["--experimental", "commit", "note", "-m", "local"],
+        )
+        .env("AVC_AUTHOR", "Fixture <fixture@example.test>")
+        .output()
+        .unwrap(),
+    );
+    success(cli(&editor, &["--experimental", "git", "push"]));
+    assert_eq!(text(git(&upstream, &["rev-parse", "main^"], b"")), base);
+    assert_eq!(
+        text(git(&upstream, &["rev-parse", "main:asset"], b"")),
+        blob
+    );
+    git(&upstream, &["fsck", "--full", "--strict"], b"");
+}
+
 #[test]
 fn actual_cli_roundtrip_guards_mutations_and_reports_foreign_scope() {
     let f = Fixture::new();

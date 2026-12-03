@@ -23,7 +23,10 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::str::FromStr;
 
 use crate::engine::{Engine, Limits, SnapshotAssembly};
-use crate::repository::{Error, MAX_CLOSURE_BYTES, MAX_OBJECT_BYTES, MAX_OBJECTS, Result};
+use crate::repository::{
+    Error, MAX_BLOB_BYTES, MAX_CLOSURE_BYTES, MAX_OBJECT_BYTES, MAX_OBJECTS, Result,
+    object_byte_limit,
+};
 use crate::{Entry, Id, Node, Object, Revision};
 use sha1collisiondetection::Sha1CD;
 use std::borrow::Borrow;
@@ -327,7 +330,7 @@ impl GitStore {
     }
 
     fn hash(&self, kind: Kind, data: &[u8], write: bool) -> Result<GitOid> {
-        if data.len() > MAX_OBJECT_BYTES {
+        if data.len() > kind.byte_limit() {
             return Err(Error::Limit("Git object payload"));
         }
         let mut args = vec!["hash-object", "-t", kind.name(), "--stdin", "--no-filters"];
@@ -406,7 +409,7 @@ impl GitStore {
                         // Recheck staged bytes even for missing slots before
                         // any writes. The window holds IDs, not payloads.
                         let (kind, raw) = plan.payload(oid)?;
-                        match read_object_frame(&mut stdout, oid, kind, MAX_OBJECT_BYTES)? {
+                        match read_object_frame(&mut stdout, oid, kind, kind.byte_limit())? {
                             // Exact equality carries over SHA1CD and grammar.
                             Some(actual) if actual == raw.as_ref() => {}
                             Some(_) => {
@@ -593,8 +596,7 @@ impl GitStore {
                         staging,
                     };
                     let (root, _) = import.tree(commit.tree, 0, &mut source)?;
-                    let (used, metadata) =
-                        source.native.finish(root, limits(), MAX_OBJECT_BYTES)?;
+                    let (used, metadata) = source.native.finish(root, limits(), MAX_BLOB_BYTES)?;
                     // Reused blobs pay for each reconstructed source; an
                     // already verified whole tree does not reconstruct one.
                     git_bytes = git_bytes
@@ -653,7 +655,7 @@ fn import_records(native: Engine) -> Result<Vec<(Id, Vec<u8>)>> {
     let mut records = Vec::new();
     for (id, object) in native.objects() {
         let raw = object.encode()?;
-        budget.add(raw.len())?;
+        budget.add(raw.len(), object_byte_limit(id.kind))?;
         records.push((id, raw));
     }
     Ok(records)
@@ -687,12 +689,19 @@ impl GitObjectKind {
             Self::Commit => "commit",
         }
     }
+
+    const fn byte_limit(self) -> usize {
+        match self {
+            Self::Blob => MAX_BLOB_BYTES,
+            Self::Tree | Self::Commit => MAX_OBJECT_BYTES,
+        }
+    }
 }
 
 // Never use the Digest trait's infallible finalizer: it can return a
 // substituted safe hash on collision. A detected attack must reject the object.
 fn hash_object(kind: Kind, raw: &[u8]) -> Result<GitOid> {
-    if raw.len() > MAX_OBJECT_BYTES {
+    if raw.len() > kind.byte_limit() {
         return Err(Error::Limit("Git object payload"));
     }
     let mut hash = Sha1CD::default();
@@ -712,12 +721,17 @@ struct Budget {
     objects: usize,
 }
 impl Budget {
-    fn add(&mut self, length: usize) -> Result<()> {
-        self.add_with_limit(length, MAX_CLOSURE_BYTES)
+    fn add(&mut self, length: usize, object_limit: usize) -> Result<()> {
+        self.add_with_limit(length, object_limit, MAX_CLOSURE_BYTES)
     }
 
-    fn add_with_limit(&mut self, length: usize, max_bytes: usize) -> Result<()> {
-        if length > MAX_OBJECT_BYTES {
+    fn add_with_limit(
+        &mut self,
+        length: usize,
+        object_limit: usize,
+        max_bytes: usize,
+    ) -> Result<()> {
+        if length > object_limit {
             return Err(Error::Limit("object payload"));
         }
         if self.objects >= MAX_OBJECTS || length > max_bytes - self.bytes {
@@ -823,7 +837,7 @@ impl<S: LinearSink> TreeSource for LinearSource<'_, S> {
         if let Some(&(id, length)) = self.known_blobs.get(&oid) {
             // The Git object was SHA1CD-checked on its first read. Count the
             // full bytes in this snapshot and authenticate the native copy.
-            import.git_budget.add(length)?;
+            import.git_budget.add(length, Kind::Blob.byte_limit())?;
             let bytes = self.staging.blob(id)?;
             if bytes.len() != length {
                 return Err(invalid("Git blob differs from its staged native copy"));
@@ -887,7 +901,7 @@ impl Import<'_> {
             MAX_CLOSURE_BYTES - self.git_budget.bytes,
         )?
         .ok_or_else(|| invalid("missing Git object"))?;
-        self.git_budget.add(raw.len())?;
+        self.git_budget.add(raw.len(), kind.byte_limit())?;
         if hash_object(kind, &raw)? != oid {
             return Err(invalid("Git object hash mismatch"));
         }
@@ -1137,8 +1151,11 @@ impl SourceTrees {
                 Object::Blob(raw) => raw.len(),
                 _ => object.encode()?.len(),
             };
-            self.native_budget
-                .add_with_limit(length, self.byte_limit())?;
+            self.native_budget.add_with_limit(
+                length,
+                object_byte_limit(id.kind),
+                self.byte_limit(),
+            )?;
             self.native_seen.insert(id);
             if let Object::Map(Node::Branch { children, .. }) = object {
                 pending.extend(children.values().copied());
@@ -1228,7 +1245,7 @@ impl SourceTrees {
             return Err(invalid("native file does not reference a blob"));
         };
         self.native_budget
-            .add_with_limit(raw.len(), self.byte_limit())?;
+            .add_with_limit(raw.len(), MAX_BLOB_BYTES, self.byte_limit())?;
         let oid = add(id, Kind::Blob, raw)?;
         self.blobs.insert(id, oid);
         Ok(oid)
@@ -1301,7 +1318,8 @@ impl GitTreeHasher {
                             return Err(invalid("Git hash collision"));
                         }
                     } else {
-                        self.budget.add_with_limit(raw.len(), byte_limit)?;
+                        self.budget
+                            .add_with_limit(raw.len(), kind.byte_limit(), byte_limit)?;
                         self.seen.insert(oid, (kind, id));
                     }
                     Ok(oid)
@@ -1591,7 +1609,7 @@ fn read_object_frame(
     let length: usize = fields[2]
         .parse()
         .map_err(|_| Error::Limit("Git object size"))?;
-    if length > MAX_OBJECT_BYTES || length > remaining {
+    if length > kind.byte_limit() || length > remaining {
         return Err(Error::Limit("Git payload budget"));
     }
     let mut data = vec![0; length];

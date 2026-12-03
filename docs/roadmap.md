@@ -36,6 +36,16 @@ Current canonical checks are in the README. The independent reference's `--vecto
 
 1. **Remove measured work without changing guarantees.** Git import batches tree and blob reads; [the local benchmark](research.md#december-2026-design-review) checked exact upstream observations and updated bytes. Continue measuring real commands, separating subprocess cost, stock Git validation and transport.
 2. **Keep the collaborative history portable.** [Verified linear continuation](git.md#design-gate-continue-shared-history) imports each successor and preserves the original Git identities. Qualify the complete clone → publish → peer advance → same-folder update → publish loop against stock Git and Jujutsu. Track latency, refusals and recovery separately; do not treat a successful history transfer as proof of whole-workflow parity.
+   In six rotated local trials per client on macOS, AVC `a71da4a`, Git 2.56.1 and non-colocated Jujutsu 0.47.1 completed that linear loop against separate trusted bare SHA-1 stores seeded from the same roughly 4 MiB AVC source snapshot. The peer changed a file's content and executable bit and deleted another file. Each client kept the editor directory, an untouched tracked file and an ignored note in place. Independent stock clones and strict `fsck` checked the published files and exact one-parent advances.
+
+   | Client | Clone | First commit + push | Same-folder advance | Second commit + push | Total |
+   | --- | ---: | ---: | ---: | ---: | ---: |
+   | AVC | 1.96 | 1.07 | 1.02 | 1.27 | 5.34 (5.08–5.82) |
+   | Git | 0.30 | 0.36 | 0.29 | 0.28 | 1.24 (1.15–1.34) |
+   | Jujutsu | 0.89 | 0.63 | 0.47 | 0.63 | 2.65 (2.40–2.97) |
+
+   Times are median seconds; totals are measured per run, with ranges in parentheses. The peer's commands and independent checks are not timed. Git used `pull --ff-only`; Jujutsu fetched and opened a new working-copy change at `main@origin`. This measures a clean linear loop, not equivalent safety checks, nonlinear updates, recovery, or network performance.
+
 3. **Verify and move long native histories.** [Revision verification and selected-history transfer](storage.md#resource-scope-and-repository-incrementality) read payloads on demand. `AVCHIS01` and `AVCHIS03` export and import move history beyond the buffered byte limit without changing its identities. Named native receive accepts `AVCHIS01`. Direct Git export and guarded push also project long native history using private scratch. Native rebase, revert and restack verify history on demand and buffer only the active sources. Restack stages newly rewritten objects in private scratch before publication. Named native file proofs and witnessed replacements also verify historical payloads on demand and materialize only the active source. Operations that still materialize a historical closure retain the buffered limit.
 4. **Qualify editor recovery and checkout-free work.** Protect dirty data and retain displaced editor saves on interruption; make exact recovery usable without decoding escrow slots. Compare an ordinary editor workflow and an independent conditional-source collaboration against Git + Jujutsu. Measure elapsed/tail time, memory and recovery effort. Do not prioritize a hosted protocol, VFS or composed writable folders before evidence justifies them.
 

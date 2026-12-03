@@ -1376,7 +1376,7 @@ fn large_git_blob_keeps_exact_origin_and_exports_against_existing_bytes() {
 
 #[cfg(feature = "experimental-large-blobs")]
 #[test]
-fn git_clone_and_linear_pull_keep_large_sources_and_exact_origins() {
+fn git_clone_pull_and_replay_keep_large_sources_and_exact_origins() {
     use avc::repository::MAX_BLOB_BYTES;
 
     let fixture = tempfile::tempdir().unwrap();
@@ -1461,7 +1461,7 @@ fn git_clone_and_linear_pull_keep_large_sources_and_exact_origins() {
     let selected = repo.status().unwrap().revision.unwrap();
     let [linked] = repo.revision(selected).unwrap().parents.try_into().unwrap();
     assert_eq!(repo.revision(linked).unwrap().parents, vec![native_parent]);
-    for (revision, oid) in [(linked, intermediate), (selected, tip)] {
+    for (revision, oid) in [(linked, &intermediate), (selected, &tip)] {
         assert_eq!(
             repo.git_origin(revision)
                 .unwrap()
@@ -1481,10 +1481,62 @@ fn git_clone_and_linear_pull_keep_large_sources_and_exact_origins() {
         unchanged
     );
     assert_eq!(fs::read(editor.join("peer")).unwrap(), b"peer\n");
+
+    fs::write(editor.join("unpublished"), b"local change\n").unwrap();
+    success(
+        cli_command(
+            &editor,
+            &[
+                "--experimental",
+                "commit",
+                "unpublished",
+                "-m",
+                "unpublished",
+            ],
+        )
+        .env("AVC_AUTHOR", "Fixture <fixture@example.test>")
+        .output()
+        .unwrap(),
+    );
+    let old = repo.status().unwrap().revision.unwrap();
+    let change = repo.revision(old).unwrap().change;
+    let incoming = hash(&upstream, "blob", b"more peer work\n");
+    entries.push(format!("100644 blob {incoming}\tincoming\n"));
+    let newer = authored(&tree(&entries), Some(&tip), b"Newer peer note\n");
+    git(
+        &upstream,
+        &["update-ref", "refs/heads/main", &newer, &tip],
+        b"",
+    );
+    success(cli(&editor, &["--experimental", "git", "pull", "--rebase"]));
+    let new = repo.status().unwrap().revision.unwrap();
+    assert_ne!(old, new);
+    let replayed = repo.revision(new).unwrap();
+    assert_eq!(replayed.change, change);
+    let [onto] = replayed.parents.try_into().unwrap();
+    assert_eq!(repo.revision(onto).unwrap().parents, vec![selected]);
+    assert_eq!(
+        repo.git_origin(onto).unwrap().unwrap().commit.to_string(),
+        format!("sha1:{newer}")
+    );
+    assert_eq!(
+        fs::read(editor.join("incoming")).unwrap(),
+        b"more peer work\n"
+    );
+    assert_eq!(
+        fs::read(editor.join("unpublished")).unwrap(),
+        b"local change\n"
+    );
+    assert_eq!(
+        fs::metadata(editor.join("asset-9")).unwrap().ino(),
+        unchanged
+    );
     assert_eq!(
         fs::read(editor.join("private")).unwrap(),
         b"private editor bytes"
     );
+    success(cli(&editor, &["--experimental", "git", "push"]));
+    assert_eq!(text(git(&upstream, &["rev-parse", "main^"], b"")), newer);
     success(cli(&editor, &["verify", "--storage"]));
     git(&upstream, &["fsck", "--full", "--strict"], b"");
 }

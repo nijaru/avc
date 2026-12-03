@@ -361,10 +361,9 @@ impl Repository {
             rewrites.extend_from_slice(&checkpoint.prefix);
             resolved = Some(resolution.root);
         }
-        let source_bounds = match mode {
-            ReplayMode::Git | ReplayMode::GitHere => limits(),
-            _ => source_limits(),
-        };
+        // Every mode composes checked metadata and loads only the blobs
+        // needed for a merge. Git projection is checked separately.
+        let source_bounds = source_limits();
         let mut root = target_revision(&mut objects, tip)?.root;
         for (before, comparison) in range.into_iter().skip(rewrites.len()) {
             let mut rewritten = self.revision(before)?;

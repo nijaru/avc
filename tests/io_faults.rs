@@ -618,6 +618,137 @@ fn exact_revision_restore_leaves_dirty_work_and_does_not_clobber_interrupted_out
 }
 
 #[test]
+fn interrupted_switch_reports_the_next_action_and_recovers_a_late_editor_save() {
+    let harness = Harness::new();
+    let seed = |name: &str| {
+        let project = harness.scratch.path().join(name);
+        fs::create_dir(&project).unwrap();
+        harness.success(&project, &["--experimental", "init"]);
+        for file in ["a", "b"] {
+            fs::write(project.join(file), format!("before {file}")).unwrap();
+        }
+        let commit = |message| {
+            harness.success(
+                &project,
+                &[
+                    "--experimental",
+                    "commit",
+                    "-m",
+                    message,
+                    "--author",
+                    "Ada",
+                    "a",
+                    "b",
+                ],
+            )
+        };
+        commit("before");
+        harness.success(&project, &["--experimental", "branch", "new", "main"]);
+        harness.success(&project, &["--experimental", "branch", "new", "topic"]);
+        for file in ["a", "b"] {
+            fs::write(project.join(file), format!("after {file}")).unwrap();
+        }
+        commit("after");
+        harness.success(&project, &["--experimental", "branch", "switch", "main"]);
+        project
+    };
+    let switch = |project: &Path| cli(project, &["--experimental", "branch", "switch", "topic"]);
+    let baseline = seed("baseline");
+    let _keeper = Repository::open(&baseline).unwrap();
+    let (result, trace) = harness.inject(&mut switch(&baseline), &baseline, "exit", 0);
+    assert_success(&result, "baseline workspace switch");
+    // The first directory sync prepares scratch. The next one follows the
+    // first exchange, after the lease has been durably installed.
+    let after_exchange = trace
+        .iter()
+        .filter(|event| {
+            event.op == "fsync"
+                && event
+                    .path
+                    .strip_prefix("/switch-")
+                    .is_some_and(|name| !name.contains('/'))
+        })
+        .nth(1)
+        .expect("trace the first post-exchange escrow sync");
+
+    let project = seed("interrupted");
+    let repo = Repository::open(&project).unwrap();
+    let before = repo.status().unwrap();
+    let mut editor = fs::OpenOptions::new()
+        .append(true)
+        .open(project.join("a"))
+        .unwrap();
+    let (interrupted, partial_trace) =
+        harness.inject(&mut switch(&project), &project, "exit", after_exchange.n);
+    assert_eq!(interrupted.status.code(), Some(EXIT));
+    let (_, key) = Repository::pending_switch(&project).unwrap().unwrap();
+    let event = partial_trace.last().unwrap();
+    assert_eq!(
+        (event.op.as_str(), event.path.as_str()),
+        ("fsync", format!("/switch-{key}").as_str()),
+        "expected {after_exchange:?}, got {event:?}"
+    );
+    assert_eq!(fs::read(project.join("a")).unwrap(), b"after a");
+    assert_eq!(fs::read(project.join("b")).unwrap(), b"before b");
+    assert_eq!(repo.status().unwrap(), before);
+    let status = harness.success(&project, &["status", "--no-worktree"]);
+    let status = String::from_utf8_lossy(&status.stdout);
+    assert!(status.contains("First run `avc recover workspace`"));
+    assert!(status.contains("does not undo file changes"));
+    let inspect =
+        || String::from_utf8(harness.success(&project, &["recover", "workspace"]).stdout).unwrap();
+    let ready = inspect();
+    assert!(ready.contains("1 ready, 1 applied, 0 blocked"), "{ready}");
+    assert!(ready.contains("Next: `avc --experimental branch resume`"));
+
+    use std::io::Write as _;
+    editor.write_all(b" + later save").unwrap();
+    editor.sync_all().unwrap();
+    drop(editor);
+    let blocked = inspect();
+    assert!(
+        blocked.contains("1 ready, 0 applied, 1 blocked"),
+        "{blocked}"
+    );
+    assert!(blocked.contains("Resume is blocked"));
+    assert!(!blocked.contains("Next: `avc --experimental branch resume`"));
+    assert!(blocked.contains(&format!("recover displaced {key} PATH")));
+    assert!(
+        !harness
+            .cli(&project, &["--experimental", "branch", "resume"])
+            .status
+            .success()
+    );
+    let copied = harness
+        .scratch
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("recovered");
+    harness.success(
+        &project,
+        &[
+            "--experimental",
+            "recover",
+            "displaced",
+            &key,
+            "a",
+            "--to",
+            copied.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        fs::read(copied.join("a")).unwrap(),
+        b"before a + later save"
+    );
+    harness.success(&project, &["--experimental", "branch", "abort"]);
+    assert_eq!(repo.status().unwrap(), before);
+    assert_eq!(fs::read(project.join("a")).unwrap(), b"after a");
+    assert_eq!(fs::read(project.join("b")).unwrap(), b"before b");
+    assert!(inspect().contains("No workspace move is pending"));
+}
+
+#[test]
 fn interrupted_database_restore_does_not_expose_a_store_at_an_unsynced_project_edge() {
     let h = Harness::new();
     let scratch = h.scratch.path().canonicalize().unwrap();

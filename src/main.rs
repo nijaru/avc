@@ -1817,17 +1817,14 @@ fn status(location: &Project, args: StatusArgs) -> Result<()> {
             "Workspace changes for branch {} are incomplete. Some files may already have changed.",
             target.as_str().escape_debug()
         )?;
-        outln!("Use `avc --experimental branch resume` or `avc --experimental branch abort`.")?;
-        outln!("Check individual paths: `avc recover workspace`")?;
-        outln!("File slot map: .avc/switch-{key}/paths.txt")?;
-        outln!(
-            "Copy a displaced regular file: `avc --experimental recover displaced {key} PATH --to NEW_DIR`\n"
-        )?;
+        outln!("First run `avc recover workspace` to check the affected paths.")?;
+        outln!("Stopping with `avc --experimental branch abort` does not undo file changes.")?;
+        outln!("File slot map: .avc/switch-{key}/paths.txt\n")?;
     }
     if let Some(key) = inspection.pending_file_restore() {
         outln!("File restore {key} is incomplete; the file may already have changed.")?;
         outln!(
-            "Use `avc --experimental restore --resume` or `avc --experimental restore --abort`."
+            "Use `avc --experimental restore --resume` to retry. `avc --experimental restore --abort` stops the restore without undoing file changes."
         )?;
         outln!("Recover any original bytes: `avc recover before-restore {key}`\n")?;
     }
@@ -4853,12 +4850,24 @@ fn run(cli: CommandLine) -> Result<()> {
                     report.request_key,
                     report.target.as_str().escape_debug()
                 )?;
+                let (mut ready, mut applied, mut blocked) = (0, 0, 0);
+                let mut has_displaced = false;
                 for path in report.paths {
                     let (state, reason) = match &path.state {
-                        WorkspacePathState::Ready => ("ready", None),
-                        WorkspacePathState::Applied => ("applied", None),
-                        WorkspacePathState::Blocked(reason) => ("blocked", Some(reason)),
+                        WorkspacePathState::Ready => {
+                            ready += 1;
+                            ("ready", None)
+                        }
+                        WorkspacePathState::Applied => {
+                            applied += 1;
+                            ("applied", None)
+                        }
+                        WorkspacePathState::Blocked(reason) => {
+                            blocked += 1;
+                            ("blocked", Some(reason))
+                        }
                     };
+                    has_displaced |= path.displaced_file;
                     let displaced = if path.displaced_file {
                         " (displaced file in escrow)"
                     } else {
@@ -4869,9 +4878,23 @@ fn run(cli: CommandLine) -> Result<()> {
                         outln!("  {}", reason.escape_debug())?;
                     }
                 }
-                outln!(
-                    "Paths were checked individually; resume checks them again before moving files."
-                )?;
+                outln!("\nPaths checked: {ready} ready, {applied} applied, {blocked} blocked.")?;
+                if blocked == 0 {
+                    outln!(
+                        "Next: `avc --experimental branch resume`. AVC checks the paths again before moving files."
+                    )?;
+                } else {
+                    outln!("Resume is blocked. Inspect the paths marked blocked above.")?;
+                    outln!(
+                        "To stop, run `avc --experimental branch abort`. This leaves the files as they are; it does not undo the move."
+                    )?;
+                }
+                if has_displaced {
+                    outln!(
+                        "Copy a displaced file with `avc --experimental recover displaced {} PATH --to NEW_DIR`.",
+                        report.request_key
+                    )?;
+                }
             }
             RecoverCommand::Displaced(args) => {
                 drop(repo);

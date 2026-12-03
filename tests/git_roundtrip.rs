@@ -6923,6 +6923,18 @@ fn fetch_owns_origin_payload_and_name_in_one_transaction() {
             .contains("missing retained Git origin")
     );
     assert_eq!(objects(&f.git), foreign_before);
+    let damaged = counts(native.path());
+    let repinned = repo.reference(&name).unwrap();
+    let refused = repo
+        .fetch_git(&f.git, upstream, &name, 3, "new-fetch")
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("missing retained Git origin"),
+        "{refused}"
+    );
+    assert_eq!(counts(native.path()), damaged);
+    assert_eq!(repo.reference(&name).unwrap(), repinned);
+    assert_eq!(repo.receipt("new-fetch").unwrap(), None);
     assert_eq!(repo.receipt("fetch").unwrap(), Some(Receipt::Ref(fetched)));
 }
 

@@ -51,15 +51,7 @@ impl Repository {
         let saved = project.publish(".avc-clone-", |repo| {
             let prepared = repo.prepare_git_anchor(&staged.store, commit)?;
             let anchor = prepared.origin.revision;
-            let imported = repo.publish(
-                0,
-                "clone:import",
-                prepared.objects,
-                Mutation::ImportGit {
-                    root: prepared.root,
-                    origin: &prepared.origin,
-                },
-            )?;
+            let imported = prepared.select(repo, "clone:import")?;
             repo.publish_reference(
                 RefUpdate {
                     name: &tracked,

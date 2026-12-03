@@ -1085,12 +1085,8 @@ impl Repository {
         prepared: Vec<(Id, Vec<u8>)>,
         mutation: Mutation<'_>,
     ) -> Result<SelectionReceipt> {
-        let origins = match mutation {
-            Mutation::ImportGit { origin, .. } => std::slice::from_ref(origin),
-            _ => &[],
-        };
         self.publish_with(expected_generation, request_key, mutation, |tx| {
-            git_bridge::insert_with_origins(tx, prepared, origins)
+            insert_objects(tx, prepared)
         })
     }
 

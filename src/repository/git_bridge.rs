@@ -62,15 +62,7 @@ impl Repository {
             return Err(Error::NotEmpty);
         }
         let prepared = self.prepare_git_anchor(&GitStore::open(git_dir)?, commit)?;
-        self.publish(
-            0,
-            request_key,
-            prepared.objects,
-            Mutation::ImportGit {
-                root: prepared.root,
-                origin: &prepared.origin,
-            },
-        )
+        prepared.select(self, request_key)
     }
 
     /// Import a directly referenced SHA-1 commit under the same immutable
@@ -318,7 +310,7 @@ impl Repository {
         let prepared = update
             .check_before(&self.connection)
             .and_then(|_| prepare(self));
-        let prepared = match prepared {
+        let mut prepared = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 // A concurrent identical request can win while we check the
@@ -330,7 +322,7 @@ impl Repository {
             }
         };
         self.publish_reference(update, |tx| {
-            insert_with_origins(tx, prepared.objects, std::slice::from_ref(&prepared.origin))?;
+            prepared.install(tx)?;
             Ok(prepared.origin.revision)
         })
     }
@@ -347,8 +339,15 @@ impl Repository {
 
     fn prepare_git_anchor(&self, git: &GitStore, commit: GitOid) -> Result<PreparedAnchor> {
         let foreign = git.read_commit(commit)?;
-        let (root, mut engine) = git.read_source(foreign.tree)?;
-        let revision = engine.store(Object::Revision(anchor(&foreign, root)))?;
+        let mut objects = staged_objects::StagedObjects::default();
+        let (root, mut snapshot) = git.stage_source(foreign.tree, |id, object| {
+            objects.stage_object(&self.connection, id, object)
+        })?;
+        let revision = snapshot.anchor(anchor(&foreign, root))?;
+        let (_, metadata) = snapshot.finish(revision, limits(), MAX_OBJECT_BYTES)?;
+        for (id, object) in metadata {
+            objects.stage_object(&self.connection, id, &object)?;
+        }
         let origin = GitOrigin {
             revision,
             commit,
@@ -356,11 +355,10 @@ impl Repository {
             parents: foreign.parents,
             raw_commit: foreign.raw,
         };
-        let records = engine.into_verified_records(revision, limits(), MAX_OBJECT_BYTES)?;
         Ok(PreparedAnchor {
             root,
             origin,
-            objects: self.prepare_objects(records)?,
+            objects,
         })
     }
 
@@ -687,7 +685,45 @@ pub(super) struct GitProjection {
 struct PreparedAnchor {
     root: Id,
     origin: GitOrigin,
-    objects: Vec<(Id, Vec<u8>)>,
+    objects: staged_objects::StagedObjects,
+}
+
+impl PreparedAnchor {
+    fn select(self, repo: &mut Repository, key: &str) -> Result<SelectionReceipt> {
+        let Self {
+            root,
+            origin,
+            mut objects,
+        } = self;
+        repo.publish_with(
+            0,
+            key,
+            Mutation::ImportGit {
+                root,
+                origin: &origin,
+            },
+            |tx| Self::install_anchor(tx, &origin, &mut objects),
+        )
+    }
+
+    fn install(&mut self, tx: &Connection) -> Result<()> {
+        Self::install_anchor(tx, &self.origin, &mut self.objects)
+    }
+
+    fn install_anchor(
+        tx: &Connection,
+        origin: &GitOrigin,
+        objects: &mut staged_objects::StagedObjects,
+    ) -> Result<()> {
+        // Decide origin custody before adding anything. A preexisting
+        // revision must already have its exact original Git evidence.
+        let missing = origin_missing(tx, origin)?;
+        objects.install(tx)?;
+        if missing {
+            insert_origin(tx, origin)?;
+        }
+        Ok(())
+    }
 }
 
 fn change(commit: GitOid) -> [u8; 16] {
@@ -769,24 +805,6 @@ fn checksum(origin: &GitOrigin) -> Result<[u8; 32]> {
 }
 /// Admission holds the writer lock: origin custody and native objects become
 /// visible together, and an existing typed revision must already own its proof.
-pub(super) fn insert_with_origins(
-    connection: &Connection,
-    objects: Vec<(Id, Vec<u8>)>,
-    origins: &[GitOrigin],
-) -> Result<()> {
-    let mut missing = Vec::new();
-    for origin in origins {
-        if origin_missing(connection, origin)? {
-            missing.push(origin);
-        }
-    }
-    insert_objects(connection, objects)?;
-    for origin in missing {
-        insert_origin(connection, origin)?;
-    }
-    Ok(())
-}
-
 // Call before installing any new native objects, under the writer lock.
 pub(super) fn origin_missing(connection: &Connection, origin: &GitOrigin) -> Result<bool> {
     if read_object_optional(connection, origin.revision)?.is_none() {

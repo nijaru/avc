@@ -1,5 +1,5 @@
 use super::*;
-use crate::BLOB_KIND;
+use crate::{BLOB_KIND, Revision};
 
 /// Canonical assembly for one new native source. The importer holds the blob
 /// bytes separately until publication; this builder keeps only verified facts.
@@ -19,7 +19,15 @@ impl SnapshotAssembly {
         self.build_directory(entries)
     }
 
-    /// Proof for this exact source, not the union of all staged snapshots.
+    pub(crate) fn anchor(&mut self, revision: Revision) -> Result<Id> {
+        if !revision.parents.is_empty() {
+            return Err(invalid("snapshot anchor must be parentless"));
+        }
+        self.root(revision.root)?;
+        self.store(Object::Revision(revision))
+    }
+
+    /// Proof for this source or anchor, not the union of all staged snapshots.
     pub(crate) fn finish(
         self,
         root: Id,

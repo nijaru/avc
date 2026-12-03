@@ -22,9 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::str::FromStr;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use crate::engine::SnapshotAssembly;
-use crate::engine::{Engine, Limits};
+use crate::engine::{Engine, Limits, SnapshotAssembly};
 use crate::repository::{Error, MAX_CLOSURE_BYTES, MAX_OBJECT_BYTES, MAX_OBJECTS, Result};
 use crate::{Entry, Id, Node, Object, Revision};
 use sha1collisiondetection::Sha1CD;
@@ -502,6 +500,24 @@ impl GitStore {
         })
     }
 
+    /// Read one exact Git tree into a native assembly while staging blob
+    /// bytes privately. The caller must finish its rooted proof before
+    /// admitting any records from the assembly or the staging sink.
+    pub(crate) fn stage_source(
+        &self,
+        tree: GitOid,
+        stage: impl FnMut(Id, &Object) -> Result<()>,
+    ) -> Result<(Id, SnapshotAssembly)> {
+        self.import_batch(|import| {
+            let mut source = SpooledSource {
+                native: SnapshotAssembly::default(),
+                stage,
+            };
+            let (root, _) = import.tree(tree, 0, &mut source)?;
+            Ok((root, source.native))
+        })
+    }
+
     // The tip source is already retained and verified by the caller. Stage
     // oldest first, in private scratch only: nothing is admitted until this
     // complete cat-file session and all stock Git syntax batches succeed.
@@ -762,6 +778,38 @@ impl TreeSource for Engine {
     }
 }
 
+struct SpooledSource<F> {
+    native: SnapshotAssembly,
+    stage: F,
+}
+
+impl<F: FnMut(Id, &Object) -> Result<()>> TreeSource for SpooledSource<F> {
+    fn blob(&mut self, import: &mut Import<'_>, oid: GitOid) -> Result<Id> {
+        let (id, _) = stage_imported_blob(
+            &mut self.native,
+            import.read(oid, Kind::Blob)?,
+            &mut self.stage,
+        )?;
+        Ok(id)
+    }
+
+    fn directory(&mut self, entries: Vec<(Vec<u8>, Entry)>) -> Result<Id> {
+        Ok(self.native.directory(entries)?)
+    }
+}
+
+fn stage_imported_blob(
+    source: &mut SnapshotAssembly,
+    bytes: Vec<u8>,
+    stage: impl FnOnce(Id, &Object) -> Result<()>,
+) -> Result<(Id, usize)> {
+    let id = Id::hash(crate::BLOB_KIND, &bytes)?;
+    source.blob(id, &bytes)?;
+    let length = bytes.len();
+    stage(id, &Object::Blob(bytes))?;
+    Ok((id, length))
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 struct LinearSource<'a, S> {
     native: SnapshotAssembly,
@@ -783,11 +831,11 @@ impl<S: LinearSink> TreeSource for LinearSource<'_, S> {
             self.native.blob(id, &bytes)?;
             return Ok(id);
         }
-        let bytes = import.read(oid, Kind::Blob)?;
-        let id = Id::hash(crate::BLOB_KIND, &bytes)?;
-        self.native.blob(id, &bytes)?;
-        let length = bytes.len();
-        self.staging.stage_object(id, &Object::Blob(bytes))?;
+        let (id, length) = stage_imported_blob(
+            &mut self.native,
+            import.read(oid, Kind::Blob)?,
+            |id, object| self.staging.stage_object(id, object),
+        )?;
         self.known_blobs.insert(oid, (id, length));
         Ok(id)
     }

@@ -6,14 +6,12 @@ mod merge;
 mod observation;
 mod proof;
 pub(crate) use observation::{ObservationTree, ObservationView};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod snapshot;
 mod structure;
 pub(crate) use merge::merge_graph_records;
 pub use merge::{Candidate, MergeBudget, Merged};
 pub use proof::{ConditionalFileRoot, VerifiedFilePath, verify_absent_path};
 pub(crate) use proof::{decode_path_node, read_history_binding, read_path_scoped};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use snapshot::SnapshotAssembly;
 use structure::Structure;
 
@@ -423,31 +421,6 @@ impl Engine {
         max_object_bytes: usize,
     ) -> Result<BTreeSet<Id>> {
         self.verify_bounded_roots([root], limits, max_object_bytes)
-    }
-
-    /// Consume a constructed snapshot after independently verifying that its
-    /// entire inventory is exactly the owning closure. Blob encoding is
-    /// identity, so the verified payload buffers can go directly to admission.
-    pub(crate) fn into_verified_records(
-        self,
-        root: Id,
-        limits: Limits,
-        max_object_bytes: usize,
-    ) -> Result<BTreeMap<Id, Vec<u8>>> {
-        let reached = self.verify_bounded_closure(root, limits, max_object_bytes)?;
-        if reached.len() != self.objects.len() {
-            return Err(invalid("surplus objects in constructed closure"));
-        }
-        self.objects
-            .into_iter()
-            .map(|(id, object)| {
-                let bytes = match object.into_object() {
-                    Object::Blob(bytes) => bytes,
-                    other => other.encode()?,
-                };
-                Ok((id, bytes))
-            })
-            .collect()
     }
 
     pub(crate) fn verify_bounded_roots<const N: usize>(
@@ -1509,9 +1482,11 @@ mod decoded_tests {
     #[test]
     fn consuming_a_snapshot_requires_its_exact_bounded_inventory() {
         let snapshot = || {
-            let mut engine = Engine::new();
-            let blob = engine.blob(vec![42; 256]).unwrap();
-            let root = engine
+            let mut assembly = SnapshotAssembly::default();
+            let payload = [42; 256];
+            let blob = Id::hash(crate::BLOB_KIND, &payload).unwrap();
+            assembly.blob(blob, &payload).unwrap();
+            let root = assembly
                 .directory(vec![(
                     b"file".to_vec(),
                     Entry::File {
@@ -1520,31 +1495,29 @@ mod decoded_tests {
                     },
                 )])
                 .unwrap();
-            (engine, root, blob)
+            (assembly, root)
         };
-        let (mut engine, root, _) = snapshot();
-        engine.blob(b"unused".to_vec()).unwrap();
-        assert!(
-            engine
-                .into_verified_records(root, Limits::default(), 256)
-                .unwrap_err()
-                .to_string()
-                .contains("surplus objects")
-        );
-        let (engine, root, _) = snapshot();
+        let (mut assembly, root) = snapshot();
+        let unused = Id::hash(crate::BLOB_KIND, b"unused").unwrap();
+        assembly.blob(unused, b"unused").unwrap();
         assert!(matches!(
-            engine.into_verified_records(root, Limits::default(), 255),
+            assembly.finish(root, Limits::default(), 256),
+            Err(error) if error.to_string().contains("non-owning objects")
+        ));
+        let (assembly, root) = snapshot();
+        assert!(matches!(
+            assembly.finish(root, Limits::default(), 255),
             Err(Error::Limit(_)),
         ));
-        let (engine, root, blob) = snapshot();
-        let records = engine
-            .into_verified_records(root, Limits::default(), 256)
-            .unwrap();
-        assert_eq!(records[&blob], vec![42; 256]);
-        assert_eq!(records.len(), 2);
-        for (id, bytes) in records {
-            assert_eq!(Object::decode(id, &bytes).unwrap().id().unwrap(), id);
-        }
+        let (assembly, root) = snapshot();
+        let (used, records) = assembly.finish(root, Limits::default(), 256).unwrap();
+        let records = records.collect::<Vec<_>>();
+        let [(id, object)] = records.as_slice() else {
+            panic!("expected one map record, without its blob payload");
+        };
+        assert_eq!(*id, root);
+        assert_eq!(object.id().unwrap(), root);
+        assert_eq!(used, (256 + object.encode().unwrap().len()) as u64);
     }
 
     #[test]
@@ -1559,8 +1532,8 @@ mod decoded_tests {
             .directory(vec![(b"kept".to_vec(), file.clone())])
             .unwrap();
         let records = original
-            .into_verified_records(root, Limits::default(), 512)
-            .unwrap();
+            .objects()
+            .map(|(id, value)| (id, value.encode().unwrap()));
         let mut engine = Engine::new();
         engine.import(records, root, Limits::default()).unwrap();
         let fresh = engine.blob(vec![2; 400]).unwrap();

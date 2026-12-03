@@ -711,22 +711,6 @@ impl Repository {
         scope: &CaptureScope,
         committing: bool,
     ) -> Result<PreparedObservation> {
-        // In a whole-project scan, retaining the base avoids rereading every
-        // unchanged file from SQLite just to compare its exact bytes.
-        if scope.paths().iter().any(Vec::is_empty) {
-            let mut engine = self.load_root(base)?;
-            let verified: BTreeSet<_> = engine.objects().map(|(id, _)| id).collect();
-            let (observed, owning) = observe_scope(&mut engine, base, scope)?;
-            check_observation(base, &observed, &owning, committing)?;
-            let records = owning
-                .difference(&verified)
-                .map(|&id| Ok((id, encode_bounded(engine.object(id)?)?)))
-                .collect::<Result<_>>()?;
-            return Ok(PreparedObservation {
-                observed,
-                objects: self.prepare_objects(records)?,
-            });
-        }
         let ScopedObservation {
             observed,
             view,

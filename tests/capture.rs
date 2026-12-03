@@ -120,7 +120,13 @@ fn recapture_preserves_authored_head_and_unselected_native_bytes() {
     );
 }
 #[test]
-fn scoped_capture_matches_the_eager_observer_for_reused_and_new_payloads() {
+fn capture_matches_the_eager_observer_for_reused_and_new_payloads() {
+    for whole in [false, true] {
+        verify_capture_observation(whole);
+    }
+}
+
+fn verify_capture_observation(whole: bool) {
     let project = tempfile::tempdir().unwrap();
     let live = tempfile::tempdir().unwrap();
     let directory = live.path().canonicalize().unwrap();
@@ -137,7 +143,11 @@ fn scoped_capture_matches_the_eager_observer_for_reused_and_new_payloads() {
     fs::write(directory.join("new/copy"), b"retained bytes").unwrap();
     fs::write(directory.join("new/first"), b"one new body").unwrap();
     fs::write(directory.join("new/second"), b"one new body").unwrap();
-    let requested = paths(&["new", "removed"]);
+    let requested = if whole {
+        vec![vec![]]
+    } else {
+        paths(&["new", "removed"])
+    };
     let scope = CaptureScope::recursive_removing_missing(&directory, requested.clone()).unwrap();
     let mut engine = retained;
     let eager = avc::capture::observe(

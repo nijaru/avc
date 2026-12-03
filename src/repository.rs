@@ -87,6 +87,7 @@ pub use replay_draft::{ReplayDraft, ReplayGitPin};
 pub use restack::ReplayCheckpoint;
 mod revert;
 mod source_inventory;
+mod source_merge;
 mod source_view;
 pub use source_view::SourceAt;
 mod staged_objects;
@@ -2832,15 +2833,17 @@ fn read_graph_record(
     statement: &mut rusqlite::Statement<'_>,
     id: Id,
 ) -> Result<crate::engine::GraphRecord<Object>> {
+    query_payload(statement, id, |raw| decode_graph_record(id, raw))?
+        .ok_or(Error::MissingObject(id))
+}
+
+fn decode_graph_record(id: Id, raw: &[u8]) -> Result<crate::engine::GraphRecord<Object>> {
     use crate::engine::{DecodedObject, GraphRecord};
-    query_payload(statement, id, |raw| {
-        if id.kind == crate::BLOB_KIND {
-            Ok(GraphRecord::blob(id, raw)?)
-        } else {
-            Ok(DecodedObject::decode(id, raw)?.into())
-        }
-    })?
-    .ok_or(Error::MissingObject(id))
+    if id.kind == crate::BLOB_KIND {
+        Ok(GraphRecord::blob(id, raw)?)
+    } else {
+        Ok(DecodedObject::decode(id, raw)?.into())
+    }
 }
 
 fn query_payload<T>(

@@ -362,7 +362,6 @@ trait MergeSource<E: From<Error>>: Structure {
 /// Merge a fully verified metadata inventory. Unchanged blobs never enter the
 /// scratch graph; at most three input payloads are read for one text merge.
 /// The caller still needs to qualify the result's owning closure before use.
-#[cfg(unix)]
 pub(crate) fn merge_graph_records<T: Borrow<Object>, E: From<Error>>(
     [base, left, right]: [Id; 3],
     records: &BTreeMap<Id, GraphRecord<T>>,
@@ -401,7 +400,6 @@ pub(crate) fn merge_graph_records<T: Borrow<Object>, E: From<Error>>(
     Ok((merged, view.generated))
 }
 
-#[cfg(unix)]
 struct MergeView<'a, T, F> {
     records: &'a BTreeMap<Id, GraphRecord<T>>,
     summaries: Summaries,
@@ -412,7 +410,6 @@ struct MergeView<'a, T, F> {
     read_blob: F,
 }
 
-#[cfg(unix)]
 impl<T: Borrow<Object>, F> MergeView<'_, T, F> {
     fn insert(&mut self, row: DecodedObject) -> Result<Id> {
         let id = row.id;
@@ -449,7 +446,6 @@ impl<T: Borrow<Object>, F> MergeView<'_, T, F> {
     }
 }
 
-#[cfg(unix)]
 impl<T: Borrow<Object>, F> Structure for MergeView<'_, T, F> {
     fn object(&self, id: Id) -> Result<&Object> {
         self.generated
@@ -490,7 +486,6 @@ impl<T: Borrow<Object>, F> Structure for MergeView<'_, T, F> {
     }
 }
 
-#[cfg(unix)]
 impl<T: Borrow<Object>, E: From<Error>, F: FnMut(Id) -> VerifyResult<DecodedObject, E>>
     MergeSource<E> for MergeView<'_, T, F>
 {

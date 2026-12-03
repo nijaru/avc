@@ -1949,28 +1949,30 @@ fn prepare_move(
             mut replay,
             origins,
             git_base,
-        }) => (
-            MoveSource::Roots(
-                ctx.repo
-                    .load_roots_with([live_basis, to.root], |id| replay.objects.read(id))?,
-            ),
-            None,
-            Some(replay.scope),
-            git_base,
-            None,
-            Install::Replay(replay.objects, origins),
-        ),
-        Admission::NativeReplay(mut replay) => (
-            MoveSource::Roots(
-                ctx.repo
-                    .load_roots_with([live_basis, to.root], |id| replay.objects.read(id))?,
-            ),
-            None,
-            Some(replay.scope),
-            None,
-            None,
-            Install::Replay(replay.objects, None),
-        ),
+        }) => {
+            let (engine, changes) =
+                delta::staged_delta(&ctx.repo, [live_basis, to.root], Some(&mut replay.objects))?;
+            (
+                MoveSource::Affected(engine, changes),
+                None,
+                Some(replay.scope),
+                git_base,
+                None,
+                Install::Replay(replay.objects, origins),
+            )
+        }
+        Admission::NativeReplay(mut replay) => {
+            let (engine, changes) =
+                delta::staged_delta(&ctx.repo, [live_basis, to.root], Some(&mut replay.objects))?;
+            (
+                MoveSource::Affected(engine, changes),
+                None,
+                Some(replay.scope),
+                None,
+                None,
+                Install::Replay(replay.objects, None),
+            )
+        }
         Admission::Retained => (MoveSource::Retained, None, None, None, None, Install::None),
         Admission::RetainedShelfApply { source, root } => (
             MoveSource::Retained,

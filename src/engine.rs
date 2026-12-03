@@ -7,7 +7,6 @@ mod observation;
 mod proof;
 pub(crate) use observation::{ObservationTree, ObservationView};
 mod structure;
-#[cfg(unix)]
 pub(crate) use merge::merge_graph_records;
 pub use merge::{Candidate, MergeBudget, Merged};
 pub use proof::{ConditionalFileRoot, VerifiedFilePath, verify_absent_path};

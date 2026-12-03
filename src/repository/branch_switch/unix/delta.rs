@@ -1,10 +1,12 @@
 use super::*;
-use crate::engine::CheckedSources;
-use crate::engine::{
-    DecodedObject, GraphRecord, Limits, MergeBudget, Merged, diff_verified_maps,
-    merge_graph_records,
-};
-use crate::repository::source_inventory::{source_inventory, verify_sources};
+use crate::engine::{CheckedSources, DecodedObject, GraphRecord, diff_verified_maps};
+#[cfg(test)]
+use crate::engine::{MergeBudget, merge_graph_records};
+#[cfg(test)]
+use crate::repository::source_inventory::source_inventory;
+use crate::repository::source_inventory::verify_sources;
+use crate::repository::source_merge::SourceRows;
+pub(super) use crate::repository::source_merge::{ComposedSource, compose_source};
 use std::borrow::Borrow;
 
 /// Check the full retained union before trusting an equal tree or blob ID.
@@ -15,56 +17,19 @@ pub(super) fn retained_delta(
     before: Id,
     after: Id,
 ) -> Result<(Engine, Vec<Difference>)> {
-    repo.ensure_idle()?;
-    let roots = [before, after];
-    let mut statement = repo
-        .connection
-        .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
-    let changes = verified_diff(roots, |id| read_graph_record(&mut statement, id))?;
+    staged_delta(repo, [before, after], None)
+}
+
+pub(super) fn staged_delta(
+    repo: &Repository,
+    roots: [Id; 2],
+    staged: Option<&mut StagedObjects>,
+) -> Result<(Engine, Vec<Difference>)> {
+    let mut rows = SourceRows::new(repo, staged)?;
+    let changes = verified_diff(roots, |id| rows.record(id))?;
     // Recheck even these bytes when reloading. A metadata proof is not a
     // substitute for authenticating data handed to workspace materialization.
-    materialize(changes, |id| read_decoded(&mut statement, id))
-}
-
-fn read_decoded(statement: &mut rusqlite::Statement<'_>, id: Id) -> Result<DecodedObject> {
-    query_payload(statement, id, |raw| Ok(DecodedObject::decode(id, raw)?))?
-        .ok_or(Error::MissingObject(id))
-}
-
-pub(super) struct ComposedSource {
-    pub merged: Merged,
-    before: Id,
-    bounds: Limits,
-    retained: BTreeMap<Id, GraphRecord<Object>>,
-    generated: BTreeMap<Id, DecodedObject>,
-}
-
-pub(super) fn compose_source(
-    repo: &Repository,
-    roots: [Id; 3],
-    bounds: Limits,
-) -> Result<ComposedSource> {
-    repo.ensure_idle()?;
-    let mut statement = repo
-        .connection
-        .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
-    let retained = source_inventory(roots, bounds, |id| read_graph_record(&mut statement, id))?;
-    // No generated overlay is available while authenticating retained inputs.
-    let (merged, generated) = merge_graph_records(
-        roots,
-        &retained,
-        bounds,
-        MAX_OBJECT_BYTES,
-        MergeBudget::default(),
-        |id| read_decoded(&mut statement, id),
-    )?;
-    Ok(ComposedSource {
-        merged,
-        before: roots[1],
-        bounds,
-        retained,
-        generated,
-    })
+    materialize(changes, |id| rows.decoded(id))
 }
 
 pub(super) struct CheckedMove {
@@ -76,55 +41,40 @@ pub(super) struct CheckedMove {
 }
 
 impl ComposedSource {
-    fn qualify(&self) -> Result<CheckedSources<&Object, 2>> {
-        let checked = verify_sources([self.before, self.merged.root], self.bounds, |id| {
-            self.retained
-                .get(&id)
-                .map(GraphRecord::as_ref)
-                .or_else(|| self.generated.get(&id).map(GraphRecord::from))
-                .ok_or(Error::MissingObject(id))
-        })?;
-        if checked.unresolved != [false, self.merged.unresolved] {
-            return Err(invalid("unexpected conflicts in composed source"));
-        }
-        Ok(checked)
-    }
-
     fn prepare_records(
         &self,
         repo: &Repository,
         checked: &CheckedSources<&Object, 2>,
     ) -> Result<Vec<(Id, Vec<u8>)>> {
         let new_records = self
-            .generated
-            .iter()
-            .filter(|(id, _)| checked.records().contains_key(id))
-            .map(|(&id, row)| Ok((id, encode_bounded(row.object())?)))
+            .new_records(checked)
+            .map(|(id, object)| Ok((id, encode_bounded(object)?)))
             .collect::<Result<_>>()?;
         repo.prepare_objects(new_records)
     }
 
     pub(super) fn for_draft(self, repo: &Repository) -> Result<Vec<(Id, Vec<u8>)>> {
         let checked = self.qualify()?;
+        if checked.unresolved[0] {
+            return Err(invalid("unexpected conflicts in the authored source"));
+        }
         self.prepare_records(repo, &checked)
     }
 
-    pub(super) fn for_move(mut self, repo: &Repository) -> Result<CheckedMove> {
+    pub(super) fn for_move(self, repo: &Repository) -> Result<CheckedMove> {
         let checked = self.qualify()?;
-        if checked.unresolved[1] {
+        if checked.unresolved.into_iter().any(|conflict| conflict) {
             return Err(invalid("composed source contains unresolved conflicts"));
         }
         let (basis, root) = (self.before, self.merged.root);
         let changes = diff_inventory(basis, root, checked.records())?;
         let records = self.prepare_records(repo, &checked)?;
         drop(checked);
-        drop(self.retained);
-        let mut statement = repo
-            .connection
-            .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
-        let (engine, changes) = materialize(changes, |id| match self.generated.remove(&id) {
+        let mut generated = self.into_generated();
+        let mut rows = SourceRows::new(repo, None)?;
+        let (engine, changes) = materialize(changes, |id| match generated.remove(&id) {
             Some(row) => Ok(row),
-            None => read_decoded(&mut statement, id),
+            None => rows.decoded(id),
         })?;
         Ok(CheckedMove {
             basis,
@@ -145,17 +95,14 @@ pub(super) fn finish_retained_move<const N: usize>(
     conflict: &'static str,
 ) -> Result<CheckedMove> {
     let &[basis, root] = roots.first_chunk().expect("live basis and resolution");
-    repo.ensure_idle()?;
-    let mut statement = repo
-        .connection
-        .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
-    let checked = verify_sources(roots, bounds, |id| read_graph_record(&mut statement, id))?;
+    let mut rows = SourceRows::new(repo, None)?;
+    let checked = verify_sources(roots, bounds, |id| rows.record(id))?;
     if checked.unresolved[0] || checked.unresolved[1] {
         return Err(invalid(conflict));
     }
     let changes = diff_inventory(basis, root, checked.records())?;
     drop(checked);
-    let (engine, changes) = materialize(changes, |id| read_decoded(&mut statement, id))?;
+    let (engine, changes) = materialize(changes, |id| rows.decoded(id))?;
     Ok(CheckedMove {
         basis,
         root,

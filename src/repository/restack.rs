@@ -1,5 +1,9 @@
 //! Atomic replay of an explicit nonempty linear descendant range.
-use super::*;
+use super::{
+    source_inventory::verify_sources,
+    source_merge::{SourceRows, compose_sources},
+    *,
+};
 
 pub(super) const MAX_WORKSPACE_REPLAY: usize = 64;
 pub(super) const MAX_WORKSPACE_SCOPE: usize = 110 + 66 * MAX_WORKSPACE_REPLAY;
@@ -359,30 +363,34 @@ impl Repository {
         }
         let mut root = target_revision(&mut objects, tip)?.root;
         for (before, comparison) in range.into_iter().skip(rewrites.len()) {
-            let mut original = self.revision(before)?;
-            let (scratch, rewritten, unresolved) = if let Some(selected) = resolved.take() {
-                let scratch = self.load_roots([selected])?;
-                if scratch
-                    .objects()
-                    .any(|(id, _)| id.kind == crate::CONFLICT_KIND)
-                {
+            let mut rewritten = self.revision(before)?;
+            let composition = if let Some(selected) = resolved.take() {
+                let mut rows = SourceRows::new(self, None)?;
+                let checked = verify_sources([selected], limits(), |id| rows.record(id))?;
+                if checked.unresolved[0] {
                     return Err(invalid(
                         "resolve all conflicts before continuing the replay",
                     ));
                 }
-                original.root = selected;
-                original.parents = vec![tip];
-                (scratch, original, false)
+                rewritten.root = selected;
+                None
             } else {
-                let roots = [comparison, root, original.root];
-                // Buffer only this step's source union. Earlier rewritten source
-                // remains available through scratch, not through the live tree.
-                let mut scratch = self.load_roots_with(roots, |id| objects.read(id))?;
-                let (rewritten, unresolved) =
-                    rebase::replay(&mut scratch, original, comparison, tip, root)?;
-                (scratch, rewritten, unresolved)
+                if rewritten.git_origin.is_some() {
+                    return Err(invalid(
+                        "cannot replay an exact Git import as an authored change",
+                    ));
+                }
+                let mut rows = SourceRows::new(self, Some(&mut objects))?;
+                let composed =
+                    compose_sources([comparison, root, rewritten.root], limits(), &mut rows)?;
+                rewritten.root = composed.merged.root;
+                Some(composed)
             };
+            rewritten.parents = vec![tip];
             let next_root = rewritten.root;
+            let unresolved = composition
+                .as_ref()
+                .is_some_and(|source| source.merged.unresolved);
             if unresolved {
                 match mode {
                     ReplayMode::Saved => (),
@@ -402,7 +410,10 @@ impl Repository {
                         )));
                     }
                     ReplayMode::Checkpoint(_) => {
-                        stage_source(self, &mut objects, &scratch, next_root)?;
+                        composition
+                            .as_ref()
+                            .expect("unresolved composed step")
+                            .stage(&self.connection, &mut objects)?;
                         let reached =
                             self.verify_graph([tip, next_root], history_limits, |id| {
                                 Ok(decode_staged(&mut objects, id)?.map(Cow::Owned))
@@ -425,7 +436,9 @@ impl Repository {
             }
             let object = Object::Revision(rewritten);
             let after = object.id()?;
-            stage_source(self, &mut objects, &scratch, next_root)?;
+            if let Some(source) = composition {
+                source.stage(&self.connection, &mut objects)?;
+            }
             objects.stage(&self.connection, after, &encode_bounded(&object)?)?;
             rewrites.push(RevisionRewrite { before, after });
             root = next_root;
@@ -445,18 +458,6 @@ impl Repository {
             objects,
         }))
     }
-}
-
-fn stage_source(
-    repo: &Repository,
-    objects: &mut StagedObjects,
-    scratch: &Engine,
-    root: Id,
-) -> Result<()> {
-    for id in scratch.verify_bounded_closure(root, limits(), MAX_OBJECT_BYTES)? {
-        objects.stage_object(&repo.connection, id, scratch.object(id)?)?;
-    }
-    Ok(())
 }
 
 pub(super) fn verify_replay_lineage(

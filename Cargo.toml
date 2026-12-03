@@ -3,6 +3,10 @@ name = "avc"
 version = "0.0.1"
 edition = "2024"
 
+[features]
+# Fresh-store qualification only: the binary cannot open normal schema 68.
+experimental-large-blobs = []
+
 [dependencies]
 base64 = "=0.22.1"
 blake3 = "=1.8.7"

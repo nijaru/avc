@@ -64,8 +64,8 @@ impl RetainedReview {
                     ))
                 })?;
             }
-            CheckedSources::verify_independently(roots, records, limits(), MAX_OBJECT_BYTES)?
-                .into_observation(limits(), MAX_OBJECT_BYTES)
+            CheckedSources::verify_independently(roots, records, limits(), MAX_BLOB_BYTES)?
+                .into_observation(limits(), MAX_BLOB_BYTES)
         };
         Ok(Self { repo, roots, view })
     }

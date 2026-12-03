@@ -69,7 +69,7 @@ pub(super) fn compose_sources(
         roots,
         &retained,
         bounds,
-        MAX_OBJECT_BYTES,
+        MAX_BLOB_BYTES,
         MergeBudget::default(),
         |id| rows.decoded(id),
     )?;

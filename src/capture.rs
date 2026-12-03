@@ -216,9 +216,9 @@ pub(crate) fn observe_verified(
     paths: &[Vec<Vec<u8>>],
     mode: CaptureMode,
 ) -> Result<(Observation, BTreeSet<Id>)> {
-    use crate::repository::{MAX_OBJECT_BYTES, limits};
+    use crate::repository::{MAX_BLOB_BYTES, limits};
     let (observation, _) = observe_tree(engine, base, directory, paths, mode, false)?;
-    let owning = engine.verify_admitted_roots([observation.root], limits(), MAX_OBJECT_BYTES)?;
+    let owning = engine.verify_admitted_roots([observation.root], limits(), MAX_BLOB_BYTES)?;
     Ok((observation, owning))
 }
 
@@ -419,7 +419,7 @@ pub fn report(witnesses: &[u8]) -> Result<CaptureReport> {
                 }
                 let size = input.stat(kind)?;
                 let observed = input.word()?;
-                if size != observed || size > 16 * 1024 * 1024 {
+                if size != observed || size > crate::repository::MAX_BLOB_BYTES as u64 {
                     return Err(refused("witnesses", "invalid observed size"));
                 }
                 payload_bytes += size;
@@ -539,7 +539,7 @@ mod unix {
     use super::*;
     use crate::{
         Entry,
-        repository::{MAX_CLOSURE_BYTES, MAX_OBJECT_BYTES},
+        repository::{MAX_BLOB_BYTES, MAX_CLOSURE_BYTES},
     };
     use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
     use std::{
@@ -931,7 +931,7 @@ mod unix {
             "nonnegative file size",
             usize::try_from(raw.st_size),
         )?;
-        if size > MAX_OBJECT_BYTES || size > remaining {
+        if size > MAX_BLOB_BYTES || size > remaining {
             return Err(refused(
                 context,
                 "leaf or total captured-byte limit exceeded",

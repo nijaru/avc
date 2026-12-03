@@ -122,7 +122,7 @@ fn check_object_storage(connection: &Connection) -> Result<usize> {
             return Err(invalid("object ID storage type"));
         };
         let id = Id::from_bytes(bytes)?;
-        let payload = checked_payload(row, 1, 2)?;
+        let payload = checked_payload(id, row, 1, 2)?;
         if id.kind == crate::BLOB_KIND {
             Object::verify_blob(id, payload)?;
         } else {

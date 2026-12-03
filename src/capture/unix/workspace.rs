@@ -228,7 +228,7 @@ impl Stage {
             ));
         }
         let (bytes, symlink, executable, stat) =
-            leaf(&self.0.fd, slot.as_bytes(), context, MAX_OBJECT_BYTES)?;
+            leaf(&self.0.fd, slot.as_bytes(), context, MAX_BLOB_BYTES)?;
         if symlink || identity(&stat) != expected {
             return Err(refused(
                 context,
@@ -298,12 +298,8 @@ impl Destination<'_> {
         let Some(before) = self.binding()? else {
             return Ok(None);
         };
-        let (bytes, symlink, _, stat) = leaf(
-            &self.parent().fd,
-            self.name,
-            &self.context,
-            MAX_OBJECT_BYTES,
-        )?;
+        let (bytes, symlink, _, stat) =
+            leaf(&self.parent().fd, self.name, &self.context, MAX_BLOB_BYTES)?;
         if symlink
             || identity(&stat) != before.id
             || u64::from(before.mode)

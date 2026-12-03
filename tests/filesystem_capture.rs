@@ -5,6 +5,7 @@ use avc::{
     capture::{CaptureMode, MAX_WITNESS_BYTES, observe, report},
     engine::Edit,
     engine::Engine,
+    repository::MAX_BLOB_BYTES,
 };
 use std::{
     ffi::OsStr,
@@ -509,7 +510,7 @@ fn ancestor_records_fit_the_shared_witness_budget_without_repeating_every_parent
 fn capture_accepts_the_exact_native_blob_payload_limit_and_refuses_one_more_byte() {
     let (_temp, root) = temp();
     let file = fs::File::create(root.join("boundary")).unwrap();
-    file.set_len(16 * 1024 * 1024).unwrap();
+    file.set_len(MAX_BLOB_BYTES as u64).unwrap();
     let mut engine = Engine::new();
     let base = engine.empty().unwrap();
     let selected = path(&[b"boundary"]);
@@ -525,9 +526,9 @@ fn capture_accepts_the_exact_native_blob_payload_limit_and_refuses_one_more_byte
     // charged against their physical payload limit (codec.rs Object::encode).
     assert_eq!(
         payload(&engine, observed.root, &selected).len(),
-        16 * 1024 * 1024
+        MAX_BLOB_BYTES
     );
-    file.set_len(16 * 1024 * 1024 + 1).unwrap();
+    file.set_len(MAX_BLOB_BYTES as u64 + 1).unwrap();
     assert!(refuses(&root, &[selected]).contains("limit exceeded"));
 }
 
@@ -538,7 +539,7 @@ fn final_closure_payload_limit_also_covers_unselected_base_objects() {
     let mut engine = Engine::new();
     let empty = engine.empty().unwrap();
     let large = Entry::File {
-        blob: engine.blob(vec![0; 16 * 1024 * 1024 + 1]).unwrap(),
+        blob: engine.blob(vec![0; MAX_BLOB_BYTES + 1]).unwrap(),
         executable: false,
     };
     let base = put(&mut engine, empty, path(&[b"unselected"]), large);

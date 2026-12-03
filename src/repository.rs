@@ -36,13 +36,24 @@ use std::{
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Physical implementation limits, not canonical format restrictions.
+/// Non-blob objects, and objects in existing portable stream formats.
 pub const MAX_OBJECT_BYTES: usize = 16 * 1024 * 1024;
+/// Physical payload limit for Blob objects in this build's SQLite schema.
+/// Existing portable streams and the Git adapter use `MAX_OBJECT_BYTES`.
+pub const MAX_BLOB_BYTES: usize = if cfg!(feature = "experimental-large-blobs") {
+    32 * 1024 * 1024
+} else {
+    MAX_OBJECT_BYTES
+};
 pub const MAX_CLOSURE_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_OBJECTS: usize = 100_000;
 const MAX_REQUEST_BYTES: usize = 1024;
 const APPLICATION_ID: i64 = 0x41564331;
 // Native peer receipts do not change the portable history framing.
+#[cfg(not(feature = "experimental-large-blobs"))]
 const SCHEMA_VERSION: i64 = 68;
+#[cfg(feature = "experimental-large-blobs")]
+const SCHEMA_VERSION: i64 = 69;
 const PRIMARY_WORKTREE: i64 = 1;
 
 mod backup;
@@ -768,6 +779,7 @@ impl Repository {
         let root = engine.empty()?;
         let payload = engine.object(root)?.encode()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(&objects_schema())?;
         tx.execute_batch(SCHEMA)?;
         tx.pragma_update(None, "application_id", APPLICATION_ID)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -979,7 +991,7 @@ impl Repository {
             .connection
             .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
         use crate::engine::{DecodedObject, GraphRecord, verify_graph_records};
-        verify_graph_records(roots, limits, MAX_OBJECT_BYTES, |id| -> Result<_> {
+        verify_graph_records(roots, limits, MAX_BLOB_BYTES, |id| -> Result<_> {
             let record: GraphRecord<Cow<'_, Object>> = match staged(id)? {
                 Some(object) => DecodedObject::constructed(object)?.into(),
                 None => query_payload(&mut statement, id, |raw| {
@@ -1511,13 +1523,28 @@ impl Repository {
     }
 }
 
+fn objects_schema() -> String {
+    // SQLite owns the same immutable typed payload. Only a Blob row in the
+    // experimental schema may exceed the established metadata limit.
+    let maximum = if cfg!(feature = "experimental-large-blobs") {
+        format!(
+            "CASE WHEN substr(id, 1, 1) = X'{:02X}' THEN {MAX_BLOB_BYTES} ELSE {MAX_OBJECT_BYTES} END",
+            crate::BLOB_KIND
+        )
+    } else {
+        MAX_OBJECT_BYTES.to_string()
+    };
+    format!(
+        "CREATE TABLE objects (
+    id BLOB PRIMARY KEY CHECK(length(id) = 33),
+    length INTEGER NOT NULL CHECK(length BETWEEN 0 AND {maximum}),
+    payload BLOB NOT NULL CHECK(length(payload) = length)
+) STRICT;"
+    )
+}
+
 const SCHEMA: &str = "
 CREATE TABLE repository (singleton INTEGER PRIMARY KEY CHECK(singleton = 1), instance BLOB NOT NULL CHECK(length(instance) = 16)) STRICT;
-CREATE TABLE objects (
-    id BLOB PRIMARY KEY CHECK(length(id) = 33),
-    length INTEGER NOT NULL CHECK(length BETWEEN 0 AND 16777216),
-    payload BLOB NOT NULL CHECK(length(payload) = length)
-) STRICT;
 CREATE TABLE worktrees (
     worktree INTEGER PRIMARY KEY CHECK(worktree > 0),
     token BLOB UNIQUE CHECK(length(token) = 16),
@@ -2070,7 +2097,7 @@ fn configure_bounds(connection: &Connection) -> Result<()> {
     // SQLite materializes result rows before Rust can inspect their declared
     // lengths. Bound that allocation too; allow record-header/ID overhead.
     let row_limit =
-        i32::try_from(MAX_OBJECT_BYTES + 1024).map_err(|_| Error::Limit("SQLite row bytes"))?;
+        i32::try_from(MAX_BLOB_BYTES + 1024).map_err(|_| Error::Limit("SQLite row bytes"))?;
     connection.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, row_limit)?;
     if connection.limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH)? != row_limit {
         return Err(invalid("SQLite row limit unavailable"));
@@ -2663,17 +2690,27 @@ fn insert_objects(
 }
 
 fn encode_bounded(object: &Object) -> Result<Vec<u8>> {
-    if let Object::Blob(bytes) = object
-        && bytes.len() > MAX_OBJECT_BYTES
-    {
-        return Err(Error::Limit("object bytes"));
+    if let Object::Blob(bytes) = object {
+        bounded_object_length(crate::BLOB_KIND, bytes.len() as u64)?;
+        return Ok(bytes.clone());
     }
     let payload = object.encode()?;
     bounded_length(payload.len() as u64)?;
     Ok(payload)
 }
 fn bounded_length(length: u64) -> Result<usize> {
-    if length > MAX_OBJECT_BYTES as u64 {
+    check_object_length(length, MAX_OBJECT_BYTES)
+}
+fn bounded_object_length(kind: u8, length: u64) -> Result<usize> {
+    let maximum = if kind == crate::BLOB_KIND {
+        MAX_BLOB_BYTES
+    } else {
+        MAX_OBJECT_BYTES
+    };
+    check_object_length(length, maximum)
+}
+fn check_object_length(length: u64, maximum: usize) -> Result<usize> {
+    if length > maximum as u64 {
         return Err(Error::Limit("object bytes"));
     }
     Ok(length as usize)
@@ -2730,7 +2767,7 @@ fn walk_closure(
     while let Some(id) = pending.pop() {
         let (length, children) = visit(id)?;
         remaining_bytes = remaining_bytes
-            .checked_sub(bounded_length(length as u64)?)
+            .checked_sub(bounded_object_length(id.kind, length as u64)?)
             .ok_or(Error::Limit("closure bytes"))?;
         for child in children {
             if discovered.insert(child) {
@@ -2852,15 +2889,19 @@ fn query_payload<T>(
     let Some(row) = rows.next()? else {
         return Ok(None);
     };
-    Ok(Some(use_payload(checked_payload(row, 0, 1)?)?))
+    Ok(Some(use_payload(checked_payload(id, row, 0, 1)?)?))
 }
 fn checked_payload<'a>(
+    id: Id,
     row: &'a rusqlite::Row<'_>,
     length: usize,
     payload: usize,
 ) -> Result<&'a [u8]> {
     let length: i64 = row.get(length)?;
-    let length = bounded_length(u64::try_from(length).map_err(|_| invalid("object length"))?)?;
+    let length = bounded_object_length(
+        id.kind,
+        u64::try_from(length).map_err(|_| invalid("object length"))?,
+    )?;
     let rusqlite::types::ValueRef::Blob(payload) = row.get_ref(payload)? else {
         return Err(invalid("object payload storage type"));
     };

@@ -33,7 +33,7 @@ impl StagedObjects {
     }
 
     pub(super) fn stage(&mut self, connection: &Connection, id: Id, payload: &[u8]) -> Result<()> {
-        bounded_length(payload.len() as u64)?;
+        bounded_object_length(id.kind, payload.len() as u64)?;
         if let Some(existing) = self.read(id)? {
             if existing != payload {
                 return Err(invalid("object collision"));

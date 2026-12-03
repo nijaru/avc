@@ -198,7 +198,14 @@ impl Repository {
     fn prepare_source_export(&self, root: Id) -> Result<BTreeMap<Id, Vec<u8>>> {
         self.ensure_idle()?;
         check_roots(root, None)?;
-        check_source(root, collect_closure([root], |id| self.read_object(id))?)
+        check_source(
+            root,
+            collect_closure([root], |id| {
+                let payload = self.read_object(id)?;
+                bounded_length(payload.len() as u64)?;
+                Ok(payload)
+            })?,
+        )
     }
 
     /// Export exact source only, preserving the AVCEXP01 framing. No authored

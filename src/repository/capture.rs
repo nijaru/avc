@@ -380,7 +380,7 @@ impl Repository {
         let checked = source_inventory::verify_sources(roots, bounds, |id| {
             read_graph_record(&mut statement, id)
         })?;
-        Ok(checked.into_observation(bounds, MAX_OBJECT_BYTES))
+        Ok(checked.into_observation(bounds, MAX_BLOB_BYTES))
     }
 
     /// Compare selected source to the authored head (or empty source at init),

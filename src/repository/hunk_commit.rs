@@ -75,7 +75,7 @@ impl Repository {
         // Authenticate both complete sources, including discarded paths in
         // the capture. Only the selected file's two bodies are kept.
         let checked = verify_sources([base, captured.root], limits(), |id| rows.record(id))?;
-        let view = checked.into_observation(limits(), MAX_OBJECT_BYTES);
+        let view = checked.into_observation(limits(), MAX_BLOB_BYTES);
         let before = view.read(base, path)?;
         let after = view.read(captured.root, path)?;
         let (left, right) = hunk_blobs(&before, &after)?;

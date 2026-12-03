@@ -18,6 +18,12 @@ Copying `store.sqlite` alone from an active or unchecked store is **not a safe b
 
 The target protocols below describe capabilities beyond the implemented subset (nonlinear restacking, broader capture and materialization, GC). The CLI requires explicit `--experimental` for repository mutations. It does not implement automatic descendant discovery or native hosting; survival of power loss on arbitrary hardware is not promised.
 
+### Fresh-store large-blob experiment
+
+Build a separate test binary with `cargo build --features experimental-large-blobs --target-dir target/large-blobs`. Its `init` creates schema 69; it refuses schema 68 without migrating it. The default build still creates and opens only schema 68. Use disposable projects, and keep the matching binary with any test backups.
+
+Schema 69 raises only the physical Blob limit to 32 MiB. Raw payloads, typed IDs, SQLite ownership, and the 256 MiB source budget are unchanged. Local capture, authoring, worktree moves, verification and same-schema backup can exercise the larger blobs. SQLite can materialize a full 32 MiB row, and buffered commands can hold several file bodies within the existing source budget. This is not unbounded streaming. Existing source/history transfer and Git conversion retain their 16 MiB object limit, so a local commit with a larger blob is not yet portable through those paths.
+
 ## 1. Chosen engine and store ownership
 
 - Rust library with one **SQLite WAL/FULL store** owning canonical payload rows, per-worktree selections and immutable receipts, short transactions and process-safe writer coordination; no mandatory daemon. No backend flag, provider trait or alternate physical store.
@@ -32,7 +38,7 @@ The target protocols below describe capabilities beyond the implemented subset (
   store.sqlite-shm            # SQLite-managed coordination; companions may be absent
 ```
 
-Repository format/schema version and instance ID belong to SQLite (`application_id`, `user_version` and the repository row), not a competing mutable manifest. **Physical schema 68** (`user_version = 68`) is current. Opening any other schema version or an unrecognized database is a clear refusal with **no automatic migration**; `init` refuses any existing `.avc`, including schema-18 Git-push stores, schema-17 upstream-binding stores, schema-16 exact-Git-fetch stores, schema-15 linear-restack stores, schema-14 merge-authoring stores, schema-13 revision-selection stores, schema-12 named-ref stores, schema-11 portable-origin stores, schema-10 capture stores, schema-7 Git stores, schema-6 rebase stores, schema-5 amend/undo stores, schema-4 history-transfer stores, schema-3 authored-history stores, schema-2 SQLite-only stores, earlier schema-1 hybrid layouts or any other unsupported store. Paths under `.avc` are excluded from source capture even when users pass broad patterns. Never silently import, overwrite or delete a preexisting `.avc` layout. Avoid storing credentials in source or diagnostic dumps.
+Repository format/schema version and instance ID belong to SQLite (`application_id`, `user_version` and the repository row), not a competing mutable manifest. **Physical schema 68** (`user_version = 68`) is current in the default build. Opening a version other than the build's exact schema or an unrecognized database is a clear refusal with **no automatic migration**; `init` refuses any existing `.avc`, including schema-18 Git-push stores, schema-17 upstream-binding stores, schema-16 exact-Git-fetch stores, schema-15 linear-restack stores, schema-14 merge-authoring stores, schema-13 revision-selection stores, schema-12 named-ref stores, schema-11 portable-origin stores, schema-10 capture stores, schema-7 Git stores, schema-6 rebase stores, schema-5 amend/undo stores, schema-4 history-transfer stores, schema-3 authored-history stores, schema-2 SQLite-only stores, earlier schema-1 hybrid layouts or any other unsupported store. Paths under `.avc` are excluded from source capture even when users pass broad patterns. Never silently import, overwrite or delete a preexisting `.avc` layout. Avoid storing credentials in source or diagnostic dumps.
 
 ## 2. SQLite authority and local record model
 

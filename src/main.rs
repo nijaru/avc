@@ -3462,14 +3462,13 @@ fn mutation_base(
     let root = base.unwrap_or(previous.root);
     Ok((root, repo.load_root(root)?))
 }
-fn file_bytes(path: &Path) -> Result<Vec<u8>> {
+fn read_file_bytes(path: &Path, limit: usize) -> Result<Vec<u8>> {
     // Input is an explicitly named byte supplier, not a simultaneous workspace
     // snapshot. Read bound applies even when metadata changes or is misleading.
     let file = avc::capture::open_input(path)?;
     let mut bytes = Vec::new();
-    file.take((avc::repository::MAX_OBJECT_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > avc::repository::MAX_OBJECT_BYTES {
+    file.take((limit + 1) as u64).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
         return Err("input exceeds experimental object limit".into());
     }
     Ok(bytes)
@@ -3481,7 +3480,10 @@ fn source(repo: &mut Repository, command: SourceCommand) -> Result<()> {
                 mutation_base(repo, args.base, args.expected_generation, &args.request_key)?;
             let path = source_path(Some(&args.path))?;
             let expected = engine.read(base, &path)?;
-            let blob = engine.blob(file_bytes(&args.file)?)?;
+            let blob = engine.blob(read_file_bytes(
+                &args.file,
+                avc::repository::MAX_BLOB_BYTES,
+            )?)?;
             let value = if args.symlink {
                 Entry::Symlink(blob)
             } else {
@@ -3556,7 +3558,8 @@ fn source(repo: &mut Repository, command: SourceCommand) -> Result<()> {
                     if engine.read(base, &path)? != expected {
                         return Err("stale witness: the path is not this conflict".into());
                     }
-                    let blob = engine.blob(file_bytes(&file)?)?;
+                    let blob =
+                        engine.blob(read_file_bytes(&file, avc::repository::MAX_BLOB_BYTES)?)?;
                     engine.edit(
                         base,
                         &[Edit {
@@ -3813,7 +3816,7 @@ fn run_git_foreign(args: &GitForeign) -> Result<()> {
             let change = match (args.remove, args.file.as_deref(), args.mode.as_deref()) {
                 (true, None, None) => ForeignChange::Remove,
                 (false, Some(file), Some(mode @ ("100644" | "100755"))) => {
-                    bytes = file_bytes(file)?;
+                    bytes = read_file_bytes(file, avc::repository::MAX_OBJECT_BYTES)?;
                     ForeignChange::Put {
                         bytes: &bytes,
                         executable: mode == "100755",

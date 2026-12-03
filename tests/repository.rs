@@ -1,7 +1,7 @@
 use avc::{
     Conflict, Entry, Id, Node, Object, Revision,
     engine::{Edit, Engine, Limits},
-    repository::{Error, MAX_OBJECT_BYTES, Repository},
+    repository::{Error, MAX_BLOB_BYTES, MAX_OBJECT_BYTES, Repository},
 };
 use rusqlite::Connection;
 use std::{
@@ -467,7 +467,7 @@ fn object_limit_refuses_before_selection_or_payload_admission() {
     let project = tempfile::tempdir().unwrap();
     let mut repository = Repository::init(project.path()).unwrap();
     let initial = repository.status().unwrap();
-    let (engine, root, _) = source(vec![0; MAX_OBJECT_BYTES + 1]);
+    let (engine, root, _) = source(vec![0; MAX_BLOB_BYTES + 1]);
     assert!(matches!(
         repository.commit_source(&engine, root, 0, "too-large"),
         Err(Error::Limit("object bytes"))
@@ -481,7 +481,7 @@ fn object_limit_refuses_before_selection_or_payload_admission() {
 fn maximum_payload_fits_but_sqlite_rejects_oversized_rows_before_materialization() {
     let project = tempfile::tempdir().unwrap();
     let mut repository = Repository::init(project.path()).unwrap();
-    let (engine, root, blob) = source(vec![42; MAX_OBJECT_BYTES]);
+    let (engine, root, blob) = source(vec![42; MAX_BLOB_BYTES]);
     let receipt = repository
         .commit_source(&engine, root, 0, "maximum")
         .unwrap();
@@ -494,7 +494,7 @@ fn maximum_payload_fits_but_sqlite_rejects_oversized_rows_before_materialization
     db.execute(
         "UPDATE objects SET length = ?1, payload = zeroblob(?1) WHERE id = ?2",
         rusqlite::params![
-            (MAX_OBJECT_BYTES + 2048) as i64,
+            (MAX_BLOB_BYTES + 2048) as i64,
             blob.to_bytes().unwrap().as_slice()
         ],
     )

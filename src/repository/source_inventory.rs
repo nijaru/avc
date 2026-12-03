@@ -22,7 +22,7 @@ pub(super) fn verify_sources<T: Borrow<Object>, const N: usize>(
         roots,
         records,
         union_bounds,
-        MAX_OBJECT_BYTES,
+        MAX_BLOB_BYTES,
     )?)
 }
 

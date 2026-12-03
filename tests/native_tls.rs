@@ -406,6 +406,20 @@ fn explicit_large_archives_keep_native_tls_pins_roles_and_publication_receipts()
     assert!(
         matches!(writer.publication(&store, "delta-publication").unwrap(), NativePublication::Published(r) if r == next)
     );
+    let ancestor_dest = root.join("ancestor-clone");
+    let refs_before = repo.references(None, 32).unwrap();
+    assert_eq!(refs_before.len(), 1);
+    let ancestor_ready = reader
+        .clone_history_from_ancestor(&name, Some(next_tip), tip, &ancestor_dest)
+        .unwrap();
+    assert_eq!(ancestor_ready.revision, Some(next_tip));
+    assert_eq!(repo.references(None, 32).unwrap(), refs_before);
+    assert_eq!(
+        fs::read(ancestor_dest.join("tracked")).unwrap(),
+        b"changed after large authored base"
+    );
+    assert!(Repository::verify_storage(&ancestor_dest).is_ok());
+
     let checkpoint = "checkpoint".parse().unwrap();
     let mut holder_repo = Repository::open(&holder).unwrap();
     holder_repo
@@ -450,7 +464,9 @@ fn discover_published_refs_before_cloning_without_git() {
     let holder = root.join("holder");
     fs::create_dir(&holder).unwrap();
     let mut repo = Repository::init(&holder).unwrap();
+    let previous = commit(&holder, b"previous", "previous");
     let revision = commit(&holder, b"released", "release");
+    let unrelated = commit(&holder, b"not part of the release", "unpublished successor");
     repo.set_reference(&"main".parse().unwrap(), revision, 0, "publish-main")
         .unwrap();
     for i in 0..8 {
@@ -554,7 +570,7 @@ fn discover_published_refs_before_cloning_without_git() {
             first.store
         )
     );
-    let clone = |store: &str| {
+    let clone = |store: &str, base: Id| {
         cli(&root)
             .args([
                 "clone",
@@ -568,6 +584,8 @@ fn discover_published_refs_before_cloning_without_git() {
                 tag.as_str(),
                 "--revision",
                 &revision.to_string(),
+                "--base-revision",
+                &base.to_string(),
             ])
             .output()
             .unwrap()
@@ -577,17 +595,23 @@ fn discover_published_refs_before_cloning_without_git() {
     } else {
         "0".repeat(32)
     };
-    let rejected = clone(&wrong);
+    let rejected = clone(&wrong, previous);
     assert!(
         !rejected.status.success()
             && String::from_utf8_lossy(&rejected.stderr).contains("store does not match")
     );
     assert!(!root.join("release-check").exists());
-    success(clone(&first.store));
-    assert_eq!(
-        fs::read(root.join("release-check/tracked")).unwrap(),
-        b"released"
-    );
+    let non_ancestor = clone(&first.store, unrelated);
+    assert!(!non_ancestor.status.success() && non_ancestor.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&non_ancestor.stderr).contains("not an owning ancestor"));
+    let dest = root.join("release-check");
+    assert!(!dest.exists());
+    success(clone(&first.store, previous));
+    assert_eq!(fs::read(dest.join("tracked")).unwrap(), b"released");
+    let cloned = Repository::open(&dest).unwrap();
+    assert_eq!(cloned.status().unwrap().revision, Some(revision));
+    assert_eq!(cloned.revision(revision).unwrap().parents, [previous]);
+    assert!(cloned.revision(unrelated).is_err());
     assert_eq!(repo.status().unwrap(), before);
     assert_eq!(repo.references(None, 32).unwrap(), expected);
     assert_eq!(fs::read(holder.join("tracked")).unwrap(), b"unpublished");

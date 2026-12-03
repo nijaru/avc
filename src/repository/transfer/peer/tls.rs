@@ -30,6 +30,8 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 const ROUTE: &str = "/v1/history";
 const LARGE_ROUTE: &str = "/v1/history-large";
+const ANCESTOR: &str = "/v1/history-ancestor";
+const LARGE_ANCESTOR: &str = "/v1/history-large-ancestor";
 const REF: &str = "/v1/ref";
 const REFS: &str = "/v1/refs";
 const REF_STATE: &str = "/v1/ref-state";
@@ -105,6 +107,14 @@ struct ServiceConfig {
 struct HistoryQuery {
     name: String,
     revision: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct AncestorQuery {
+    name: String,
+    tip: LeaseWire,
+    ancestor: String,
 }
 
 #[derive(Deserialize, Serialize)]

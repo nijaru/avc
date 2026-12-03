@@ -152,8 +152,12 @@ impl Service {
             .path_and_query()
             .map(|p| p.as_str())
             .unwrap_or("");
-        if (((read || write) && route == REF) || (read && matches!(route, ROUTE | LARGE_ROUTE)))
-            && request.headers().contains_key("avc-store")
+        let ancestor = matches!(route, ANCESTOR | LARGE_ANCESTOR);
+        if ((read || write) && route == REF && request.headers().contains_key("avc-store"))
+            || (read
+                && (ancestor
+                    || (matches!(route, ROUTE | LARGE_ROUTE)
+                        && request.headers().contains_key("avc-store"))))
         {
             match header_str(request.headers(), "avc-store") {
                 Ok(store) if check_store(store).is_ok() => {
@@ -170,7 +174,12 @@ impl Service {
                 self.history(request, respond, slot, Format::LargeHistory)
                     .await
             }
-            LARGE_ROUTE if read => send_error(&mut respond, StatusCode::NOT_FOUND),
+            ANCESTOR if read => self.ancestor(request, respond, slot, Format::History).await,
+            LARGE_ANCESTOR if read && self.large_blob_history => {
+                self.ancestor(request, respond, slot, Format::LargeHistory)
+                    .await
+            }
+            LARGE_ROUTE | LARGE_ANCESTOR if read => send_error(&mut respond, StatusCode::NOT_FOUND),
             REF if read || write => self.observe(request, respond, slot).await,
             REFS if read => self.references(request, respond, slot).await,
             STATUS if write => self.status(request, respond, principal, slot).await,
@@ -179,9 +188,8 @@ impl Service {
             REF_LIFECYCLE if maintain => {
                 self.ref_lifecycle(request, respond, principal, slot).await
             }
-            ROUTE | LARGE_ROUTE | REF | REFS | STATUS | PUSH | REF_STATE | REF_LIFECYCLE => {
-                send_error(&mut respond, StatusCode::FORBIDDEN)
-            }
+            ROUTE | LARGE_ROUTE | ANCESTOR | LARGE_ANCESTOR | REF | REFS | STATUS | PUSH
+            | REF_STATE | REF_LIFECYCLE => send_error(&mut respond, StatusCode::FORBIDDEN),
             _ => send_error(&mut respond, StatusCode::NOT_FOUND),
         }
     }
@@ -512,6 +520,64 @@ impl Service {
         }
     }
 
+    async fn ancestor(
+        &self,
+        request: Request<h2::RecvStream>,
+        mut respond: Responder,
+        slot: Arc<OwnedSemaphorePermit>,
+        format: Format,
+    ) -> Result<()> {
+        let (parts, body) = request.into_parts();
+        let Ok(query) = read_json::<AncestorQuery>(&parts.headers, body).await else {
+            return send_error(&mut respond, StatusCode::BAD_REQUEST);
+        };
+        let (Ok(name), Ok(pin), Ok(ancestor)) = (
+            query.name.parse::<RefName>(),
+            RefValue::try_from(query.tip),
+            query.ancestor.parse::<Id>(),
+        ) else {
+            return send_error(&mut respond, StatusCode::BAD_REQUEST);
+        };
+        if ancestor.kind != crate::REVISION_KIND || ancestor == pin.revision {
+            return send_error(&mut respond, StatusCode::BAD_REQUEST);
+        }
+        let project = self.project.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            let failed = |_| StatusCode::INTERNAL_SERVER_ERROR;
+            let repo = project.open(false).map_err(failed)?;
+            if repo.reference(&name).map_err(|error| match error {
+                Error::ReferenceRetired(_) => StatusCode::GONE,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            })? != Some(pin)
+            {
+                return Err(StatusCode::CONFLICT);
+            }
+            let history = history_stream::Export::authored_as(&repo, pin.revision, format)
+                .map_err(failed)?
+                .into_ancestor(&repo, ancestor)
+                .map_err(failed)?
+                .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+            let (file, length) = stage_history(|writer| history.write(&repo, writer))?;
+            project.check().map_err(failed)?;
+            Ok((file, length))
+        })
+        .await;
+        match result {
+            Ok(Ok((file, length))) => {
+                let content_type = if format == Format::LargeHistory {
+                    LARGE_HISTORY
+                } else {
+                    HISTORY
+                };
+                self.send_history_file(respond, pin, file, length, content_type)
+                    .await
+            }
+            Ok(Err(status)) => send_error(&mut respond, status),
+            Err(_) => send_error(&mut respond, StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    }
+
     async fn history(
         &self,
         request: Request<h2::RecvStream>,
@@ -586,38 +652,22 @@ impl Service {
                     custody_v1: custody.to_string(),
                 }));
             }
-            let mut file = tempfile::tempfile().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            let mut limited = LimitedWriter {
-                file: &mut file,
-                left: MAX_HISTORY,
-                exceeded: false,
-            };
             let base = delta
                 .map(|base| history.delta_base(&repo, base))
                 .transpose()
                 .map_err(failed)?
                 .flatten();
-            let (content_type, written) = match base {
-                Some(base) if format == Format::LargeHistory => {
-                    (LARGE_DELTA, history.write_delta(&repo, &mut limited, base))
-                }
-                Some(base) => (DELTA, history.write_delta(&repo, &mut limited, base)),
-                None if format == Format::LargeHistory => {
-                    (LARGE_HISTORY, history.write(&repo, &mut limited))
-                }
-                None => (HISTORY, history.write(&repo, &mut limited)),
+            let content_type = match (format, base.is_some()) {
+                (Format::LargeHistory, true) => LARGE_DELTA,
+                (Format::LargeHistory, false) => LARGE_HISTORY,
+                (_, true) => DELTA,
+                (_, false) => HISTORY,
             };
-            if written.is_err() {
-                return Err(if limited.exceeded {
-                    StatusCode::PAYLOAD_TOO_LARGE
-                } else {
-                    StatusCode::INTERNAL_SERVER_ERROR
-                });
-            }
+            let (file, length) = stage_history(|writer| match base {
+                Some(base) => history.write_delta(&repo, writer, base),
+                None => history.write(&repo, writer),
+            })?;
             project.check().map_err(failed)?;
-            let length = MAX_HISTORY - limited.left;
-            file.rewind()
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             Ok(HistoryResponse::File(pin, file, length, content_type))
         })
         .await;
@@ -632,6 +682,18 @@ impl Service {
             Ok(Err(status)) => return send_error(&mut respond, status),
             Err(_) => return send_error(&mut respond, StatusCode::INTERNAL_SERVER_ERROR),
         };
+        self.send_history_file(respond, pin, file, length, content_type)
+            .await
+    }
+
+    async fn send_history_file(
+        &self,
+        mut respond: Responder,
+        pin: RefValue,
+        file: File,
+        length: u64,
+        content_type: &'static str,
+    ) -> Result<()> {
         let response = Response::builder()
             .header(header::CONTENT_TYPE, content_type)
             .header(header::CONTENT_LENGTH, length)
@@ -643,6 +705,28 @@ impl Service {
         let stream = respond.send_response(response, false).map_err(h2_error)?;
         send_file(stream, file, length).await
     }
+}
+
+fn stage_history(
+    write: impl FnOnce(&mut LimitedWriter<'_>) -> Result<()>,
+) -> std::result::Result<(File, u64), StatusCode> {
+    let mut file = tempfile::tempfile().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut limited = LimitedWriter {
+        file: &mut file,
+        left: MAX_HISTORY,
+        exceeded: false,
+    };
+    if write(&mut limited).is_err() {
+        return Err(if limited.exceeded {
+            StatusCode::PAYLOAD_TOO_LARGE
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        });
+    }
+    let length = MAX_HISTORY - limited.left;
+    file.rewind()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok((file, length))
 }
 
 enum HistoryResponse {

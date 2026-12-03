@@ -65,6 +65,25 @@ impl Export {
         }))
     }
 
+    /// Reuse just the verified subset owned by a strict ancestor.
+    pub(in crate::repository::transfer) fn into_ancestor(
+        mut self,
+        repo: &Repository,
+        revision: Id,
+    ) -> Result<Option<Self>> {
+        if self.revision == Some(revision) {
+            return Ok(None);
+        }
+        let Some(base) = self.delta_base(repo, revision)? else {
+            return Ok(None);
+        };
+        self.root = repo.revision(revision)?.root;
+        self.revision = Some(revision);
+        self.ids = base.ids;
+        self.claims.retain(|id, _| self.ids.contains(id));
+        Ok(Some(self))
+    }
+
     pub(in crate::repository::transfer) fn write_delta(
         self,
         repo: &Repository,

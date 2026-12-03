@@ -113,8 +113,8 @@ struct NativeClone {
     /// Clone a separate published checkpoint, then require a delta to the requested tip.
     #[usage(long, requires("--tls-config"))]
     base_ref: Option<RefName>,
-    /// Require the checkpoint reference to point to this exact revision.
-    #[usage(long, requires("--base-ref"))]
+    /// Use this exact ancestor as a checkpoint, or require it at --base-ref.
+    #[usage(long, requires("--tls-config"))]
     base_revision: Option<Id>,
 }
 /// Fetch a native reference without touching working files.
@@ -4001,6 +4001,13 @@ fn run(cli: CommandLine) -> Result<()> {
                         args.revision,
                         base,
                         args.base_revision,
+                        &args.destination,
+                    )?
+                } else if let Some(ancestor) = args.base_revision {
+                    peer.clone_history_from_ancestor(
+                        &args.name,
+                        args.revision,
+                        ancestor,
                         &args.destination,
                     )?
                 } else {

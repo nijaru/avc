@@ -1280,6 +1280,7 @@ fn success(output: std::process::Output) -> String {
 #[test]
 fn large_git_blob_keeps_exact_origin_and_exports_against_existing_bytes() {
     use avc::repository::MAX_BLOB_BYTES;
+    use std::io::{Read, Seek};
 
     let fixture = tempfile::tempdir().unwrap();
     let upstream = fixture.path().join("upstream.git");
@@ -1345,6 +1346,30 @@ fn large_git_blob_keeps_exact_origin_and_exports_against_existing_bytes() {
     assert_eq!(
         text(git(&upstream, &["rev-parse", "main:asset"], b"")),
         blob
+    );
+    let backup = fixture.path().join("git-origin.avc");
+    let pinned = repo.export_large_blob_history_file(&backup, None).unwrap();
+    let mut imported = fs::File::open(&backup).unwrap();
+    let mut header = [0; 9];
+    imported.read_exact(&mut header).unwrap();
+    assert_eq!(&header, b"AVCHIS04\x01");
+    imported.rewind().unwrap();
+    let restored_path = fixture.path().join("restored");
+    fs::create_dir(&restored_path).unwrap();
+    let mut restored = Repository::init(&restored_path).unwrap();
+    restored
+        .import_large_blob_history(imported, "restore")
+        .unwrap();
+    assert_eq!(
+        restored.git_origin(anchor).unwrap(),
+        repo.git_origin(anchor).unwrap()
+    );
+    let projected = restored
+        .export_git_connected(&upstream, pinned.revision.unwrap())
+        .unwrap();
+    assert_eq!(
+        projected.to_string(),
+        format!("sha1:{}", text(git(&upstream, &["rev-parse", "main"], b"")))
     );
     git(&upstream, &["fsck", "--full", "--strict"], b"");
 }

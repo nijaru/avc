@@ -54,6 +54,91 @@ fn fixture() -> (tempfile::TempDir, Repository, Vec<u8>) {
     repo.export_history(&mut wire).unwrap();
     (project, repo, wire)
 }
+#[cfg(not(feature = "experimental-large-blobs"))]
+#[test]
+fn default_profile_cannot_create_or_admit_large_history_framing() {
+    let (dir, mut repo, legacy) = fixture();
+    let before = repo.status().unwrap();
+    let archive = dir.path().join("large.avc");
+    assert!(repo.export_large_blob_history_file(&archive, None).is_err());
+    assert!(!archive.exists());
+    let mut large = b"AVCHIS04\0".to_vec();
+    large.extend_from_slice(&legacy[8..]);
+    assert!(matches!(
+        repo.import_large_blob_history(large.as_slice(), "never"),
+        Err(Error::Invalid(message)) if message.contains("experimental-large-blobs build")
+    ));
+    assert_eq!(repo.status().unwrap(), before);
+    assert!(repo.receipt("never").unwrap().is_none());
+}
+
+#[cfg(feature = "experimental-large-blobs")]
+#[test]
+fn large_history_checks_profile_and_typed_lengths_before_admission() {
+    use avc::{BLOB_KIND, REVISION_KIND, repository::MAX_BLOB_BYTES};
+
+    let (project, sender, legacy) = fixture();
+    let selected = sender.status().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    let mut receiver = Repository::init(target.path()).unwrap();
+    let before = receiver.status().unwrap();
+    let name = "incoming".parse().unwrap();
+    let head = selected.revision.unwrap();
+    assert!(matches!(
+        receiver.import_large_blob_history(legacy.as_slice(), "replicate"),
+        Err(Error::Invalid(message)) if message.contains("version/magic")
+    ));
+    for (kind, length) in [
+        (BLOB_KIND, MAX_BLOB_BYTES + 1),
+        (REVISION_KIND, MAX_OBJECT_BYTES + 1),
+    ] {
+        let mut bytes = b"AVCHIS04\0".to_vec();
+        bytes.extend(selected.root.to_bytes().unwrap());
+        bytes.push(0);
+        bytes.extend(1_u64.to_le_bytes());
+        bytes.extend(Id::hash(kind, b"header only").unwrap().to_bytes().unwrap());
+        bytes.extend((length as u64).to_le_bytes());
+        // The input ends immediately after the length: a body read would
+        // receive UnexpectedEof rather than this per-type byte refusal.
+        assert!(matches!(
+            receiver.import_large_blob_history(bytes.as_slice(), "replicate"),
+            Err(Error::Limit("object bytes"))
+        ));
+    }
+    let path = project.path().join("large.avc");
+    sender.export_large_blob_history_file(&path, None).unwrap();
+    let bytes = fs::read(path).unwrap();
+    assert!(matches!(
+        receiver.receive_history(bytes.as_slice(), &name, head, 0, "receive"),
+        Err(Error::Invalid(message)) if message.contains("version/magic")
+    ));
+    for (offset, value) in [
+        (8, 2),
+        (bytes.len() - 33, b'1'),
+        (bytes.len() - 1, bytes[bytes.len() - 1] ^ 0x80),
+    ] {
+        let mut corrupt = bytes.clone();
+        corrupt[offset] = value;
+        assert!(
+            receiver
+                .import_large_blob_history(corrupt.as_slice(), "replicate")
+                .is_err()
+        );
+    }
+    assert_eq!(receiver.status().unwrap(), before);
+    assert!(receiver.reference(&name).unwrap().is_none());
+    assert!(receiver.receipt("replicate").unwrap().is_none());
+    assert!(receiver.revision(head).is_err());
+    let received = receiver
+        .import_large_blob_history(bytes.as_slice(), "replicate")
+        .unwrap()
+        .after;
+    assert_eq!(
+        (received.root, received.revision),
+        (selected.root, selected.revision)
+    );
+}
+
 #[test]
 fn receive_refuses_a_new_ancestry_root_even_when_its_source_is_shared() {
     let sender = tempfile::tempdir().unwrap();

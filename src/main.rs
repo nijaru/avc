@@ -429,6 +429,9 @@ struct Export {
     /// Include selected source, authored head and its complete native ancestry.
     #[usage(long, conflicts("--root"))]
     history: bool,
+    /// Write AVCHIS04 with blobs up to 32 MiB; requires the experimental large-blob build.
+    #[usage(long, requires("--history"))]
+    large_blobs: bool,
     /// Use the exact after-selection of a committed capture, rather than the current selection.
     #[usage(long, requires("--history"))]
     capture: Option<String>,
@@ -443,6 +446,9 @@ struct Import {
     /// Require selected-history framing; never infer history from source-only input.
     #[usage(long)]
     history: bool,
+    /// Read only AVCHIS04; requires the experimental large-blob build.
+    #[usage(long, requires("--history"))]
+    large_blobs: bool,
     #[usage(long)]
     input: PathBuf,
     #[usage(long)]
@@ -4811,17 +4817,16 @@ fn run(cli: CommandLine) -> Result<()> {
         }
         Command::Export(args) => {
             if args.history {
-                let (snapshot, scope) = if let Some(key) = args.capture {
-                    (
-                        repo.export_capture_history_file(&key, &args.output)?,
-                        format!("capture {key:?}"),
-                    )
+                let snapshot = if args.large_blobs {
+                    repo.export_large_blob_history_file(&args.output, args.capture.as_deref())?
+                } else if let Some(key) = &args.capture {
+                    repo.export_capture_history_file(key, &args.output)?
                 } else {
-                    (
-                        repo.export_history_file(&args.output)?,
-                        "selected".to_owned(),
-                    )
+                    repo.export_history_file(&args.output)?
                 };
+                let scope = args
+                    .capture
+                    .map_or_else(|| "selected".to_owned(), |key| format!("capture {key:?}"));
                 let head = snapshot
                     .revision
                     .map(|id| id.to_string())
@@ -4840,7 +4845,9 @@ fn run(cli: CommandLine) -> Result<()> {
         }
         Command::Import(args) => {
             let input = avc::capture::open_input(&args.input)?;
-            let receipt = if args.history {
+            let receipt = if args.large_blobs {
+                repo.import_large_blob_history(input, &args.request_key)?
+            } else if args.history {
                 repo.import_history(input, &args.request_key)?
             } else {
                 repo.import(input, &args.request_key)?

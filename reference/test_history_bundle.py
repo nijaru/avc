@@ -102,6 +102,24 @@ class HistoryBundleTests(unittest.TestCase):
         self.records = records(self.corpus)
         self.wire = build(self.selected, self.records, self.head)
 
+    def test_explicit_large_history_framing_and_typed_limits(self):
+        large = finish(b"AVCHIS04\0" + self.wire[8:-40] + b"AVCHEND4")
+        self.assertEqual(
+            verify_history_stream(io.BytesIO(large), large_blobs=True), self.corpus
+        )
+        with self.assertRaisesRegex(Invalid, "magic/version"):
+            verify_history_stream(io.BytesIO(large))
+        with self.assertRaisesRegex(Invalid, "magic/version"):
+            verify_history_stream(io.BytesIO(self.wire), large_blobs=True)
+        with self.assertRaisesRegex(Invalid, "origin tag"):
+            verify_history_stream(io.BytesIO(b"AVCHIS04\x02"), large_blobs=True)
+        for kind, maximum in [(1, 32 << 20), (5, 16 << 20)]:
+            with self.subTest(kind=kind):
+                header = b"AVCHIS04\0" + self.empty + b"\0" + struct.pack("<Q", 1)
+                claim = bytes([kind]) + bytes(32) + struct.pack("<Q", maximum + 1)
+                with self.assertRaisesRegex(Limit, "object-payload byte budget"):
+                    verify_history_stream(io.BytesIO(header + claim), large_blobs=True)
+
     def test_two_revisions_and_distinct_selected_source(self):
         self.assertNotEqual(self.selected, self.authored_source)
         self.assertEqual(verify_history_stream(io.BytesIO(self.wire)), self.corpus)
@@ -601,6 +619,10 @@ class GitHistoryBundleTests(unittest.TestCase):
         self.assertEqual(verify_history_stream(probe), expected)
         self.assertEqual(probe.tell(), len(wire))
         self.assertEqual(encode_history(expected), wire)
+        large = finish(b"AVCHIS04\x01" + wire[8:-40] + b"AVCHEND4")
+        self.assertEqual(
+            verify_history_stream(io.BytesIO(large), large_blobs=True), expected
+        )
         # Opaque foreign parent has neither a native object nor an origin record.
         self.assertNotIn(b"p" * 20, self.store.objects)
 

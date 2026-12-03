@@ -5,7 +5,7 @@
 
 use avc::{BLOB_KIND, Id, REVISION_KIND, repository::MAX_BLOB_BYTES};
 use rusqlite::{Connection, params};
-use std::{fs, path::Path, process::Command};
+use std::{fs, io::Read, path::Path, process::Command};
 
 fn cli(project: &Path, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_avc"))
@@ -90,6 +90,74 @@ fn large_local_blob_has_exact_identity_and_does_not_enter_legacy_streams() {
         );
         assert!(!project.join(args.last().unwrap()).exists());
     }
+    let archive = temp.path().join("large.avc");
+    let archive_path = archive.to_str().unwrap();
+    ok(
+        &project,
+        &[
+            "export",
+            "--history",
+            "--large-blobs",
+            "--output",
+            archive_path,
+        ],
+    );
+    let mut header = [0; 9];
+    fs::File::open(&archive)
+        .unwrap()
+        .read_exact(&mut header)
+        .unwrap();
+    assert_eq!(&header, b"AVCHIS04\0");
+    if std::env::var_os("AVC_REFERENCE_CHECK").is_some() {
+        let checked = Command::new("uv")
+            .args(["run", "--offline"])
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/reference/bundle.py"))
+            .args(["--history", "--large-blobs", archive_path])
+            .output()
+            .unwrap();
+        assert!(checked.status.success(), "{:?}", checked.stderr);
+    }
+    let target = temp.path().join("receiver");
+    fs::create_dir(&target).unwrap();
+    ok(&target, &["init"]);
+    let initial = cli(&target, &["status", "--no-worktree"]).stdout;
+    let wrong_profile = cli(
+        &target,
+        &[
+            "import",
+            "--history",
+            "--input",
+            archive_path,
+            "--request-key",
+            "restore",
+        ],
+    );
+    assert!(!wrong_profile.status.success() && wrong_profile.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&wrong_profile.stderr).contains("export version/magic"));
+    assert_eq!(cli(&target, &["status", "--no-worktree"]).stdout, initial);
+    let transfer = [
+        "import",
+        "--history",
+        "--large-blobs",
+        "--input",
+        archive_path,
+        "--request-key",
+        "restore",
+    ];
+    let first = cli(&target, &transfer);
+    assert!(first.status.success(), "{:?}", first.stderr);
+    let retry = cli(&target, &transfer);
+    assert!(retry.status.success());
+    assert_eq!(first.stdout, retry.stdout);
+    let replicated = cli(&target, &["show", "asset"]);
+    assert!(replicated.status.success() && replicated.stdout == blob);
+    let copied_revision: Vec<u8> = Connection::open(target.join(".avc/store.sqlite"))
+        .unwrap()
+        .query_row("SELECT revision FROM selection", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(copied_revision, revision);
+    ok(&target, &["verify", "--storage"]);
+
     let file = fs::OpenOptions::new().write(true).open(&asset).unwrap();
     file.set_len(MAX_BLOB_BYTES as u64 + 1).unwrap();
     let out = cli(&project, &["commit", "-m", "must refuse"]);

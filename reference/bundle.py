@@ -39,6 +39,9 @@ HISTORY_MAGIC = b"AVCHIS01"
 HISTORY_END = b"AVCHEND1"
 ORIGIN_MAGIC = b"AVCHIS03"
 ORIGIN_END = b"AVCHEND3"
+LARGE_HISTORY_MAGIC = b"AVCHIS04"
+LARGE_HISTORY_END = b"AVCHEND4"
+LARGE_BLOB_BYTES = 32 * 1024 * 1024
 MAX_ORIGINS = 100_000
 GIT_ENTRIES = 100_000
 GIT_DEPTH = 256
@@ -74,6 +77,10 @@ DEFAULT_LIMITS = BundleLimits()
 HISTORY_LIMITS = BundleLimits(
     file_bytes=BundleLimits.file_bytes + 34 + 8 + 62 * MAX_ORIGINS
 )
+LARGE_HISTORY_LIMITS = BundleLimits(
+    object_bytes=LARGE_BLOB_BYTES,
+    file_bytes=HISTORY_LIMITS.file_bytes + 1,
+)
 
 
 class Stream:
@@ -103,14 +110,23 @@ class Stream:
         require(self.reader.read(1) == b"", "trailing bundle bytes")
 
 
-def _verify_stream(reader, limits, *, history):
+def _verify_stream(reader, limits, *, history, large_blobs=False):
     stream = Stream(reader, limits.file_bytes)
     magic = stream.take(8)
-    require(
-        magic in (HISTORY_MAGIC, ORIGIN_MAGIC) if history else magic == MAGIC,
-        "bundle magic/version",
+    allowed = (
+        (LARGE_HISTORY_MAGIC,)
+        if large_blobs
+        else (HISTORY_MAGIC, ORIGIN_MAGIC)
+        if history
+        else (MAGIC,)
     )
-    version2 = magic == ORIGIN_MAGIC
+    require(magic in allowed, "bundle magic/version")
+    if large_blobs:
+        tag = stream.take(1)[0]
+        require(tag in (0, 1), "history origin tag must be 0 or 1")
+        has_origins = tag == 1
+    else:
+        has_origins = magic == ORIGIN_MAGIC
     root = stream.take(33)
     require(root[0] in (2, 3, 4), "bundle root must be a source map or root conflict")
     roots = [spelling(root)]
@@ -121,7 +137,9 @@ def _verify_stream(reader, limits, *, history):
             head = stream.take(33)
             require(head[0] == 5, "bundle authored head must be a Revision")
             roots.append(spelling(head))
-    require(not version2 or len(roots) == 2, "v2 requires an authored head")
+    require(
+        not has_origins or len(roots) == 2, "origin history requires an authored head"
+    )
     count = int.from_bytes(stream.take(8), "little")
     require(count != 0, "bundle record count must be nonzero")
     if count > limits.objects:
@@ -137,7 +155,12 @@ def _verify_stream(reader, limits, *, history):
         )
         previous = ref
         length = int.from_bytes(stream.take(8), "little")
-        if length > limits.object_bytes:
+        object_cap = (
+            min(limits.object_bytes, BundleLimits.object_bytes)
+            if large_blobs and ref[0] != 1
+            else limits.object_bytes
+        )
+        if length > object_cap:
             raise Limit("bundle object-payload byte budget")
         if length > limits.closure_bytes - total:
             raise Limit("bundle closure-payload byte budget")
@@ -146,7 +169,7 @@ def _verify_stream(reader, limits, *, history):
         records.append({"id": spelling(ref), "payload": payload.hex()})
 
     origins = []
-    if version2:
+    if has_origins:
         count = int.from_bytes(stream.take(8), "little")
         require(count != 0, "bundle origin count must be nonzero")
         if count > MAX_ORIGINS:
@@ -163,7 +186,7 @@ def _verify_stream(reader, limits, *, history):
             oid = stream.take(21)
             require(oid[0] == 1, "origin requires SHA-1 algorithm tag")
             length = int.from_bytes(stream.take(8), "little")
-            if length > limits.object_bytes:
+            if length > min(limits.object_bytes, BundleLimits.object_bytes):
                 raise Limit("bundle origin-payload byte budget")
             if length > limits.closure_bytes - total:
                 raise Limit("bundle closure-payload byte budget")
@@ -171,7 +194,15 @@ def _verify_stream(reader, limits, *, history):
             origins.append((revision, oid[1:], stream.take(length)))
 
     # The end marker participates in the outer hash; the digest does not.
-    end = ORIGIN_END if version2 else HISTORY_END if history else END
+    end = (
+        LARGE_HISTORY_END
+        if large_blobs
+        else ORIGIN_END
+        if has_origins
+        else HISTORY_END
+        if history
+        else END
+    )
     require(stream.take(8) == end, "bundle completion marker")
     digest = stream.take(32, hashed=False)
     require(digest == stream.hash.digest(), "bundle checksum")
@@ -188,7 +219,7 @@ def _verify_stream(reader, limits, *, history):
     )
     if history:
         _verify_origins(store, origins)
-    if version2:
+    if has_origins:
         corpus["origins"] = [
             {
                 "revision": spelling(ref),
@@ -508,22 +539,30 @@ def verify_stream(reader, limits=DEFAULT_LIMITS):
     return _verify_stream(reader, limits, history=False)
 
 
-def _history_limits(limits):
+def _history_limits(limits, *, large_blobs=False):
+    cap = LARGE_BLOB_BYTES if large_blobs else HISTORY_LIMITS.object_bytes
     return BundleLimits(
-        object_bytes=min(limits.object_bytes, HISTORY_LIMITS.object_bytes),
+        object_bytes=min(limits.object_bytes, cap),
         closure_bytes=min(limits.closure_bytes, HISTORY_LIMITS.closure_bytes),
         objects=min(limits.objects, HISTORY_LIMITS.objects),
         file_bytes=limits.file_bytes,
     )
 
 
-def verify_history_stream(reader, limits=HISTORY_LIMITS):
-    """Verify AVCHIS01/03 with required Git-origin evidence for typed anchors.
+def verify_history_stream(reader, limits=None, *, large_blobs=False):
+    """Verify legacy history, or AVCHIS04 when explicitly requested.
 
     Roots retain selected source, then optional authored head. Resource limits
     may tighten, but cannot relax, the history payload/object wire caps.
     """
-    return _verify_stream(reader, _history_limits(limits), history=True)
+    if limits is None:
+        limits = LARGE_HISTORY_LIMITS if large_blobs else HISTORY_LIMITS
+    return _verify_stream(
+        reader,
+        _history_limits(limits, large_blobs=large_blobs),
+        history=True,
+        large_blobs=large_blobs,
+    )
 
 
 def verify_file(path, limits=DEFAULT_LIMITS):
@@ -531,9 +570,9 @@ def verify_file(path, limits=DEFAULT_LIMITS):
         return verify_stream(reader, limits)
 
 
-def verify_history_file(path, limits=HISTORY_LIMITS):
+def verify_history_file(path, limits=None, *, large_blobs=False):
     with open(path, "rb") as reader:
-        return verify_history_stream(reader, limits)
+        return verify_history_stream(reader, limits, large_blobs=large_blobs)
 
 
 def main():
@@ -542,23 +581,36 @@ def main():
     parser.add_argument(
         "--history",
         action="store_true",
-        help="parse AVCHIS01/02 selected authored history",
+        help="parse selected authored history (AVCHIS01/03 by default)",
+    )
+    parser.add_argument(
+        "--large-blobs",
+        action="store_true",
+        help="parse only AVCHIS04 (requires --history)",
     )
     parser.add_argument(
         "--json", action="store_true", help="emit the verified canonical corpus"
     )
-    parser.add_argument(
-        "--max-object-bytes", type=int, default=BundleLimits.object_bytes
-    )
+    parser.add_argument("--max-object-bytes", type=int)
     parser.add_argument(
         "--max-closure-bytes", type=int, default=BundleLimits.closure_bytes
     )
     parser.add_argument("--max-objects", type=int, default=BundleLimits.objects)
     parser.add_argument("--max-file-bytes", type=int)
     args = parser.parse_args()
-    defaults = HISTORY_LIMITS if args.history else DEFAULT_LIMITS
+    if args.large_blobs and not args.history:
+        parser.error("--large-blobs requires --history")
+    defaults = (
+        LARGE_HISTORY_LIMITS
+        if args.large_blobs
+        else HISTORY_LIMITS
+        if args.history
+        else DEFAULT_LIMITS
+    )
     limits = BundleLimits(
-        args.max_object_bytes,
+        defaults.object_bytes
+        if args.max_object_bytes is None
+        else args.max_object_bytes,
         args.max_closure_bytes,
         args.max_objects,
         defaults.file_bytes if args.max_file_bytes is None else args.max_file_bytes,
@@ -566,8 +618,11 @@ def main():
     # The codec enforces its own traversal limits; allow those to take effect
     # rather than depending on the interpreter's smaller default recursion cap.
     sys.setrecursionlimit(20_000)
-    verify = verify_history_file if args.history else verify_file
-    corpus = verify(args.file, limits)
+    corpus = (
+        verify_history_file(args.file, limits, large_blobs=args.large_blobs)
+        if args.history
+        else verify_file(args.file, limits)
+    )
     if args.json:
         print(json.dumps(corpus, indent=2))
     else:

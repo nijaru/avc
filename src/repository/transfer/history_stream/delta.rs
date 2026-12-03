@@ -61,6 +61,9 @@ impl Export {
         mut writer: impl Write,
         base: DeltaBase,
     ) -> Result<()> {
+        if self.format != Format::History {
+            return Err(invalid("native delta requires legacy history framing"));
+        }
         let revision = self
             .revision
             .ok_or_else(|| invalid("delta requires an authored tip"))?;
@@ -83,6 +86,7 @@ impl Export {
             &mut writer,
             &mut hash,
             self.ids.difference(&base.ids).copied(),
+            Format::History,
         )?;
         origins::write(&mut writer, &mut hash, self.claims, &repo.connection)?;
         write_completion(writer, hash, END)
@@ -139,7 +143,8 @@ impl Delta {
         let mut previous = None;
         let mut offset = HEADER_BYTES;
         for _ in 0..count {
-            let (id, payload) = read_record(&mut reader, &mut hash, &mut previous, None)?;
+            let (id, payload) =
+                read_record(&mut reader, &mut hash, &mut previous, Format::History, None)?;
             offset += RECORD_HEADER_BYTES;
             index.insert(id, (offset, payload.len()));
             offset += payload.len() as u64;

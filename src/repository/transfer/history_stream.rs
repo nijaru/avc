@@ -12,6 +12,7 @@ pub(super) mod delta;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn verify_graph(
     root: Id,
     revision: Option<Id>,
@@ -81,6 +82,7 @@ pub(super) fn check_history(
 }
 
 pub(super) struct Export {
+    format: Format,
     root: Id,
     revision: Option<Id>,
     ids: BTreeSet<Id>,
@@ -101,6 +103,9 @@ impl Export {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn descriptor(&self) -> Result<blake3::Hash> {
+        if self.format != Format::History {
+            return Err(invalid("native peer requires legacy history framing"));
+        }
         let revision = self
             .revision
             .ok_or_else(|| invalid("expected authored history"))?;
@@ -123,8 +128,21 @@ impl Export {
     // Rows are immutable and never deleted by AVC. Re-read the exact IDs in
     // sorted order for output, without holding a SQLite snapshot across I/O.
     pub(super) fn prepare(repo: &Repository, selection: Selection) -> Result<Self> {
-        let CheckedHistory { ids, claims } = check_history(repo, selection, MAX_OBJECT_BYTES)?;
+        Self::prepare_as(repo, selection, Format::History)
+    }
+
+    pub(super) fn prepare_as(
+        repo: &Repository,
+        selection: Selection,
+        format: Format,
+    ) -> Result<Self> {
+        if format == Format::Source {
+            return Err(invalid("history export requires history framing"));
+        }
+        format.require_supported()?;
+        let CheckedHistory { ids, claims } = check_history(repo, selection, format.blob_limit())?;
         Ok(Self {
+            format,
             root: selection.root,
             revision: selection.revision,
             ids,
@@ -136,15 +154,22 @@ impl Export {
         let mut hash = blake3::Hasher::new();
         let has_origins = !self.claims.is_empty();
         Header {
+            format: self.format,
             root: self.root,
             revision: self.revision,
             count: self.ids.len(),
             has_origins,
         }
-        .write(&mut writer, &mut hash, Format::History)?;
-        Self::write_records(&repo.connection, &mut writer, &mut hash, self.ids)?;
+        .write(&mut writer, &mut hash)?;
+        Self::write_records(
+            &repo.connection,
+            &mut writer,
+            &mut hash,
+            self.ids,
+            self.format,
+        )?;
         origins::write(&mut writer, &mut hash, self.claims, &repo.connection)?;
-        write_completion(writer, hash, Format::History.markers(has_origins).1)
+        write_completion(writer, hash, self.format.markers(has_origins).1)
     }
 
     fn write_records(
@@ -152,11 +177,13 @@ impl Export {
         writer: &mut impl Write,
         hash: &mut blake3::Hasher,
         ids: impl IntoIterator<Item = Id>,
+        format: Format,
     ) -> Result<()> {
         let mut statement =
             connection.prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
         for id in ids {
             let payload = query_payload(&mut statement, id, |payload| {
+                format.check_record(id, payload.len() as u64)?;
                 if Id::hash(id.kind, payload)? != id {
                     return Err(invalid("object hash mismatch"));
                 }
@@ -237,7 +264,8 @@ impl Import {
         for _ in 0..header.count {
             // Header count and the per-record cap bound scratch size. No
             // total-size buffer or memory map backs this file.
-            let (id, payload) = read_record(&mut reader, &mut hash, &mut previous, None)?;
+            let (id, payload) =
+                read_record(&mut reader, &mut hash, &mut previous, header.format, None)?;
             // Don't spool bytes that fail local validation. The graph walk
             // later checks reachable records again, in their owning context.
             if id.kind == crate::BLOB_KIND {
@@ -250,16 +278,13 @@ impl Import {
             index.insert(id, (stage(&payload)?, payload.len()));
         }
         let origins = if header.has_origins {
-            if header.revision.is_none() {
-                return Err(invalid("origin history requires authored head"));
-            }
             Some(origins::read(&mut reader, &mut hash)?)
         } else {
             None
         };
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let digest = hash.finalize();
-        read_completion(reader, hash, Format::History.markers(header.has_origins).1)?;
+        read_completion(reader, hash, header.format.markers(header.has_origins).1)?;
         Ok(Scanned {
             index,
             origins,
@@ -280,21 +305,26 @@ impl Import {
             digest: scanned.digest,
         };
         let mut origin_ids = BTreeSet::new();
-        let visited = verify_graph(header.root, header.revision, |id| -> Result<_> {
-            let record = DecodedObject::decode_owned(id, scratch.payload(id)?)?;
-            if let Object::Revision(value) = record.object() {
-                if value.git_origin.is_some() {
-                    origin_ids.insert(id);
+        let visited = verify_history(
+            header.root,
+            header.revision,
+            header.format.blob_limit(),
+            |id| -> Result<_> {
+                let record = DecodedObject::decode_owned(id, scratch.payload(id)?)?;
+                if let Object::Revision(value) = record.object() {
+                    if value.git_origin.is_some() {
+                        origin_ids.insert(id);
+                    }
+                    if Some(id) == header.revision {
+                        scratch.authored_root = Some(value.root);
+                    }
+                    if value.parents.is_empty() {
+                        scratch.native_roots.insert(id);
+                    }
                 }
-                if Some(id) == header.revision {
-                    scratch.authored_root = Some(value.root);
-                }
-                if value.parents.is_empty() {
-                    scratch.native_roots.insert(id);
-                }
-            }
-            Ok(record)
-        })?;
+                Ok(record)
+            },
+        )?;
         if visited.len() != scratch.index.len() {
             return Err(invalid("export contains non-owning objects"));
         }

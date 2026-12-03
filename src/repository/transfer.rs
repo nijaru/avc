@@ -13,10 +13,11 @@ pub struct FileReplacement<'a> {
     pub executable: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 enum Format {
     Source,
     History,
+    LargeHistory,
 }
 impl Format {
     fn markers(self, origins: bool) -> (&'static [u8; 8], &'static [u8; 8]) {
@@ -24,7 +25,34 @@ impl Format {
             Self::Source => (b"AVCEXP01", b"AVCEND01"),
             Self::History if origins => (b"AVCHIS03", b"AVCHEND3"),
             Self::History => (b"AVCHIS01", b"AVCHEND1"),
+            Self::LargeHistory => (b"AVCHIS04", b"AVCHEND4"),
         }
+    }
+
+    fn require_supported(self) -> Result<()> {
+        if self == Self::LargeHistory && !cfg!(feature = "experimental-large-blobs") {
+            return Err(invalid(
+                "large-blob history requires an experimental-large-blobs build",
+            ));
+        }
+        Ok(())
+    }
+
+    fn blob_limit(self) -> usize {
+        if self == Self::LargeHistory {
+            MAX_BLOB_BYTES
+        } else {
+            MAX_OBJECT_BYTES
+        }
+    }
+
+    fn check_record(self, id: Id, length: u64) -> Result<usize> {
+        let maximum = if id.kind == crate::BLOB_KIND {
+            self.blob_limit()
+        } else {
+            MAX_OBJECT_BYTES
+        };
+        check_object_length(length, maximum)
     }
 }
 
@@ -44,6 +72,7 @@ pub use peer::{
 };
 
 struct Header {
+    format: Format,
     root: Id,
     revision: Option<Id>,
     count: usize,
@@ -52,13 +81,21 @@ struct Header {
 
 impl Header {
     fn read(reader: &mut impl Read, hash: &mut blake3::Hasher, format: Format) -> Result<Self> {
+        format.require_supported()?;
         let magic = read_hashed::<8>(reader, hash)?;
-        let has_origins = matches!(format, Format::History) && magic == *b"AVCHIS03";
+        let mut has_origins = format == Format::History && magic == *b"AVCHIS03";
         if magic != *format.markers(has_origins).0 {
             return Err(invalid("export version/magic"));
         }
+        if format == Format::LargeHistory {
+            has_origins = match read_hashed::<1>(reader, hash)?[0] {
+                0 => false,
+                1 => true,
+                _ => return Err(invalid("history origin tag")),
+            };
+        }
         let root = Id::from_bytes(&read_hashed::<33>(reader, hash)?)?;
-        let revision = if matches!(format, Format::History) {
+        let revision = if format != Format::Source {
             match read_hashed::<1>(reader, hash)?[0] {
                 0 => None,
                 1 => Some(Id::from_bytes(&read_hashed::<33>(reader, hash)?)?),
@@ -68,11 +105,15 @@ impl Header {
             None
         };
         check_roots(root, revision)?;
+        if has_origins && revision.is_none() {
+            return Err(invalid("origin history requires authored head"));
+        }
         let count = u64::from_le_bytes(read_hashed::<8>(reader, hash)?);
         if count == 0 || count > MAX_OBJECTS as u64 {
             return Err(Error::Limit("export object count"));
         }
         Ok(Self {
+            format,
             root,
             revision,
             count: count as usize,
@@ -80,15 +121,13 @@ impl Header {
         })
     }
 
-    fn write(
-        &self,
-        writer: &mut impl Write,
-        hash: &mut blake3::Hasher,
-        format: Format,
-    ) -> Result<()> {
-        write_hashed(writer, hash, format.markers(self.has_origins).0)?;
+    fn write(&self, writer: &mut impl Write, hash: &mut blake3::Hasher) -> Result<()> {
+        write_hashed(writer, hash, self.format.markers(self.has_origins).0)?;
+        if self.format == Format::LargeHistory {
+            write_hashed(writer, hash, &[u8::from(self.has_origins)])?;
+        }
         write_hashed(writer, hash, &self.root.to_bytes()?)?;
-        if matches!(format, Format::History) {
+        if self.format != Format::Source {
             write_hashed(writer, hash, &[u8::from(self.revision.is_some())])?;
             if let Some(head) = self.revision {
                 write_hashed(writer, hash, &head.to_bytes()?)?;
@@ -118,7 +157,13 @@ fn read_source(
     let mut previous = None;
     let mut total = 0;
     for _ in 0..header.count {
-        let (id, payload) = read_record(&mut reader, &mut hash, &mut previous, Some(&mut total))?;
+        let (id, payload) = read_record(
+            &mut reader,
+            &mut hash,
+            &mut previous,
+            Format::Source,
+            Some(&mut total),
+        )?;
         Object::decode(id, &payload)?;
         records.insert(id, payload);
     }
@@ -129,12 +174,13 @@ fn read_source(
 fn write_source(mut writer: impl Write, root: Id, records: BTreeMap<Id, Vec<u8>>) -> Result<()> {
     let mut hash = blake3::Hasher::new();
     Header {
+        format: Format::Source,
         root,
         revision: None,
         count: records.len(),
         has_origins: false,
     }
-    .write(&mut writer, &mut hash, Format::Source)?;
+    .write(&mut writer, &mut hash)?;
     for (id, payload) in records {
         write_record(&mut writer, &mut hash, id, &payload)?;
     }
@@ -148,6 +194,7 @@ fn read_record(
     reader: &mut impl Read,
     hash: &mut blake3::Hasher,
     previous: &mut Option<Id>,
+    format: Format,
     total: Option<&mut usize>,
 ) -> Result<(Id, Vec<u8>)> {
     let id = Id::from_bytes(&read_hashed::<33>(reader, hash)?)?;
@@ -155,7 +202,7 @@ fn read_record(
         return Err(invalid("export records must be unique and sorted"));
     }
     *previous = Some(id);
-    let length = bounded_length(u64::from_le_bytes(read_hashed::<8>(reader, hash)?))?;
+    let length = format.check_record(id, u64::from_le_bytes(read_hashed::<8>(reader, hash)?))?;
     if let Some(total) = total {
         budget(total, length)?;
     }
@@ -239,18 +286,38 @@ impl Repository {
     /// Durably publish a selected-history file by exclusive creation and checked
     /// file/parent syncs. Existing output is never overwritten or automatically removed.
     pub fn export_history_file(&self, path: &Path) -> Result<Selection> {
-        self.write_history_file(self.status()?, path)
+        self.write_history_file(self.status()?, path, Format::History)
     }
 
     /// Export the source and authored ancestry selected by a committed capture.
     /// Current selection, live files and local receipts are not part of the
     /// transfer. Uses the same verification and exclusive output as history export.
     pub fn export_capture_history_file(&self, key: &str, path: &Path) -> Result<Selection> {
-        self.write_history_file(self.captured_source(key)?, path)
+        self.write_history_file(self.captured_source(key)?, path, Format::History)
     }
 
-    fn write_history_file(&self, selected: Selection, path: &Path) -> Result<Selection> {
-        let export = history_stream::Export::prepare(self, selected)?;
+    /// Explicit AVCHIS04 export for the schema-69 experiment. Legacy bundles
+    /// and network transfers cannot use this profile.
+    pub fn export_large_blob_history_file(
+        &self,
+        path: &Path,
+        capture: Option<&str>,
+    ) -> Result<Selection> {
+        Format::LargeHistory.require_supported()?;
+        let selected = match capture {
+            Some(key) => self.captured_source(key)?,
+            None => self.status()?,
+        };
+        self.write_history_file(selected, path, Format::LargeHistory)
+    }
+
+    fn write_history_file(
+        &self,
+        selected: Selection,
+        path: &Path,
+        format: Format,
+    ) -> Result<Selection> {
+        let export = history_stream::Export::prepare_as(self, selected, format)?;
         complete_file(path, |output| export.write(self, output))?;
         Ok(selected)
     }
@@ -271,6 +338,16 @@ impl Repository {
         request_key: &str,
     ) -> Result<SelectionReceipt> {
         self.import_transfer(reader, request_key, Format::History)
+    }
+
+    /// Explicitly import an AVCHIS04 bundle into a fresh schema-69 store.
+    /// Applies the same atomic admission and retry semantics as legacy history.
+    pub fn import_large_blob_history(
+        &mut self,
+        reader: impl Read,
+        request_key: &str,
+    ) -> Result<SelectionReceipt> {
+        self.import_transfer(reader, request_key, Format::LargeHistory)
     }
 
     /// Admit one complete, clean authored native history at an exact pin into
@@ -473,7 +550,7 @@ impl Repository {
         let prior = self.selection_receipt(request_key)?;
         let mut hash = blake3::Hasher::new();
         let header = Header::read(&mut reader, &mut hash, format)?;
-        if matches!(format, Format::History) {
+        if header.format != Format::Source {
             let staged = history_stream::Import::read(reader, &header, hash)?;
             return staged.publish(self, header, request_key, prior);
         }

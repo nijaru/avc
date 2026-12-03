@@ -4,7 +4,13 @@ use super::*;
 use crate::{Id, Object, engine::Limits};
 use std::collections::BTreeSet;
 
-const MAX_BINDINGS: usize = 4096;
+// Preparation, staging and recovery must agree on this bound. The
+// experimental schema is fenced from older builds with the smaller limit.
+const MAX_BINDINGS: usize = if cfg!(feature = "experimental-large-blobs") {
+    8192
+} else {
+    4096
+};
 const MAX_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Default)]
@@ -214,7 +220,7 @@ fn mode(st: &Stat) -> u32 {
 fn repeated_directory_maps_consume_the_shared_expanded_budget() {
     let mut engine = Engine::new();
     let mut tree = Entry::Directory(engine.empty().unwrap());
-    for _ in 0..11 {
+    for _ in 1..MAX_BINDINGS.ilog2() {
         tree = Entry::Directory(
             engine
                 .directory(vec![(b"a".to_vec(), tree.clone()), (b"b".to_vec(), tree)])
@@ -224,5 +230,12 @@ fn repeated_directory_maps_consume_the_shared_expanded_budget() {
     let mut budget = DeltaBudget::default();
     budget.check(&engine, &tree, true).unwrap();
     assert_eq!(budget.bindings, MAX_BINDINGS - 1);
-    assert!(budget.check(&engine, &tree, false).is_err());
+    let empty = Entry::Directory(engine.empty().unwrap());
+    budget.check(&engine, &empty, false).unwrap();
+    assert!(matches!(
+        budget.check(&engine, &empty, true),
+        Err(Error::Source(crate::Error::Limit(
+            "expanded branch switch entries"
+        )))
+    ));
 }

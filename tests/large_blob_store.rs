@@ -39,7 +39,7 @@ fn large_local_blob_has_exact_identity_and_does_not_enter_legacy_streams() {
     let version: i64 = db
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 70);
+    assert_eq!(version, 71);
     let id: Id = "avc1-k01-6b0cb74e70eb8068cf09126ed4d9fb91294c9483bb9f4a7c873d776c3fb2bf79"
         .parse()
         .unwrap();

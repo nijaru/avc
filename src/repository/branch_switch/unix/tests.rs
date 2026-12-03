@@ -343,7 +343,7 @@ fn switch_child() {
             // Exit immediately after the actual rename, with no dir sync,
             // postcheck, progress write, receipt, or Rust drop/DB close.
         }
-        "shelf-new-moved" => {
+        "shelf-new-moved" | "removed-directory" => {
             let dest = ctx
                 .workspace
                 .destination(&prepared.changes[0].path)
@@ -437,6 +437,59 @@ fn wide_workspace_move_resumes_at_the_witness_bound() {
     }
     assert_eq!(note.metadata().unwrap().ino(), inode);
     assert_eq!(fs::read(note).unwrap(), b"untracked notes");
+}
+
+#[cfg(feature = "experimental-large-blobs")]
+#[test]
+fn resume_after_moving_a_directory_at_the_expanded_entry_bound() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().canonicalize().unwrap();
+    let topic = "topic".parse().unwrap();
+    let main = "main".parse().unwrap();
+    let mut repo = Repository::init(&project).unwrap();
+    let kept = project.join("kept");
+    fs::write(&kept, b"base").unwrap();
+    let scope = CaptureScope::recursive(&project, vec![vec![]]).unwrap();
+    let base = repo
+        .commit_worktree(&scope, "Ada", "base", 0, "base")
+        .unwrap()
+        .after;
+    repo.change_branch(BranchAction::New, &topic, base.generation, "topic")
+        .unwrap();
+    let generation = repo.status().unwrap().generation;
+    repo.change_branch(BranchAction::New, &main, generation, "main")
+        .unwrap();
+    let module = project.join("module");
+    fs::create_dir(&module).unwrap();
+    for i in 0..8191 {
+        fs::write(module.join(format!("entry-{i:04}")), b"shared").unwrap();
+    }
+    let generation = repo.status().unwrap().generation;
+    let before = repo
+        .commit_worktree(&scope, "Ada", "directory", generation, "directory")
+        .unwrap()
+        .after;
+    let inode = kept.metadata().unwrap().ino();
+    let original = module.metadata().unwrap().ino();
+    simulate_exit(&project, "removed-directory");
+    assert!(!module.exists());
+    assert_eq!(repo.status().unwrap(), before);
+    assert!(repo.receipt(KEY).unwrap().is_none());
+    let escrow = project.join(".avc").join(stage_name(KEY)).join("0");
+    assert_eq!(escrow.metadata().unwrap().ino(), original);
+    assert_eq!(fs::read_dir(&escrow).unwrap().count(), 8191);
+    let receipt = Repository::resume_switch(&project).unwrap();
+    assert_eq!(receipt.before, before);
+    assert_eq!(receipt.after.revision, base.revision);
+    assert_eq!(
+        Repository::switch_branch(&project, &topic, KEY).unwrap(),
+        Some(receipt)
+    );
+    assert!(!module.exists());
+    assert_eq!(fs::read(&kept).unwrap(), b"base");
+    assert_eq!(kept.metadata().unwrap().ino(), inode);
 }
 
 #[test]

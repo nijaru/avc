@@ -52,9 +52,9 @@ const APPLICATION_ID: i64 = 0x41564331;
 // Native peer receipts do not change the portable history framing.
 #[cfg(not(feature = "experimental-large-blobs"))]
 const SCHEMA_VERSION: i64 = 68;
-// Older workspace recovery cannot finish moves past its expanded-entry limit.
+// Older workspace recovery cannot finish moves past its expanded limits.
 #[cfg(feature = "experimental-large-blobs")]
-const SCHEMA_VERSION: i64 = 71;
+const SCHEMA_VERSION: i64 = 72;
 const PRIMARY_WORKTREE: i64 = 1;
 
 mod backup;

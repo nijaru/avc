@@ -90,13 +90,24 @@ pub(super) fn retained_delta(
     let checked = verify_sources([before, after], limits(), |id| rows.record(id))?;
     let mut changes = diff_inventory(before, after, checked.records())?;
     let mut inventory = checked.into_records();
-    let affected = gather_closure(
+    // Only retained moves can spend the two root budgets without buffering
+    // the affected blob union. The default profile keeps its shared cap.
+    let affected_limit = if cfg!(feature = "experimental-large-blobs") {
+        2 * MAX_CLOSURE_BYTES
+    } else {
+        MAX_CLOSURE_BYTES
+    };
+    let mut affected = BTreeMap::new();
+    walk_closure(
         affected_entries(&changes).filter_map(entry_ref),
+        affected_limit,
         |id| {
             let row = inventory.remove(&id).ok_or(Error::MissingObject(id))?;
-            Ok((row.encoded_len(), row))
+            let length = row.encoded_len();
+            let refs = row.object().map_or_else(Vec::new, owning_refs);
+            affected.insert(id, row);
+            Ok((length, refs))
         },
-        |_, row| Ok(row.object().map_or_else(Vec::new, owning_refs)),
     )?;
     let data = MoveData::Retained(affected);
     check_changes(&data.view(&repo.connection), &mut changes)?;

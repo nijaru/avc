@@ -529,6 +529,94 @@ fn resume_after_moving_a_directory_at_the_expanded_entry_bound() {
     assert_eq!(kept.metadata().unwrap().ino(), inode);
 }
 
+#[cfg(feature = "experimental-large-blobs")]
+#[test]
+fn resume_with_a_full_incoming_byte_budget_and_a_displaced_file() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("editor");
+    let author = temp.path().join("author");
+    let first = project.join("asset-0");
+    let topic = "topic".parse().unwrap();
+    fs::create_dir(&project).unwrap();
+    fs::write(&first, b"x").unwrap();
+    let mut repo = Repository::init(&project).unwrap();
+    let old = repo
+        .commit_worktree(
+            &CaptureScope::recursive(&project, vec![vec![]]).unwrap(),
+            "Ada",
+            "old",
+            0,
+            "old",
+        )
+        .unwrap()
+        .after;
+    repo.change_branch(
+        BranchAction::New,
+        &"main".parse().unwrap(),
+        old.generation,
+        "main",
+    )
+    .unwrap();
+    let before = repo.status().unwrap();
+    Repository::add_worktree(&project, None, &author).unwrap();
+    let mut peer = Repository::open(&author).unwrap();
+    peer.change_branch(BranchAction::New, &topic, 0, "topic")
+        .unwrap();
+    let saved = {
+        let mut engine = Engine::new();
+        let blob = engine.blob(vec![0xa7; MAX_BLOB_BYTES]).unwrap();
+        let root = engine
+            .directory(
+                (0..8)
+                    .map(|i| {
+                        (
+                            format!("asset-{i}").into_bytes(),
+                            Entry::File {
+                                blob,
+                                executable: i % 2 == 0,
+                            },
+                        )
+                    })
+                    .collect(),
+            )
+            .unwrap();
+        peer.commit_source(&engine, root, 1, "add repeated assets")
+            .unwrap()
+            .after
+    };
+    let target = peer
+        .commit("Ada", "assets", saved.generation, "assets")
+        .unwrap()
+        .after;
+    peer.change_branch(BranchAction::Detach, &topic, target.generation, "detach")
+        .unwrap();
+    drop(peer);
+
+    let original = first.metadata().unwrap().ino();
+    simulate_exit(&project, "exchanged");
+    assert_eq!(repo.status().unwrap(), before);
+    assert!(repo.selection_receipt(KEY).unwrap().is_none());
+    let escrow = project.join(".avc").join(stage_name(KEY)).join("0");
+    assert_eq!(escrow.metadata().unwrap().ino(), original);
+    assert_eq!(fs::read(&escrow).unwrap(), b"x");
+    assert!(!project.join("asset-1").exists());
+    let receipt = Repository::resume_switch(&project).unwrap();
+    assert_eq!(receipt.before, before);
+    assert_eq!(receipt.after.root, target.root);
+    assert_eq!(receipt.after.revision, target.revision);
+    for i in 0..8 {
+        let meta = project.join(format!("asset-{i}")).metadata().unwrap();
+        assert_eq!(meta.len(), MAX_BLOB_BYTES as u64);
+        assert_eq!(meta.mode() & 0o100 != 0, i % 2 == 0);
+    }
+    assert_eq!(
+        Repository::switch_branch(&project, &topic, KEY).unwrap(),
+        Some(receipt)
+    );
+}
+
 #[test]
 fn process_death_before_and_after_exchange_and_after_commit_is_reconcilable() {
     for point in ["prepared", "exchanged", "installed-directory", "finished"] {

@@ -15,12 +15,14 @@ const MAX_BINDINGS: usize = if cfg!(feature = "experimental-large-blobs") {
 } else {
     4096
 };
-const MAX_BYTES: usize = 256 * 1024 * 1024;
+const MAX_SIDE_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Default)]
 pub(crate) struct DeltaBudget {
     bindings: usize,
-    bytes: usize,
+    // Default builds spend one shared byte budget. The experimental
+    // profile separately bounds the incoming staging and displaced data.
+    bytes: [usize; 2],
 }
 
 fn source_error(error: materialize::Error) -> Error {
@@ -85,6 +87,16 @@ impl DeltaBudget {
         self.visit(source, entry, incoming)
     }
 
+    fn charge_bytes(&mut self, length: usize, incoming: bool) -> Result<()> {
+        let side = usize::from(cfg!(feature = "experimental-large-blobs") && incoming);
+        let remaining = MAX_SIDE_BYTES - self.bytes[side];
+        if length > remaining {
+            return Err(crate::Error::Limit("branch switch bytes").into());
+        }
+        self.bytes[side] += length;
+        Ok(())
+    }
+
     fn visit(&mut self, source: &impl RestoreSource, entry: &Entry, incoming: bool) -> Result<()> {
         match *entry {
             Entry::Directory(root) => {
@@ -113,13 +125,7 @@ impl DeltaBudget {
             }
             Entry::File { blob: id, .. } | Entry::Symlink(id) => {
                 let length = source.blob_len(id).map_err(source_error)?;
-                self.bytes = self
-                    .bytes
-                    .checked_add(length)
-                    .ok_or(crate::Error::Limit("branch switch bytes"))?;
-                if self.bytes > MAX_BYTES {
-                    return Err(crate::Error::Limit("branch switch bytes").into());
-                }
+                self.charge_bytes(length, incoming)?;
                 if incoming && matches!(entry, Entry::Symlink(_)) {
                     let supported = with_blob(source, id, |bytes| {
                         Ok(!bytes.is_empty()
@@ -169,7 +175,7 @@ impl Stage {
                 OsStr::new(name),
                 Limits {
                     bindings: MAX_BINDINGS,
-                    bytes: MAX_BYTES,
+                    bytes: MAX_SIDE_BYTES,
                     ..Limits::default()
                 },
             )
@@ -267,7 +273,40 @@ fn mode(st: &Stat) -> u32 {
     u32::from_le_bytes(st.0[16..20].try_into().expect("fixed stat mode")) & 0o777
 }
 
-#[cfg(test)]
+#[test]
+fn expanded_byte_budget_counts_each_occurrence_and_fences_both_sides() {
+    let mut engine = crate::engine::Engine::new();
+    let blob = engine.blob(vec![0]).unwrap();
+    let file = Entry::File {
+        blob,
+        executable: false,
+    };
+    let tree = Entry::Directory(
+        engine
+            .directory(vec![
+                (b"a".to_vec(), file.clone()),
+                (b"b".to_vec(), file.clone()),
+            ])
+            .unwrap(),
+    );
+    let exceeded = |result| {
+        assert!(matches!(
+            result,
+            Err(Error::Source(crate::Error::Limit("branch switch bytes")))
+        ));
+    };
+    let mut budget = DeltaBudget::default();
+    budget.charge_bytes(MAX_SIDE_BYTES - 1, false).unwrap();
+    exceeded(budget.check(&engine, &tree, false));
+    if cfg!(feature = "experimental-large-blobs") {
+        budget.charge_bytes(MAX_SIDE_BYTES - 2, true).unwrap();
+        budget.check(&engine, &tree, true).unwrap();
+        exceeded(budget.check(&engine, &file, true));
+    }
+    exceeded(budget.check(&engine, &file, false));
+    exceeded(budget.check(&engine, &file, true));
+}
+
 #[test]
 fn repeated_directory_maps_consume_the_shared_expanded_budget() {
     let mut engine = crate::engine::Engine::new();

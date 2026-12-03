@@ -91,7 +91,7 @@ impl Id {
     pub fn hash(kind: u8, payload: &[u8]) -> Result<Self> {
         let length = u64::try_from(payload.len()).map_err(|_| Error::Limit("payload length"))?;
         let mut hasher = Self::hasher(kind, length)?;
-        hasher.update(payload);
+        hash_payload(&mut hasher, kind, payload);
         Ok(Self {
             kind,
             digest: *hasher.finalize().as_bytes(),
@@ -146,6 +146,32 @@ impl Id {
             digest,
         })
     }
+}
+
+fn hash_payload(hasher: &mut blake3::Hasher, _kind: u8, payload: &[u8]) {
+    #[cfg(feature = "experimental-large-blobs")]
+    if _kind == BLOB_KIND && payload.len() >= 4 * 1024 * 1024 {
+        use rayon_core::{ThreadPool, ThreadPoolBuilder};
+        use std::sync::OnceLock;
+
+        // Bound the process as a whole, including concurrent callers. The
+        // same BLAKE3 state and domain are used by the serial stream reader.
+        static WORKERS: OnceLock<Option<ThreadPool>> = OnceLock::new();
+        let pool = WORKERS.get_or_init(|| {
+            let threads = std::thread::available_parallelism().ok()?.get().min(4);
+            if threads < 2 {
+                return None;
+            }
+            ThreadPoolBuilder::new().num_threads(threads).build().ok()
+        });
+        if let Some(pool) = pool {
+            pool.install(|| {
+                hasher.update_rayon(payload);
+            });
+            return;
+        }
+    }
+    hasher.update(payload);
 }
 
 impl fmt::Display for Id {

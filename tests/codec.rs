@@ -189,6 +189,23 @@ fn typed_hash_domain_and_streaming() {
     assert!(matches!(Id::hash_reader(1, 0, Broken), Err(Error::Io(_))));
 }
 
+#[cfg(feature = "experimental-large-blobs")]
+#[test]
+fn large_blob_hash_matches_the_serial_stream_at_unaligned_lengths() {
+    let limit = 4 * 1024 * 1024;
+    let mut payload = vec![0xab; limit + 8193];
+    for len in [limit - 1, limit, limit + 1, payload.len()] {
+        payload[len - 1] = 0xff;
+        let body = &payload[..len];
+        let id = Id::hash(BLOB_KIND, body).unwrap();
+        assert_eq!(id, Id::hash_reader(BLOB_KIND, len as u64, body).unwrap());
+        assert_eq!(
+            Object::decode(id, body).unwrap(),
+            Object::Blob(body.to_vec())
+        );
+    }
+}
+
 #[test]
 fn canonical_id_text_and_wire() {
     for kind in BLOB_KIND..=REVISION_KIND {

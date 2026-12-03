@@ -88,7 +88,7 @@ impl BarePush {
         let objects = plan.usable_objects()?;
         let missing = objects.preflight(&self.store)?;
         objects.install_missing(&scratch.store, &missing)?;
-        self.with_alternate(scratch, |store| {
+        self.store.with_alternate(scratch, |store| {
             if create {
                 store.verify_based_on(base, candidate)
             } else {
@@ -97,34 +97,15 @@ impl BarePush {
         })
     }
 
-    /// Consume the private store once it borrows target objects. No writer may
-    /// use it afterward: Git can freshen object mtimes even in an alternate.
     pub(super) fn verify_staged_fast_forward(
         &self,
         scratch: StagedGit,
         expected: GitOid,
         candidate: GitOid,
     ) -> Result<()> {
-        self.with_alternate(scratch, |store| {
+        self.store.with_alternate(scratch, |store| {
             store.verify_fast_forward(expected, candidate)
         })
-    }
-
-    fn with_alternate<T>(
-        &self,
-        scratch: StagedGit,
-        inspect: impl FnOnce(&GitStore) -> Result<T>,
-    ) -> Result<T> {
-        let objects = self.store.git_dir.join("objects");
-        let path = objects
-            .to_str()
-            .filter(|p| !p.contains(['\n', '\r']))
-            .ok_or_else(|| invalid("Git object directory cannot be represented as an alternate"))?;
-        fs::write(
-            scratch.store.git_dir.join("objects/info/alternates"),
-            format!("{path}\n"),
-        )?;
-        inspect(&scratch.store)
     }
 
     pub(crate) fn tip(&self) -> Result<Option<GitOid>> {
@@ -399,11 +380,62 @@ impl<'a> GitHistorySource<'a> {
                 actual,
             });
         }
-        peer.with_alternate(StagedGit::init()?, inspect)
+        peer.store.with_alternate(StagedGit::init()?, inspect)
     }
 }
 
 impl GitStore {
+    pub(crate) fn open_connected_export(git_dir: &std::path::Path) -> Result<Self> {
+        let store = Self::open_bare(git_dir)?;
+        store.require_connected_export_target()?;
+        Ok(store)
+    }
+
+    fn require_connected_export_target(&self) -> Result<()> {
+        self.require_local_objects()?;
+        self.require_absent(
+            &["worktrees", "shallow"],
+            "connected Git export requires a non-shallow bare repository without linked worktrees",
+        )
+    }
+
+    pub(crate) fn write_connected_export(&self, plan: &GitPlan, commit: GitOid) -> Result<()> {
+        let connected = |store: &Self| {
+            store.connected(commit).map_err(|_| {
+                invalid("connected Git export requires all prior Git history in the target; populate it from a complete Git repository")
+            })
+        };
+        let objects = plan.usable_objects()?;
+        let missing = objects.preflight(self)?;
+        if !missing.is_empty() {
+            let scratch = StagedGit::init()?;
+            objects.install_missing(&scratch.store, &missing)?;
+            self.with_alternate(scratch, connected)?;
+            self.require_connected_export_target()?;
+            objects.install_missing(self, &missing)?;
+        }
+        connected(self)
+    }
+
+    /// Consume the private store once it borrows target objects. Callers only
+    /// inspect it afterward: Git writers can freshen mtimes in an alternate.
+    fn with_alternate<T>(
+        &self,
+        scratch: StagedGit,
+        inspect: impl FnOnce(&GitStore) -> Result<T>,
+    ) -> Result<T> {
+        let objects = self.git_dir.join("objects");
+        let path = objects
+            .to_str()
+            .filter(|p| !p.contains(['\n', '\r']))
+            .ok_or_else(|| invalid("Git object directory cannot be represented as an alternate"))?;
+        fs::write(
+            scratch.store.git_dir.join("objects/info/alternates"),
+            format!("{path}\n"),
+        )?;
+        inspect(&scratch.store)
+    }
+
     // Inherited Git settings are already isolated. Reject on-disk sharing
     // too, so writes to a separate receiver cannot populate the sender's ODB.
     pub(super) fn require_local_objects(&self) -> Result<()> {

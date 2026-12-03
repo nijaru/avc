@@ -1173,6 +1173,9 @@ struct GitExport {
     /// Exact authored revision; default requires clean selected source/head.
     #[usage(long)]
     revision: Option<Id>,
+    /// Refuse missing prior Git history in a standalone, non-shallow bare target.
+    #[usage(long)]
+    require_connected: bool,
 }
 #[derive(Args)]
 struct GitPush {
@@ -4704,7 +4707,11 @@ fn run(cli: CommandLine) -> Result<()> {
                             id
                         }
                     };
-                    let oid = repo.export_git(&args.git_dir, revision)?;
+                    let oid = if args.require_connected {
+                        repo.export_git_connected(&args.git_dir, revision)?
+                    } else {
+                        repo.export_git(&args.git_dir, revision)?
+                    };
                     outln!(
                         "commit={oid} revision={revision} policy=avc.git.export/v1 publication=objects-only"
                     )?;

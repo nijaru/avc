@@ -1070,6 +1070,98 @@ fn missing_foreign_ancestors_are_frontiers_not_fake_native_parents() {
 }
 
 #[test]
+fn connected_export_checks_opaque_dependencies_before_writing_candidate_objects() {
+    let f = Fixture::with_raw_name(false);
+    let native = tempfile::tempdir().unwrap();
+    let old_content = b"content reachable only from the opaque parent";
+    let blob = hash(&f.git, "blob", old_content);
+    let tree = git(
+        &f.git,
+        &["mktree"],
+        format!("100644 blob {blob}\told\n").as_bytes(),
+    );
+    let raw_parent = commit_bytes(&text(tree), None, b"Old parent\n");
+    let parent = hash(&f.git, "commit", &raw_parent);
+    let original = hash(
+        &f.git,
+        "commit",
+        &commit_bytes(&f.tree, Some(&parent), b"Imported tip\n"),
+    );
+    let mut repo = Repository::init(native.path()).unwrap();
+    repo.import_git(&f.git, original.parse().unwrap(), "anchor")
+        .unwrap();
+    let child = author(&mut repo, "Native <native@example.test>", "Native child");
+    let selection = repo.status().unwrap();
+    let target = f._temp.path().join("exit.git");
+    git(
+        f._temp.path(),
+        &["init", "--bare", target.to_str().unwrap()],
+        b"",
+    );
+    let export = || {
+        cli(
+            native.path(),
+            &[
+                "--experimental",
+                "git",
+                "export",
+                "--require-connected",
+                "--git-dir",
+                target.to_str().unwrap(),
+            ],
+        )
+    };
+    let db = rusqlite::Connection::open(native.path().join(".avc/store.sqlite")).unwrap();
+    let mappings = || {
+        db.query_row("SELECT count(*) FROM git_exports", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    let before = mappings();
+    let refuses_without_writes = |reason: &str| {
+        let retained = objects(&target);
+        let out = export();
+        assert!(!out.status.success() && out.stdout.is_empty());
+        assert!(text(out.stderr).contains(reason));
+        assert_eq!(objects(&target), retained);
+        assert_eq!(mappings(), before);
+        assert_eq!(repo.status().unwrap(), selection);
+    };
+    refuses_without_writes("requires all prior Git history");
+    let old_tree = text(git(&f.git, &["show", "-s", "--format=%T", &parent], b""));
+    let raw_tree = git(&f.git, &["cat-file", "tree", &old_tree], b"");
+    assert_eq!(hash(&target, "tree", &raw_tree), old_tree);
+    assert_eq!(hash(&target, "commit", &raw_parent), parent);
+    refuses_without_writes("requires all prior Git history");
+    assert_eq!(hash(&target, "blob", old_content), blob);
+    fs::write(target.join("shallow"), format!("{parent}\n")).unwrap();
+    refuses_without_writes("non-shallow bare repository");
+    fs::remove_file(target.join("shallow")).unwrap();
+    let alternates = target.join("objects/info/alternates");
+    fs::write(&alternates, format!("{}/objects\n", f.git.display())).unwrap();
+    refuses_without_writes("without alternates");
+    fs::remove_file(alternates).unwrap();
+
+    let output = success(export());
+    assert_eq!(success(export()), output);
+    assert_eq!(repo.status().unwrap(), selection);
+    let oid = output
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .strip_prefix("commit=sha1:")
+        .unwrap();
+    assert!(output.contains(&format!("revision={child}")));
+    git(&target, &["fsck", "--full", "--strict", oid], b"");
+    assert!(git(&target, &["for-each-ref"], b"").is_empty());
+    assert_eq!(
+        text(git(&target, &["rev-list", "--first-parent", oid], b"")),
+        format!("{oid}\n{original}\n{parent}")
+    );
+}
+
+#[test]
 fn actual_cli_native_born_export_guards_unborn_dirty_and_explicit_revision_selection() {
     let native = tempfile::tempdir().unwrap();
     let targets = tempfile::tempdir().unwrap();

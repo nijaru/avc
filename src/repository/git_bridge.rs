@@ -429,10 +429,33 @@ impl Repository {
     /// immutable objects;
     /// neither native selection nor any Git ref/index/worktree is changed.
     pub fn export_git(&mut self, git_dir: &Path, revision: Id) -> Result<GitOid> {
+        self.export_git_objects(git_dir, revision, false)
+    }
+
+    /// Export to a standalone, non-shallow bare target and require the exact
+    /// Git candidate to be connected there. Does not move a Git ref.
+    pub fn export_git_connected(&mut self, git_dir: &Path, revision: Id) -> Result<GitOid> {
+        self.export_git_objects(git_dir, revision, true)
+    }
+
+    fn export_git_objects(
+        &mut self,
+        git_dir: &Path,
+        revision: Id,
+        connected: bool,
+    ) -> Result<GitOid> {
         self.ensure_idle()?;
-        let git = GitStore::open(git_dir)?;
+        let git = if connected {
+            GitStore::open_connected_export(git_dir)?
+        } else {
+            GitStore::open(git_dir)?
+        };
         let prepared = self.prepare_git_export(&git, revision)?;
-        prepared.plan.write(&git)?;
+        if connected {
+            git.write_connected_export(&prepared.plan, prepared.commit)?;
+        } else {
+            prepared.plan.write(&git)?;
+        }
         // This transaction owns only a rebuildable mapping. Git objects were
         // installed first; no cross-store atomic/ref-publication claim is made.
         let tx = self

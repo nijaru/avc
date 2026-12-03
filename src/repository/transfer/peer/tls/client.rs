@@ -6,6 +6,7 @@ pub struct TlsPeer {
     server: ServerName<'static>,
     tls: Arc<ClientConfig>,
     store: Option<String>,
+    format: Format,
 }
 
 enum Upload {
@@ -32,13 +33,20 @@ impl TlsPeer {
             .unwrap_or(host);
         let server = ServerName::try_from(host.to_owned())
             .map_err(|_| invalid("invalid native TLS server name"))?;
-        let (base, identity): (_, Identity) = config(tls_config)?;
+        let (base, settings): (_, ClientIdentity) = config(tls_config)?;
+        let format = archive_format(settings.large_blob_history)?;
+        let identity = Identity {
+            ca: settings.ca,
+            certificate: settings.certificate,
+            key: settings.key,
+        };
         let tls = Arc::new(identity.client(&base)?);
         Ok(Self {
             address,
             server,
             tls,
             store: None,
+            format,
         })
     }
 
@@ -66,7 +74,7 @@ impl TlsPeer {
     ) -> Result<Selection> {
         let project = fresh_project::FreshProject::new(dest)?;
         let (pin, file) = self.download(name, revision)?;
-        clone_pinned(project, name, pin, file)
+        clone_pinned(project, name, pin, file, self.format)
     }
 
     /// Download a complete pinned history for admission into an independent store.
@@ -77,7 +85,7 @@ impl TlsPeer {
     pub fn download(&self, name: &RefName, revision: Option<Id>) -> Result<(RefValue, File)> {
         let history = self.download_history(name, revision, None)?;
         match history.body {
-            HistoryBody::Archive(file) => Ok((history.pin, file)),
+            HistoryBody::Archive(file, _) => Ok((history.pin, file)),
             _ => Err(invalid("unsolicited conditional history response")),
         }
     }
@@ -98,10 +106,25 @@ impl TlsPeer {
             revision: revision.map(|id| id.to_string()),
         };
         let body = encode(&query)?;
+        let (route, wire_have) = if self.format == Format::LargeHistory {
+            // AVCHIS04 transfers are full archives. Keep the authored basis
+            // for local admission even though it is not sent as a delta offer.
+            (LARGE_ROUTE, None)
+        } else {
+            (ROUTE, have)
+        };
         runtime()?.block_on(async {
             timeout(SESSION, async {
-                let response = self.exchange(ROUTE, body, None, have).await?;
-                read_history(response, name, revision, have, self.store.as_deref()).await
+                let response = self.exchange(route, body, None, wire_have).await?;
+                read_history(
+                    response,
+                    name,
+                    revision,
+                    have,
+                    self.store.as_deref(),
+                    self.format,
+                )
+                .await
             })
             .await?
         })
@@ -125,12 +148,19 @@ impl TlsPeer {
                     .headers()
                     .get(PUBLISH_DELTA)
                     .is_some_and(|v| v == "1");
+                let supports_large = response
+                    .headers()
+                    .get(PUBLISH_LARGE_HISTORY)
+                    .is_some_and(|v| v == "1");
                 let answer: RefReply = read_json_response(response).await?;
                 self.require_store(&answer.store)?;
+                if self.format == Format::LargeHistory && !supports_large {
+                    return Err(invalid("native peer does not enable large-blob history"));
+                }
                 Ok((
                     answer.store,
                     answer.tip.map(TryInto::try_into).transpose()?,
-                    delta,
+                    delta && self.format == Format::History,
                 ))
             })
             .await?
@@ -361,9 +391,15 @@ impl TlsPeer {
     ) -> Result<NativePublication> {
         self.require_store(store)?;
         check_request_key(key)?;
-        let (expected, format) = match upload {
+        let (expected, content_type) = match upload {
+            Upload::Archive(lease) if self.format == Format::LargeHistory => (lease, LARGE_HISTORY),
             Upload::Archive(lease) => (lease, HISTORY),
-            Upload::Delta(lease) => (Some(lease), DELTA),
+            Upload::Delta(lease) if self.format == Format::History => (Some(lease), DELTA),
+            Upload::Delta(_) => {
+                return Err(invalid(
+                    "large-blob exchanges do not support the legacy delta format",
+                ));
+            }
         };
         let query = encode(&PublishQuery {
             store: store.into(),
@@ -380,7 +416,9 @@ impl TlsPeer {
                 exceeded: false,
             };
             match upload {
-                Upload::Archive(_) => repo.write_authored_history(revision, &mut limited),
+                Upload::Archive(_) => {
+                    repo.write_authored_history(revision, &mut limited, self.format)
+                }
                 Upload::Delta(lease) => {
                     let export = history_stream::Export::authored(&repo, revision)?;
                     let base = export.delta_base(&repo, lease.revision)?.ok_or_else(|| {
@@ -394,7 +432,7 @@ impl TlsPeer {
         let result: ResultWire = runtime()?.block_on(async {
             timeout(SESSION, async {
                 let response = self
-                    .exchange(PUSH, query, Some((file, length, format)), None)
+                    .exchange(PUSH, query, Some((file, length, content_type)), None)
                     .await?;
                 read_json_response(response).await
             })
@@ -467,7 +505,7 @@ impl TlsPeer {
             .build()
             .map_err(|_| invalid("invalid native peer HTTP authority"))?;
         let mut request = Request::builder().method(Method::POST).uri(uri);
-        if matches!(route, ROUTE | REF)
+        if matches!(route, ROUTE | LARGE_ROUTE | REF)
             && let Some(store) = &self.store
         {
             request = request.header("avc-store", store);
@@ -577,13 +615,14 @@ async fn read_history(
     revision: Option<Id>,
     offered: Option<Id>,
     store: Option<&str>,
+    format: Format,
 ) -> Result<PullHistory> {
     check_response(&response, "peer reference does not match the requested pin")?;
     let (parts, stream) = response.into_parts();
     let headers = &parts.headers;
     let content_type = header_str(headers, "content-type")?;
-    let (pin, body) = match content_type {
-        HISTORY | DELTA => {
+    let (pin, body) = match (format, content_type) {
+        (Format::History, HISTORY | DELTA) | (Format::LargeHistory, LARGE_HISTORY) => {
             if let Some(store) = store
                 && header_str(headers, "avc-store").ok() != Some(store)
             {
@@ -605,11 +644,11 @@ async fn read_history(
                     .ok_or_else(|| invalid("unsolicited history delta"))?;
                 HistoryBody::Delta(receive_file(stream, length).await?, base)
             } else {
-                HistoryBody::Archive(receive_file(stream, length).await?)
+                HistoryBody::Archive(receive_file(stream, length).await?, format)
             };
             (pin, body)
         }
-        CONTROL if offered.is_some() => {
+        (Format::History, CONTROL) if offered.is_some() => {
             let tip: VerifiedTip = read_json(headers, stream).await?;
             let pin = RefValue::try_from(tip.tip)?;
             check_store(&tip.store)?;

@@ -8,6 +8,7 @@ pub fn serve_native(
     ready: impl FnOnce(SocketAddr) -> std::io::Result<()>,
 ) -> Result<()> {
     let (base, config): (_, ServiceConfig) = config(tls_config)?;
+    archive_format(config.large_blob_history)?;
     if !(1..=128)
         .contains(&(config.readers.len() + config.writers.len() + config.maintainers.len()))
     {
@@ -36,6 +37,7 @@ pub fn serve_native(
         readers,
         writers,
         maintainers,
+        large_blob_history: config.large_blob_history,
         write_gate: Arc::new(Mutex::new(())),
         tls: TlsAcceptor::from(Arc::new(config.tls.server(&base)?)),
     });
@@ -51,6 +53,7 @@ struct Service {
     readers: BTreeSet<[u8; 32]>,
     writers: BTreeSet<[u8; 32]>,
     maintainers: BTreeSet<[u8; 32]>,
+    large_blob_history: bool,
     // Open and receipt recovery fence SQLite's WAL. Don't contend with our
     // own writers for that checkpoint. This gate never waits on the network.
     write_gate: Arc<Mutex<()>>,
@@ -144,7 +147,7 @@ impl Service {
             .path_and_query()
             .map(|p| p.as_str())
             .unwrap_or("");
-        if (((read || write) && route == REF) || (read && route == ROUTE))
+        if (((read || write) && route == REF) || (read && matches!(route, ROUTE | LARGE_ROUTE)))
             && request.headers().contains_key("avc-store")
         {
             match header_str(request.headers(), "avc-store") {
@@ -157,7 +160,12 @@ impl Service {
             }
         }
         match route {
-            ROUTE if read => self.history(request, respond, slot).await,
+            ROUTE if read => self.history(request, respond, slot, Format::History).await,
+            LARGE_ROUTE if read && self.large_blob_history => {
+                self.history(request, respond, slot, Format::LargeHistory)
+                    .await
+            }
+            LARGE_ROUTE if read => send_error(&mut respond, StatusCode::NOT_FOUND),
             REF if read || write => self.observe(request, respond, slot).await,
             REFS if read => self.references(request, respond, slot).await,
             STATUS if write => self.status(request, respond, principal, slot).await,
@@ -166,7 +174,7 @@ impl Service {
             REF_LIFECYCLE if maintain => {
                 self.ref_lifecycle(request, respond, principal, slot).await
             }
-            ROUTE | REF | REFS | STATUS | PUSH | REF_STATE | REF_LIFECYCLE => {
+            ROUTE | LARGE_ROUTE | REF | REFS | STATUS | PUSH | REF_STATE | REF_LIFECYCLE => {
                 send_error(&mut respond, StatusCode::FORBIDDEN)
             }
             _ => send_error(&mut respond, StatusCode::NOT_FOUND),
@@ -195,7 +203,12 @@ impl Service {
         .await;
         match result {
             Ok(Ok(reply)) => send_json_with(&mut respond, &reply, |response| {
-                response.header(PUBLISH_DELTA, "1")
+                let response = response.header(PUBLISH_DELTA, "1");
+                if self.large_blob_history {
+                    response.header(PUBLISH_LARGE_HISTORY, "1")
+                } else {
+                    response
+                }
             }),
             Ok(Err(Error::ReferenceRetired(_))) => send_error(&mut respond, StatusCode::GONE),
             _ => send_error(&mut respond, StatusCode::INTERNAL_SERVER_ERROR),
@@ -413,9 +426,10 @@ impl Service {
     ) -> Result<()> {
         let (parts, body) = request.into_parts();
         let parsed = (|| {
-            let delta = match header_str(&parts.headers, "content-type")? {
-                HISTORY => false,
-                DELTA => true,
+            let format = match header_str(&parts.headers, "content-type")? {
+                HISTORY => Some(Format::History),
+                LARGE_HISTORY if self.large_blob_history => Some(Format::LargeHistory),
+                DELTA => None,
                 _ => return Err(invalid("invalid native publication type")),
             };
             let meta = header_str(&parts.headers, "avc-intent")?;
@@ -430,12 +444,12 @@ impl Service {
                 return Err(invalid("invalid native publication revision"));
             }
             let expected = query.expected.map(TryInto::try_into).transpose()?;
-            if delta && expected.is_none_or(|base: RefValue| base.revision == rev) {
+            if format.is_none() && expected.is_none_or(|base: RefValue| base.revision == rev) {
                 return Err(invalid("publication delta needs a strict leased base"));
             }
-            Ok((query.store, query.key, name, rev, expected, delta))
+            Ok((query.store, query.key, name, rev, expected, format))
         })();
-        let Ok((store, key, name, revision, expected, delta)) = parsed else {
+        let Ok((store, key, name, revision, expected, format)) = parsed else {
             return send_error(&mut respond, StatusCode::BAD_REQUEST);
         };
         if store != self.project.store {
@@ -464,10 +478,10 @@ impl Service {
                 expected,
             };
             let mut repo = project.open(true)?;
-            if delta {
-                repo.receive_publication_delta(file, &request)
+            if let Some(format) = format {
+                repo.receive_publication(file, &request, format)
             } else {
-                repo.receive_publication(file, &request)
+                repo.receive_publication_delta(file, &request)
             }
         })
         .await;
@@ -486,7 +500,14 @@ impl Service {
         request: Request<h2::RecvStream>,
         mut respond: Responder,
         slot: Arc<OwnedSemaphorePermit>,
+        format: Format,
     ) -> Result<()> {
+        if format == Format::LargeHistory
+            && (request.headers().contains_key("avc-have")
+                || request.headers().contains_key("avc-delta"))
+        {
+            return send_error(&mut respond, StatusCode::BAD_REQUEST);
+        }
         let have = if request.headers().contains_key("avc-have") {
             match header_str(request.headers(), "avc-have").and_then(|s| Ok(s.parse::<Id>()?)) {
                 Ok(id) if id.kind == crate::REVISION_KIND => Some(id),
@@ -522,7 +543,9 @@ impl Service {
             if revision.is_some_and(|id| id != pin.revision) {
                 return Err(StatusCode::CONFLICT);
             }
-            let history = repo.prepare_named_history(&name, pin).map_err(failed)?;
+            let history = repo
+                .prepare_named_history(&name, pin, format)
+                .map_err(failed)?;
             if have == Some(pin.revision) {
                 let custody = history.descriptor().map_err(failed)?;
                 project.check().map_err(failed)?;
@@ -546,6 +569,9 @@ impl Service {
                 .flatten();
             let (content_type, written) = match base {
                 Some(base) => (DELTA, history.write_delta(&repo, &mut limited, base)),
+                None if format == Format::LargeHistory => {
+                    (LARGE_HISTORY, history.write(&repo, &mut limited))
+                }
                 None => (HISTORY, history.write(&repo, &mut limited)),
             };
             if written.is_err() {

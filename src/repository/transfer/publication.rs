@@ -24,10 +24,11 @@ impl Repository {
         &mut self,
         file: File,
         request: &Publication<'_>,
+        format: Format,
     ) -> Result<Outcome> {
         self.ensure_idle()?;
         request.validate()?;
-        let (header, staged) = history_stream::Import::read_staged(file)?;
+        let (header, staged) = history_stream::Import::read_staged(file, format)?;
         staged.receive_publication(self, header, request)
     }
 

@@ -21,7 +21,7 @@ fn spool(write: impl FnOnce(&mut File) -> Result<()>) -> Result<File> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 enum HistoryBody {
-    Archive(File),
+    Archive(File, Format),
     Delta(File, Id),
     Verified(blake3::Hash),
 }
@@ -43,7 +43,10 @@ impl HistoryBody {
                 return Ok(Self::Delta(file, offered));
             }
         }
-        Ok(Self::Archive(spool(|file| history.write(sender, file))?))
+        Ok(Self::Archive(
+            spool(|file| history.write(sender, file))?,
+            Format::History,
+        ))
     }
 
     fn receive(
@@ -62,16 +65,16 @@ impl HistoryBody {
             return Err(invalid("native exchange requires a valid reference lease"));
         }
         match self {
-            Self::Archive(file) => {
+            Self::Archive(file, format) => {
                 if expected.is_none()
                     && let Some(base) = offered
                 {
                     // The full importer can check a prior incoming tip, but
                     // not an authored basis offered on the first pull.
-                    history_stream::Export::authored(repo, base)?;
+                    history_stream::Export::authored_as(repo, base, format)?;
                 }
                 repo.require_peer_receive(revision, expected, key)?;
-                let (header, staged) = history_stream::Import::read_staged(file)?;
+                let (header, staged) = history_stream::Import::read_staged(file, format)?;
                 check_endpoint()?;
                 staged.receive_peer(repo, header, name, revision, expected, key)
             }
@@ -110,8 +113,9 @@ fn clone_pinned(
     name: &RefName,
     pin: RefValue,
     archive: File,
+    format: Format,
 ) -> Result<Selection> {
-    let (header, staged) = history_stream::Import::read_staged(archive)?;
+    let (header, staged) = history_stream::Import::read_staged(archive, format)?;
     staged.require_pin(&header, pin.revision)?;
     let branch = name.as_str().parse()?;
     project.publish(".avc-clone-", |repo| {
@@ -129,20 +133,31 @@ fn clone_pinned(
 
 impl Repository {
     pub(in crate::repository) fn verify_authored_history(&self, revision: Id) -> Result<()> {
-        history_stream::Export::authored(self, revision).map(drop)
+        history_stream::check_history(
+            self,
+            history_stream::authored_selection(self, revision)?,
+            MAX_BLOB_BYTES,
+        )
+        .map(drop)
     }
 
     /// Write only the exact authored history, never the current saved selection.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn write_authored_history(&self, revision: Id, writer: impl Write) -> Result<()> {
-        history_stream::Export::authored(self, revision)?.write(self, writer)
+    fn write_authored_history(
+        &self,
+        revision: Id,
+        writer: impl Write,
+        format: Format,
+    ) -> Result<()> {
+        history_stream::Export::authored_as(self, revision, format)?.write(self, writer)
     }
 
     /// The generation is checked at admission, including same-revision moves.
     /// Later ref changes do not affect the immutable graph being written.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn write_named_history(&self, name: &RefName, pin: RefValue, writer: impl Write) -> Result<()> {
-        self.prepare_named_history(name, pin)?.write(self, writer)
+        self.prepare_named_history(name, pin, Format::History)?
+            .write(self, writer)
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -150,11 +165,12 @@ impl Repository {
         &self,
         name: &RefName,
         pin: RefValue,
+        format: Format,
     ) -> Result<history_stream::Export> {
         if self.reference(name)? != Some(pin) {
             return Err(invalid("peer reference changed after it was pinned"));
         }
-        history_stream::Export::authored(self, pin.revision)
+        history_stream::Export::authored_as(self, pin.revision, format)
     }
 
     /// Observe an exact named tip without opening the peer for writes.
@@ -186,7 +202,7 @@ impl Repository {
             let tip = named_tip(&source, name, expected)?;
             let history = spool(|file| source.write_named_history(name, tip, file))?;
             drop(source);
-            clone_pinned(project, name, tip, history)
+            clone_pinned(project, name, tip, history, Format::History)
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
@@ -277,7 +293,7 @@ impl Repository {
             let sender = Self::open_for_inspection(&endpoints.peer)?;
             let history = HistoryBody::stage_local(
                 &sender,
-                sender.prepare_named_history(from, pin)?,
+                sender.prepare_named_history(from, pin, Format::History)?,
                 pin.revision,
                 offered,
             )?;
@@ -425,7 +441,7 @@ mod tests {
         };
         assert!(matches!(stage(base, Some(base)), HistoryBody::Verified(_)));
         assert!(
-            matches!(stage(base, None), HistoryBody::Archive(file) if file.metadata().unwrap().len() > asset.len() as u64)
+            matches!(stage(base, None), HistoryBody::Archive(file, Format::History) if file.metadata().unwrap().len() > asset.len() as u64)
         );
         let tip = sender
             .commit("Ada", "second", first.generation, "second")
@@ -504,6 +520,7 @@ mod tests {
                 &name,
                 pin,
                 spool(|file| Ok(file.write_all(bytes)?)).unwrap(),
+                Format::History,
             )
         };
         let error = clone(&bytes).unwrap_err();
@@ -514,7 +531,7 @@ mod tests {
             .unwrap()
             .after;
         bytes.clear();
-        repo.write_authored_history(b.revision.unwrap(), &mut bytes)
+        repo.write_authored_history(b.revision.unwrap(), &mut bytes, Format::History)
             .unwrap();
         let error = clone(&bytes).unwrap_err();
         assert!(error.to_string().contains("pinned authored revision"));

@@ -37,7 +37,7 @@ fn staged_archive_reuses_its_inode_with_identical_digest_and_exact_membership() 
     let mut streamed = Import::read(reader, &streamed_header, hash).unwrap();
     let file = stage(&bytes); // Deliberately positioned at EOF.
     let original = file.metadata().unwrap();
-    let (header, mut staged) = Import::read_staged(file).unwrap();
+    let (header, mut staged) = Import::read_staged(file, Format::History).unwrap();
     let retained = staged.file.metadata().unwrap();
     assert_eq!(
         (original.dev(), original.ino()),
@@ -53,13 +53,13 @@ fn staged_archive_reuses_its_inode_with_identical_digest_and_exact_membership() 
         assert_eq!(streamed.payload(id).unwrap(), staged.payload(id).unwrap());
     }
 
-    assert!(Import::read_staged(stage(&bytes[..bytes.len() - 1])).is_err());
+    assert!(Import::read_staged(stage(&bytes[..bytes.len() - 1]), Format::History).is_err());
     let mut surplus = bytes.clone();
     surplus.push(0);
-    assert!(Import::read_staged(stage(&surplus)).is_err());
+    assert!(Import::read_staged(stage(&surplus), Format::History).is_err());
     let mut checksum = bytes;
     *checksum.last_mut().unwrap() ^= 1;
-    assert!(Import::read_staged(stage(&checksum)).is_err());
+    assert!(Import::read_staged(stage(&checksum), Format::History).is_err());
 }
 
 #[test]
@@ -70,7 +70,7 @@ fn staged_archive_rehashes_missing_payload_before_publication() {
     let prior = repo.status().unwrap();
     let file = stage(&bytes);
     let mut alias = file.try_clone().unwrap();
-    let (header, staged) = Import::read_staged(file).unwrap();
+    let (header, staged) = Import::read_staged(file, Format::History).unwrap();
     let offset = staged.index[&blob].0;
     alias.seek(std::io::SeekFrom::Start(offset)).unwrap();
     alias.write_all(b"X").unwrap();

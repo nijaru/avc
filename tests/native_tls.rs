@@ -225,6 +225,119 @@ fn commit(path: &Path, data: &[u8], message: &str) -> Id {
         .unwrap()
 }
 
+#[cfg(feature = "experimental-large-blobs")]
+#[test]
+fn explicit_large_archives_keep_native_tls_pins_roles_and_publication_receipts() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let holder = root.join("holder");
+    let work = root.join("author");
+    fs::create_dir(&holder).unwrap();
+    fs::create_dir(&work).unwrap();
+    let repo = Repository::init(&holder).unwrap();
+    let initial = repo.status().unwrap();
+    drop(Repository::init(&work).unwrap());
+    let bytes = vec![0xa4; avc::repository::MAX_BLOB_BYTES];
+    let tip = commit(&work, &bytes, "max blob");
+    Repository::open(&work)
+        .unwrap()
+        .set_reference(&"repro".parse().unwrap(), tip, 0, "local-pin")
+        .unwrap();
+
+    generate_ca(&root, "ca");
+    generate_leaf(&root, "holder", "serverAuth", "2");
+    generate_leaf(&root, "reader", "clientAuth", "3");
+    generate_leaf(&root, "writer", "clientAuth", "4");
+    let identity = |name: &str, large: bool| {
+        serde_json::json!({"ca":"ca.pem", "certificate":format!("{name}.pem"),
+                           "key":format!("{name}.key"), "large_blob_history":large})
+    };
+    let write_config = |name: &str, cfg: serde_json::Value| {
+        let path = root.join(name);
+        fs::write(&path, cfg.to_string()).unwrap();
+        path
+    };
+    let writer_config = write_config("writer.json", identity("writer", true));
+    let reader_config = write_config("reader.json", identity("reader", true));
+    let legacy_config = write_config("legacy-reader.json", identity("reader", false));
+    let tls = serde_json::json!({"ca":"ca.pem", "certificate":"holder.pem", "key":"holder.key"});
+    let service = |enabled: bool| {
+        write_config(
+            "service.json",
+            serde_json::json!({
+                "listen":"127.0.0.1:0", "tls":tls, "large_blob_history":enabled,
+                "readers":["reader.pem"], "writers":["writer.pem"]
+            }),
+        )
+    };
+    let name = "main".parse().unwrap();
+    let (disabled, endpoint) = Server::start(&holder, &service(false));
+    let writer = TlsPeer::new(&endpoint, &writer_config).unwrap();
+    assert!(
+        writer
+            .observe_for_push(&name)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("does not enable large-blob history")
+    );
+    let bypass = root.join("refused-clone");
+    assert!(
+        TlsPeer::new(&endpoint, &reader_config)
+            .unwrap()
+            .clone_history(&name, Some(tip), &bypass)
+            .is_err()
+    );
+    assert!(!bypass.exists());
+    assert!(repo.reference(&name).unwrap().is_none());
+    drop(disabled);
+
+    let (_enabled, endpoint) = Server::start(&holder, &service(true));
+    let writer = TlsPeer::new(&endpoint, &writer_config).unwrap();
+    let (store, absent, delta) = writer.observe_for_push(&name).unwrap();
+    assert_eq!(absent, None);
+    assert!(!delta);
+    let writer = writer.bind_store(&store).unwrap();
+    let reader = TlsPeer::new(&endpoint, &reader_config)
+        .unwrap()
+        .bind_store(&store)
+        .unwrap();
+    assert!(
+        reader
+            .push_history(&work, &store, &name, tip, None, "reader-denied")
+            .is_err()
+    );
+    assert!(repo.reference(&name).unwrap().is_none());
+    let key = "large-publication";
+    let published = match writer
+        .push_history(&work, &store, &name, tip, None, key)
+        .unwrap()
+    {
+        NativePublication::Published(receipt) => receipt,
+        _ => panic!("expected large publication"),
+    };
+    assert_eq!(published.after.revision, tip);
+    for outcome in [
+        writer.publication(&store, key).unwrap(),
+        writer
+            .push_history(&work, &store, &name, tip, None, key)
+            .unwrap(),
+    ] {
+        assert!(matches!(outcome, NativePublication::Published(r) if r == published));
+    }
+    assert_eq!(repo.status().unwrap(), initial);
+    assert_eq!(repo.reference(&name).unwrap(), Some(published.after));
+    let legacy = TlsPeer::new(&endpoint, &legacy_config).unwrap();
+    assert!(legacy.clone_history(&name, Some(tip), &bypass).is_err());
+    assert!(!bypass.exists());
+    let destination = root.join("fresh");
+    let checked = reader
+        .clone_history(&name, Some(tip), &destination)
+        .unwrap();
+    assert_eq!(checked.revision, Some(tip));
+    assert!(fs::read(destination.join("tracked")).unwrap() == bytes);
+}
+
 #[test]
 fn discover_published_refs_before_cloning_without_git() {
     let temp = tempfile::tempdir().unwrap();

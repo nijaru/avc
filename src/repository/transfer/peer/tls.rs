@@ -29,6 +29,7 @@ use tokio::{
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 const ROUTE: &str = "/v1/history";
+const LARGE_ROUTE: &str = "/v1/history-large";
 const REF: &str = "/v1/ref";
 const REFS: &str = "/v1/refs";
 const REF_STATE: &str = "/v1/ref-state";
@@ -38,6 +39,8 @@ const PUSH: &str = "/v1/publish";
 const STATUS: &str = "/v1/publication";
 const CONTROL: &str = "application/json";
 const HISTORY: &str = "application/octet-stream";
+const LARGE_HISTORY: &str = "application/vnd.avc.history.v4";
+const PUBLISH_LARGE_HISTORY: &str = "avc-publish-history-v4";
 const DELTA: &str = "application/vnd.avc.history-delta.v1";
 const PUBLISH_DELTA: &str = "avc-publish-delta";
 const MAX_CONTROL: usize = 8192;
@@ -59,9 +62,31 @@ struct Identity {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ClientIdentity {
+    ca: PathBuf,
+    certificate: PathBuf,
+    key: PathBuf,
+    #[serde(default)]
+    large_blob_history: bool,
+}
+
+fn archive_format(large_blob_history: bool) -> Result<Format> {
+    let format = if large_blob_history {
+        Format::LargeHistory
+    } else {
+        Format::History
+    };
+    format.require_supported()?;
+    Ok(format)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ServiceConfig {
     listen: SocketAddr,
     tls: Identity,
+    #[serde(default)]
+    large_blob_history: bool,
     #[serde(default)]
     readers: Vec<PathBuf>,
     #[serde(default)]

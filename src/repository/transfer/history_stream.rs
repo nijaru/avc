@@ -81,6 +81,14 @@ pub(super) fn check_history(
     Ok(CheckedHistory { ids, claims })
 }
 
+pub(super) fn authored_selection(repo: &Repository, revision: Id) -> Result<Selection> {
+    Ok(Selection {
+        root: repo.revision(revision)?.root,
+        revision: Some(revision),
+        generation: 0,
+    })
+}
+
 pub(super) struct Export {
     format: Format,
     root: Id,
@@ -91,14 +99,11 @@ pub(super) struct Export {
 
 impl Export {
     pub(super) fn authored(repo: &Repository, revision: Id) -> Result<Self> {
-        Self::prepare(
-            repo,
-            Selection {
-                root: repo.revision(revision)?.root,
-                revision: Some(revision),
-                generation: 0,
-            },
-        )
+        Self::authored_as(repo, revision, Format::History)
+    }
+
+    pub(super) fn authored_as(repo: &Repository, revision: Id, format: Format) -> Result<Self> {
+        Self::prepare_as(repo, authored_selection(repo, revision)?, format)
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -238,11 +243,11 @@ impl Import {
     /// Index the peer's already spooled archive without copying its objects.
     /// The caller transfers ownership of a private staging file, not a live path.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(super) fn read_staged(file: File) -> Result<(Header, Self)> {
+    pub(super) fn read_staged(file: File, format: Format) -> Result<(Header, Self)> {
         let mut reader = BufReader::new(file);
         reader.rewind()?;
         let mut hash = blake3::Hasher::new();
-        let header = Header::read(&mut reader, &mut hash, Format::History)?;
+        let header = Header::read(&mut reader, &mut hash, format)?;
         let mut offset = reader.stream_position()?;
         let scanned = Self::scan(&mut reader, &header, hash, |payload| {
             let start = offset + RECORD_HEADER_BYTES;
@@ -438,7 +443,7 @@ impl Import {
         }
         let prepared = update
             .check_before(&repo.connection)
-            .and_then(|_| self.prepare_peer(repo, expected));
+            .and_then(|_| self.prepare_peer(repo, expected, header.format));
         let (prepared, origins) = match prepared {
             Ok(value) => value,
             Err(error) => return update.recover_committed(&repo.connection)?.ok_or(error),
@@ -453,6 +458,7 @@ impl Import {
         mut self,
         repo: &Repository,
         expected: Option<RefValue>,
+        format: Format,
     ) -> Result<(Prepared, Option<git_bridge::StagedOrigins>)> {
         if let Some(pin) = expected {
             if !self.index.contains_key(&pin.revision) {
@@ -462,14 +468,7 @@ impl Import {
             }
             // Verify retained bytes and origin evidence independently. Incoming
             // copies must not mask a missing dependency of the leased tip.
-            Export::prepare(
-                repo,
-                Selection {
-                    root: repo.revision(pin.revision)?.root,
-                    revision: Some(pin.revision),
-                    generation: 0,
-                },
-            )?;
+            Export::authored_as(repo, pin.revision, format)?;
         }
         let origins = self.origins.take();
         let (_, prepared) = self.prepare(&repo.connection)?;
@@ -488,7 +487,7 @@ impl Import {
         if let Some(prior) = request.recover(repo, intent)? {
             return Ok(prior);
         }
-        let prepared = self.prepare_peer(repo, request.expected);
+        let prepared = self.prepare_peer(repo, request.expected, header.format);
         request.finish(repo, intent, |tx| {
             let (prepared, origins) = prepared?;
             prepared.install_with_origins(tx, origins)

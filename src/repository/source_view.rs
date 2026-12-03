@@ -22,6 +22,20 @@ impl Repository {
         root_at(&self.connection, self.worktree, at)
     }
 
+    /// Verify an exact source and report whether it has unresolved conflicts.
+    /// This reads payloads for verification without retaining blob bodies.
+    pub fn source_has_conflicts(&self, root: Id) -> Result<bool> {
+        self.ensure_idle()?;
+        require_source_root(root)?;
+        let mut row = self
+            .connection
+            .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
+        let checked = source_inventory::verify_sources([root], source_limits(), |id| {
+            read_graph_record(&mut row, id)
+        })?;
+        Ok(checked.unresolved[0])
+    }
+
     /// Verify the complete source, then inspect one path in the same read
     /// snapshot. Unrelated blob bodies are not kept in memory.
     pub fn inspect_source(

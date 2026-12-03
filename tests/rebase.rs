@@ -371,6 +371,28 @@ fn same_path_binary_conflicts_are_authored_as_exact_signed_source_not_fake_clean
         .root;
     let tip = commit(&mut repo, "tip");
     let replay = repo.rebase(onto, 7, "conflicted-rebase").unwrap();
+    assert!(repo.source_has_conflicts(replay.after.root).unwrap());
+    assert!(!repo.source_has_conflicts(tip_source).unwrap());
+    let retry = std::process::Command::new(env!("CARGO_BIN_EXE_avc"))
+        .current_dir(dir.path())
+        .args([
+            "--experimental",
+            "rebase",
+            "--onto",
+            &onto.to_string(),
+            "--expected-generation",
+            "7",
+            "--request-key",
+            "conflicted-rebase",
+        ])
+        .output()
+        .unwrap();
+    assert!(retry.status.success(), "{retry:?}");
+    assert!(!retry.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&retry.stderr).contains("Unresolved source conflicts preserved")
+    );
+    assert_eq!(repo.status().unwrap(), replay.after);
     let engine = repo.load_root(replay.after.root).unwrap();
     let entry = engine.read(replay.after.root, &[b"f".to_vec()]).unwrap();
     let Entry::Conflict(id) = entry else {

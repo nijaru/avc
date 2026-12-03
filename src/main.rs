@@ -3456,14 +3456,13 @@ fn rewrite_diagnostics(repo: &Repository, receipt: &SelectionReceipt) -> Result<
     if empty {
         errln!("Empty change: source equals its comparison base; predecessor retained.")?;
     }
-    if matches!(receipt.operation, avc::repository::Operation::Rebase { .. }) {
-        let engine = repo.load_root(after.root)?;
-        if engine
-            .objects()
-            .any(|(_, o)| matches!(o, Object::Conflict(_)))
-        {
-            errln!("Unresolved source conflicts preserved in the published revision.")?;
-        }
+    if matches!(receipt.operation, avc::repository::Operation::Rebase { .. })
+        && repo.source_has_conflicts(after.root)?
+    {
+        errln!("Unresolved source conflicts preserved in the published revision.")?;
+        errln!(
+            "Inspect with `avc show PATH` (omit PATH for a whole-source conflict). Resolve with `avc --experimental source resolve`, then amend the rebased change with `avc --experimental amend`."
+        )?;
     }
     Ok(())
 }

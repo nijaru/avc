@@ -1666,14 +1666,12 @@ fn prepare_git_move(
             object: (tip, raw),
             root,
         }) => {
-            let engine = ctx.repo.load_roots([from.root, root])?;
             let records = ctx.repo.prepare_objects(BTreeMap::from([(tip, raw)]))?;
             (
                 tip,
                 root,
-                Admission::Authored {
-                    history: MoveHistory::Merge(observed.tip.revision),
-                    engine,
+                Admission::GitMerge {
+                    parent: observed.tip.revision,
                     records,
                 },
             )
@@ -1724,15 +1722,14 @@ enum Admission {
         scope: [u8; 32],
         records: Vec<(Id, Vec<u8>)>,
     },
-    Authored {
-        history: MoveHistory,
-        engine: Engine,
+    GitMerge {
+        parent: Id,
         records: Vec<(Id, Vec<u8>)>,
     },
 }
 
 enum MoveSource {
-    Roots(Engine),
+    Captured(Engine),
     Affected(Engine, Vec<Difference>),
     Retained,
 }
@@ -1834,13 +1831,9 @@ fn prepare_move(
         return Err(invalid("workspace move requires the authored selection"));
     }
     let (source, history, replay, replay_git_base, shelf, install) = match admission {
-        Admission::Authored {
-            history,
-            engine,
-            records,
-        } => (
-            MoveSource::Roots(engine),
-            Some(history),
+        Admission::GitMerge { parent, records } => (
+            MoveSource::Retained,
+            Some(MoveHistory::Merge(parent)),
             None,
             None,
             None,
@@ -1852,15 +1845,17 @@ fn prepare_move(
             scope,
             records,
         } => (
-            MoveSource::Roots(engine),
+            MoveSource::Captured(engine),
             None,
             None,
             None,
             Some(ShelfPlan::Save { root, scope }),
             Install::Records(records),
         ),
+        // The final source is the already checked, retained observation;
+        // only continuation history and its provenance may need installation.
         Admission::Git(continuation) => (
-            MoveSource::Roots(ctx.repo.load_roots([from.root, to.root])?),
+            MoveSource::Retained,
             None,
             None,
             None,
@@ -1953,14 +1948,7 @@ fn prepare_move(
         .as_ref()
         .map_or([live_basis, to.root], |plan| plan.file_roots(live_basis));
     let (engine, changes) = match source {
-        MoveSource::Roots(engine) if matches!(shelf, Some(ShelfPlan::Save { .. })) => {
-            delta::captured_delta(engine, before_root, after_root)?
-        }
-        MoveSource::Roots(engine) => {
-            let mut changes = engine.diff_with_limit(before_root, after_root, MAX_FILES)?;
-            check_changes(&engine, &mut changes)?;
-            (engine, changes)
-        }
+        MoveSource::Captured(engine) => delta::captured_delta(engine, before_root, after_root)?,
         MoveSource::Affected(engine, changes) => (engine, changes),
         MoveSource::Retained => delta::retained_delta(&ctx.repo, before_root, after_root)?,
     };

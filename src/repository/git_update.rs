@@ -1109,7 +1109,6 @@ fn prepare_advance(
     }
     let base_root = repo.revision(base)?.root;
     let target = repo.revision(revision)?.root;
-    let engine = repo.load_roots([base_root, target])?;
     for (origin, root) in [(&old, base_root), (&new, target)] {
         let commit = crate::git::GitCommit::decode(origin.commit, origin.raw_commit.clone())?;
         if commit.tree != origin.tree
@@ -1120,9 +1119,8 @@ fn prepare_advance(
                 "Git origin does not match the retained import anchor",
             ));
         }
-        crate::git::GitPlan::new().original(&engine, root, &commit)?;
+        crate::git::GitPlan::new().original(&repo.load_root(root)?, root, &commit)?;
     }
-    drop(engine);
     if base == revision {
         return Err(invalid(
             "branch is already based on the observed Git snapshot; fetch first to see newer commits",

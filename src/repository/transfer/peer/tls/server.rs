@@ -534,11 +534,11 @@ impl Service {
         let (Ok(name), Ok(pin), Ok(ancestor)) = (
             query.name.parse::<RefName>(),
             RefValue::try_from(query.tip),
-            query.ancestor.parse::<Id>(),
+            query.ancestor.map(|id| id.parse::<Id>()).transpose(),
         ) else {
             return send_error(&mut respond, StatusCode::BAD_REQUEST);
         };
-        if ancestor.kind != crate::REVISION_KIND || ancestor == pin.revision {
+        if ancestor.is_some_and(|id| id.kind != crate::REVISION_KIND || id == pin.revision) {
             return send_error(&mut respond, StatusCode::BAD_REQUEST);
         }
         let project = self.project.clone();
@@ -553,11 +553,18 @@ impl Service {
             {
                 return Err(StatusCode::CONFLICT);
             }
-            let history = history_stream::Export::authored_as(&repo, pin.revision, format)
-                .map_err(failed)?
-                .into_ancestor(&repo, ancestor)
-                .map_err(failed)?
-                .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+            let target =
+                history_stream::Export::authored_as(&repo, pin.revision, format).map_err(failed)?;
+            let history = match ancestor {
+                Some(ancestor) => target
+                    .into_ancestor(&repo, ancestor)
+                    .map_err(failed)?
+                    .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?,
+                None => target
+                    .fit_checkpoint(&repo, MAX_HISTORY)
+                    .map_err(failed)?
+                    .ok_or(StatusCode::PAYLOAD_TOO_LARGE)?,
+            };
             let (file, length) = stage_history(|writer| history.write(&repo, writer))?;
             project.check().map_err(failed)?;
             Ok((file, length))

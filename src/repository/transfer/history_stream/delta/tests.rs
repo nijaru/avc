@@ -32,6 +32,60 @@ fn bytes(repo: &Repository, base: Id, revision: Id) -> Vec<u8> {
     bytes
 }
 
+fn check_checkpoint_sizes(repo: &Repository, tip: Id, ancestors: &[Id], format: Format) {
+    let target = || Export::authored_as(repo, tip, format).unwrap();
+    let encode = |history: Export| {
+        let mut bytes = Vec::new();
+        history.write(repo, &mut bytes).unwrap();
+        bytes
+    };
+    let mut choices = vec![(tip, encode(target()), Vec::new())];
+    for &ancestor in ancestors {
+        let export = target().into_ancestor(repo, ancestor).unwrap().unwrap();
+        let mut delta = Vec::new();
+        let base = target().delta_base(repo, ancestor).unwrap().unwrap();
+        target().write_delta(repo, &mut delta, base).unwrap();
+        choices.push((ancestor, encode(export), delta));
+    }
+    let caps: BTreeSet<_> = choices
+        .iter()
+        .flat_map(|(_, archive, delta)| {
+            let required = archive.len().max(delta.len()) as u64;
+            [required - 1, required]
+        })
+        .collect();
+    let mut saw_split = false;
+    for cap in caps {
+        let expected = choices
+            .iter()
+            .find(|(_, archive, delta)| archive.len().max(delta.len()) as u64 <= cap);
+        let planned = target().fit_checkpoint(repo, cap).unwrap();
+        assert_eq!(
+            planned.as_ref().and_then(|p| p.revision),
+            expected.map(|x| x.0),
+            "cap {cap}"
+        );
+        if let (Some(planned), Some((revision, archive, _))) = (planned, expected) {
+            saw_split |= *revision != tip;
+            assert_eq!(encode(planned), *archive);
+        }
+    }
+    assert!(saw_split, "fixture must exercise an eligible split");
+}
+
+#[test]
+fn automatic_checkpoint_sizes_count_shared_objects_once() {
+    let project = tempfile::tempdir().unwrap();
+    let source = project.path().canonicalize().unwrap();
+    let mut repo = Repository::init(&source).unwrap();
+    let first = edit(&mut repo, &source, "file", &[0xa1; 4096], "first");
+    let second = edit(&mut repo, &source, "copy", &[0xa1; 4096], "second");
+    let third = edit(&mut repo, &source, "file", &[0xa3; 4096], "third");
+    check_checkpoint_sizes(&repo, third, &[first, second], Format::History);
+    #[cfg(feature = "experimental-large-blobs")]
+    check_checkpoint_sizes(&repo, third, &[first, second], Format::LargeHistory);
+}
+
 fn parse(bytes: &[u8], base: Id, revision: Id) -> Result<Delta> {
     let mut file = tempfile::tempfile()?;
     file.write_all(bytes)?;
@@ -354,7 +408,7 @@ fn git_continuation_delta_owns_exact_projected_parent_and_exits_offline() {
             raw,
         ))
     };
-    let initial = store_commit(&raw(&tree(b"initial\n"), None, "anchor"));
+    let initial = store_commit(&raw(&tree(&[b'i'; 4096]), None, "anchor"));
     git(&origin, &["update-ref", "refs/heads/main", &initial], b"");
     let upstream = GitUpstream::new(origin.to_str().unwrap(), "refs/heads/main").unwrap();
     let https = GitHttpsOptions::default();
@@ -364,7 +418,7 @@ fn git_continuation_delta_owns_exact_projected_parent_and_exits_offline() {
         .revision
         .unwrap();
     let mut source = Repository::open(&sender).unwrap();
-    let base = edit(&mut source, &sender, "file", b"native edit\n", "native");
+    let base = edit(&mut source, &sender, "file", &[b'n'; 4096], "native");
     let name = "main".parse().unwrap();
     let base_pin = source
         .set_reference(&name, base, 0, "publish-native")
@@ -404,6 +458,9 @@ fn git_continuation_delta_owns_exact_projected_parent_and_exits_offline() {
         .set_reference(&name, revision, base_pin.generation, "publish-git")
         .unwrap();
     let wire = bytes(&source, base, revision);
+    check_checkpoint_sizes(&source, revision, &[anchor, base], Format::History);
+    #[cfg(feature = "experimental-large-blobs")]
+    check_checkpoint_sizes(&source, revision, &[anchor, base], Format::LargeHistory);
 
     let mut broken = Repository::open(&damaged).unwrap();
     broken

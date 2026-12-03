@@ -612,6 +612,34 @@ fn discover_published_refs_before_cloning_without_git() {
     assert_eq!(cloned.status().unwrap().revision, Some(revision));
     assert_eq!(cloned.revision(revision).unwrap().parents, [previous]);
     assert!(cloned.revision(unrelated).is_err());
+    let auto = root.join("auto-checkpoint");
+    let automatic = || {
+        let mut command = cli(&root);
+        command.args([
+            "clone",
+            &endpoint,
+            auto.to_str().unwrap(),
+            "--tls-config",
+            "reader.json",
+            "--ref",
+            tag.as_str(),
+            "--auto-checkpoint",
+        ]);
+        command
+    };
+    let conflict = automatic()
+        .args(["--base-revision", &previous.to_string()])
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+    assert!(!auto.exists());
+    success(automatic().output().unwrap());
+    let automatic = Repository::open(&auto).unwrap();
+    assert_eq!(automatic.status().unwrap().revision, Some(revision));
+    assert_eq!(
+        automatic.status().unwrap().root,
+        cloned.status().unwrap().root
+    );
     assert_eq!(repo.status().unwrap(), before);
     assert_eq!(repo.references(None, 32).unwrap(), expected);
     assert_eq!(fs::read(holder.join("tracked")).unwrap(), b"unpublished");

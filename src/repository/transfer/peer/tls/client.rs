@@ -116,12 +116,12 @@ impl TlsPeer {
             ));
         }
         let peer = self.clone().bind_store(&store)?;
-        let (_, pin) = peer.observe_clone_tip(name, revision, checkpoint.revision)?;
+        let (_, pin) = peer.observe_clone_tip(name, revision, Some(checkpoint.revision))?;
         let (base_pin, archive) = peer.download(checkpoint_name, Some(checkpoint.revision))?;
         if base_pin != checkpoint {
             return Err(invalid("clone checkpoint changed after observation"));
         }
-        peer.finish_checkpoint_clone(project, name, pin, checkpoint.revision, archive)
+        peer.finish_checkpoint_clone(project, name, pin, Some(checkpoint.revision), archive)
     }
 
     /// Clone using an exact owning ancestor of the target, without publishing
@@ -136,6 +136,27 @@ impl TlsPeer {
         if ancestor.kind != crate::REVISION_KIND {
             return Err(invalid("clone checkpoint must be a revision ID"));
         }
+        self.clone_history_with_ancestor(name, revision, Some(ancestor), dest)
+    }
+
+    /// Ask the server to fit the history into a full archive or a checkpoint
+    /// archive followed by one delta. Never changes the target or its profile.
+    pub fn clone_history_auto_checkpoint(
+        &self,
+        name: &RefName,
+        revision: Option<Id>,
+        dest: &Path,
+    ) -> Result<Selection> {
+        self.clone_history_with_ancestor(name, revision, None, dest)
+    }
+
+    fn clone_history_with_ancestor(
+        &self,
+        name: &RefName,
+        revision: Option<Id>,
+        ancestor: Option<Id>,
+        dest: &Path,
+    ) -> Result<Selection> {
         let project = fresh_project::FreshProject::new(dest)?;
         let (store, pin) = self.observe_clone_tip(name, revision, ancestor)?;
         let peer = self.clone().bind_store(&store)?;
@@ -147,11 +168,11 @@ impl TlsPeer {
         &self,
         name: &RefName,
         revision: Option<Id>,
-        base: Id,
+        base: Option<Id>,
     ) -> Result<(String, RefValue)> {
         let (store, pin) = self.observe(name)?;
         let pin = pin.ok_or_else(|| invalid("no such native reference on the peer"))?;
-        if revision.is_some_and(|id| id != pin.revision) || pin.revision == base {
+        if revision.is_some_and(|id| id != pin.revision) || Some(pin.revision) == base {
             return Err(invalid(
                 "clone requires a pinned tip distinct from the checkpoint",
             ));
@@ -159,11 +180,16 @@ impl TlsPeer {
         Ok((store, pin))
     }
 
-    fn download_ancestor(&self, name: &RefName, pin: RefValue, ancestor: Id) -> Result<File> {
+    fn download_ancestor(
+        &self,
+        name: &RefName,
+        pin: RefValue,
+        ancestor: Option<Id>,
+    ) -> Result<File> {
         let body = encode(&AncestorQuery {
             name: name.as_str().into(),
             tip: pin.into(),
-            ancestor: ancestor.to_string(),
+            ancestor: ancestor.map(|id| id.to_string()),
         })?;
         let (route, expected_type) = if self.format == Format::LargeHistory {
             (LARGE_ANCESTOR, LARGE_HISTORY)
@@ -182,6 +208,11 @@ impl TlsPeer {
                     StatusCode::UNPROCESSABLE_ENTITY => {
                         return Err(invalid(
                             "clone checkpoint is not an owning ancestor of the pinned tip",
+                        ));
+                    }
+                    StatusCode::PAYLOAD_TOO_LARGE if ancestor.is_none() => {
+                        return Err(invalid(
+                            "no first-parent checkpoint fits the native TLS transfer bound",
                         ));
                     }
                     _ => check_response(&response, "clone target changed after observation")?,
@@ -206,12 +237,18 @@ impl TlsPeer {
         project: fresh_project::FreshProject,
         name: &RefName,
         pin: RefValue,
-        checkpoint: Id,
+        requested: Option<Id>,
         archive: File,
     ) -> Result<Selection> {
-        let branch = name.as_str().parse()?;
         let (header, base) = history_stream::Import::read_staged(archive, self.format)?;
+        let checkpoint = requested
+            .or(header.revision)
+            .ok_or_else(|| invalid("clone checkpoint has no authored revision"))?;
         base.require_pin(&header, checkpoint)?;
+        if requested.is_none() && checkpoint == pin.revision {
+            return clone_prepared(project, name, pin, (header, base));
+        }
+        let branch = name.as_str().parse()?;
         let target = self.download_history(
             name,
             Some(pin.revision),

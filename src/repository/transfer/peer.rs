@@ -116,7 +116,17 @@ fn clone_pinned(
     archive: File,
     format: Format,
 ) -> Result<Selection> {
-    let (header, staged) = history_stream::Import::read_staged(archive, format)?;
+    let staged = history_stream::Import::read_staged(archive, format)?;
+    clone_prepared(project, name, pin, staged)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn clone_prepared(
+    project: fresh_project::FreshProject,
+    name: &RefName,
+    pin: RefValue,
+    (header, staged): (Header, history_stream::Import),
+) -> Result<Selection> {
     staged.require_pin(&header, pin.revision)?;
     let branch = name.as_str().parse()?;
     project.publish(".avc-clone-", |repo| {

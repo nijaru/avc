@@ -2,6 +2,7 @@
 use super::*;
 use std::io::{BufReader, Seek};
 
+mod checkpoint;
 #[cfg(test)]
 mod tests;
 
@@ -39,30 +40,44 @@ impl Export {
         let mut row = repo
             .connection
             .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
-        let mut ids = BTreeSet::from([revision]);
-        let mut pending = vec![revision];
-        while let Some(id) = pending.pop() {
-            if id.kind == crate::BLOB_KIND {
-                continue;
-            }
-            let refs = query_payload(&mut row, id, |raw| {
-                Ok(owning_refs(&Object::decode(id, raw)?))
-            })?
-            .ok_or(Error::MissingObject(id))?;
-            for next in refs {
-                if !self.ids.contains(&next) {
-                    return Err(invalid("delta base is outside verified target history"));
-                }
-                if ids.insert(next) {
-                    pending.push(next);
-                }
-            }
-        }
+        let mut ids = BTreeSet::new();
+        self.extend_owned(&mut row, revision, &mut ids, |_| {})?;
         Ok(Some(DeltaBase {
             revision,
             tip: self.revision,
             ids,
         }))
+    }
+
+    fn extend_owned(
+        &self,
+        row: &mut rusqlite::Statement<'_>,
+        revision: Id,
+        ids: &mut BTreeSet<Id>,
+        mut visit: impl FnMut(Id),
+    ) -> Result<()> {
+        let mut pending = Vec::new();
+        let mut enqueue = |id, pending: &mut Vec<Id>| -> Result<()> {
+            if !self.ids.contains(&id) {
+                return Err(invalid("delta base is outside verified target history"));
+            }
+            if ids.insert(id) {
+                visit(id);
+                if id.kind != crate::BLOB_KIND {
+                    pending.push(id);
+                }
+            }
+            Ok(())
+        };
+        enqueue(revision, &mut pending)?;
+        while let Some(id) = pending.pop() {
+            let refs = query_payload(row, id, |raw| Ok(owning_refs(&Object::decode(id, raw)?)))?
+                .ok_or(Error::MissingObject(id))?;
+            for next in refs {
+                enqueue(next, &mut pending)?;
+            }
+        }
+        Ok(())
     }
 
     /// Reuse just the verified subset owned by a strict ancestor.
@@ -77,11 +92,21 @@ impl Export {
         let Some(base) = self.delta_base(repo, revision)? else {
             return Ok(None);
         };
+        self.select_checkpoint(repo, revision, base.ids)?;
+        Ok(Some(self))
+    }
+
+    fn select_checkpoint(
+        &mut self,
+        repo: &Repository,
+        revision: Id,
+        ids: BTreeSet<Id>,
+    ) -> Result<()> {
         self.root = repo.revision(revision)?.root;
         self.revision = Some(revision);
-        self.ids = base.ids;
+        self.ids = ids;
         self.claims.retain(|id, _| self.ids.contains(id));
-        Ok(Some(self))
+        Ok(())
     }
 
     pub(in crate::repository::transfer) fn write_delta(

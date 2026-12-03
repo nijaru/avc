@@ -114,7 +114,7 @@ struct HistoryQuery {
 struct AncestorQuery {
     name: String,
     tip: LeaseWire,
-    ancestor: String,
+    ancestor: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]

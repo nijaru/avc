@@ -116,6 +116,13 @@ struct NativeClone {
     /// Use this exact ancestor as a checkpoint, or require it at --base-ref.
     #[usage(long, requires("--tls-config"))]
     base_revision: Option<Id>,
+    /// Let the TLS peer choose a checkpoint if the full archive is too large.
+    #[usage(
+        long,
+        requires("--tls-config"),
+        conflicts("--base-ref", "--base-revision")
+    )]
+    auto_checkpoint: bool,
 }
 /// Fetch a native reference without touching working files.
 #[derive(Args)]
@@ -3995,7 +4002,13 @@ fn run(cli: CommandLine) -> Result<()> {
                 } else {
                     peer
                 };
-                if let Some(base) = &args.base_ref {
+                if args.auto_checkpoint {
+                    peer.clone_history_auto_checkpoint(
+                        &args.name,
+                        args.revision,
+                        &args.destination,
+                    )?
+                } else if let Some(base) = &args.base_ref {
                     peer.clone_history_from_checkpoint(
                         &args.name,
                         args.revision,

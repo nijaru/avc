@@ -1,7 +1,7 @@
 //! Immutable candidate payloads and target preflight. Long native histories
 //! retain a bounded inline prefix and spill the rest to private scratch.
-use super::{Budget, GitOid, GitStore, Kind, SyntaxBatch, hash_object, invalid};
-use crate::repository::{MAX_CLOSURE_BYTES, Result};
+use super::{Budget, GitOid, GitStore, Kind, SourceBudget, SyntaxBatch, hash_object, invalid};
+use crate::repository::Result;
 use std::{
     borrow::Cow,
     collections::BTreeMap,
@@ -39,7 +39,7 @@ pub(super) struct PlannedObjects {
     objects: BTreeMap<GitOid, (Kind, Payload)>,
     budget: Budget,
     unchecked: Vec<GitOid>,
-    history: bool,
+    scope: SourceBudget,
     spool: Option<Spool>,
     // Present only when qualifying a projection, never for installation.
     proof_blobs: Option<BTreeMap<GitOid, crate::Id>>,
@@ -47,7 +47,7 @@ pub(super) struct PlannedObjects {
 impl PlannedObjects {
     pub(super) fn history() -> Self {
         Self {
-            history: true,
+            scope: SourceBudget::History,
             ..Self::default()
         }
     }
@@ -55,7 +55,7 @@ impl PlannedObjects {
     #[cfg(any(target_os = "linux", target_os = "macos", test))]
     pub(super) fn history_projection() -> Self {
         Self {
-            history: true,
+            scope: SourceBudget::History,
             ..Self::source_projection()
         }
     }
@@ -63,17 +63,14 @@ impl PlannedObjects {
     #[cfg(any(target_os = "linux", target_os = "macos", test))]
     pub(super) fn source_projection() -> Self {
         Self {
+            scope: SourceBudget::Streamed,
             proof_blobs: Some(BTreeMap::new()),
             ..Self::default()
         }
     }
 
     fn byte_limit(&self) -> usize {
-        if self.history {
-            usize::MAX
-        } else {
-            MAX_CLOSURE_BYTES
-        }
+        self.scope.bytes()
     }
 
     pub(super) fn add_source(&mut self, id: crate::Id, kind: Kind, raw: &[u8]) -> Result<GitOid> {
@@ -119,7 +116,8 @@ impl PlannedObjects {
         let limit = self.byte_limit();
         self.budget
             .add_with_limit(raw.len(), kind.byte_limit(), limit)?;
-        let payload = if !self.history || self.budget.bytes <= INLINE_BYTES {
+        let spill = matches!(self.scope, SourceBudget::History) && self.budget.bytes > INLINE_BYTES;
+        let payload = if !spill {
             Payload::Inline(raw.to_vec())
         } else {
             if self.spool.is_none() {
@@ -307,7 +305,7 @@ mod tests {
     #[test]
     fn source_projection_charges_blob_facts_and_metadata_against_the_same_cap() {
         let mut proof = PlannedObjects::source_projection();
-        proof.budget.bytes = MAX_CLOSURE_BYTES - 1;
+        proof.budget.bytes = crate::repository::MAX_SOURCE_BYTES - 1;
         let blob = b"x";
         let id = crate::Id::hash(crate::BLOB_KIND, blob).unwrap();
         let oid = proof.add_source(id, Kind::Blob, blob).unwrap();

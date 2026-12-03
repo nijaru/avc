@@ -1374,6 +1374,121 @@ fn large_git_blob_keeps_exact_origin_and_exports_against_existing_bytes() {
     git(&upstream, &["fsck", "--full", "--strict"], b"");
 }
 
+#[cfg(feature = "experimental-large-blobs")]
+#[test]
+fn git_clone_and_linear_pull_keep_large_sources_and_exact_origins() {
+    use avc::repository::MAX_BLOB_BYTES;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let upstream = fixture.path().join("upstream.git");
+    let editor = fixture.path().join("editor");
+    git(
+        fixture.path(),
+        &[
+            "init",
+            "--bare",
+            "--object-format=sha1",
+            "--initial-branch=main",
+            upstream.to_str().unwrap(),
+        ],
+        b"",
+    );
+    let mut payload = vec![0; MAX_BLOB_BYTES];
+    let mut entries: Vec<_> = (1..=9)
+        .map(|n| {
+            payload[MAX_BLOB_BYTES - 1] = n;
+            format!(
+                "100644 blob {}\tasset-{n}\n",
+                hash(&upstream, "blob", &payload)
+            )
+        })
+        .collect();
+    let tree = |entries: &[String]| text(git(&upstream, &["mktree"], entries.concat().as_bytes()));
+    let authored = |tree: &str, parent: Option<&str>, message: &[u8]| {
+        hash(&upstream, "commit", &commit_bytes(tree, parent, message))
+    };
+    let base = authored(&tree(&entries), None, b"288 MiB stock source\n");
+    git(&upstream, &["update-ref", "refs/heads/main", &base], b"");
+    success(
+        Command::new(env!("CARGO_BIN_EXE_avc"))
+            .current_dir(fixture.path())
+            .args([
+                "--experimental",
+                "git",
+                "clone",
+                upstream.to_str().unwrap(),
+                editor.to_str().unwrap(),
+                "--branch",
+                "main",
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert!(fs::read(editor.join("asset-9")).unwrap() == payload);
+    let unchanged = fs::metadata(editor.join("asset-9")).unwrap().ino();
+    fs::write(editor.join("private"), b"private editor bytes").unwrap();
+    fs::write(editor.join("note"), b"local note\n").unwrap();
+    success(
+        cli_command(
+            &editor,
+            &["--experimental", "commit", "note", "-m", "local"],
+        )
+        .env("AVC_AUTHOR", "Fixture <fixture@example.test>")
+        .output()
+        .unwrap(),
+    );
+    success(cli(&editor, &["--experimental", "git", "push"]));
+    let first = text(git(&upstream, &["rev-parse", "main"], b""));
+    assert_eq!(text(git(&upstream, &["rev-parse", "main^"], b"")), base);
+    let note = text(git(&upstream, &["rev-parse", "main:note"], b""));
+    let repo = Repository::open(&editor).unwrap();
+    let native_parent = repo.status().unwrap().revision.unwrap();
+
+    payload[0] = 0xfa;
+    let changed = hash(&upstream, "blob", &payload);
+    entries[0] = format!("100755 blob {changed}\tasset-1\n");
+    entries.push(format!("100644 blob {note}\tnote\n"));
+    let intermediate = authored(&tree(&entries), Some(&first), b"Peer bytes and mode\n");
+    let peer = hash(&upstream, "blob", b"peer\n");
+    entries.push(format!("100644 blob {peer}\tpeer\n"));
+    let tip = authored(&tree(&entries), Some(&intermediate), b"Peer note\n");
+    git(
+        &upstream,
+        &["update-ref", "refs/heads/main", &tip, &first],
+        b"",
+    );
+    success(cli(&editor, &["--experimental", "git", "pull"]));
+    let selected = repo.status().unwrap().revision.unwrap();
+    let [linked] = repo.revision(selected).unwrap().parents.try_into().unwrap();
+    assert_eq!(repo.revision(linked).unwrap().parents, vec![native_parent]);
+    for (revision, oid) in [(linked, intermediate), (selected, tip)] {
+        assert_eq!(
+            repo.git_origin(revision)
+                .unwrap()
+                .unwrap()
+                .commit
+                .to_string(),
+            format!("sha1:{oid}")
+        );
+    }
+    assert!(fs::read(editor.join("asset-1")).unwrap() == payload);
+    assert_ne!(
+        fs::metadata(editor.join("asset-1")).unwrap().mode() & 0o111,
+        0
+    );
+    assert_eq!(
+        fs::metadata(editor.join("asset-9")).unwrap().ino(),
+        unchanged
+    );
+    assert_eq!(fs::read(editor.join("peer")).unwrap(), b"peer\n");
+    assert_eq!(
+        fs::read(editor.join("private")).unwrap(),
+        b"private editor bytes"
+    );
+    success(cli(&editor, &["verify", "--storage"]));
+    git(&upstream, &["fsck", "--full", "--strict"], b"");
+}
+
 #[test]
 fn actual_cli_roundtrip_guards_mutations_and_reports_foreign_scope() {
     let f = Fixture::new();

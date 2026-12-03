@@ -23,9 +23,11 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::str::FromStr;
 
 use crate::engine::{Engine, Limits, SnapshotAssembly};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::repository::source_limits;
 use crate::repository::{
-    Error, MAX_BLOB_BYTES, MAX_CLOSURE_BYTES, MAX_OBJECT_BYTES, MAX_OBJECTS, Result,
-    object_byte_limit,
+    Error, MAX_BLOB_BYTES, MAX_CLOSURE_BYTES, MAX_OBJECT_BYTES, MAX_OBJECTS, MAX_SOURCE_BYTES,
+    Result, object_byte_limit,
 };
 use crate::{Entry, Id, Node, Object, Revision};
 use sha1collisiondetection::Sha1CD;
@@ -496,7 +498,7 @@ impl GitStore {
     /// Decode a Git snapshot into an isolated native engine. The complete
     /// plumbing exchange and structured Git syntax checks precede return.
     pub(crate) fn read_source(&self, tree: GitOid) -> Result<(Id, Engine)> {
-        self.import_batch(|import| {
+        self.import_batch(MAX_CLOSURE_BYTES, |import| {
             let mut source = Engine::new();
             let (root, _) = import.tree(tree, 0, &mut source)?;
             Ok((root, source))
@@ -511,7 +513,7 @@ impl GitStore {
         tree: GitOid,
         stage: impl FnMut(Id, &Object) -> Result<()>,
     ) -> Result<(Id, SnapshotAssembly)> {
-        self.import_batch(|import| {
+        self.import_batch(MAX_SOURCE_BYTES, |import| {
             let mut source = SpooledSource {
                 native: SnapshotAssembly::default(),
                 stage,
@@ -538,7 +540,7 @@ impl GitStore {
         if base == tip.oid {
             return Err(invalid("branch already matches the observed Git tip"));
         }
-        self.import_batch(|import| {
+        self.import_batch(MAX_SOURCE_BYTES, |import| {
             import.history = Some(ImportHistory::default());
             let mut cursor = tip.oid;
             let mut commits = Vec::new();
@@ -596,7 +598,10 @@ impl GitStore {
                         staging,
                     };
                     let (root, _) = import.tree(commit.tree, 0, &mut source)?;
-                    let (used, metadata) = source.native.finish(root, limits(), MAX_BLOB_BYTES)?;
+                    let (used, metadata) =
+                        source
+                            .native
+                            .finish(root, source_limits(), MAX_BLOB_BYTES)?;
                     // Reused blobs pay for each reconstructed source; an
                     // already verified whole tree does not reconstruct one.
                     git_bytes = git_bytes
@@ -618,7 +623,11 @@ impl GitStore {
         })
     }
 
-    fn import_batch<T>(&self, read: impl FnOnce(&mut Import<'_>) -> Result<T>) -> Result<T> {
+    fn import_batch<T>(
+        &self,
+        byte_limit: usize,
+        read: impl FnOnce(&mut Import<'_>) -> Result<T>,
+    ) -> Result<T> {
         let ((output, syntax), status) = self.run_io(
             &["cat-file", "--batch", "--no-use-mailmap"],
             |stdin, stdout| {
@@ -629,6 +638,7 @@ impl GitStore {
                     stdout,
                     entries: 0,
                     git_budget: Budget::default(),
+                    byte_limit,
                     history: None,
                     trees: BTreeMap::new(),
                     blobs: BTreeMap::new(),
@@ -713,6 +723,23 @@ fn hash_object(kind: Kind, raw: &[u8]) -> Result<GitOid> {
     let mut oid = [0; 20];
     oid.copy_from_slice(&digest);
     Ok(GitOid(oid))
+}
+
+#[derive(Clone, Copy, Default)]
+enum SourceBudget {
+    #[default]
+    Buffered,
+    Streamed,
+    History,
+}
+impl SourceBudget {
+    fn bytes(self) -> usize {
+        match self {
+            Self::Buffered => MAX_CLOSURE_BYTES,
+            Self::Streamed => MAX_SOURCE_BYTES,
+            Self::History => usize::MAX,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -837,7 +864,9 @@ impl<S: LinearSink> TreeSource for LinearSource<'_, S> {
         if let Some(&(id, length)) = self.known_blobs.get(&oid) {
             // The Git object was SHA1CD-checked on its first read. Count the
             // full bytes in this snapshot and authenticate the native copy.
-            import.git_budget.add(length, Kind::Blob.byte_limit())?;
+            import
+                .git_budget
+                .add_with_limit(length, Kind::Blob.byte_limit(), import.byte_limit)?;
             let bytes = self.staging.blob(id)?;
             if bytes.len() != length {
                 return Err(invalid("Git blob differs from its staged native copy"));
@@ -872,6 +901,7 @@ struct Import<'a> {
     stdout: BufReader<ChildStdout>,
     entries: usize,
     git_budget: Budget,
+    byte_limit: usize,
     history: Option<ImportHistory>,
     trees: BTreeMap<GitOid, (Id, Bounds)>,
     blobs: BTreeMap<GitOid, Id>,
@@ -898,10 +928,11 @@ impl Import<'_> {
             &mut self.stdout,
             oid,
             kind,
-            MAX_CLOSURE_BYTES - self.git_budget.bytes,
+            self.byte_limit - self.git_budget.bytes,
         )?
         .ok_or_else(|| invalid("missing Git object"))?;
-        self.git_budget.add(raw.len(), kind.byte_limit())?;
+        self.git_budget
+            .add_with_limit(raw.len(), kind.byte_limit(), self.byte_limit)?;
         if hash_object(kind, &raw)? != oid {
             return Err(invalid("Git object hash mismatch"));
         }
@@ -1124,15 +1155,11 @@ struct SourceTrees {
     native_seen: BTreeSet<Id>,
     native_budget: Budget,
     bindings: usize,
-    history: bool,
+    scope: SourceBudget,
 }
 impl SourceTrees {
     fn byte_limit(&self) -> usize {
-        if self.history {
-            usize::MAX
-        } else {
-            MAX_CLOSURE_BYTES
-        }
+        self.scope.bytes()
     }
 
     fn account<O: Borrow<Object>>(
@@ -1276,9 +1303,18 @@ impl GitTreeHasher {
     }
 
     pub(crate) fn history() -> Self {
+        Self::scoped(SourceBudget::History)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn streamed_source() -> Self {
+        Self::scoped(SourceBudget::Streamed)
+    }
+
+    fn scoped(scope: SourceBudget) -> Self {
         Self {
             sources: SourceTrees {
-                history: true,
+                scope,
                 ..SourceTrees::default()
             },
             ..Self::default()
@@ -1359,7 +1395,7 @@ impl GitPlan {
         Self {
             planned: PlannedObjects::history(),
             sources: SourceTrees {
-                history: true,
+                scope: SourceBudget::History,
                 ..SourceTrees::default()
             },
             ..Self::default()
@@ -1378,6 +1414,10 @@ impl GitPlan {
     pub(crate) fn source_projection() -> Self {
         Self {
             planned: PlannedObjects::source_projection(),
+            sources: SourceTrees {
+                scope: SourceBudget::Streamed,
+                ..SourceTrees::default()
+            },
             ..Self::default()
         }
     }

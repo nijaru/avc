@@ -1,5 +1,8 @@
 use super::*;
-use crate::{BLOB_KIND, Revision};
+use crate::{
+    BLOB_KIND, Revision,
+    repository::{MAX_OBJECTS, MAX_SOURCE_BYTES, MAX_SOURCE_METADATA_BYTES, object_byte_limit},
+};
 
 /// Canonical assembly for one new native source. The importer holds the blob
 /// bytes separately until publication; this builder keeps only verified facts.
@@ -7,6 +10,8 @@ use crate::{BLOB_KIND, Revision};
 pub(crate) struct SnapshotAssembly {
     records: BTreeMap<Id, GraphRecord<Object>>,
     summaries: Summaries,
+    bytes: usize,
+    metadata_bytes: usize,
 }
 
 impl SnapshotAssembly {
@@ -43,9 +48,8 @@ impl SnapshotAssembly {
         if reached.len() != self.records.len() {
             return Err(invalid("Git snapshot contains non-owning objects"));
         }
-        let bytes = self.records.values().map(|r| r.encoded_len() as u64).sum();
         Ok((
-            bytes,
+            self.bytes as u64,
             self.records
                 .into_iter()
                 .filter_map(|(id, row)| row.object.map(|object| (id, object))),
@@ -59,6 +63,23 @@ impl SnapshotAssembly {
                 return Err(invalid("object hash collision"));
             }
         } else {
+            let length = record.encoded_len();
+            if length > object_byte_limit(id.kind) {
+                return Err(Error::Limit("object payload bytes"));
+            }
+            if self.records.len() == MAX_OBJECTS {
+                return Err(Error::Limit("Git snapshot objects"));
+            }
+            if length > MAX_SOURCE_BYTES - self.bytes {
+                return Err(Error::Limit("Git snapshot native bytes"));
+            }
+            if id.kind != BLOB_KIND {
+                if length > MAX_SOURCE_METADATA_BYTES - self.metadata_bytes {
+                    return Err(Error::Limit("Git snapshot native metadata bytes"));
+                }
+                self.metadata_bytes += length;
+            }
+            self.bytes += length;
             self.records.insert(id, record);
         }
         Ok(())

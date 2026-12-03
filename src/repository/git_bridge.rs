@@ -344,7 +344,7 @@ impl Repository {
             objects.stage_object(&self.connection, id, object)
         })?;
         let revision = snapshot.anchor(anchor(&foreign, root))?;
-        let (_, metadata) = snapshot.finish(revision, limits(), MAX_BLOB_BYTES)?;
+        let (_, metadata) = snapshot.finish(revision, source_limits(), MAX_BLOB_BYTES)?;
         for (id, object) in metadata {
             objects.stage_object(&self.connection, id, &object)?;
         }

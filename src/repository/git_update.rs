@@ -713,7 +713,7 @@ fn checked_observation(
     }
     git_bridge::verify_imported_revision(pinned, &tip, &original)?;
     let tree = with_verified_source_objects(repo, tip.root, |load| {
-        crate::git::GitTreeHasher::new().verified_tree(load, tip.root, false)
+        crate::git::GitTreeHasher::streamed_source().verified_tree(load, tip.root, false)
     })?;
     if tree != original.tree {
         return Err(invalid(
@@ -1197,13 +1197,13 @@ fn with_verified_source_objects<T>(
     root: Id,
     check: impl FnOnce(&mut dyn FnMut(Id) -> Result<Object>) -> Result<T>,
 ) -> Result<T> {
-    use crate::engine::{DecodedObject, verify_graph_records};
+    use crate::engine::DecodedObject;
 
     repo.ensure_idle()?;
     let tx = repo.connection.unchecked_transaction()?;
     let checked = {
         let mut row = tx.prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
-        verify_graph_records([root], limits(), MAX_BLOB_BYTES, |id| {
+        source_inventory::verify_sources([root], source_limits(), |id| {
             read_graph_record(&mut row, id)
         })?;
         // The same snapshot supplies exact objects to the Git proof without

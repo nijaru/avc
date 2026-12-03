@@ -87,35 +87,55 @@ impl StagedObjects {
     }
 
     pub(super) fn install(&mut self, tx: &Connection) -> Result<()> {
-        if self.index.is_empty() {
-            return Ok(());
-        }
-        let mut missing = Vec::new();
-        // Check all concurrent winners before any insert. Installing a child
-        // first must not mask an already damaged retained parent.
-        for id in self.index.keys().copied().collect::<Vec<_>>() {
-            if with_verified_object_payload(tx, id, |existing| {
-                if self.read(id)?.as_deref() != Some(existing) {
-                    return Err(invalid("object collision"));
-                }
-                Ok(())
-            })?
-            .is_none()
-            {
-                missing.push(id);
+        let ids = self.index.keys().copied().collect::<Vec<_>>();
+        install_records(tx, ids, |id| self.read(id)?.ok_or(Error::MissingObject(id)))
+    }
+}
+
+/// Compare exact prepared bytes against any retained rows, including direct
+/// dependencies, before deciding that a record needs installation.
+pub(super) fn missing_records<B: AsRef<[u8]>>(
+    connection: &Connection,
+    ids: impl IntoIterator<Item = Id>,
+    mut read: impl FnMut(Id) -> Result<B>,
+) -> Result<Vec<Id>> {
+    let mut missing = Vec::new();
+    for id in ids {
+        if with_verified_object_payload(connection, id, |existing| {
+            if read(id)?.as_ref() != existing {
+                return Err(invalid("object collision"));
             }
+            Ok(())
+        })?
+        .is_none()
+        {
+            missing.push(id);
         }
+    }
+    Ok(missing)
+}
+
+/// Recheck every concurrent winner before inserting anything. Installing a
+/// child first must not mask an already damaged retained parent.
+pub(super) fn install_records<B: AsRef<[u8]>>(
+    tx: &Connection,
+    ids: impl IntoIterator<Item = Id>,
+    mut read: impl FnMut(Id) -> Result<B>,
+) -> Result<()> {
+    let missing = missing_records(tx, ids, &mut read)?;
+    if !missing.is_empty() {
         let mut insert = tx.prepare("INSERT INTO objects VALUES (?1, ?2, ?3)")?;
         for id in missing {
-            let payload = self.read(id)?.ok_or(Error::MissingObject(id))?;
+            let payload = read(id)?;
+            let payload = payload.as_ref();
             insert.execute(params![
                 id.to_bytes()?.as_slice(),
                 payload.len() as i64,
                 payload
             ])?;
         }
-        Ok(())
     }
+    Ok(())
 }
 
 fn verify_staged_payload(id: Id, payload: Vec<u8>) -> Result<Vec<u8>> {

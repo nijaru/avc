@@ -399,7 +399,10 @@ fn worktree_commit_rollback_and_lost_ack_preserve_exact_observation() {
     let mut repo = Repository::init(project.path()).unwrap();
     let scope = CaptureScope::new(project.path(), vec![vec![b"file".to_vec()]]).unwrap();
     let file = project.path().join("file");
-    std::fs::write(&file, b"observed").unwrap();
+    // Exceed the inline observation budget to exercise scratch-backed admission.
+    let data = vec![17; 5 * 1024 * 1024];
+    let blob = Id::hash(crate::BLOB_KIND, &data).unwrap();
+    std::fs::write(&file, &data).unwrap();
     let before = repo.status().unwrap();
     let counts = |db: &Connection| {
         db.query_row(
@@ -440,6 +443,17 @@ fn worktree_commit_rollback_and_lost_ack_preserve_exact_observation() {
     assert_eq!(repo.status().unwrap(), original.after);
     assert_eq!(counts(&repo.connection).1, original_counts.1 + 1);
     assert!(repo.capture_observation("observed").unwrap().is_some());
+    assert_eq!(repo.read_object(blob).unwrap(), data);
+    assert_eq!(
+        repo.load_root(original.after.root)
+            .unwrap()
+            .read(original.after.root, &[b"file".to_vec()])
+            .unwrap(),
+        Entry::File {
+            blob,
+            executable: false
+        }
+    );
     assert_eq!(
         repo.commit_worktree(&scope, "Ada", "exact", 0, "observed")
             .unwrap(),

@@ -1,9 +1,10 @@
 //! Explicit capture selects pinned bytes; it does not author or write live files.
-use super::*;
+use super::{observed_payloads::ObservedPayloads, *};
 use crate::{
     capture::{CaptureMode, CaptureReport, MAX_WITNESS_BYTES, Observation, UntrackedPath},
     engine::{Difference, ObservationTree, ObservationView},
 };
+use std::borrow::Cow;
 
 /// Exact requested filesystem scope and inclusion/removal policy. Ordinary
 /// recursive scopes include new descendants; tracked scope omits new names.
@@ -241,7 +242,22 @@ pub(super) fn require_worktree_commit_base(
 
 struct PreparedObservation {
     observed: Observation,
-    objects: Vec<(Id, Vec<u8>)>,
+    bodies: ObservedPayloads,
+    metadata: BTreeMap<Id, Vec<u8>>,
+    missing: Vec<Id>,
+}
+
+impl PreparedObservation {
+    fn payload(&self, id: Id) -> Result<Cow<'_, [u8]>> {
+        if let Some(bytes) = self.metadata.get(&id) {
+            return Ok(Cow::Borrowed(bytes));
+        }
+        self.bodies.get(id)?.ok_or(Error::MissingObject(id))
+    }
+
+    fn install(&self, tx: &Connection) -> Result<()> {
+        staged_objects::install_records(tx, self.missing.iter().copied(), |id| self.payload(id))
+    }
 }
 
 /// One finished scan with a checked base and independently checked candidate.
@@ -615,17 +631,16 @@ impl Repository {
                 actual: before.generation,
             });
         }
-        let PreparedObservation { observed, objects } =
-            self.prepare_observation(before.root, scope, false)?;
-        self.publish(
+        let prepared = self.prepare_observation(before.root, scope, false)?;
+        self.publish_with(
             expected,
             key,
-            objects,
             Mutation::Capture {
-                root: observed.root,
+                root: prepared.observed.root,
                 scope,
-                witnesses: &observed.witnesses,
+                witnesses: &prepared.observed.witnesses,
             },
+            |tx| prepared.install(tx),
         )
     }
 
@@ -657,19 +672,18 @@ impl Repository {
             });
         }
         require_worktree_commit_base(&self.connection, before)?;
-        let PreparedObservation { observed, objects } =
-            self.prepare_observation(before.root, scope, true)?;
-        self.publish(
+        let prepared = self.prepare_observation(before.root, scope, true)?;
+        self.publish_with(
             expected,
             key,
-            objects,
             Mutation::CommitWorktree {
-                root: observed.root,
+                root: prepared.observed.root,
                 scope,
-                witnesses: &observed.witnesses,
+                witnesses: &prepared.observed.witnesses,
                 author,
                 message,
             },
+            |tx| prepared.install(tx),
         )
     }
 
@@ -702,35 +716,35 @@ impl Repository {
         scope: &CaptureScope,
         committing: bool,
     ) -> Result<PreparedObservation> {
-        let mut bodies = BTreeMap::new();
+        let mut bodies = ObservedPayloads::default();
         let ScopedObservation {
             observed,
             view,
             owning,
-        } = self.observe_changed_payloads(base, scope, |_, id, bytes| {
-            use std::collections::btree_map::Entry;
-            match bodies.entry(id) {
-                Entry::Occupied(prior) if prior.get() != &bytes => {
-                    return Err(invalid("object collision"));
-                }
-                Entry::Occupied(_) => {}
-                Entry::Vacant(slot) => {
-                    slot.insert(bytes);
-                }
-            }
-            Ok(())
+        } = self.observe_changed_payloads(base, scope, |directory, id, bytes| {
+            bodies.record(directory, id, bytes)
         })?;
         check_observation(base, &observed, &owning, committing)?;
-        bodies.retain(|id, _| owning.contains(id));
-        for (id, object) in view.observed_metadata() {
-            if owning.contains(&id) {
-                bodies.insert(id, encode_bounded(object)?);
-            }
-        }
-        Ok(PreparedObservation {
+        bodies.retain_owning(&owning);
+        let metadata = view
+            .observed_metadata()
+            .filter(|(id, _)| owning.contains(id))
+            .map(|(id, object)| Ok((id, encode_bounded(object)?)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        let mut ids = bodies
+            .ids()
+            .chain(metadata.keys().copied())
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        let mut prepared = PreparedObservation {
             observed,
-            objects: self.prepare_objects(bodies)?,
-        })
+            bodies,
+            metadata,
+            missing: Vec::new(),
+        };
+        prepared.missing =
+            staged_objects::missing_records(&self.connection, ids, |id| prepared.payload(id))?;
+        Ok(prepared)
     }
 
     pub(super) fn observe_changed_payloads(

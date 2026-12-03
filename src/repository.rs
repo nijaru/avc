@@ -77,6 +77,7 @@ mod hunk_commit;
 pub use hunk_commit::HunkSelection;
 mod merge_base;
 pub use merge_base::MergeBase;
+mod observed_payloads;
 mod origin_scope;
 use origin_scope::OriginScope;
 mod rebase;

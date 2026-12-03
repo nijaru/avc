@@ -196,6 +196,7 @@ fn reviews_exact_captured_lines_without_reading_later_edits_or_rendering_termina
             .args(["diff", "--path", "text"])
             .output()
             .unwrap(),
+        cli(project).arg("diff").output().unwrap(),
     ] {
         assert!(!status.status.success());
         assert!(status.stdout.is_empty());
@@ -260,6 +261,36 @@ fn named_live_review_matches_the_same_retained_comparison() {
             &["--text", "--path", "src"]
         ))
     );
+}
+
+#[test]
+fn whole_live_review_preserves_tracked_and_explicit_root_scopes() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    let mut repo = Repository::init(project).unwrap();
+    fs::write(project.join("changed"), b"old line\n").unwrap();
+    fs::write(project.join("alias"), b"old line\n").unwrap();
+    fs::write(project.join("removed"), b"removed line\n").unwrap();
+    let initial = CaptureScope::recursive(project, vec![vec![]]).unwrap();
+    let base = repo.capture(&initial, 0, "base").unwrap().after;
+    fs::write(project.join("changed"), b"new line\n").unwrap();
+    fs::remove_file(project.join("removed")).unwrap();
+    fs::write(project.join("new"), b"untracked line\n").unwrap();
+
+    let tracked = ok(cli(project).arg("diff").output().unwrap());
+    assert!(tracked.contains("-old line\n+new line\n"), "{tracked}");
+    assert!(tracked.contains("-removed line\n"), "{tracked}");
+    assert!(!tracked.contains("untracked line") && !tracked.contains("alias\t"));
+    let whole = ok(cli(project).args(["diff", "--path", "."]).output().unwrap());
+    assert!(whole.contains("+untracked line\n"), "{whole}");
+    assert_eq!(repo.status().unwrap(), base);
+
+    let removal = CaptureScope::recursive_removing_missing(project, vec![vec![]]).unwrap();
+    let after = repo
+        .capture(&removal, base.generation, "whole")
+        .unwrap()
+        .after;
+    assert_eq!(whole, ok(diff(project, base.root, after.root, &["--text"])));
 }
 
 #[test]

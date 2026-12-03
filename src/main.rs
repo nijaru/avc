@@ -1553,23 +1553,6 @@ trait DiffTree {
     fn directory(&self, id: Id, limit: usize) -> avc::Result<Vec<(Vec<u8>, Entry)>>;
 }
 
-impl DiffTree for Engine {
-    fn file_len(&self, id: Id) -> Result<usize> {
-        Ok(self.file_bytes(id)?.len())
-    }
-
-    fn file_bytes(&self, id: Id) -> Result<Cow<'_, [u8]>> {
-        match self.object(id)? {
-            Object::Blob(bytes) => Ok(Cow::Borrowed(bytes)),
-            _ => Err("non-Blob regular file during review".into()),
-        }
-    }
-
-    fn directory(&self, id: Id, limit: usize) -> avc::Result<Vec<(Vec<u8>, Entry)>> {
-        self.list_directory_with_limit(id, limit)
-    }
-}
-
 impl DiffTree for RetainedReview {
     fn file_len(&self, id: Id) -> Result<usize> {
         Ok(self.file_len(id)?)
@@ -1708,18 +1691,11 @@ fn diff(location: &Project, args: Diff) -> Result<()> {
     let (source, text) = match selection {
         (None, None, None, false, Some(shelf)) => (ReviewSource::Shelf(shelf), args.text),
         (None, None, None, false, None) => {
-            if let Some(path) = path.as_deref().filter(|p| !p.is_empty()) {
-                let (review, changes) = ScopedLiveReview::open(project, path)?;
-                return print_diff(&review, changes, true);
-            }
-            let scope = if let Some(path) = &path {
-                CaptureScope::recursive_removing_missing(project, vec![path.clone()])?
-            } else {
-                CaptureScope::tracked(project)?
+            let (review, changes) = match path.as_deref() {
+                Some(path) => ScopedLiveReview::open(project, path)?,
+                None => ScopedLiveReview::tracked(project)?,
             };
-            let (engine, [left, right]) = Repository::preview_worktree(project, &scope)?;
-            let changes = engine.diff_at(left, right, path.as_deref().unwrap_or_default())?;
-            return print_diff(&engine, changes, true);
+            return print_diff(&review, changes, true);
         }
         (None, None, None, true, None) => (ReviewSource::Saved, true),
         (Some(left), Some(right), None, false, None) => {

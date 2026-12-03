@@ -92,8 +92,8 @@ impl RetainedReview {
     }
 }
 
-/// Read-only comparison of one named path with its pinned live basis. Retains
-/// new bytes from the original guarded observation, never rereads live files.
+/// Read-only comparison of live paths with their pinned basis. Retains new
+/// bytes from the original guarded observation, never rereads live files.
 pub struct ScopedLiveReview {
     repo: Repository,
     view: ObservationView,
@@ -103,6 +103,19 @@ pub struct ScopedLiveReview {
 impl ScopedLiveReview {
     pub fn open(project: &Path, path: &[Vec<u8>]) -> Result<(Self, Vec<Difference>)> {
         let scope = CaptureScope::recursive_removing_missing(project, vec![path.to_vec()])?;
+        Self::observe(project, &scope, path)
+    }
+
+    /// Review all tracked paths, leaving new names outside the comparison.
+    pub fn tracked(project: &Path) -> Result<(Self, Vec<Difference>)> {
+        Self::observe(project, &CaptureScope::tracked(project)?, &[])
+    }
+
+    fn observe(
+        project: &Path,
+        scope: &CaptureScope,
+        path: &[Vec<u8>],
+    ) -> Result<(Self, Vec<Difference>)> {
         let repo = Repository::open_for_inspection(project)?;
         let (_, basis) = repo.live_basis()?;
         let capture::ScopedObservation {
@@ -110,7 +123,7 @@ impl ScopedLiveReview {
             view,
             bodies,
             ..
-        } = repo.observe_named_paths(basis, &scope)?;
+        } = repo.observe_changed_payloads(basis, scope)?;
         let changes = view.diff_at(basis, observed.root, path)?;
         Ok((Self { repo, view, bodies }, changes))
     }

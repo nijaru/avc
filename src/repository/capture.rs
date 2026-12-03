@@ -310,8 +310,11 @@ impl ObservationTree for CaptureTree<'_> {
         let id = self.view.record_blob(&bytes)?;
         // An equal ID in the view is not proof that two payloads are equal.
         if self.view.is_retained(id) {
-            with_verified_object_payload(self.connection, id, |retained| {
+            with_object_payload(self.connection, id, |retained| {
+                // `record_blob` hashed the observed bytes. Exact equality
+                // authenticates this row without hashing the same bytes again.
                 if retained != bytes {
+                    Object::verify_blob(id, retained)?;
                     return Err(invalid("object collision"));
                 }
                 Ok(())
@@ -729,7 +732,7 @@ impl Repository {
             view,
             mut bodies,
             owning,
-        } = self.observe_named_paths(base, scope)?;
+        } = self.observe_changed_payloads(base, scope)?;
         check_observation(base, &observed, &owning, committing)?;
         for (id, object) in view.observed_metadata() {
             if owning.contains(&id) {
@@ -742,16 +745,11 @@ impl Repository {
         })
     }
 
-    pub(super) fn observe_named_paths(
+    pub(super) fn observe_changed_payloads(
         &self,
         base: Id,
         scope: &CaptureScope,
     ) -> Result<ScopedObservation> {
-        if scope.paths().iter().any(Vec::is_empty) {
-            return Err(invalid(
-                "named observation requires paths below the project root",
-            ));
-        }
         let mut tree = CaptureTree {
             view: self.inspect_sources([base], limits())?.for_capture(),
             bodies: BTreeMap::new(),

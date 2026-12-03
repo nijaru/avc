@@ -517,6 +517,8 @@ avc ref show incoming/task
 
 Generation 0 creates the name; updating an existing name requires its current generation. A stale generation, corrupt input, mismatched revision, dirty bundle or Git-tracked destination refuses without changing the ref or admitting objects. The bundle must be native-only and every parentless revision must already exist here without a retained Git origin. A newly authored root from an unborn capture does not share history and will be refused.
 
+In the [large-blob test build](storage.md#offline-large-blob-history-bundle), add `--large-blobs` to both export and receive to exchange native history with blobs up to 32 MiB. In a Git-free trial, two separate workers restored the same pinned input, changed it independently, and returned distinct revisions under separate names. The unrelated branch wasn't copied, a stale receive couldn't replace an existing result, and the original editor kept its unpublished changes.
+
 Use the same bundle, pin, name, generation and key after an uncertain response. The bundle is verified again, but the receipt describes the original update, not the current tip or a fresh verification of stored objects. Read `receipt KEY` to inspect the recorded update or `ref show NAME` to see where the name points now.
 
 Receiving is local and offline. It moves only the named reference, without requiring a fast-forward. It does not select, materialize or merge anything; dirty selections and live files stay as they were. The pin identifies the revision's content, not the author or sender. Review against exact revision IDs, then [compose and author a merge](#compose-a-native-merge-from-exact-revisions) separately when ready.

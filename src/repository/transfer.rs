@@ -355,11 +355,50 @@ impl Repository {
     /// known native roots here. Selection and files are never changed.
     pub fn receive_history(
         &mut self,
+        reader: impl Read,
+        name: &RefName,
+        revision: Id,
+        expected_generation: u64,
+        request_key: &str,
+    ) -> Result<RefReceipt> {
+        self.receive_history_as(
+            reader,
+            name,
+            revision,
+            expected_generation,
+            request_key,
+            Format::History,
+        )
+    }
+
+    /// Apply the same named receive checks to an explicit, native-only
+    /// AVCHIS04 bundle. Available only in the large-blob test build.
+    pub fn receive_large_blob_history(
+        &mut self,
+        reader: impl Read,
+        name: &RefName,
+        revision: Id,
+        expected_generation: u64,
+        request_key: &str,
+    ) -> Result<RefReceipt> {
+        self.receive_history_as(
+            reader,
+            name,
+            revision,
+            expected_generation,
+            request_key,
+            Format::LargeHistory,
+        )
+    }
+
+    fn receive_history_as(
+        &mut self,
         mut reader: impl Read,
         name: &RefName,
         revision: Id,
         expected_generation: u64,
         request_key: &str,
+        format: Format,
     ) -> Result<RefReceipt> {
         self.ensure_idle()?;
         check_request_key(request_key)?;
@@ -367,7 +406,7 @@ impl Repository {
             return Err(invalid("history receive requires an exact Revision ID"));
         }
         let mut hash = blake3::Hasher::new();
-        let header = Header::read(&mut reader, &mut hash, Format::History)?;
+        let header = Header::read(&mut reader, &mut hash, format)?;
         if header.has_origins {
             return Err(invalid("history receive does not admit Git origins"));
         }

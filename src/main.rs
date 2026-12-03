@@ -1333,6 +1333,9 @@ struct ReceiveHistory {
     /// Explicit local history bundle with shared native ancestry.
     #[usage(long)]
     input: PathBuf,
+    /// Read only AVCHIS04; requires the experimental large-blob build.
+    #[usage(long)]
+    large_blobs: bool,
     /// Exact authored revision expected in the bundle.
     #[usage(long)]
     revision: Id,
@@ -5206,7 +5209,13 @@ fn run(cli: CommandLine) -> Result<()> {
             HistoryCommand::Receive(args) => {
                 let name = args.into.parse()?;
                 let input = avc::capture::open_input(&args.input)?;
-                let receipt = repo.receive_history(
+                let receive = if args.large_blobs {
+                    Repository::receive_large_blob_history
+                } else {
+                    Repository::receive_history
+                };
+                let receipt = receive(
+                    &mut repo,
                     input,
                     &name,
                     args.revision,

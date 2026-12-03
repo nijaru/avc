@@ -1550,6 +1550,33 @@ fn origin_history_transfers_offline_and_exits_exactly_to_git_beyond_the_buffer_l
     assert_eq!(repo.status().unwrap(), before);
 }
 
+#[cfg(feature = "experimental-large-blobs")]
+#[test]
+fn large_named_receive_refuses_origin_bearing_history() {
+    let f = Fixture::new();
+    let bundle = f.temp.path().join("origin-bearing.avc");
+    f.repo
+        .export_large_blob_history_file(&bundle, None)
+        .unwrap();
+    let target = tempfile::tempdir().unwrap();
+    let mut incoming = Repository::init(target.path()).unwrap();
+    let before = incoming.status().unwrap();
+    let name = "review".parse().unwrap();
+    let refused = incoming
+        .receive_large_blob_history(
+            fs::File::open(bundle).unwrap(),
+            &name,
+            f.head,
+            0,
+            "not-admitted",
+        )
+        .unwrap_err();
+    assert!(refused.to_string().contains("does not admit Git origins"));
+    assert_eq!(incoming.status().unwrap(), before);
+    assert!(incoming.reference(&name).unwrap().is_none());
+    assert!(incoming.receipt("not-admitted").unwrap().is_none());
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn local_fork_preserves_git_origin_history_and_its_exact_portable_form() {

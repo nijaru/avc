@@ -112,6 +112,10 @@ fn large_history_checks_profile_and_typed_lengths_before_admission() {
         receiver.receive_history(bytes.as_slice(), &name, head, 0, "receive"),
         Err(Error::Invalid(message)) if message.contains("version/magic")
     ));
+    assert!(matches!(
+        receiver.receive_large_blob_history(bytes.as_slice(), &name, head, 0, "receive"),
+        Err(Error::Invalid(message)) if message.contains("requires clean authored source")
+    ));
     for (offset, value) in [
         (8, 2),
         (bytes.len() - 33, b'1'),
@@ -136,6 +140,70 @@ fn large_history_checks_profile_and_typed_lengths_before_admission() {
     assert_eq!(
         (received.root, received.revision),
         (selected.root, selected.revision)
+    );
+}
+
+#[cfg(feature = "experimental-large-blobs")]
+#[test]
+fn named_large_history_receive_keeps_exact_pin_and_ancestry_bound() {
+    let project = tempfile::tempdir().unwrap();
+    let mut origin = Repository::init(project.path()).unwrap();
+    select(&mut origin, b"base", "base-source");
+    let original = origin.commit("Author", "base", 1, "base").unwrap().after;
+    let base = original.revision.unwrap();
+    fs::write(project.path().join("file"), b"editor only").unwrap();
+
+    let input = project.path().join("baseline.avc");
+    origin.export_large_blob_history_file(&input, None).unwrap();
+    let isolated = tempfile::tempdir().unwrap();
+    let mut worker = Repository::init(isolated.path()).unwrap();
+    worker
+        .import_large_blob_history(fs::File::open(&input).unwrap(), "start")
+        .unwrap();
+    select(&mut worker, b"result", "result-source");
+    let result = worker
+        .commit("Worker", "result", 2, "work")
+        .unwrap()
+        .after
+        .revision
+        .unwrap();
+    let output = isolated.path().join("result.avc");
+    worker
+        .export_large_blob_history_file(&output, None)
+        .unwrap();
+    let output = fs::read(output).unwrap();
+    let name = "incoming/result".parse().unwrap();
+    let fresh = tempfile::tempdir().unwrap();
+    let mut outsider = Repository::init(fresh.path()).unwrap();
+    assert!(matches!(
+        outsider.receive_large_blob_history(output.as_slice(), &name, result, 0, "result"),
+        Err(Error::Invalid(message)) if message.contains("requires shared native ancestry roots")
+    ));
+    assert!(outsider.reference(&name).unwrap().is_none());
+    assert!(matches!(
+        origin.receive_large_blob_history(output.as_slice(), &name, base, 0, "result"),
+        Err(Error::Invalid(message)) if message.contains("does not match the pinned authored revision")
+    ));
+    let saved = origin
+        .receive_large_blob_history(output.as_slice(), &name, result, 0, "result")
+        .unwrap();
+    assert_eq!(
+        saved,
+        origin
+            .receive_large_blob_history(output.as_slice(), &name, result, 0, "result")
+            .unwrap()
+    );
+    assert!(
+        origin
+            .receive_large_blob_history(output.as_slice(), &name, result, 0, "stale")
+            .is_err()
+    );
+    assert_eq!(origin.revision(result).unwrap().parents, [base]);
+    assert_eq!(origin.reference(&name).unwrap().unwrap().revision, result);
+    assert_eq!(origin.status().unwrap(), original);
+    assert_eq!(
+        fs::read(project.path().join("file")).unwrap(),
+        b"editor only"
     );
 }
 

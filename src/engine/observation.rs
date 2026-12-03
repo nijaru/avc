@@ -40,8 +40,8 @@ impl ObservationTree for Engine {
     }
 }
 
-/// A checked, read-only comparison. Only its private candidate can acquire
-/// new metadata. This view never carries file bytes or publishes a source.
+/// Canonical source operations over a checked inventory with no retained
+/// blob bodies. Edits produce a private candidate, not an admitted source.
 pub(crate) struct ObservationView {
     retained: BTreeMap<Id, GraphRecord<Object>>,
     summaries: Summaries,
@@ -113,13 +113,54 @@ impl ObservationView {
         diff_verified_maps(before, after, self.limits.bindings, |id| self.node(id))
     }
 
-    pub(crate) fn diff_observed(&self, before: Id, after: Id) -> Result<Vec<Difference>> {
-        // The observed root pays its own full owning/contextual limits even
-        // when some paths were untouched, excluded, or outside the scope.
-        verify_graph_records([after], self.limits, self.max_object_bytes, |id| {
+    fn verify_candidate(&self, root: Id) -> Result<BTreeSet<Id>> {
+        // The candidate pays its own full limits, including untouched paths.
+        verify_graph_records([root], self.limits, self.max_object_bytes, |id| {
             Ok::<_, Error>(self.record(id)?.as_ref())
-        })?;
+        })
+    }
+
+    pub(crate) fn diff_observed(&self, before: Id, after: Id) -> Result<Vec<Difference>> {
+        self.verify_candidate(after)?;
         self.diff(before, after)
+    }
+
+    /// Edit one retained file and return only its new bytes and reachable new
+    /// maps. No file observed previously by the scanner may enter this edit.
+    /// The caller must compare the supplied objects with any retained copies.
+    pub(crate) fn replace_retained_file(
+        mut self,
+        base: Id,
+        path: &[Vec<u8>],
+        before: Entry,
+        bytes: Vec<u8>,
+    ) -> Result<(Id, BTreeMap<Id, Object>)> {
+        if !self.observed.is_empty() {
+            return Err(invalid("file edit requires a retained-only view"));
+        }
+        let Entry::File { executable, .. } = before else {
+            return Err(invalid("expected an existing regular file"));
+        };
+        let blob = self.store_record(GraphRecord {
+            id: Id::hash(crate::BLOB_KIND, &bytes)?,
+            bytes: bytes.len(),
+            object: None,
+        })?;
+        let root = self.put(base, path, before, Entry::File { blob, executable })?;
+        let reached = self.verify_candidate(root)?;
+        if reached.iter().any(|id| id.kind == crate::CONFLICT_KIND) {
+            return Err(invalid("unresolved conflicts in the proposed source"));
+        }
+        let mut records: BTreeMap<_, _> = self
+            .observed
+            .into_iter()
+            .filter(|(id, _)| reached.contains(id))
+            .filter_map(|(id, row)| row.object.map(|object| (id, object)))
+            .collect();
+        // Even when the blob ID already exists, storage must compare exact
+        // bytes; a retained blob fact doesn't prove byte-for-byte equality.
+        records.insert(blob, Object::Blob(bytes));
+        Ok((root, records))
     }
 }
 
@@ -255,6 +296,26 @@ mod tests {
         assert_eq!(
             roomy.diff_observed(before, expected).unwrap(),
             engine.diff(before, expected).unwrap()
+        );
+        assert!(matches!(
+            view(&engine, limits).replace_retained_file(
+                before,
+                &path,
+                file(small),
+                new_bytes.clone()
+            ),
+            Err(Error::Limit("verification bytes"))
+        ));
+        let (root, records) = view(&engine, roomy.limits)
+            .replace_retained_file(before, &path, file(small), new_bytes)
+            .unwrap();
+        assert_eq!(root, expected);
+        assert_eq!(
+            records,
+            BTreeMap::from([
+                (root, engine.object(root).unwrap().clone()),
+                (expected_blob, engine.object(expected_blob).unwrap().clone()),
+            ])
         );
     }
 }

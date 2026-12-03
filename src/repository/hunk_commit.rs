@@ -1,6 +1,6 @@
 //! Author only numbered text hunks from an immutable capture.
-use super::*;
-use crate::engine::Edit;
+use super::{source_inventory::verify_sources, source_merge::SourceRows, *};
+use crate::engine::{ObservationTree, ObservationView};
 
 const MAX_PICKS: usize = 1024;
 
@@ -56,10 +56,9 @@ impl Repository {
     pub fn review_captured_hunks(&self, capture: &str, path: &[Vec<u8>]) -> Result<String> {
         crate::codec::validate_path(path)?;
         let captured = self.captured_source(capture)?;
-        let (engine, base) = self.load_hunk_inputs(captured)?;
-        let (_, left, right) = hunk_inputs(&engine, base, captured.root, path)?;
+        let HunkInputs { left, right, .. } = self.load_hunk_inputs(captured, path)?;
         let review = crate::text::Review::default()
-            .compare_hunks(left, right)
+            .compare_hunks(&left, &right)
             .map_err(invalid)?;
         if review.is_empty() {
             return Err(invalid("capture contains no text hunks for that path"));
@@ -67,12 +66,30 @@ impl Repository {
         Ok(review)
     }
 
-    fn load_hunk_inputs(&self, captured: Selection) -> Result<(Engine, Id)> {
+    fn load_hunk_inputs(&self, captured: Selection, path: &[Vec<u8>]) -> Result<HunkInputs> {
         let parent = captured
             .revision
             .ok_or_else(|| invalid("hunk selection needs an existing authored file"))?;
         let base = self.revision(parent)?.root;
-        Ok((self.load_roots([base, captured.root])?, base))
+        let mut rows = SourceRows::new(self, None)?;
+        // Authenticate both complete sources, including discarded paths in
+        // the capture. Only the selected file's two bodies are kept.
+        let checked = verify_sources([base, captured.root], limits(), |id| rows.record(id))?;
+        let view = checked.into_observation(limits(), MAX_OBJECT_BYTES);
+        let before = view.read(base, path)?;
+        let after = view.read(captured.root, path)?;
+        let (left, right) = hunk_blobs(&before, &after)?;
+        let mut blob = |id| match rows.decoded(id)?.into_object() {
+            Object::Blob(bytes) => Ok(bytes),
+            _ => Err(invalid("hunk selection requires regular file payloads")),
+        };
+        Ok(HunkInputs {
+            view,
+            base,
+            before,
+            left: blob(left)?,
+            right: blob(right)?,
+        })
     }
 
     /// Author only the selected hunks in one regular file from a current
@@ -107,40 +124,32 @@ impl Repository {
                 "current selection does not match the capture receipt",
             ));
         }
-        let (mut engine, base) = self.load_hunk_inputs(captured)?;
-        let (before, left, right) = hunk_inputs(&engine, base, captured.root, &scope.path)?;
-        let bytes = crate::text::pick_hunks(left, right, &scope.numbers).map_err(invalid)?;
-        let Entry::File { executable, .. } = before else {
-            unreachable!("checked regular file")
-        };
-        let blob = engine.blob(bytes)?;
-        let root = engine.edit(
+        let HunkInputs {
+            view,
             base,
-            &[Edit {
-                path: scope.path.clone(),
-                expected: before,
-                value: Entry::File { blob, executable },
-            }],
-        )?;
+            before,
+            left,
+            right,
+        } = self.load_hunk_inputs(captured, &scope.path)?;
+        let bytes = crate::text::pick_hunks(&left, &right, &scope.numbers).map_err(invalid)?;
+        let (root, records) = view.replace_retained_file(base, &scope.path, before, bytes)?;
         if root == base {
             return Err(invalid("picked hunks do not change the authored source"));
         }
-        let objects = collect_closure([root], |id| encode_bounded(engine.object(id)?))?;
-        engine.verify(root, limits())?;
-        if objects.keys().any(|id| id.kind == crate::CONFLICT_KIND) {
-            return Err(invalid("unresolved conflicts in the proposed source"));
+        let mut objects = StagedObjects::default();
+        for (id, object) in records {
+            objects.stage_object(&self.connection, id, &object)?;
         }
-        let prepared = self.prepare_objects(objects)?;
-        self.publish(
+        self.publish_with(
             captured.generation,
             key,
-            prepared,
             Mutation::CommitHunks {
                 root,
                 scope,
                 author,
                 message,
             },
+            move |tx| objects.install(tx),
         )
     }
 
@@ -166,14 +175,15 @@ impl Repository {
     }
 }
 
-fn hunk_inputs<'a>(
-    engine: &'a Engine,
+struct HunkInputs {
+    view: ObservationView,
     base: Id,
-    capture: Id,
-    path: &[Vec<u8>],
-) -> Result<(Entry, &'a [u8], &'a [u8])> {
-    let before = engine.read(base, path)?;
-    let after = engine.read(capture, path)?;
+    before: Entry,
+    left: Vec<u8>,
+    right: Vec<u8>,
+}
+
+fn hunk_blobs(before: &Entry, after: &Entry) -> Result<(Id, Id)> {
     let (
         Entry::File {
             blob: left,
@@ -183,7 +193,7 @@ fn hunk_inputs<'a>(
             blob: right,
             executable: new_mode,
         },
-    ) = (&before, &after)
+    ) = (before, after)
     else {
         return Err(invalid(
             "hunk selection requires an existing regular file in both snapshots",
@@ -194,11 +204,7 @@ fn hunk_inputs<'a>(
             "hunk selection does not include executable-bit changes",
         ));
     }
-    let (Object::Blob(left), Object::Blob(right)) = (engine.object(*left)?, engine.object(*right)?)
-    else {
-        return Err(invalid("hunk selection requires regular file payloads"));
-    };
-    Ok((before, left, right))
+    Ok((*left, *right))
 }
 
 pub(super) fn insert_scope(

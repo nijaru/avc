@@ -365,6 +365,80 @@ fn switch_child() {
     std::process::exit(86);
 }
 
+#[cfg(feature = "experimental-large-blobs")]
+#[test]
+fn wide_workspace_move_resumes_at_the_witness_bound() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("wide");
+    let sibling = temp.path().join("sibling");
+    let main = "main".parse().unwrap();
+    let topic = "topic".parse().unwrap();
+    fs::create_dir(&project).unwrap();
+    let files = (0..MAX_FILES)
+        .map(|i| format!("file-{i:04}"))
+        .collect::<Vec<_>>();
+    for name in &files {
+        fs::write(project.join(name), b"base").unwrap();
+    }
+    let mut repo = Repository::init(&project).unwrap();
+    let good = repo
+        .commit_worktree(
+            &CaptureScope::recursive(&project, vec![vec![]]).unwrap(),
+            "Ada",
+            "first",
+            0,
+            "first",
+        )
+        .unwrap()
+        .after;
+    repo.change_branch(BranchAction::New, &main, good.generation, "main")
+        .unwrap();
+    let before = repo.status().unwrap();
+    Repository::add_worktree(&project, None, &sibling).unwrap();
+    let mut worker = Repository::open(&sibling).unwrap();
+    worker
+        .change_branch(BranchAction::New, &topic, 0, "topic")
+        .unwrap();
+    for name in &files {
+        fs::write(sibling.join(name), b"target").unwrap();
+    }
+    let target = worker
+        .commit_worktree(
+            &CaptureScope::tracked(&sibling).unwrap(),
+            "Ada",
+            "second",
+            1,
+            "second",
+        )
+        .unwrap()
+        .after;
+    worker
+        .change_branch(BranchAction::Detach, &topic, target.generation, "detach")
+        .unwrap();
+    let note = project.join("private-note");
+    fs::write(&note, b"untracked notes").unwrap();
+    let inode = note.metadata().unwrap().ino();
+    simulate_exit(&project, "exchanged");
+    assert_eq!(repo.status().unwrap(), before);
+    let (plan, _) = Plan::read(&repo.connection, KEY).unwrap();
+    assert_eq!(plan.files.len(), MAX_WITNESS_BYTES);
+    assert!(repo.selection_receipt(KEY).unwrap().is_none());
+    let receipt = Repository::resume_switch(&project).unwrap();
+    assert_eq!(receipt.before, before);
+    assert_eq!(receipt.after.revision, target.revision);
+    assert_eq!(
+        Repository::switch_branch(&project, &topic, KEY).unwrap(),
+        Some(receipt)
+    );
+    for name in files {
+        assert_eq!(fs::read(project.join(name)).unwrap(), b"target");
+    }
+    assert_eq!(note.metadata().unwrap().ino(), inode);
+    assert_eq!(fs::read(note).unwrap(), b"untracked notes");
+}
+
 #[test]
 fn process_death_before_and_after_exchange_and_after_commit_is_reconcilable() {
     for point in ["prepared", "exchanged", "installed-directory", "finished"] {

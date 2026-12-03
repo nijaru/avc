@@ -296,7 +296,7 @@ impl Repository {
         self.write_history_file(self.captured_source(key)?, path, Format::History)
     }
 
-    /// Explicit AVCHIS04 export for the schema-69 experiment. Legacy bundles
+    /// Explicit AVCHIS04 export for the large-blob experiment. Legacy bundles
     /// and network transfers cannot use this profile.
     pub fn export_large_blob_history_file(
         &self,
@@ -340,7 +340,7 @@ impl Repository {
         self.import_transfer(reader, request_key, Format::History)
     }
 
-    /// Explicitly import an AVCHIS04 bundle into a fresh schema-69 store.
+    /// Explicitly import an AVCHIS04 bundle into a fresh large-blob test store.
     /// Applies the same atomic admission and retry semantics as legacy history.
     pub fn import_large_blob_history(
         &mut self,

@@ -53,7 +53,7 @@ const APPLICATION_ID: i64 = 0x41564331;
 #[cfg(not(feature = "experimental-large-blobs"))]
 const SCHEMA_VERSION: i64 = 68;
 #[cfg(feature = "experimental-large-blobs")]
-const SCHEMA_VERSION: i64 = 69;
+const SCHEMA_VERSION: i64 = 70;
 const PRIMARY_WORKTREE: i64 = 1;
 
 mod backup;
@@ -780,7 +780,7 @@ impl Repository {
         let payload = engine.object(root)?.encode()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(&objects_schema())?;
-        tx.execute_batch(SCHEMA)?;
+        tx.execute_batch(&schema())?;
         tx.pragma_update(None, "application_id", APPLICATION_ID)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.execute("INSERT INTO repository VALUES (1, randomblob(16))", [])?;
@@ -1543,6 +1543,20 @@ fn objects_schema() -> String {
     )
 }
 
+fn schema() -> String {
+    // The journal uses one fixed-width witness per changed path. Derive its
+    // SQL constraint from the same bound as admission and plan re-reading.
+    SCHEMA
+        .replace(
+            "@switch_witness_bytes@",
+            &branch_switch::MAX_WITNESS_BYTES.to_string(),
+        )
+        .replace(
+            "@switch_witness_width@",
+            &branch_switch::FILE_WITNESS.to_string(),
+        )
+}
+
 const SCHEMA: &str = "
 CREATE TABLE repository (singleton INTEGER PRIMARY KEY CHECK(singleton = 1), instance BLOB NOT NULL CHECK(length(instance) = 16)) STRICT;
 CREATE TABLE worktrees (
@@ -1606,7 +1620,7 @@ CREATE TABLE branch_switches (
     before_root BLOB NOT NULL REFERENCES objects(id),
     preparation TEXT REFERENCES operations(request_key) CHECK(preparation IS NULL OR merge_parent IS NOT NULL OR change_revision IS NOT NULL OR shelf_source IS NOT NULL OR replay_scope IS NOT NULL),
     physical BLOB NOT NULL CHECK(length(physical) = 64),
-    files BLOB NOT NULL CHECK(length(files) <= 28672 AND length(files) % 56 = 0),
+    files BLOB NOT NULL CHECK(length(files) <= @switch_witness_bytes@ AND length(files) % @switch_witness_width@ = 0),
     checksum BLOB NOT NULL CHECK(length(checksum) = 32),
     state INTEGER NOT NULL CHECK(state IN (0, 1, 2)),
     upstream TEXT COLLATE BINARY,

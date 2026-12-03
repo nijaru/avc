@@ -8,8 +8,13 @@ use shelf::ShelfPlan;
 pub(super) use shelf::require_shelf_descendant;
 pub use shelf::{ShelfEntry, ShelfState};
 
-const FILE_WITNESS: usize = 56;
-const MAX_FILES: usize = 512;
+pub(super) const FILE_WITNESS: usize = 56;
+const MAX_FILES: usize = if cfg!(feature = "experimental-large-blobs") {
+    1024
+} else {
+    512
+};
+pub(super) const MAX_WITNESS_BYTES: usize = MAX_FILES * FILE_WITNESS;
 
 pub(super) fn require_no_pending(connection: &Connection, worktree: Option<i64>) -> Result<()> {
     let pending: bool = connection.query_row(
@@ -1323,7 +1328,7 @@ impl Plan {
             }
             _ => return Err(invalid("invalid workspace move kind")),
         };
-        if files.len() > MAX_FILES * FILE_WITNESS || files.len() % FILE_WITNESS != 0 {
+        if files.len() > MAX_WITNESS_BYTES || files.len() % FILE_WITNESS != 0 {
             return Err(invalid("invalid switch witness length"));
         }
         let generation =

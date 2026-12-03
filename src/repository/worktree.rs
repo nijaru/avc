@@ -482,19 +482,22 @@ fn install(
             revision
         }
     };
-    let (root, engine) = if let Some(update) = &mut update {
-        (update.root, update.load_source(repo)?)
-    } else {
-        let root = repo.revision(revision)?.root;
-        (root, repo.load_root(root)?)
-    };
     let staging = tempfile::Builder::new()
         .prefix(".avc-worktree-")
         .tempdir_in(parent)?;
     let stage_fd = File::open(staging.path())?;
-    let project = staging.path().join("project");
-    crate::materialize::restore_with_limits(&engine, root, &project, limits())
-        .map_err(Error::Materialize)?;
+    let name_in_stage = std::ffi::OsStr::new("project");
+    let root = if let Some(update) = &mut update {
+        let engine = update.load_source(repo)?;
+        crate::materialize::restore_at(&engine, update.root, &stage_fd, name_in_stage, limits())
+            .map_err(Error::Materialize)?;
+        update.root
+    } else {
+        let root = repo.revision(revision)?.root;
+        super::fresh_project::restore_retained_at(repo, root, &stage_fd, name_in_stage)?;
+        root
+    };
+    let project = staging.path().join(name_in_stage);
     check_administration_names(&project)?;
     let directory = identity(&fs::metadata(&project)?);
     let admin = project.join(".avc");

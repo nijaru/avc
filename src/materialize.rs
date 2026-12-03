@@ -12,6 +12,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug)]
 pub enum Error {
     Source(crate::Error),
+    SourceRead(Box<dyn std::error::Error + Send + Sync>),
     UnsupportedPlatform,
     UnsupportedName {
         name: Vec<u8>,
@@ -31,6 +32,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Source(error) => error.fmt(f),
+            Self::SourceRead(error) => error.fmt(f),
             Self::UnsupportedPlatform => {
                 f.write_str("fresh-directory restore requires Unix dirfd operations")
             }
@@ -48,6 +50,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Source(error) => Some(error),
+            Self::SourceRead(error) => Some(error.as_ref()),
             Self::Io { source, .. } => Some(source),
             _ => None,
         }
@@ -102,7 +105,7 @@ pub fn restore_with_limits(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use unix::restore_at;
+pub(crate) use unix::{RestoreSource, restore_at, restore_checked_at};
 
 #[cfg(unix)]
 mod unix {
@@ -130,10 +133,28 @@ mod unix {
     fn limit(reason: &'static str) -> Error {
         crate::Error::Limit(reason).into()
     }
-    fn blob(engine: &Engine, id: Id) -> Result<&[u8]> {
-        match engine.object(id)? {
-            Object::Blob(bytes) => Ok(bytes),
-            _ => Err(invalid("expected source blob")),
+    /// Metadata and leaf access to one already authenticated source. The
+    /// payload reader must address the same exact bytes as the metadata.
+    pub(crate) trait RestoreSource {
+        fn metadata(&self, id: Id) -> Result<&Object>;
+        fn blob_len(&self, id: Id) -> Result<usize>;
+        fn with_blob<T>(&self, id: Id, use_blob: impl FnOnce(&[u8]) -> Result<T>) -> Result<T>;
+    }
+
+    impl RestoreSource for Engine {
+        fn metadata(&self, id: Id) -> Result<&Object> {
+            Ok(self.object(id)?)
+        }
+
+        fn blob_len(&self, id: Id) -> Result<usize> {
+            self.with_blob(id, |bytes| Ok(bytes.len()))
+        }
+
+        fn with_blob<T>(&self, id: Id, use_blob: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
+            match self.object(id)? {
+                Object::Blob(bytes) => use_blob(bytes),
+                _ => Err(invalid("expected source blob")),
+            }
         }
     }
 
@@ -158,17 +179,17 @@ mod unix {
         Child(Id, Vec<u8>),
         Pop,
     }
-    struct Walk<'a> {
-        engine: &'a Engine,
+    struct Walk<'a, S> {
+        source: &'a S,
         stack: Vec<Cursor<'a>>,
         maps: usize,
         entries: usize,
         limits: Limits,
     }
-    impl<'a> Walk<'a> {
-        fn new(engine: &'a Engine, root: Id, limits: Limits) -> Result<Self> {
+    impl<'a, S: RestoreSource> Walk<'a, S> {
+        fn new(source: &'a S, root: Id, limits: Limits) -> Result<Self> {
             let mut walk = Self {
-                engine,
+                source,
                 stack: vec![Cursor::Leave],
                 maps: 0,
                 entries: 0,
@@ -182,7 +203,7 @@ mod unix {
                 return Err(limit("restore map visits"));
             }
             self.maps += 1;
-            let Object::Map(node) = self.engine.object(id)? else {
+            let Object::Map(node) = self.source.metadata(id)? else {
                 return Err(invalid("expected source directory map"));
             };
             if let Node::Branch { prefix: suffix, .. } = node {
@@ -275,14 +296,13 @@ mod unix {
         }
     }
 
-    fn preflight(engine: &Engine, root: Id, limits: Limits) -> Result<()> {
-        engine.verify(root, limits)?;
-        match engine.object(root)? {
+    fn preflight(source: &impl RestoreSource, root: Id, limits: Limits) -> Result<()> {
+        match source.metadata(root)? {
             Object::Conflict(_) => return Err(crate::Error::Conflict(root).into()),
             Object::Map(_) => {}
             _ => return Err(invalid("restore requires a source root, not a revision")),
         }
-        let mut walk = Walk::new(engine, root, limits)?;
+        let mut walk = Walk::new(source, root, limits)?;
         let mut bytes = 0usize;
         while let Some(event) = walk.next()? {
             // Darwin's native filesystems reject ill-formed UTF-8 basenames,
@@ -298,31 +318,33 @@ mod unix {
                 });
             }
             if let Event::Entry(_, Entry::File { blob: id, .. } | Entry::Symlink(id)) = event {
-                let payload = blob(engine, *id)?;
                 bytes = bytes
-                    .checked_add(payload.len())
+                    .checked_add(source.blob_len(*id)?)
                     .ok_or_else(|| limit("restore output bytes"))?;
                 if bytes > limits.bytes {
                     return Err(limit("restore output bytes"));
                 }
                 if matches!(event, Event::Entry(_, Entry::Symlink(_))) {
-                    let reason = if payload.is_empty() {
-                        Some("empty target")
-                    } else if payload.contains(&0) {
-                        Some("NUL in target")
-                    }
-                    // Kernel pathname-copy limits include the terminating NUL.
-                    // Other filesystem-specific create failures remain checked.
-                    else if cfg!(target_os = "macos") && payload.len() >= 1024
-                        || cfg!(target_os = "linux") && payload.len() >= 4096
-                    {
-                        Some("target exceeds platform pathname limit")
-                    } else {
-                        None
-                    };
-                    if let Some(reason) = reason {
-                        return Err(Error::UnsupportedSymlink { blob: *id, reason });
-                    }
+                    source.with_blob(*id, |payload| {
+                        let reason = if payload.is_empty() {
+                            Some("empty target")
+                        } else if payload.contains(&0) {
+                            Some("NUL in target")
+                        }
+                        // Kernel pathname-copy limits include the terminating NUL.
+                        // Other filesystem-specific create failures remain checked.
+                        else if cfg!(target_os = "macos") && payload.len() >= 1024
+                            || cfg!(target_os = "linux") && payload.len() >= 4096
+                        {
+                            Some("target exceeds platform pathname limit")
+                        } else {
+                            None
+                        };
+                        match reason {
+                            Some(reason) => Err(Error::UnsupportedSymlink { blob: *id, reason }),
+                            None => Ok(()),
+                        }
+                    })?;
                 }
             }
         }
@@ -403,6 +425,7 @@ mod unix {
         destination: &Path,
         limits: Limits,
     ) -> Result<()> {
+        engine.verify(root, limits)?;
         preflight(engine, root, limits)?;
         let (parent, name) = parent(destination)?;
         write_at(engine, root, &parent, name, limits)
@@ -412,25 +435,36 @@ mod unix {
     pub(crate) fn restore_at(
         engine: &Engine,
         root: Id,
-        parent: &OwnedFd,
+        parent: &impl AsFd,
         name: &OsStr,
         limits: Limits,
     ) -> Result<()> {
-        preflight(engine, root, limits)?;
-        write_at(engine, root, parent, name, limits)
+        engine.verify(root, limits)?;
+        restore_checked_at(engine, root, parent, name, limits)
+    }
+
+    pub(crate) fn restore_checked_at(
+        source: &impl RestoreSource,
+        root: Id,
+        parent: &impl AsFd,
+        name: &OsStr,
+        limits: Limits,
+    ) -> Result<()> {
+        preflight(source, root, limits)?;
+        write_at(source, root, parent, name, limits)
     }
 
     fn write_at(
-        engine: &Engine,
+        source: &impl RestoreSource,
         root: Id,
-        parent: &OwnedFd,
+        parent: &impl AsFd,
         name: &OsStr,
         limits: Limits,
     ) -> Result<()> {
         let root_fd = new_dir(parent, name)?;
         sync_dir(parent)?;
         let mut directories = vec![root_fd];
-        let mut walk = Walk::new(engine, root, limits)?;
+        let mut walk = Walk::new(source, root, limits)?;
         while let Some(event) = walk.next()? {
             match event {
                 Event::Leave => {
@@ -457,14 +491,18 @@ mod unix {
                             blob: id,
                             executable,
                         } => {
-                            write_file(parent, name, blob(engine, *id)?, *executable)?;
+                            source.with_blob(*id, |bytes| {
+                                write_file(parent, name, bytes, *executable)
+                            })?;
                             sync_dir(parent)?;
                         }
                         Entry::Symlink(id) => {
-                            syscall(
-                                "create exclusive symlink",
-                                fs::symlinkat(OsStr::from_bytes(blob(engine, *id)?), parent, name),
-                            )?;
+                            source.with_blob(*id, |bytes| {
+                                syscall(
+                                    "create exclusive symlink",
+                                    fs::symlinkat(OsStr::from_bytes(bytes), parent, name),
+                                )
+                            })?;
                             sync_dir(parent)?;
                         }
                         _ => {

@@ -100,6 +100,8 @@ After the first commit, run `avc --experimental worktree add ../task` on Linux o
 
 Run `status`, `diff`, `commit` and `history undo` in the new directory as usual. A linked directory has its own selection and operation journal; keys still cannot be reused across the shared store. Commits and named refs are available from either directory, but commits do not move the other directory's head or a `ref set` alias. New worktrees start detached.
 
+When opening a retained revision, AVC verifies the full source before creating the files, then reads each body from the same SQLite snapshot as needed. This does not raise the source or expanded-output limits. In five alternating warm release trials on an M3 Max, opening the same 240 MiB revision took 1.09 s median (1.06–1.13 s), down from 1.32 s (1.28–1.77 s); median peak RSS fell from 262 to 22 MiB. The original worktree's later edits stayed in place.
+
 Keep both directories at their original locations. An interrupted add may leave the complete worktree without a reply; inspect the destination instead of deleting or overwriting it. [Database backup](#back-up-the-local-repository) includes the shared database but not working files. A restored copy does not take over links to the original. Use [a fork](#resume-a-capture-in-an-independent-repository) for a project you need to move or keep independently.
 
 ### Name a local branch

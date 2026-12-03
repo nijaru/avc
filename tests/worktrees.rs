@@ -44,6 +44,66 @@ fn seed(primary: &Path) -> Repository {
 }
 
 #[test]
+fn worktree_add_authenticates_retained_blobs_before_registration() {
+    let temp = tempfile::tempdir().unwrap();
+    let primary = temp.path().join("main");
+    let destination = temp.path().join("task");
+    let repo = seed(&primary);
+    fs::write(primary.join("unselected"), b"only in the editor").unwrap();
+    let before = repo.status().unwrap();
+    let db = rusqlite::Connection::open(primary.join(".avc/store.sqlite")).unwrap();
+    let rows = || {
+        ["worktrees", "selection", "operations"].map(|table| {
+            db.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+        })
+    };
+    let authored = b"authored\n";
+    let blob = avc::Id::hash(avc::BLOB_KIND, authored)
+        .unwrap()
+        .to_bytes()
+        .unwrap();
+    let counts = rows();
+    let path = destination.to_str().unwrap();
+    let add = ["--experimental", "worktree", "add", path];
+    db.execute_batch("DROP TRIGGER objects_no_update").unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE objects SET payload=zeroblob(length) WHERE id=?1",
+            [blob.as_slice()]
+        )
+        .unwrap(),
+        1
+    );
+    refuse(&primary, &add, "object hash mismatch");
+    assert_eq!(rows(), counts);
+    assert_eq!(repo.status().unwrap(), before);
+    assert!(!destination.exists());
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    assert_eq!(
+        fs::read(primary.join("unselected")).unwrap(),
+        b"only in the editor"
+    );
+
+    assert_eq!(
+        db.execute(
+            "UPDATE objects SET payload=?2 WHERE id=?1",
+            rusqlite::params![blob.as_slice(), authored.as_slice()]
+        )
+        .unwrap(),
+        1
+    );
+    cli(&primary, &add);
+    assert_eq!(fs::read(destination.join("note")).unwrap(), authored);
+    assert!(!destination.join("unselected").exists());
+    let initial = Repository::open(&destination).unwrap().status().unwrap();
+    assert_eq!(initial.root, before.root);
+    assert_eq!(initial.revision, before.revision);
+}
+
+#[test]
 fn linked_directories_share_history_without_sharing_selection_or_receipts() {
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path().canonicalize().unwrap();

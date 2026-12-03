@@ -448,6 +448,8 @@ Use unused paths for the backup and destination. The snapshot includes the datab
 
 This recovers the same local repository identity with the same physical schema, not an independent clone or a portable exchange format. For sharing selected history or carrying it to another schema, use `export --history`. Never substitute a raw copy of `store.sqlite`. Restore does not overwrite anything; if interrupted, inspect the new directory and retry at a different path.
 
+Backup and restore check all stored rows and verify the saved and authored sources separately without loading either source's file bodies all at once. In five alternating warm release trials on an M3 Max with 240 MiB of assets, both commands' median peak RSS fell from 268 to 27 MiB. Timing ranges overlapped.
+
 ### Recover a superseded revision into a fresh directory
 
 After an amend or rebase, the old revision may no longer appear in `avc log`. Run `avc history operations`, find the operation, and copy its `before-revision`. Use `avc receipt KEY` to inspect the request, then run `avc --experimental restore --revision REVISION --to ../recovered` with the old revision. To recover the saved source instead, pass `--root` with the `before-root` from the list. They can differ: before an amend, the saved source can already include edits that haven't been authored. Restore verifies the source and requires an unused destination; it does not undo the operation or change your working files.

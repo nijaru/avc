@@ -87,11 +87,13 @@ impl Repository {
         branch_switch::require_no_pending(connection, None)?;
         check_object_storage(connection)?;
         let selected = self.status()?;
-        self.load_root(selected.root)?;
+        // Verification is the only consumer. Bound each complete source
+        // separately without retaining its file bodies in an Engine.
+        self.verify_graph([selected.root], limits(), |_| Ok(None))?;
         if let Some(head) = selected.revision {
             let head = self.revision(head)?;
             if head.root != selected.root {
-                self.load_root(head.root)?;
+                self.verify_graph([head.root], limits(), |_| Ok(None))?;
             }
         }
         Ok(selected)

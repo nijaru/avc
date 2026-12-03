@@ -1,4 +1,4 @@
-use avc::{Object, repository::Repository};
+use avc::{Entry, Node, Object, repository::Repository};
 use rusqlite::Connection;
 use std::{
     fs,
@@ -191,6 +191,90 @@ fn backup_copies_committed_wal_and_recovers_refs_receipts_and_identity_without_s
     );
     assert_eq!(fs::read(&artifact).unwrap(), before);
     assert_eq!(fresh.status().unwrap(), dirty);
+}
+
+#[test]
+fn backup_checks_the_distinct_authored_source_in_context() {
+    let scratch = tempfile::tempdir().unwrap();
+    let project = scratch.path().join("project");
+    fs::create_dir(&project).unwrap();
+    let mut repo = Repository::init(&project).unwrap();
+    let selected = repo
+        .commit("Author", "Empty revision", 0, "head")
+        .unwrap()
+        .after;
+    let mut head = repo.revision(selected.revision.unwrap()).unwrap();
+    drop(repo);
+
+    let backup = |output: &Path| {
+        cli(
+            &project,
+            &["backup", "create", "--output", output.to_str().unwrap()],
+        )
+    };
+    let artifact = scratch.path().join("backup");
+    ok(backup(&artifact));
+    // An odd nibble suffix can be valid in a radix child, not as a
+    // complete name in the authored root. All object rows and owning edges
+    // will still pass the physical audit. The selected source stays valid.
+    let blob = Object::Blob(b"present file".to_vec());
+    let root = Object::Map(Node::Leaf(vec![(
+        vec![1],
+        Entry::File {
+            blob: blob.id().unwrap(),
+            executable: false,
+        },
+    )]));
+    head.root = root.id().unwrap();
+    let head = Object::Revision(head);
+    let damage_context = |conn: Connection| {
+        for object in [&blob, &root, &head] {
+            let id = object.id().unwrap().to_bytes().unwrap();
+            let payload = object.encode().unwrap();
+            conn.execute(
+                "INSERT INTO objects (id, length, payload) VALUES (?1, ?2, ?3)",
+                rusqlite::params![
+                    id.as_slice(),
+                    i64::try_from(payload.len()).unwrap(),
+                    payload
+                ],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "UPDATE selection SET revision = ?1 WHERE worktree = 1",
+            [head.id().unwrap().to_bytes().unwrap().as_slice()],
+        )
+        .unwrap();
+    };
+    damage_context(db(&project));
+    ok(cli(&project, &["verify", "--storage"]));
+    ok(cli(
+        &project,
+        &["verify", "--root", &selected.root.to_string()],
+    ));
+    let refused_output = scratch.path().join("refused");
+    refused(backup(&refused_output), "invalid complete nibble key");
+    assert!(!refused_output.exists());
+
+    damage_context(Connection::open(&artifact).unwrap());
+    let restored = scratch.path().join("restored");
+    refused(
+        cli(
+            &project,
+            &[
+                "--experimental",
+                "backup",
+                "restore",
+                "--input",
+                artifact.to_str().unwrap(),
+                "--to",
+                restored.to_str().unwrap(),
+            ],
+        ),
+        "invalid complete nibble key",
+    );
+    assert!(!restored.exists());
 }
 
 #[test]

@@ -137,10 +137,10 @@ fn retained_delta_keeps_only_affected_metadata_and_reads_exact_blobs() {
     repo.commit_source(&engine, after, saved.generation, "right")
         .unwrap();
     for (from, to) in [(before, after), (after, before)] {
-        let (affected, changes) = delta::retained_delta(&repo, from, to).unwrap();
+        let (affected, changes) = delta::checked_delta(&repo, [from, to], None).unwrap();
         assert_eq!(changes, engine.diff(from, to).unwrap());
         assert_eq!(changes.len(), 1);
-        let MoveData::Retained(rows) = &affected else {
+        let MoveData::Checked(rows) = &affected else {
             panic!("retained move buffered payloads");
         };
         assert_eq!(rows.len(), 3);
@@ -161,6 +161,54 @@ fn retained_delta_keeps_only_affected_metadata_and_reads_exact_blobs() {
             .unwrap();
         }
     }
+}
+
+#[test]
+fn checked_move_can_stage_a_generated_blob_but_apply_requires_sqlite_custody() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut repo = Repository::init(temp.path()).unwrap();
+    let before = repo.status().unwrap().root;
+    let mut engine = Engine::new();
+    let bytes = b"merged from two edits\n";
+    let blob = engine.blob(bytes.to_vec()).unwrap();
+    let directory = engine
+        .directory(vec![(
+            b"file".to_vec(),
+            Entry::File {
+                blob,
+                executable: false,
+            },
+        )])
+        .unwrap();
+    let mut staged = StagedObjects::default();
+    for id in [blob, directory] {
+        staged
+            .stage_object(&repo.connection, id, engine.object(id).unwrap())
+            .unwrap();
+    }
+    let (data, changes) = delta::checked_delta(&repo, [before, directory], Some(&staged)).unwrap();
+    assert_eq!(changes.len(), 1);
+    data.preparation_view(&repo.connection, Some(&staged))
+        .with_blob(blob, |raw| {
+            assert_eq!(raw, bytes);
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        data.view(&repo.connection)
+            .with_blob(blob, |_| Ok(()))
+            .is_err()
+    );
+    let tx = repo.connection.transaction().unwrap();
+    staged.install(&tx).unwrap();
+    tx.commit().unwrap();
+    drop(staged);
+    data.view(&repo.connection)
+        .with_blob(blob, |raw| {
+            assert_eq!(raw, bytes);
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]
@@ -1900,7 +1948,7 @@ fn applying_a_shelf_at_its_exact_base_materializes_only_the_move() {
     let from = ctx.repo.status().unwrap();
     let prepared = shelf::prepare_shelf(&mut ctx, KEY, shelf::Request::Apply(DRAFT)).unwrap();
     assert_eq!(prepared.changes.len(), 1);
-    let MoveData::Retained(rows) = &prepared.data else {
+    let MoveData::Checked(rows) = &prepared.data else {
         panic!("exact-base move buffered payloads");
     };
     assert_eq!(rows.len(), 2);

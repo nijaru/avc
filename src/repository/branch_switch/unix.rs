@@ -1733,7 +1733,7 @@ enum Admission {
 enum MoveSource {
     Captured(Engine),
     Affected(Engine, Vec<Difference>),
-    Retained,
+    CheckedRows,
 }
 
 enum Install {
@@ -1744,6 +1744,13 @@ enum Install {
 }
 
 impl Install {
+    fn staged(&self) -> Option<&StagedObjects> {
+        match self {
+            Self::Replay(objects, _) => Some(objects),
+            _ => None,
+        }
+    }
+
     fn install(self, tx: &Connection) -> Result<()> {
         match self {
             Self::None => Ok(()),
@@ -1834,7 +1841,7 @@ fn prepare_move(
     }
     let (source, history, replay, replay_git_base, shelf, install) = match admission {
         Admission::GitMerge { parent, records } => (
-            MoveSource::Retained,
+            MoveSource::CheckedRows,
             Some(MoveHistory::Merge(parent)),
             None,
             None,
@@ -1857,7 +1864,7 @@ fn prepare_move(
         // The final source is the already checked, retained observation;
         // only continuation history and its provenance may need installation.
         Admission::Git(continuation) => (
-            MoveSource::Retained,
+            MoveSource::CheckedRows,
             None,
             None,
             None,
@@ -1865,36 +1872,35 @@ fn prepare_move(
             Install::Git(continuation),
         ),
         Admission::GitRebase(git_update::PreparedReplayHere {
-            mut replay,
+            replay,
             origins,
             git_base,
-        }) => {
-            let (engine, changes) =
-                delta::staged_delta(&ctx.repo, [live_basis, to.root], Some(&mut replay.objects))?;
-            (
-                MoveSource::Affected(engine, changes),
-                None,
-                Some(replay.scope),
-                git_base,
-                None,
-                Install::Replay(replay.objects, origins),
-            )
-        }
-        Admission::NativeReplay(mut replay) => {
-            let (engine, changes) =
-                delta::staged_delta(&ctx.repo, [live_basis, to.root], Some(&mut replay.objects))?;
-            (
-                MoveSource::Affected(engine, changes),
-                None,
-                Some(replay.scope),
-                None,
-                None,
-                Install::Replay(replay.objects, None),
-            )
-        }
-        Admission::Retained => (MoveSource::Retained, None, None, None, None, Install::None),
+        }) => (
+            MoveSource::CheckedRows,
+            None,
+            Some(replay.scope),
+            git_base,
+            None,
+            Install::Replay(replay.objects, origins),
+        ),
+        Admission::NativeReplay(replay) => (
+            MoveSource::CheckedRows,
+            None,
+            Some(replay.scope),
+            None,
+            None,
+            Install::Replay(replay.objects, None),
+        ),
+        Admission::Retained => (
+            MoveSource::CheckedRows,
+            None,
+            None,
+            None,
+            None,
+            Install::None,
+        ),
         Admission::RetainedShelfApply { source, root } => (
-            MoveSource::Retained,
+            MoveSource::CheckedRows,
             None,
             None,
             None,
@@ -1955,9 +1961,11 @@ fn prepare_move(
             (MoveData::Owned(engine), changes)
         }
         MoveSource::Affected(engine, changes) => (MoveData::Owned(engine), changes),
-        MoveSource::Retained => delta::retained_delta(&ctx.repo, before_root, after_root)?,
+        MoveSource::CheckedRows => {
+            delta::checked_delta(&ctx.repo, [before_root, after_root], install.staged())?
+        }
     };
-    let source = data.view(&ctx.repo.connection);
+    let source = data.preparation_view(&ctx.repo.connection, install.staged());
     // Verify every affected path before creating the lease or doing any live
     // effects. The later post-rename checks remain essential, not redundant.
     let mut files = Vec::with_capacity(changes.len());
@@ -2049,6 +2057,7 @@ fn prepare_move(
         files: files.iter().flat_map(Witness::encode).collect(),
     };
     ctx.guard(&ctx.repo.connection)?;
+    // Install scratch with the lease. Apply and resume read only retained rows.
     plan.acquire(&mut ctx.repo, |tx| install.install(tx))?;
     Ok(Prepared {
         plan,
@@ -2072,7 +2081,7 @@ fn checked_delta(
     plan: &Plan,
 ) -> Result<(MoveData, Vec<Difference>, Vec<Witness>)> {
     let [before, after] = plan.live_roots();
-    let (data, changes) = delta::retained_delta(repo, before, after)?;
+    let (data, changes) = delta::checked_delta(repo, [before, after], None)?;
     let files = plan
         .files
         .as_chunks::<FILE_WITNESS>()

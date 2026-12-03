@@ -68,7 +68,7 @@ fn with_snapshot_source(
     Ok(())
 }
 
-fn overlay_record(
+pub(super) fn overlay_record(
     tx: &Transaction<'_>,
     row: &mut rusqlite::Statement<'_>,
     staged: &StagedObjects,

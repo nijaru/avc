@@ -4,26 +4,36 @@ use crate::engine::{CheckedSources, DecodedObject, GraphRecord, diff_verified_ma
 use crate::engine::{MergeBudget, merge_graph_records};
 #[cfg(test)]
 use crate::repository::source_inventory::source_inventory;
-use crate::repository::source_inventory::verify_sources;
 use crate::repository::source_merge::SourceRows;
 pub(super) use crate::repository::source_merge::{ComposedSource, compose_source};
+use crate::repository::{retained_materialize::overlay_record, source_inventory::verify_sources};
 use std::borrow::Borrow;
 
 pub(super) enum MoveData {
     Owned(Engine),
-    Retained(BTreeMap<Id, GraphRecord<Object>>),
+    Checked(BTreeMap<Id, GraphRecord<Object>>),
 }
 
 pub(super) struct MoveView<'a> {
     data: &'a MoveData,
     connection: &'a Connection,
+    staged: Option<&'a StagedObjects>,
 }
 
 impl MoveData {
     pub(super) fn view<'a>(&'a self, connection: &'a Connection) -> MoveView<'a> {
+        self.preparation_view(connection, None)
+    }
+
+    pub(super) fn preparation_view<'a>(
+        &'a self,
+        connection: &'a Connection,
+        staged: Option<&'a StagedObjects>,
+    ) -> MoveView<'a> {
         MoveView {
             data: self,
             connection,
+            staged,
         }
     }
 }
@@ -32,7 +42,7 @@ impl RestoreSource for MoveView<'_> {
     fn metadata(&self, id: Id) -> crate::materialize::Result<&Object> {
         match self.data {
             MoveData::Owned(engine) => engine.metadata(id),
-            MoveData::Retained(rows) => rows
+            MoveData::Checked(rows) => rows
                 .get(&id)
                 .and_then(GraphRecord::object)
                 .ok_or_else(|| crate::Error::NeedObjects(id).into()),
@@ -42,7 +52,7 @@ impl RestoreSource for MoveView<'_> {
     fn blob_len(&self, id: Id) -> crate::materialize::Result<usize> {
         match self.data {
             MoveData::Owned(engine) => engine.blob_len(id),
-            MoveData::Retained(rows) if id.kind == crate::BLOB_KIND => rows
+            MoveData::Checked(rows) if id.kind == crate::BLOB_KIND => rows
                 .get(&id)
                 .map(GraphRecord::encoded_len)
                 .ok_or_else(|| crate::Error::NeedObjects(id).into()),
@@ -66,32 +76,54 @@ impl RestoreSource for MoveView<'_> {
             let mut row = self
                 .connection
                 .prepare_cached("SELECT length, payload FROM objects WHERE id = ?1")?;
-            query_payload(&mut row, id, |raw| {
+            let staged = self
+                .staged
+                .map(|objects| objects.read_shared(id))
+                .transpose()?
+                .flatten();
+            let mut use_blob = Some(use_blob);
+            let mut supply = |raw: &[u8]| {
                 if raw.len() != len {
                     return Err(invalid("unexpected length in verified move source"));
                 }
+                Ok(use_blob.take().expect("one payload per object")(raw))
+            };
+            if let Some(result) = query_payload(&mut row, id, |raw| {
                 GraphRecord::<Object>::blob(id, raw)?;
-                Ok(use_blob(raw))
-            })?
-            .ok_or(Error::MissingObject(id))
+                if staged.as_deref().is_some_and(|candidate| raw != candidate) {
+                    return Err(invalid("object collision"));
+                }
+                supply(raw)
+            })? {
+                return Ok(result);
+            }
+            supply(staged.as_deref().ok_or(Error::MissingObject(id))?)
         };
         read().map_err(|err| crate::materialize::Error::SourceRead(Box::new(err)))?
     }
 }
 
-/// Verify both complete retained roots before trusting equal IDs; keep only
-/// affected metadata and authenticated blob lengths for the filesystem move.
-pub(super) fn retained_delta(
+/// Verify both complete roots before trusting equal IDs; keep only affected
+/// metadata and authenticated blob lengths for the filesystem move.
+pub(super) fn checked_delta(
     repo: &Repository,
-    before: Id,
-    after: Id,
+    [before, after]: [Id; 2],
+    staged: Option<&StagedObjects>,
 ) -> Result<(MoveData, Vec<Difference>)> {
-    let mut rows = SourceRows::new(repo, None)?;
-    let checked = verify_sources([before, after], limits(), |id| rows.record(id))?;
+    repo.ensure_idle()?;
+    let tx = repo.connection.unchecked_transaction()?;
+    let checked = {
+        let mut row = tx.prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
+        verify_sources([before, after], limits(), |id| match staged {
+            Some(staged) => overlay_record(&tx, &mut row, staged, id),
+            None => read_graph_record(&mut row, id),
+        })?
+    };
+    tx.commit()?;
     let mut changes = diff_inventory(before, after, checked.records())?;
     let mut inventory = checked.into_records();
-    // Only retained moves can spend the two root budgets without buffering
-    // the affected blob union. The default profile keeps its shared cap.
+    // The checked inventory does not buffer the affected blob union.
+    // The default profile keeps its shared cap.
     let affected_limit = if cfg!(feature = "experimental-large-blobs") {
         2 * MAX_CLOSURE_BYTES
     } else {
@@ -109,21 +141,9 @@ pub(super) fn retained_delta(
             Ok((length, refs))
         },
     )?;
-    let data = MoveData::Retained(affected);
+    let data = MoveData::Checked(affected);
     check_changes(&data.view(&repo.connection), &mut changes)?;
     Ok((data, changes))
-}
-
-pub(super) fn staged_delta(
-    repo: &Repository,
-    roots: [Id; 2],
-    staged: Option<&mut StagedObjects>,
-) -> Result<(Engine, Vec<Difference>)> {
-    let mut rows = SourceRows::new(repo, staged)?;
-    let changes = verified_diff(roots, |id| rows.record(id))?;
-    // Recheck even these bytes when reloading. A metadata proof is not a
-    // substitute for authenticating data handed to workspace materialization.
-    materialize(changes, |id| rows.decoded(id))
 }
 
 pub(super) struct CheckedMove {
@@ -666,7 +686,7 @@ mod tests {
         .unwrap();
         assert!(admitted.records().keys().eq(rows.keys()));
         let (captured, save) = captured_delta(engine, after, before).unwrap();
-        let (retained, resumed) = retained_delta(&repo, after, before).unwrap();
+        let (retained, resumed) = checked_delta(&repo, [after, before], None).unwrap();
         assert_eq!(save, resumed);
         assert_eq!(captured.object_count(), 2);
         let view = retained.view(&repo.connection);

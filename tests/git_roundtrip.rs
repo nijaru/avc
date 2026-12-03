@@ -2993,6 +2993,68 @@ fn git_update_moves_the_branch_only_after_a_verified_worktree_is_visible() {
         .unwrap()
         .unwrap();
     let upstream_objects = objects(&f.git);
+    let db = rusqlite::Connection::open(native.join(".avc/store.sqlite")).unwrap();
+
+    // Both saved anchors must verify, including the old source that won't be
+    // materialized. Refusal must precede registration and branch handoff.
+    let incoming_root = repo.revision(pin.tip.revision).unwrap().root;
+    assert_ne!(original.root, incoming_root);
+    let worktrees = || {
+        db.query_row("SELECT count(*) FROM worktrees", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    let before_count = worktrees();
+    let immutable: String = db
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE name = 'objects_no_update'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    db.execute_batch("DROP TRIGGER objects_no_update").unwrap();
+    for (id, key) in [
+        (original.root, "damaged-basis"),
+        (incoming_root, "damaged-target"),
+    ] {
+        let id = id.to_bytes().unwrap();
+        let payload: Vec<u8> = db
+            .query_row(
+                "SELECT payload FROM objects WHERE id = ?1",
+                [id.as_slice()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE objects SET payload = zeroblob(length) WHERE id = ?1",
+                [id.as_slice()]
+            )
+            .unwrap(),
+            1
+        );
+        rejects(update(&destination, key), "hash mismatch");
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 0);
+        assert_eq!(worktrees(), before_count);
+        assert_eq!(repo.status().unwrap(), original);
+        assert_eq!(repo.branch_context().unwrap().1.unwrap().as_str(), "main");
+        assert_eq!(
+            fs::read(native.join("README")).unwrap(),
+            b"local unsaved bytes"
+        );
+        assert!(repo.receipt(key).unwrap().is_none());
+        assert_eq!(
+            db.execute(
+                "UPDATE objects SET payload = ?1 WHERE id = ?2",
+                rusqlite::params![payload, id.as_slice()]
+            )
+            .unwrap(),
+            1
+        );
+    }
+
+    db.execute_batch(&immutable).unwrap();
 
     fs::create_dir(&destination).unwrap();
     fs::write(destination.join("sentinel"), b"keep").unwrap();
@@ -3002,7 +3064,6 @@ fn git_update_moves_the_branch_only_after_a_verified_worktree_is_visible() {
 
     // Deny the last write after both generation steps and the branch transfer.
     // The transaction must leave the already-published worktree detached.
-    let db = rusqlite::Connection::open(native.join(".avc/store.sqlite")).unwrap();
     db.execute_batch("CREATE TRIGGER test_interrupt_update BEFORE INSERT ON git_branch_updates BEGIN SELECT RAISE(ABORT, 'deny update receipt'); END").unwrap();
     rejects(update(&stranded, "abort"), "deny update receipt");
     assert_eq!(repo.status().unwrap(), original);

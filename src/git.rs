@@ -1258,6 +1258,14 @@ impl GitPlan {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn source_projection() -> Self {
+        Self {
+            planned: PlannedObjects::source_projection(),
+            ..Self::default()
+        }
+    }
+
     fn source_tree<O: Borrow<Object>>(
         &mut self,
         load: &mut impl FnMut(Id) -> Result<O>,

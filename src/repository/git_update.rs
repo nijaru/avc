@@ -484,8 +484,18 @@ impl<'a> PreparedUpdate<'a> {
         })
     }
 
-    pub(super) fn load_source(&mut self, repo: &Repository) -> Result<Engine> {
-        repo.load_roots_with([self.root], |id| self.objects.read(id))
+    pub(super) fn restore_source_at(
+        &mut self,
+        repo: &Repository,
+        parent: &File,
+        name: &std::ffi::OsStr,
+    ) -> Result<()> {
+        if self.objects.ids().next().is_none() {
+            return retained_materialize::restore_retained_at(repo, self.root, parent, name);
+        }
+        let engine = repo.load_roots_with([self.root], |id| self.objects.read(id))?;
+        crate::materialize::restore_at(&engine, self.root, parent, name, limits())
+            .map_err(Error::Materialize)
     }
 
     pub(super) fn install_objects(&mut self, tx: &Connection) -> Result<()> {
@@ -1182,10 +1192,35 @@ fn prepare_snapshot_advance(
                 "Git origin does not match the retained import anchor",
             ));
         }
-        crate::git::GitPlan::new().original(&repo.load_root(root)?, root, &commit)?;
+        verify_anchor_source(repo, root, &commit)?;
     }
     source.verify_advance(&observed.upstream, old.commit, new.commit)?;
     Ok((revision, target))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn verify_anchor_source(repo: &Repository, root: Id, commit: &crate::git::GitCommit) -> Result<()> {
+    use crate::engine::{DecodedObject, verify_graph_records};
+
+    repo.ensure_idle()?;
+    let tx = repo.connection.unchecked_transaction()?;
+    {
+        let mut row = tx.prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
+        verify_graph_records([root], limits(), MAX_OBJECT_BYTES, |id| {
+            read_graph_record(&mut row, id)
+        })?;
+        // The same snapshot supplies authenticated objects to the bounded,
+        // non-installable Git proof. It's safe to discard each blob after hashing.
+        let mut load = |id| {
+            query_payload(&mut row, id, |raw| {
+                Ok(DecodedObject::decode(id, raw)?.into_object())
+            })?
+            .ok_or(Error::MissingObject(id))
+        };
+        crate::git::GitPlan::source_projection().plan_original_loaded(&mut load, root, commit)?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

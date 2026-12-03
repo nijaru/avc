@@ -488,9 +488,7 @@ fn install(
     let stage_fd = File::open(staging.path())?;
     let name_in_stage = std::ffi::OsStr::new("project");
     let root = if let Some(update) = &mut update {
-        let engine = update.load_source(repo)?;
-        crate::materialize::restore_at(&engine, update.root, &stage_fd, name_in_stage, limits())
-            .map_err(Error::Materialize)?;
+        update.restore_source_at(repo, &stage_fd, name_in_stage)?;
         update.root
     } else {
         let root = repo.revision(revision)?.root;

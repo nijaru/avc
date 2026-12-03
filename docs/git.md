@@ -170,6 +170,8 @@ Add `--to ../project-updated` to move the branch you’re working on to an unuse
 
 AVC first publishes a complete detached worktree at the unused destination. Then it moves the branch there in one database transaction if both selections, attachment, and upstream observation are still current. The old worktree stays at its previous revision, detached, with all live files unchanged. Keep the primary directory: the new worktree shares its store. Older Git history stays foreign, and nothing is sent to the remote.
 
+For a snapshot fast-forward, AVC checks both sources against their original Git trees without retaining all file bodies, then writes the new files from the retained source. In a local bare SHA-1 fixture with a 240 MiB base and a 244 MiB target, the release command's peak RSS fell from about 516 to 48 MiB on an M3 Max. This measurement does not cover updates that import continuations or replay commits.
+
 If the command is interrupted, check `status` in both directories. The printed request key can be used with `avc receipt KEY` from the original worktree, or rerun the same `git update --upstream NAME --to PATH` with `--request-key KEY` from there. Use the same mode and, for `--merge`, the same author and message. The retry uses the original absolute destination argument, not a new path lookup, and does not contact Git. If a directory was published but the branch did not move, it remains detached; leave it in place or use a different unused destination for the next attempt. AVC will not replace it.
 
 ### Design gate: continue shared history

@@ -55,8 +55,24 @@ impl PlannedObjects {
     #[cfg(any(target_os = "linux", target_os = "macos", test))]
     pub(super) fn history_projection() -> Self {
         Self {
+            history: true,
+            ..Self::source_projection()
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
+    pub(super) fn source_projection() -> Self {
+        Self {
             proof_blobs: Some(BTreeMap::new()),
-            ..Self::history()
+            ..Self::default()
+        }
+    }
+
+    fn byte_limit(&self) -> usize {
+        if self.history {
+            usize::MAX
+        } else {
+            MAX_CLOSURE_BYTES
         }
     }
 
@@ -65,6 +81,7 @@ impl PlannedObjects {
             return self.add(kind, raw);
         }
         let oid = hash_object(kind, raw)?;
+        let limit = self.byte_limit();
         let blobs = self.proof_blobs.as_mut().expect("projection-only source");
         if self.objects.contains_key(&oid) {
             return Err(invalid("Git hash collision"));
@@ -76,7 +93,7 @@ impl PlannedObjects {
                 return Err(invalid("Git hash collision"));
             }
         } else {
-            self.budget.add_with_limit(raw.len(), usize::MAX)?;
+            self.budget.add_with_limit(raw.len(), limit)?;
             blobs.insert(oid, id);
         }
         Ok(oid)
@@ -98,11 +115,7 @@ impl PlannedObjects {
             }
             return Ok(oid);
         }
-        let limit = if self.history {
-            usize::MAX
-        } else {
-            MAX_CLOSURE_BYTES
-        };
+        let limit = self.byte_limit();
         self.budget.add_with_limit(raw.len(), limit)?;
         let payload = if !self.history || self.budget.bytes <= INLINE_BYTES {
             Payload::Inline(raw.to_vec())
@@ -286,6 +299,26 @@ mod tests {
                 .to_string()
                 .contains("Git hash collision")
         );
+        assert!(proof.require_payloads().is_err());
+    }
+
+    #[test]
+    fn source_projection_charges_blob_facts_and_metadata_against_the_same_cap() {
+        let mut proof = PlannedObjects::source_projection();
+        proof.budget.bytes = MAX_CLOSURE_BYTES - 1;
+        let blob = b"x";
+        let id = crate::Id::hash(crate::BLOB_KIND, blob).unwrap();
+        let oid = proof.add_source(id, Kind::Blob, blob).unwrap();
+        assert_eq!(proof.add_source(id, Kind::Blob, blob).unwrap(), oid);
+        assert!(matches!(
+            proof.add(Kind::Commit, b"y"),
+            Err(crate::repository::Error::Limit("Git/native closure"))
+        ));
+        let other = crate::Id::hash(crate::BLOB_KIND, b"z").unwrap();
+        assert!(matches!(
+            proof.add_source(other, Kind::Blob, b"z"),
+            Err(crate::repository::Error::Limit("Git/native closure"))
+        ));
         assert!(proof.require_payloads().is_err());
     }
 

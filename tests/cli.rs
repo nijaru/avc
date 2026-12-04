@@ -211,7 +211,7 @@ fn cli_discovers_nearest_project_and_scopes_paths_from_subdirectories() {
 
     // Initialization is local, and its new project now shadows the parent.
     ok(&nested, &["--experimental", "init"]);
-    assert!(ok(&nested, &["status"]).contains("Revision: unborn"));
+    assert!(ok(&nested, &["status"]).starts_with("No commits yet.\n"));
     assert_eq!(repo.status().unwrap(), authored);
     assert_eq!(
         fs::read_to_string(nested.join("note")).unwrap(),
@@ -388,7 +388,7 @@ fn cli_source_edit_reopen_export_and_independent_restore() {
         .success()
     );
     let status = success(project.path(), &["status", "--no-worktree"]);
-    assert!(String::from_utf8_lossy(&status.stdout).contains("not scanned"));
+    assert!(String::from_utf8_lossy(&status.stdout).contains("Disk not checked"));
     success(project.path(), &["verify"]);
     success(project.path(), &["receipt", "first"]);
     let diff = success(

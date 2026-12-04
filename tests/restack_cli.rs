@@ -196,7 +196,10 @@ fn git_free_restack_resolves_each_step_and_can_cancel_the_last_checkpoint() {
         let next = proceed(&first, &second);
         assert!(next.contains("rewritten=1") && next.contains(&b.to_string()));
         assert!(ok(&["status"]).contains(&format!("restack --here --continue {second}")));
-        assert!(ok(&["diff"]).is_empty());
+        assert_eq!(
+            ok(&["diff"]),
+            "Pre-operation source -> disk (tracked paths only)\nNo differences in the comparison.\n",
+        );
         assert_eq!(repo.status().unwrap().revision, original.revision);
         assert_eq!(fs::read(path.join("a")).unwrap(), b"local a");
         resolve("b", b"resolved b");

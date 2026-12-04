@@ -233,7 +233,7 @@ fn revert_accepts_second_parent_ancestry_and_publishes_a_new_commit_without_git(
     assert_eq!(ok(&editor, &finish), applied);
     let (success, text) = run_revert(tip, applied_key, "resolve inverse");
     assert!(!success && text.contains("request key"), "{text}");
-    assert!(!ok(&editor, &["status"]).contains("is prepared"));
+    assert!(!ok(&editor, &["status"]).contains("Revert prepared"));
     let after = repo.status().unwrap();
     assert_eq!(
         repo.revision(after.revision.unwrap()).unwrap().parents,

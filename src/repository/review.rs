@@ -1,4 +1,5 @@
 //! Source review authenticates both roots before rendering file changes.
+use super::capture::LiveBasis;
 use super::observed_payloads::ObservedPayloads;
 use super::*;
 use crate::engine::{CheckedSources, Difference, GraphRecord, ObservationView};
@@ -103,6 +104,7 @@ impl RetainedReview {
 /// bytes from the original guarded observation, never rereads live files.
 pub struct ScopedLiveReview {
     repo: Repository,
+    basis: LiveBasis,
     view: ObservationView,
     bodies: ObservedPayloads,
 }
@@ -130,12 +132,25 @@ impl ScopedLiveReview {
             observed,
             view,
             owning,
-        } = repo.observe_changed_payloads(basis, scope, |directory, id, bytes| {
+        } = repo.observe_changed_payloads(basis.root(), scope, |directory, id, bytes| {
             bodies.record(directory, id, bytes)
         })?;
         bodies.retain_owning(&owning);
-        let changes = view.diff_at(basis, observed.root, path)?;
-        Ok((Self { repo, view, bodies }, changes))
+        let changes = view.diff_at(basis.root(), observed.root, path)?;
+        Ok((
+            Self {
+                repo,
+                basis,
+                view,
+                bodies,
+            },
+            changes,
+        ))
+    }
+
+    /// During preparation, compare with the pre-operation source, not the draft.
+    pub fn compares_preparation_base(&self) -> bool {
+        matches!(self.basis, LiveBasis::BeforePreparation(_))
     }
 
     pub fn list_directory_with_limit(

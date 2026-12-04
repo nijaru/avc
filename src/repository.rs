@@ -181,6 +181,7 @@ pub enum Error {
     },
     RequestKeyReuse(String),
     NotEmpty,
+    SavedChangesPending,
     RecoveryRequired,
     SwitchPending,
     RestorePending,
@@ -203,7 +204,8 @@ impl fmt::Display for Error {
                 "created worktree at {path:?}, but branch attachment was not acknowledged: {error}; inspect that worktree with status"
             ),
             Self::Invalid(s) => write!(f, "invalid repository data: {s}"),
-            Self::SwitchPending => f.write_str("branch switch pending; use avc --experimental branch resume or branch abort in that worktree"),
+            Self::SavedChangesPending => f.write_str("saved changes are pending"),
+            Self::SwitchPending => f.write_str("workspace changes are incomplete; run `avc recover workspace` in that worktree before resuming or stopping"),
             Self::RestorePending => f.write_str("file restore pending; use avc --experimental restore --resume or restore --abort in that worktree"),
             Self::Limit(s) => write!(f, "repository resource limit: {s}"),
             Self::Stale { expected, actual } => {

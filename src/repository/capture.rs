@@ -229,6 +229,20 @@ impl StatusReport {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum LiveBasis {
+    Saved(Id),
+    BeforePreparation(Id),
+}
+
+impl LiveBasis {
+    pub(super) fn root(self) -> Id {
+        match self {
+            Self::Saved(root) | Self::BeforePreparation(root) => root,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct LiveStatus {
     pub differences: Vec<Difference>,
@@ -347,9 +361,7 @@ pub(super) fn require_worktree_commit_base(
     selected: Selection,
 ) -> Result<()> {
     if selected.root != history::authored_root(connection, selected.revision)? {
-        return Err(invalid(
-            "saved changes are pending; review them with `avc diff --saved` and use `avc --experimental commit --saved`, or undo the latest selection change",
-        ));
+        return Err(Error::SavedChangesPending);
     }
     Ok(())
 }
@@ -531,18 +543,19 @@ impl Repository {
     pub fn preview_worktree(project: &Path, scope: &CaptureScope) -> Result<(Engine, [Id; 2])> {
         let repo = Self::open_for_inspection(project)?;
         let (_, basis) = repo.live_basis()?;
+        let basis = basis.root();
         let mut engine = repo.load_root(basis)?;
         let (observed, _) = observe_scope(&mut engine, basis, scope)?;
         Ok((engine, [basis, observed.root]))
     }
 
-    pub(super) fn live_basis(&self) -> Result<(Selection, Id)> {
+    pub(super) fn live_basis(&self) -> Result<(Selection, LiveBasis)> {
         let tx = self.connection.unchecked_transaction()?;
         let selected = selection(&tx, self.worktree)?;
-        let basis = branch_switch::active_draft(&tx, self.worktree, selected)?
-            .map_or(Ok(selected.root), |draft| {
-                branch_switch::draft_basis(&tx, &draft)
-            })?;
+        let basis = match branch_switch::active_draft(&tx, self.worktree, selected)? {
+            Some(draft) => LiveBasis::BeforePreparation(branch_switch::draft_basis(&tx, &draft)?),
+            None => LiveBasis::Saved(selected.root),
+        };
         tx.commit()?;
         Ok((selected, basis))
     }
@@ -553,6 +566,7 @@ impl Repository {
     pub fn inspect_worktree(project: &Path, scope: &CaptureScope) -> Result<WorktreeStatus> {
         let repo = Self::open_for_inspection(project)?;
         let (selected, basis) = repo.live_basis()?;
+        let basis = basis.root();
         let mut view = repo.inspect_sources([basis], source_limits())?;
         let LiveStatus {
             differences,
@@ -754,7 +768,15 @@ impl Repository {
                 actual: before.generation,
             });
         }
-        require_worktree_commit_base(&self.connection, before)?;
+        if let Err(error) = require_worktree_commit_base(&self.connection, before) {
+            if matches!(error, Error::SavedChangesPending) {
+                // An in-progress operation owns the selection, not the user’s
+                // next commit. Prefer its recovery guidance on this refusal path.
+                branch_switch::require_no_pending(&self.connection, Some(self.worktree))?;
+                branch_switch::require_no_draft(&self.connection, self.worktree)?;
+            }
+            return Err(error);
+        }
         let prepared = self.prepare_observation(before.root, scope, true)?;
         self.publish_with(
             expected,

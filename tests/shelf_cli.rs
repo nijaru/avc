@@ -626,7 +626,7 @@ fn a_conflicting_shelf_can_be_resolved_in_the_editor_without_authoring() {
     assert_eq!(fs::read(editor.join("note")).unwrap(), b"unrelated work");
     assert_eq!(fs::metadata(&editor).unwrap().ino(), inode);
     assert_eq!(Repository::list_shelves(&editor).unwrap(), shelves);
-    assert!(!ok(&editor, &["status"]).contains("is prepared"));
+    assert!(!ok(&editor, &["status"]).contains("Shelf application prepared"));
     refused(&editor, &apply, "request key");
     fs::write(editor.join("a"), b"edit after applying shelf").unwrap();
     assert_eq!(ok(&editor, &finish), applied);

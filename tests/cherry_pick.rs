@@ -207,6 +207,17 @@ fn conflicting_pick_is_saved_then_resolved_without_a_merge_parent() {
         "{status}"
     );
     assert!(status.contains("relative to the pre-cherry-pick source"));
+    let live = run(&["diff"]);
+    assert_eq!(
+        live,
+        "Pre-operation source -> disk (tracked paths only)\nNo differences in the comparison.\n",
+    );
+    assert!(run(&["diff", "--saved"]).contains("data\tfile "));
+    refuse(
+        &["commit", "--author", "Ada", "-m", "Wrong"],
+        "a cherry-pick is active",
+    );
+    assert_eq!(repo.status().unwrap(), saved);
     assert_eq!(fs::read(project.join("data")).unwrap(), b"head\0");
     run(&prepare(first));
     assert_eq!(repo.status().unwrap(), saved);
@@ -275,7 +286,7 @@ fn conflicting_pick_is_saved_then_resolved_without_a_merge_parent() {
         fs::read(project.join("note")).unwrap(),
         b"keep unsaved work on disk"
     );
-    assert!(!run(&["status"]).contains("is prepared"));
+    assert!(!run(&["status"]).contains("Cherry-pick prepared"));
     run(&finish);
     refuse(
         &[

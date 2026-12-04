@@ -410,10 +410,10 @@ fn same_path_binary_conflicts_are_authored_as_exact_signed_source_not_fake_clean
         let text = String::from_utf8_lossy(output);
         assert!(text.contains("Authored revision: unresolved source conflicts."));
         assert!(text.contains("Saved source: unresolved conflicts."));
-        assert!(text.contains("Saved but uncommitted:\nNone."));
+        assert!(text.contains("Saved changes (last commit -> saved):\nNone."));
     }
     assert!(!live.status.success());
-    assert!(String::from_utf8_lossy(&live.stdout).contains("scan failed (no live comparison)"));
+    assert!(String::from_utf8_lossy(&live.stdout).contains("Disk comparison unavailable."));
     assert!(!String::from_utf8_lossy(&live.stdout).contains("No differences in observed scopes."));
     assert_eq!(
         std::fs::read(dir.path().join("f")).unwrap(),

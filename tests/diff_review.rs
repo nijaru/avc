@@ -93,7 +93,7 @@ fn reviews_exact_captured_lines_without_reading_later_edits_or_rendering_termina
     assert_eq!(ok(capture_diff(project, "captured", &["--text"])), review);
     assert_eq!(
         ok(cli(project).args(["diff", "--saved"]).output().unwrap()),
-        review
+        format!("Committed source -> saved source\n{review}")
     );
 
     assert!(
@@ -253,7 +253,7 @@ fn named_live_review_matches_the_same_retained_comparison() {
     let scope = CaptureScope::recursive_removing_missing(&root, vec![path.to_vec()]).unwrap();
     let captured = repo.capture(&scope, base.generation, "capture").unwrap();
     assert_eq!(
-        live,
+        live.strip_prefix("Saved source -> disk\n").unwrap(),
         ok(diff(
             &root,
             base.root,
@@ -320,7 +320,9 @@ fn live_review_spills_large_edits_without_changing_workspace_or_observed_bytes()
         .unwrap()
         .after;
     assert_eq!(
-        output,
+        output
+            .strip_prefix("Saved source -> disk (tracked paths only)\n")
+            .unwrap(),
         ok(diff(&project, base.root, after.root, &["--text"]))
     );
 }
@@ -352,7 +354,10 @@ fn whole_live_review_preserves_tracked_and_explicit_root_scopes() {
         .capture(&removal, base.generation, "whole")
         .unwrap()
         .after;
-    assert_eq!(whole, ok(diff(project, base.root, after.root, &["--text"])));
+    assert_eq!(
+        whole.strip_prefix("Saved source -> disk\n").unwrap(),
+        ok(diff(project, base.root, after.root, &["--text"]))
+    );
 }
 
 #[test]

@@ -34,7 +34,7 @@ fn actual_cli_authors_selected_source_and_reads_persisted_history() {
     assert!(
         String::from_utf8(success(project.path(), &["status"]).stdout)
             .unwrap()
-            .contains("Revision: unborn")
+            .contains("No commits yet.")
     );
     success(
         project.path(),
@@ -315,7 +315,12 @@ fn commit_observes_tracked_changes_or_named_paths_without_saving_in_between() {
     );
     let saved = repo.status().unwrap();
     fs::write(p.join("a"), b"later a\n").unwrap();
-    rejects(&["Refuse unstaged", "a"], "saved changes are pending");
+    let refused = commit(&["Refuse pending", "a"]);
+    assert!(!refused.status.success());
+    let message = String::from_utf8_lossy(&refused.stderr);
+    assert!(message.contains("saved changes are pending; disk edits were not committed"));
+    assert!(message.contains("avc diff --saved") && message.contains("commit --capture KEY"));
+    assert!(!message.contains("invalid repository data") && !message.contains("history undo"));
     rejects(&["Refuse combined", "--saved", "a"], "cannot be combined");
     assert_eq!(repo.status().unwrap(), saved);
     accepts(&["Author saved", "--saved"]);
@@ -356,7 +361,17 @@ fn operation_page_recovers_an_amended_revision_without_the_amend_response() {
     success(&p, &["--experimental", "capture", "file"]);
     let saved = repo.status().unwrap();
     assert_ne!(original.root, saved.root);
-    drop(success(&p, &["--experimental", "amend", "-m", "rewritten"]));
+    fs::write(&live, b"later editor bytes\n").unwrap();
+    let output = success(&p, &["--experimental", "amend", "-m", "rewritten"]);
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("Amended from saved source. Edits on disk were not included.")
+    );
+    assert_eq!(
+        success(&p, &["show", "file"]).stdout,
+        b"saved for amendment\n"
+    );
+    assert_eq!(fs::read(&live).unwrap(), b"later editor bytes\n");
     let amended = repo.status().unwrap();
     let new_head = amended.revision.unwrap().to_string();
     assert_ne!(old_head, new_head);

@@ -1563,7 +1563,9 @@ fn actual_cli_roundtrip_guards_mutations_and_reports_foreign_scope() {
     assert!(receipt.contains(&format!("foreign={commit}")));
     let origins = success(cli(dir.path(), &["git", "origins"]));
     assert!(origins.contains("foreign-parents=1 ancestry=foreign"));
-    assert!(success(cli(dir.path(), &["status"])).contains("Git ancestry: not inspected"));
+    assert!(
+        success(cli(dir.path(), &["status", "--verbose"])).contains("Git ancestry: not inspected")
+    );
     let log = success(
         cli_command(dir.path(), &["log", "--all-parents"])
             .env("PATH", "")
@@ -5116,7 +5118,10 @@ fn resolve_replay_in_editor(integrated: bool) {
     assert!(initial.contains("rewritten=1"));
     assert!(success(cli(&project, &["status"])).contains(&format!("--continue {first}")));
     assert!(success(cli(&project, &["diff", "--saved"])).contains("README"));
-    assert!(success(cli(&project, &["diff"])).is_empty());
+    assert_eq!(
+        success(cli(&project, &["diff"])),
+        "Pre-operation source -> disk (tracked paths only)\nNo differences in the comparison.\n",
+    );
     assert_eq!(repo.status().unwrap().revision, before.revision);
     assert_eq!(fs::read(project.join("README")).unwrap(), b"local readme\n");
     assert!(!project.join("upstream").exists());
@@ -5178,7 +5183,10 @@ fn resolve_replay_in_editor(integrated: bool) {
     assert!(!advance(first, final_key).status.success());
     assert_eq!(repo.status().unwrap().revision, before.revision);
     assert_eq!(fs::read(project.join("README")).unwrap(), b"local readme\n");
-    assert!(success(cli(&project, &["diff"])).is_empty());
+    assert_eq!(
+        success(cli(&project, &["diff"])),
+        "Pre-operation source -> disk (tracked paths only)\nNo differences in the comparison.\n",
+    );
     resolve("guide", &b"resolved guide\n"[..]);
     fs::write(project.join("guide"), b"overlapping live edit\n").unwrap();
     let resolved = repo.status().unwrap();

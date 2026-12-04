@@ -64,7 +64,7 @@ fn worktree_status_reads_new_wal_selection_and_reports_only_requested_changes() 
     )
     .unwrap();
     let authored = repo.commit("Example", "Base", 1, "commit").unwrap().after;
-    assert!(ok(cli(&project, &["status", "--no-worktree"])).contains("Filesystem: not scanned"));
+    assert!(ok(cli(&project, &["status", "--no-worktree"])).contains("Disk not checked"));
     refused(cli(&project, &["status", "src"]), "--worktree");
 
     let db = Connection::open(project.join(".avc/store.sqlite")).unwrap();
@@ -92,7 +92,7 @@ fn worktree_status_reads_new_wal_selection_and_reports_only_requested_changes() 
     let from = live.to_str().unwrap();
     let preview = ok(cli(
         &project,
-        &["status", "--worktree", "--from", from, "src"],
+        &["status", "--verbose", "--worktree", "--from", from, "src"],
     ));
     assert!(
         preview.contains(&format!("Root: {}", dirty.root)),
@@ -108,10 +108,10 @@ fn worktree_status_reads_new_wal_selection_and_reports_only_requested_changes() 
     assert!(preview.contains("Added: src/new\\t\\x1b\tabsent -> file "));
     assert!(!preview.contains('\x1b'));
     assert!(!preview.contains("outside"));
-    assert!(preview.contains("Saved but uncommitted:\nModified: src/kept\n"));
+    assert!(preview.contains("Saved changes (last commit -> saved):\nModified: src/kept\n"));
     assert!(
         !preview
-            .split_once("On disk, not saved:")
+            .split_once("Changes on disk (saved -> disk):")
             .unwrap()
             .1
             .contains("src/kept")
@@ -177,7 +177,14 @@ fn tracked_status_and_capture_share_scope_without_opening_untracked_content() {
         );
     }
     let from = live.to_str().unwrap();
-    let tracked = ["status", "--worktree", "--tracked", "--from", from];
+    let tracked = [
+        "status",
+        "--verbose",
+        "--worktree",
+        "--tracked",
+        "--from",
+        from,
+    ];
     let db = Connection::open(project.join(".avc/store.sqlite")).unwrap();
     let before = counts(&db);
     let report = ok(cli(project, &tracked));
@@ -191,8 +198,11 @@ fn tracked_status_and_capture_share_scope_without_opening_untracked_content() {
     assert!(report.contains("Removed: src/spelling\tfile "));
     assert!(report.contains("Modified: src/changed\tfile "));
     assert!(report.contains("Modified: selected-only\tfile "));
-    assert!(report.contains("Saved but uncommitted:\nAdded: selected-only\n"));
-    let unsaved = report.split_once("On disk, not saved:").unwrap().1;
+    assert!(report.contains("Saved changes (last commit -> saved):\nAdded: selected-only\n"));
+    let unsaved = report
+        .split_once("Changes on disk (saved -> disk):")
+        .unwrap()
+        .1;
     for omitted in ["Added:", "SPELLING", "ignored-fifo", "src/new", "build"] {
         assert!(!unsaved.contains(omitted), "{report}");
     }
@@ -357,32 +367,46 @@ fn plain_status_distinguishes_saved_and_live_edits_to_one_path() {
     fs::write(&file, b"original\n").unwrap();
     let scope = CaptureScope::new(project, vec![vec![b"parser".to_vec()]]).unwrap();
     let initial = ok(cli(project, &["status"]));
-    assert!(initial.contains("Saved but uncommitted:\nNone."));
+    assert!(initial.starts_with("No commits yet.\n"));
+    assert!(initial.contains("Saved changes (empty source -> saved):\nNone."));
     assert!(initial.contains("Untracked (name only; include explicitly to commit):\nparser\n"));
     repo.capture(&scope, 0, "base").unwrap();
     repo.commit("Example", "Base", 1, "commit").unwrap();
     fs::write(&file, b"saved\n").unwrap();
     let draft = repo.capture(&scope, 2, "save").unwrap().after;
-    fs::write(&file, b"later\n").unwrap();
+    // Restoring the original bytes on disk doesn't un-save the captured edit.
+    fs::write(&file, b"original\n").unwrap();
     fs::write(project.join("private"), b"do not read").unwrap();
 
     let db = Connection::open(project.join(".avc/store.sqlite")).unwrap();
     let before = counts(&db);
     let report = ok(cli(project, &["status"]));
-    assert!(
-        report.contains("Saved but uncommitted:\nModified: parser\n"),
-        "{report}"
-    );
-    let (_, live) = report.split_once("On disk, not saved:\n").unwrap();
+    assert!(report.starts_with("No branch attached (detached).\n"));
+    for detail in ["Root:", "Revision:", "Generation:", "Unobserved:"] {
+        assert!(!report.contains(detail), "{report}");
+    }
+    let saved_section = "Saved changes (last commit -> saved):\nModified: parser\n";
+    assert!(report.contains(saved_section), "{report}");
+    let (_, live) = report
+        .split_once("Changes on disk (saved -> disk):\n")
+        .unwrap();
     assert!(live.contains("Modified: parser\n"), "{report}");
     assert!(report.contains("Untracked (name only; include explicitly to commit):\nprivate\n"));
+    let saved_diff = ok(cli(project, &["diff", "--saved"]));
+    assert!(saved_diff.starts_with("Committed source -> saved source\n"));
+    assert!(saved_diff.contains("-original\n+saved\n"));
+    let live_diff = ok(cli(project, &["diff"]));
+    assert!(live_diff.starts_with("Saved source -> disk (tracked paths only)\n"));
+    assert!(live_diff.contains("-saved\n+original\n"));
     let saved_only = ok(cli(project, &["status", "--no-worktree"]));
-    assert!(saved_only.contains("Filesystem: not scanned"));
-    assert!(saved_only.contains("Saved but uncommitted:\nModified: parser\n"));
-    assert!(!saved_only.contains("On disk, not saved:"));
+    assert!(saved_only.contains("Disk not checked (--no-worktree)."));
+    assert!(saved_only.contains(saved_section));
+    assert!(!saved_only.contains("Changes on disk ("));
+    let verbose = ok(cli(project, &["status", "--verbose"]));
+    assert!(verbose.contains("Generation: 3\n") && verbose.contains("Unobserved: .avc"));
     assert_eq!(repo.status().unwrap(), draft);
     assert_eq!(counts(&db), before);
-    assert_eq!(fs::read(&file).unwrap(), b"later\n");
+    assert_eq!(fs::read(&file).unwrap(), b"original\n");
 
     let id = Object::Blob(b"original\n".to_vec())
         .id()

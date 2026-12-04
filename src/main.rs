@@ -75,7 +75,7 @@ enum Command {
     Source(Source),
     Commit(Commit),
     Capture(Capture),
-    /// Rewrite the selected tip using selected source, preserving ChangeId and parents.
+    /// Amend the current commit from saved source, not working files.
     Amend(Amend),
     Merge(NativeMerge),
     /// Apply one exact native change as a new commit in this editor folder.
@@ -355,9 +355,12 @@ struct BranchList {
     #[usage(long, default = "100")]
     limit: usize,
 }
-/// Show saved and unsaved changes, and list new paths.
+/// Show the current branch, saved changes, edits on disk, and untracked paths.
 #[derive(Args)]
 struct StatusArgs {
+    /// Show exact source and revision IDs, selection generation, and scan details.
+    #[usage(long)]
+    verbose: bool,
     /// Inspect explicit paths, including new files (default scope: the whole directory).
     #[usage(long)]
     worktree: bool,
@@ -402,7 +405,7 @@ impl Show {
         }
     }
 }
-/// Review unsaved tracked edits, a capture or shelf, saved changes, or two exact sources.
+/// Compare disk edits with saved source, or review a saved change or exact sources.
 #[derive(Args)]
 struct Diff {
     #[usage(conflicts("--capture", "--saved", "--shelf"))]
@@ -1717,7 +1720,18 @@ fn diff(location: &Project, args: Diff) -> Result<()> {
                 Some(path) => ScopedLiveReview::open(project, path)?,
                 None => ScopedLiveReview::tracked(project)?,
             };
-            return print_diff(&review, changes, true);
+            let basis = if review.compares_preparation_base() {
+                "Pre-operation source"
+            } else {
+                "Saved source"
+            };
+            let scope = if path.is_some() {
+                ""
+            } else {
+                " (tracked paths only)"
+            };
+            outln!("{basis} -> disk{scope}")?;
+            return print_everyday_diff(&review, changes);
         }
         (None, None, None, true, None) => (ReviewSource::Saved, true),
         (Some(left), Some(right), None, false, None) => {
@@ -1733,7 +1747,21 @@ fn diff(location: &Project, args: Diff) -> Result<()> {
     };
     let retained = RetainedReview::open(project, source)?;
     let changes = retained.changes(path.as_deref().unwrap_or_default())?;
-    print_diff(&retained, changes, text)
+    if args.saved {
+        outln!("Committed source -> saved source")?;
+        print_everyday_diff(&retained, changes)
+    } else {
+        print_diff(&retained, changes, text)
+    }
+}
+
+fn print_everyday_diff(tree: &impl DiffTree, changes: Vec<Difference>) -> Result<()> {
+    if changes.is_empty() {
+        outln!("No differences in the comparison.")?;
+        Ok(())
+    } else {
+        print_diff(tree, changes, true)
+    }
 }
 
 fn print_diff(tree: &impl DiffTree, changes: Vec<Difference>, text: bool) -> Result<()> {
@@ -1812,6 +1840,8 @@ fn print_diff(tree: &impl DiffTree, changes: Vec<Difference>, text: bool) -> Res
 fn status(location: &Project, args: StatusArgs) -> Result<()> {
     let project = &location.root;
     let inspection = StatusInspection::open(project)?;
+    let workspace_pending =
+        inspection.pending_switch().is_some() || inspection.pending_file_restore().is_some();
     if let Some((target, key)) = inspection.pending_switch() {
         outln!(
             "Workspace changes for branch {} are incomplete. Some files may already have changed.",
@@ -1858,6 +1888,15 @@ fn status(location: &Project, args: StatusArgs) -> Result<()> {
     } else {
         inspection.report(scope.as_ref())?
     };
+    let unborn = report.selected.revision.is_none();
+    if let Some(name) = report.branch {
+        outln!("Branch: {}", name.as_str().escape_debug())?;
+    } else if !unborn {
+        outln!("No branch attached (detached).")?;
+    }
+    if unborn {
+        outln!("No commits yet.")?;
+    }
     let prepared_operation = if let Some(draft) = &report.preparation {
         use avc::repository::Operation;
         let (title, command, subject) = match &draft.operation {
@@ -1867,7 +1906,7 @@ fn status(location: &Project, args: StatusArgs) -> Result<()> {
             }
             Operation::RevertPrepare { reverted, .. } => ("Revert", "revert", reverted.to_string()),
             Operation::ShelfPrepare { source, .. } => {
-                ("Application", "shelf", format!("shelf {source}"))
+                ("Shelf application", "shelf", format!("shelf {source}"))
             }
             Operation::ReplayPrepare { draft, .. } => {
                 let (title, command) = if draft.git.is_some() {
@@ -1880,22 +1919,33 @@ fn status(location: &Project, args: StatusArgs) -> Result<()> {
             _ => return Err("invalid active integration receipt".into()),
         };
         let key = &draft.request_key;
-        outln!("{title} of {subject} is prepared ({key}).")?;
-        if command == "Git replay" {
-            outln!(
-                "Resolve the saved source, then run `avc --experimental git update --continue {key}` or `avc --experimental git update --cancel {key}`.\n"
-            )?;
-        } else if command == "restack" {
-            outln!(
-                "Resolve the saved source, then run `avc --experimental restack --here --continue {key}` or `avc --experimental restack --here --cancel {key}`.\n"
-            )?;
-        } else if command == "shelf" {
-            outln!(
-                "Resolve the saved source, then run `avc --experimental shelf finish {key}` or `avc --experimental shelf cancel {key}`.\n"
-            )?;
+        outln!("{title} prepared for review.")?;
+        if args.verbose {
+            outln!("Prepared: {subject} ({key}).")?;
+        }
+        let next = if report.saved_has_conflicts {
+            "Resolve the saved conflicts, then run"
         } else {
+            "Run"
+        };
+        if !workspace_pending {
+            let (finish, cancel) = match command {
+                "Git replay" => (
+                    format!("git update --continue {key}"),
+                    format!("git update --cancel {key}"),
+                ),
+                "restack" => (
+                    format!("restack --here --continue {key}"),
+                    format!("restack --here --cancel {key}"),
+                ),
+                "shelf" => (format!("shelf finish {key}"), format!("shelf cancel {key}")),
+                _ => (
+                    format!("{command} --finish {key} -m MESSAGE"),
+                    format!("{command} --cancel {key}"),
+                ),
+            };
             outln!(
-                "Resolve the saved source, then run `avc --experimental {command} --finish {key} -m MESSAGE` or `avc --experimental {command} --cancel {key}`.\n"
+                "{next} `avc --experimental {finish}`. To cancel the preparation: `avc --experimental {cancel}`."
             )?;
         }
         Some(command)
@@ -1912,9 +1962,8 @@ fn status(location: &Project, args: StatusArgs) -> Result<()> {
         }
         _ => description,
     };
-    print_status(report.selected, description)?;
-    if let Some(name) = report.branch {
-        outln!("Branch: {}", name.as_str().escape_debug())?;
+    if args.verbose {
+        print_status(report.selected, description)?;
     }
     if report.authored_has_conflicts {
         outln!("Authored revision: unresolved source conflicts.")?;
@@ -1924,65 +1973,84 @@ fn status(location: &Project, args: StatusArgs) -> Result<()> {
             "Saved source: unresolved conflicts. Inspect with `avc show PATH` (omit PATH for a whole-source conflict)."
         )?;
     }
-    outln!("\nSaved but uncommitted:")?;
+    let committed = if unborn {
+        "empty source"
+    } else {
+        "last commit"
+    };
+    outln!("\nSaved changes ({committed} -> saved):")?;
     if report.saved.is_empty() {
         outln!("None.")?;
     } else {
         print_status_changes(&report.saved, false)?;
+        outln!("Review: avc diff --saved")?;
     }
-    if let LiveComparison::Compared(live) = report.live {
-        if let Some(command) = prepared_operation {
-            outln!("\nOn disk, relative to the pre-{command} source:")?;
-        } else {
-            outln!("\nOn disk, not saved:")?;
+    match report.live {
+        LiveComparison::NotRequested => outln!("\nDisk not checked (--no-worktree).")?,
+        LiveComparison::Failed(error) => {
+            outln!("\nDisk comparison unavailable.")?;
+            return Err(error.into());
         }
-        if args.worktree || args.from.is_some() {
-            let scope = scope.as_ref().expect("live report requires a scope");
-            outln!(
-                "From: {}",
-                scope
-                    .directory()
-                    .as_os_str()
-                    .as_encoded_bytes()
-                    .escape_ascii()
-            )?;
-            for path in scope.paths() {
+        LiveComparison::Compared(live) => {
+            if let Some(command) = prepared_operation {
+                outln!("\nChanges on disk (relative to the pre-{command} source):")?;
+            } else {
+                outln!("\nChanges on disk (saved -> disk):")?;
+            }
+            if args.tracked {
+                outln!("Tracked paths only; untracked paths were not checked.")?;
+            }
+            if args.worktree || args.from.is_some() {
+                let scope = scope.as_ref().expect("live report requires a scope");
                 outln!(
-                    "Scope: {}",
-                    if path.is_empty() {
-                        ".".to_owned()
-                    } else {
-                        display_path(path)
-                    }
+                    "From: {}",
+                    scope
+                        .directory()
+                        .as_os_str()
+                        .as_encoded_bytes()
+                        .escape_ascii()
+                )?;
+                for path in scope.paths() {
+                    outln!(
+                        "Scope: {}",
+                        if path.is_empty() {
+                            ".".to_owned()
+                        } else {
+                            display_path(path)
+                        }
+                    )?;
+                }
+                outln!(
+                    "Observed: files={} symlinks={} directories={}",
+                    live.observed.files,
+                    live.observed.symlinks,
+                    live.observed.directories
                 )?;
             }
-            outln!(
-                "Observed: files={} symlinks={} directories={}",
-                live.observed.files,
-                live.observed.symlinks,
-                live.observed.directories
-            )?;
-        }
-        for path in live.observed.excluded {
-            outln!("Unobserved: {} (not read)", display_path(&path))?;
-        }
-        if live.differences.is_empty() {
-            outln!("No differences in observed scopes.")?;
-        } else {
-            print_status_changes(&live.differences, args.worktree)?;
-        }
-        if let Some(paths) = live.untracked.filter(|paths| !paths.is_empty()) {
-            outln!("\nUntracked (name only; include explicitly to commit):")?;
-            for path in paths {
-                outln!(
-                    "{}{}",
-                    display_path(&path.path),
-                    if path.directory { "/" } else { "" }
-                )?;
+            if args.verbose || args.worktree {
+                for path in live.observed.excluded {
+                    outln!("Unobserved: {} (not read)", display_path(&path))?;
+                }
+            }
+            if live.differences.is_empty() {
+                outln!("No differences in observed scopes.")?;
+            } else {
+                print_status_changes(&live.differences, args.worktree)?;
+                if discover && args.from.is_none() {
+                    outln!("Review: avc diff")?;
+                }
+            }
+            if let Some(paths) = live.untracked.filter(|paths| !paths.is_empty()) {
+                outln!("\nUntracked (name only; include explicitly to commit):")?;
+                for path in paths {
+                    outln!(
+                        "{}{}",
+                        display_path(&path.path),
+                        if path.directory { "/" } else { "" }
+                    )?;
+                }
             }
         }
-    } else if let LiveComparison::Failed(error) = report.live {
-        return Err(error.into());
     }
     Ok(())
 }
@@ -2829,7 +2897,13 @@ fn commit(repo: &mut Repository, location: &Project, args: Commit) -> Result<Sel
             } else {
                 CaptureScope::recursive_removing_missing(&location.root, location.scope_paths(None, args.paths)?)?
             };
-            return Ok(repo.commit_worktree(&scope, &author, &message, generation, &new_request_key()?)?);
+            return match repo.commit_worktree(&scope, &author, &message, generation, &new_request_key()?) {
+                Err(avc::repository::Error::SavedChangesPending) => Err(
+                    "saved changes are pending; disk edits were not committed.\nReview the current saved changes with `avc diff --saved`, then commit them with `avc --experimental commit --saved -m MESSAGE`.\nIf you reviewed an exact capture, use `commit --capture KEY` instead."
+                        .into(),
+                ),
+                result => Ok(result?),
+            };
         }
         (Some(generation), None, false, Some(key)) => (generation, key),
         (None, Some(capture), false, key) => {
@@ -5069,8 +5143,12 @@ fn run(cli: CommandLine) -> Result<()> {
         }
         Command::Commit(args) => print_receipt(&commit(&mut repo, &location, args)?)?,
         Command::Amend(args) => {
+            let human = args.request_key.is_none();
             let receipt = amend(&mut repo, args)?;
             print_receipt(&receipt)?;
+            if human {
+                errln!("Amended from saved source. Edits on disk were not included.")?;
+            }
             if let Err(error) = rewrite_diagnostics(&repo, &receipt) {
                 errln!("Amend committed; comparison diagnostics unavailable: {error}")?;
             }

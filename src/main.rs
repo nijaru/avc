@@ -405,13 +405,20 @@ impl Show {
         }
     }
 }
-/// Compare disk edits with saved source, or review a saved change or exact sources.
+/// Review disk edits, saved changes, a commit, or two exact sources.
 #[derive(Args)]
 struct Diff {
-    #[usage(conflicts("--capture", "--saved", "--shelf"))]
+    #[usage(conflicts("--capture", "--saved", "--shelf", "--commit"))]
     left: Option<Id>,
-    #[usage(conflicts("--capture", "--saved", "--shelf"))]
+    #[usage(conflicts("--capture", "--saved", "--shelf", "--commit"))]
     right: Option<Id>,
+    /// Review a commit against its first parent (default: the current commit).
+    #[usage(
+        long,
+        value_name = "REVISION",
+        conflicts("--capture", "--saved", "--shelf")
+    )]
+    commit: Option<Option<Id>>,
     /// Compare this capture to its authored parent (or empty source if unborn).
     #[usage(long, conflicts("--saved", "--shelf"))]
     capture: Option<String>,
@@ -1712,10 +1719,12 @@ fn diff(location: &Project, args: Diff) -> Result<()> {
         args.capture.as_deref(),
         args.saved,
         args.shelf.as_deref(),
+        args.commit,
     );
     let (source, text) = match selection {
-        (None, None, None, false, Some(shelf)) => (ReviewSource::Shelf(shelf), args.text),
-        (None, None, None, false, None) => {
+        (None, None, None, false, None, Some(revision)) => (ReviewSource::Commit(revision), true),
+        (None, None, None, false, Some(shelf), None) => (ReviewSource::Shelf(shelf), args.text),
+        (None, None, None, false, None, None) => {
             let (review, changes) = match path.as_deref() {
                 Some(path) => ScopedLiveReview::open(project, path)?,
                 None => ScopedLiveReview::tracked(project)?,
@@ -1733,21 +1742,29 @@ fn diff(location: &Project, args: Diff) -> Result<()> {
             outln!("{basis} -> disk{scope}")?;
             return print_everyday_diff(&review, changes);
         }
-        (None, None, None, true, None) => (ReviewSource::Saved, true),
-        (Some(left), Some(right), None, false, None) => {
+        (None, None, None, true, None, None) => (ReviewSource::Saved, true),
+        (Some(left), Some(right), None, false, None, None) => {
             (ReviewSource::Roots(left, right), args.text)
         }
-        (None, None, Some(capture), false, None) => (ReviewSource::Capture(capture), args.text),
+        (None, None, Some(capture), false, None, None) => {
+            (ReviewSource::Capture(capture), args.text)
+        }
         _ => {
             return Err(
-                "specify both exact roots, --capture KEY, --shelf KEY, --saved, or no selector"
+                "use both exact roots, --commit [REVISION], --capture KEY, --shelf KEY, --saved, or no selector"
                     .into(),
             );
         }
     };
     let retained = RetainedReview::open(project, source)?;
     let changes = retained.changes(path.as_deref().unwrap_or_default())?;
-    if args.saved {
+    if let Some((first_parent, revision)) = retained.commit_range() {
+        match first_parent {
+            Some(parent) => outln!("First parent {parent} -> commit {revision}")?,
+            None => outln!("Empty source -> initial commit {revision}")?,
+        }
+        print_everyday_diff(&retained, changes)
+    } else if args.saved {
         outln!("Committed source -> saved source")?;
         print_everyday_diff(&retained, changes)
     } else {

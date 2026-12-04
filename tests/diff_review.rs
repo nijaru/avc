@@ -7,6 +7,7 @@ use avc::{
 use rusqlite::Connection;
 use std::{
     fs,
+    os::unix::fs::FileTypeExt,
     path::Path,
     process::{Command, Output},
 };
@@ -202,6 +203,102 @@ fn reviews_exact_captured_lines_without_reading_later_edits_or_rendering_termina
         assert!(status.stdout.is_empty());
         assert!(String::from_utf8_lossy(&status.stderr).contains("object hash mismatch"));
     }
+}
+
+#[test]
+fn commit_review_pins_authored_bytes_without_reading_saved_or_live_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    let mut repo = Repository::init(project).unwrap();
+    let review = |flags: &[&str]| {
+        cli(project)
+            .args(["diff", "--commit"])
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    let unborn = review(&[]);
+    assert!(!unborn.status.success() && unborn.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&unborn.stderr).contains("no commits yet"));
+    let conflicting = review(&["--saved"]);
+    assert!(!conflicting.status.success() && conflicting.stdout.is_empty());
+
+    let author = "Reviewer <reviewer@example.test>";
+    let scope = CaptureScope::recursive(project, vec![vec![]]).unwrap();
+    let text = project.join("text");
+    fs::write(&text, b"original\n").unwrap();
+    fs::write(project.join("unchanged"), b"outside review path\n").unwrap();
+    let saved = repo.capture(&scope, 0, "save-first").unwrap().after;
+    let first = repo
+        .commit(author, "first", saved.generation, "first")
+        .unwrap()
+        .after;
+    let first_id = first.revision.unwrap();
+    let initial = ok(review(&["--path", "text"]));
+    assert!(initial.starts_with(&format!("Empty source -> initial commit {first_id}\n")));
+    assert!(initial.contains("+original\n"));
+
+    fs::write(&text, b"authored\n").unwrap();
+    let saved = repo
+        .capture(&scope, first.generation, "save-second")
+        .unwrap()
+        .after;
+    assert_eq!(ok(review(&["--path", "text"])), initial);
+    let second = repo
+        .commit(author, "second", saved.generation, "second")
+        .unwrap()
+        .after;
+    let second_id = second.revision.unwrap();
+    fs::write(&text, b"saved but not authored\n").unwrap();
+    let selected = repo
+        .capture(&scope, second.generation, "save-later")
+        .unwrap()
+        .after;
+    fs::remove_file(&text).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(&text)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let explicit = ok(diff(
+        project,
+        first.root,
+        second.root,
+        &["--path", "text", "--text"],
+    ));
+    assert!(explicit.contains("-original\n+authored\n"));
+    assert_eq!(
+        ok(review(&["--path", "text"])),
+        format!("First parent {first_id} -> commit {second_id}\n{explicit}")
+    );
+    assert_eq!(
+        ok(review(&[&first_id.to_string(), "--path", "text"])),
+        initial
+    );
+    assert_eq!(repo.status().unwrap(), selected);
+    assert!(fs::symlink_metadata(&text).unwrap().file_type().is_fifo());
+
+    let db = Connection::open(project.join(".avc/store.sqlite")).unwrap();
+    let damaged = Object::Blob(b"outside review path\n".to_vec())
+        .id()
+        .unwrap()
+        .to_bytes()
+        .unwrap();
+    db.execute_batch("DROP TRIGGER objects_no_update").unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE objects SET payload=zeroblob(length) WHERE id=?1",
+            [damaged.as_slice()]
+        )
+        .unwrap(),
+        1
+    );
+    let corrupt = review(&["--path", "text"]);
+    assert!(!corrupt.status.success() && corrupt.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&corrupt.stderr).contains("object hash mismatch"));
 }
 
 #[test]

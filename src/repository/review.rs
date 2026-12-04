@@ -8,6 +8,8 @@ use std::borrow::Cow;
 pub enum ReviewSource<'a> {
     Roots(Id, Id),
     Saved,
+    /// Review the exact revision, or pin the current authored head if omitted.
+    Commit(Option<Id>),
     Capture(&'a str),
     Shelf(&'a str),
 }
@@ -17,22 +19,42 @@ pub enum ReviewSource<'a> {
 pub struct RetainedReview {
     repo: Repository,
     roots: [Id; 2],
+    commit_range: Option<(Option<Id>, Id)>,
     view: ObservationView,
 }
 
 impl RetainedReview {
     pub fn open(project: &Path, source: ReviewSource<'_>) -> Result<Self> {
         let repo = match source {
-            ReviewSource::Saved | ReviewSource::Shelf(_) => {
+            ReviewSource::Saved | ReviewSource::Commit(_) | ReviewSource::Shelf(_) => {
                 Repository::open_for_inspection(project)?
             }
             // Keep the capture receipt's durability fence and the explicit
             // root command's existing open semantics.
             ReviewSource::Capture(_) | ReviewSource::Roots(_, _) => Repository::open(project)?,
         };
+        let mut commit_range = None;
         let roots = match source {
             ReviewSource::Roots(left, right) => [left, right],
             ReviewSource::Saved => repo.saved_review_roots()?,
+            ReviewSource::Commit(revision) => {
+                let tx = repo.connection.unchecked_transaction()?;
+                let id = match revision {
+                    Some(id) => id,
+                    None => selection(&tx, repo.worktree)?
+                        .revision
+                        .ok_or(Error::NoCommitsYet)?,
+                };
+                let revision = history::read_revision(&tx, id)?;
+                let first_parent = revision.parents.first().copied();
+                if first_parent.is_none() && revision.git_origin.is_some() {
+                    return Err(Error::GitReviewBoundary(id));
+                }
+                let before = history::authored_root(&tx, first_parent)?;
+                tx.commit()?;
+                commit_range = Some((first_parent, id));
+                [before, revision.root]
+            }
             ReviewSource::Capture(key) => {
                 let captured = repo.captured_source(key)?;
                 [
@@ -74,7 +96,18 @@ impl RetainedReview {
             CheckedSources::verify_independently(roots, records, source_limits(), MAX_BLOB_BYTES)?
                 .into_observation(source_limits(), MAX_BLOB_BYTES)
         };
-        Ok(Self { repo, roots, view })
+        Ok(Self {
+            repo,
+            roots,
+            commit_range,
+            view,
+        })
+    }
+
+    /// The exact first parent and commit pinned for `ReviewSource::Commit`.
+    /// A native initial commit has no parent; other review modes return `None`.
+    pub fn commit_range(&self) -> Option<(Option<Id>, Id)> {
+        self.commit_range
     }
 
     pub fn changes(&self, path: &[Vec<u8>]) -> Result<Vec<Difference>> {

@@ -290,6 +290,26 @@ fn composed_source_authors_ordered_history_and_git_candidate_without_ref_or_file
     assert_eq!(revision.root, merged_root);
     assert_eq!(revision.author, "Contract Author <contract@example.test>");
     assert_eq!(revision.message, "merge");
+    let patch = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_avc"))
+            .arg("--repository")
+            .arg(f.dir.path())
+            .arg("diff")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let first_parent_patch = patch(&[&f.left_root.to_string(), &merged_root.to_string(), "--text"]);
+    assert!(!first_parent_patch.is_empty());
+    assert_eq!(
+        patch(&["--commit", &head.to_string()]),
+        format!(
+            "First parent {} -> commit {head}\n{first_parent_patch}",
+            f.left
+        )
+    );
     for parent in [f.left, f.right] {
         assert_ne!(revision.change, f.repo.revision(parent).unwrap().change);
     }

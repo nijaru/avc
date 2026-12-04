@@ -1588,6 +1588,12 @@ fn actual_cli_roundtrip_guards_mutations_and_reports_foreign_scope() {
         .unwrap()
         .strip_prefix("Revision: ")
         .unwrap();
+    let boundary = cli_command(dir.path(), &["diff", "--commit"])
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert!(!boundary.status.success() && boundary.stdout.is_empty());
+    assert!(text(boundary.stderr).contains(&format!("{anchor} is a Git import boundary")));
     let blamed = success(
         cli_command(dir.path(), &["blame", "README"])
             .env("PATH", "")
@@ -1640,6 +1646,14 @@ fn actual_cli_roundtrip_guards_mutations_and_reports_foreign_scope() {
             "cli-child",
         ],
     ));
+    let native_patch = success(
+        cli_command(dir.path(), &["diff", "--commit"])
+            .env("PATH", "")
+            .output()
+            .unwrap(),
+    );
+    assert!(native_patch.starts_with(&format!("First parent {anchor} -> commit ")));
+    assert!(native_patch.contains("+native CLI\\r\\n\n"));
     assert!(
         !cli(dir.path(), &["git", "export", "--git-dir", foreign])
             .status

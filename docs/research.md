@@ -8,6 +8,28 @@ On the same AVC build a native store retained eighteen versions of a 15 MiB file
 
 Batched Git source import was checked using the release CLI against a local bare Git peer and a warm archive of AVC `316ee78` (128 files, 2,692,404 bytes). Across eight interleaved one-file peer advances per build, median bound fetch fell from 2.167 s (2.014–2.445 s) to 0.275 s (0.269–0.341 s), with identical upstream observations and same-directory update bytes. A separate traced fetch went from 150 `cat-file` and 150 `hash-object` processes to 2 and 22, respectively. Import uses collision-detecting SHA-1 on every payload and still applies stock Git's additional tree/commit grammar checks. This is local fetch latency on one short history, not an HTTPS, cold-cache or whole-loop claim.
 
+### Correlated conflict experiment
+
+The Python files in `docs/experiments/` compare sparse correlated alternatives with an earlier whole-scope model. They import the **retired** operation and provenance implementation. From the repository root with the historical commit available, run the current tests against those dependencies in isolation:
+
+```sh
+(
+  set -eu
+  d=$(mktemp -d)
+  trap 'rm -rf "$d"' EXIT
+  git archive --output="$d/deps.tar" af66a63898f383b596e4828199dc625a80e28a72 docs/experiments
+  tar -xf "$d/deps.tar" -C "$d"
+  PYTHONPATH="$d/docs/experiments" python3 -B -m unittest discover \
+    -s docs/experiments -p test_conflict_components.py
+)
+```
+
+All 27 tests passed at `d387e48` with those dependencies. That demonstrates behavior inside the model, not compatibility with today's Rust engine, portable source identity or performance. Port observable cases, not the retired codec. The [format gate](format.md#i-format-conformance-before-a-stable-release) defines the decision.
+
+### Discovery Loop
+
+On December 3, 2026, Jeff Dean [confirmed a custom VCS](https://x.com/JeffDean/status/2128319771779473409) and [credited Russ Cox](https://x.com/JeffDean/status/2128344664877203867). Those posts do not describe its semantics or availability. No public implementation or technical specification was found in the December 11 review. If one appears, compare independent multi-file proposals, stale publication, recovery and Git round trips. Reconsider building the overlapping parts if an available system handles those tasks as well with less operational cost. The announcement alone establishes neither parity nor a reason to wait.
+
 **Reconciled 2026-11-09.** This is a **decision and falsification record**, not a second source/specification. Authoritative logic: [design](design.md), [canonical format](format.md), [storage](storage.md), [native protocol](sync.md), [Git bridge](git.md), [UX](ux.md), and [roadmap](roadmap.md). The extensive older research corpus, independent prototypes and their full measurements are [preserved in Git history](https://github.com/nijaru/avc/blob/af66a63898f383b596e4828199dc625a80e28a72/docs/research.md); the historical experiment source is [also preserved](https://github.com/nijaru/avc/tree/af66a63898f383b596e4828199dc625a80e28a72/docs/experiments). **Do not reinstate old code/fixtures as normative simply because they existed.**
 
 Sections 1–12 synthesize upstream documentation and earlier bounded experiments, not new AVC performance or durability evidence. Section 13 records the first new implementation checks and their limits; section 14 records the storage backend decision and its equivalent-work control.

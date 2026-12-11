@@ -236,6 +236,16 @@ publish(target,expected_version,candidate) -> Accepted | StaleRef | Denied | Nee
 
 Nothing requires a checkout or shell. A remote may compute a derived path query, blame or merge base lazily; derived data never authorizes a different canonical source or hides unknown ancestry. Read operations may populate immutable caches when online policy permits, but must not silently author commits, execute source hooks or move refs.
 
+### First batch: replace existing files on one named tip (planned)
+
+Extend the local complete holder's single-file receive path. Use one exact named lease, one native direct child and one request key for the batch. Start with two or more distinct existing regular files, including executable files; preserve the one-file case. No creation, moves, partial acceptance, automatic merge, network protocol or persistent thin store in this slice.
+
+1. The proposer checks every route against the same pinned revision and root. Each replacement supplies a raw path, exact old file entry (blob and mode), new bytes and mode. Reject duplicate or overlapping paths. Apply all replacements to the original base, combining shared map nodes once; independently patching the root for each proof and keeping the last root loses writes. Bound aggregate paths, proof work and bytes before staging.
+2. The holder checks the original retained history without the proposal overlay. Reconstruct the batch from its own base and the supplied replacements, not client-supplied sibling objects. Require a changed root equal to the child's root, the leased revision as sole parent and no Git origin. Use the existing named receive transaction and retry identity. A failed witness or denied receipt admits no partial result.
+3. After a lost reply, reconcile the same request against its receipt even if the name has advanced. Never republish to discover the outcome. On a genuinely stale lease, fetch fresh proofs for **all** touched paths. If all old witnesses still match, rebuild on the new parent with a new request key. Otherwise return the mismatches for explicit review with the original proposal intact. A stale witness alone is not a three-way conflict.
+
+This is a local library contract. It does not authorize exposing raw proofs to path-restricted readers or treating the proposal as a backup.
+
 **Failure checks:** disconnect mid-upload, lost response after successful CAS, remote object promised but unavailable, stale expected path while editing, two agents racing a ref, corrupted compressed object, path-scope access denial, and signed/proven source no longer available offline. Each has a typed outcome and retains any already acknowledged input protection.
 
 ### Git smart protocol is a future frontend, not a native storage mode

@@ -178,6 +178,14 @@ A native thin client can prepare the same transformation from authenticated path
 
 ## I. Format conformance before a stable release
 
+### Cross-path uncertainty (open freeze gate)
+
+Keep signed path terms and the conservative whole-source fallback for interacting witnessed relocations today. Do not encode a new component kind on the strength of the [reference experiment](research.md#correlated-conflict-experiment) alone.
+
+Use one discriminating case: two checked moves of `src/p` to `lib/p` and `pkg/p`, plus independent edits to unrelated files. Preserve exactly the two destination choices, not independent switches that permit both or neither. Both unrelated edits must remain readable and editable without choosing a destination. Repeat after rebase and resolution, and after transferring the source without private operation records. Test the same snapshots without witnesses separately: matching bytes cannot establish a move.
+
+Prefer a derived view if the existing canonical source can reproduce those choices and edits after reopening without hidden evidence. If losing the view changes legal resolutions, the information belongs in protected source, not a cache. Require a counterexample to the simpler representation before changing the grammar. A replacement must specify canonical grouping and ordering, ownership, bounded composition without enumerating independent choices, and exact refusal on budget exhaustion. Check divergent resolutions, mode changes, directory barriers and repeated composition against the existing regressions. Update codec, independent vectors, verification and transfer together before admitting new bytes.
+
 Do not freeze revision bytes until the [Git continuation design gate](git.md#design-gate-continue-shared-history) can preserve exact foreign identity and native ancestry across independent stores. This gate does not change the object encodings specified here.
 
 Before this v1 encoding is labeled stable: implement an independent reference encoder/decoder; pin empty map, one file, wide directory, split/collapse, symlink, conflict, revision and long-name byte vectors; compare against the Rust engine; run randomized insertion orders and independent flat-tree oracles; fuzz bounded invalid lengths/tags/path and hash collisions; and prove a real interop round trip (export/import/restore across stores and both codecs). This stable-release gate is cross-implementation conformance and interop, not an exhaustive every-device/every-fault hardware matrix. Fault-case coverage extends with each feature lifecycle (GC checks only when deletion exists) and hardware power-loss behavior is outside the format contract. A demonstrated defect in this unreleased grammar should be corrected explicitly rather than hidden behind reader fallbacks.

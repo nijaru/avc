@@ -68,6 +68,17 @@ The earlier hybrid (SQLite metadata plus sealed raw payload files) was **replace
 
 **Source edit API:** read/diff/apply/merge operate by immutable exact roots and typed path witnesses. A small update uses structural sharing, not the old prototype's FlatMap whole-tree rebuild. A native thin client with a trusted complete root and validated Merkle path/sibling proofs may compute a conditional new root without all sibling bytes; the full holder validates and durably owns all missing dependencies before publication.
 
+### Independent candidates (target)
+
+A candidate answers “what would the source be?” It does not answer “who owns these bytes?” or “which name should move?” Keep those decisions separate. This is a library boundary, not a new canonical object, branch type or command family.
+
+- **Prepare** against an immutable base root. Check the whole batch of typed witnesses under [format §H](format.md#h-conditional-edits-and-structural-operations). Return the exact result root, required new objects and any checked structural evidence. Distinguish a conditional result built from proofs from a complete result. Neither changes the editor, authors history or grants durable custody.
+- **Inspect and compose** by exact roots. Compare proposals against their common base, not against whichever selection is current. Only replayable witnesses bound to the exact base and result can establish a move. Without them use snapshot semantics. Two recipes can yield the same root: never key intent by root alone. A conflict is inspectable source; missing evidence or exhausted work limits are not conflicts.
+- **Retain** only on explicit request. Scratch belongs to the caller until a complete holder verifies and pins the requested inputs, result and any evidence promised for replay. Return a private recovery handle only after commit. A handle is neither a published name nor permission to export private inputs. A receipt mentioning an ID is not a retention policy. The first publication slice needs no new pin kind: the proposer keeps its inputs until it has reconciled the outcome.
+- **Promote** to one explicit destination. Saving to a worktree checks its selection generation. Publishing an authored child to a named ref checks the name, revision and generation, never the editor's selection. The holder reconstructs conditional results and admits protected objects, the transition and its receipt together. No stale attempt silently retargets a proposal. Publication does not consume a private pin or apply files.
+
+Keep the existing editor commands as consumers of these operations. A plain commit need not expose an intermediate handle. A branch switch still needs a recoverable filesystem plan; a Git push still needs a durable external intent. Share preparation and verification where the rules match, not a universal transaction over SQLite, files and peers.
+
 **Merge:** versioned deterministic three-way value merging with an explicitly known unique base; multiple maximal bases require a verified explicit base selection in v1 rather than an invented virtual base. Independent content/mode changes may combine; binary, directory, symlink and deletion conflicts preserve typed alternatives. The canonical expression is **normalized signed multiset terms** to avoid uncontrolled nested same-path conflict values. Unknown merge base or transient resource failure yields a pending result, not a fabricated semantic conflict. A source result may be unresolved yet authored; conflict presentation is not source authority. Specific rules and bounded text driver are in [format.md](format.md).
 
 **Explicit ancestry authoring:** `commit --merge-parent` records `[selected head, explicit parent]` for already-selected source, without inferring a base or computing a merge. It accepts dirty or conflicted candidates and records intent, not evidence that either parent's changes were included. Source composition and history parentage remain separate concerns; [storage §2](storage.md#2-sqlite-authority-and-local-record-model) owns validation and retry scope.
@@ -80,7 +91,7 @@ The earlier hybrid (SQLite metadata plus sealed raw payload files) was **replace
 
 ## 6. Native fetch and Git adoption
 
-Native default resolves one exact selected current ref, fetches current working source for ordinary tools, and retrieves a bounded (initially 64 first-parent revisions) history horizon rather than all old file blobs. Sparse/no-checkout agents obtain requested objects and authenticated path proofs, batch missing data, and can deepen/fully hydrate. Full offline completeness is an **explicit verified promise**. Native refs publish with durable closure and per-ref conditional CAS, not global branch locking. [sync.md](sync.md) owns transport, availability states, security and consistency.
+Today's native clone exchanges complete history, sometimes in stages. The target default resolves one exact selected current ref, fetches current working source for ordinary tools, and retrieves a bounded (initially 64 first-parent revisions) history horizon rather than all old file blobs. Sparse/no-checkout agents obtain requested objects and authenticated path proofs, batch missing data, and can deepen/fully hydrate. Full offline completeness is an **explicit verified promise**. Native refs publish with durable closure and per-ref conditional CAS, not global branch locking. [sync.md](sync.md) owns transport, availability states, security and consistency.
 
 **Git is early adoption, not native backing.** For ordinary repos, import/verify all selected tip source bytes into a native root, retain a *foreign ancestry frontier* for missing old Git history, and export/push representable native commits against the exact Git remote/ref with a lease. A huge filtered Git repository may instead be opened as an **explicit foreign partial view** and support Git-relative edits/push without claiming native source IDs or offline complete custody. See [git.md](git.md); no hidden dual-write Git checkout by default.
 
@@ -105,7 +116,7 @@ The Rust implementation should have one owner for each concern, organized by **c
 - Native object/proof/remote and separate foreign Git adapter.
 - Thin CLI/TUI/agent bindings that call the same library rather than reimplementing semantics.
 
-Continue in **usable vertical slices**: portable authored history → basic amend/undo and single-change rebase → small Git round trip → ordinary filesystem capture, then broaden collaboration and partial clients. Stage numbers group concerns, not mandatory completion barriers; basic Git translation does not wait for advanced history UX, workspaces or GC. The [roadmap](roadmap.md#delivery-order-from-the-current-implementation) owns delivery order and acceptance.
+The [roadmap](roadmap.md#next-work) orders the next vertical slices. Extend named file replacement before designing another agent service. Keep full-holder verification as the control when measuring incremental alternatives.
 
 **Repository incrementality is unfinished.** The pure engine path-copies source nodes, but repository source-edit/commit paths still load/verify whole source closures. Store-backed reads and validated unchanged-subtree reuse must reach the command path before claiming end-to-end incremental costs. Keep explicit full verification and untrusted-import validation; do not fix this by adding another backend.
 
@@ -113,7 +124,7 @@ No production scaffold merely for a future optional service. Keep APIs typed: `S
 
 ## 8. Design freeze and falsification
 
-**December 2026 review:** keep one native snapshot/history authority and SQLite. Do not freeze the format yet. The review reproduced two gaps: ordinary Git collaboration after a native push can require an extra merge, and aggregate closure budgets can prevent portable export of healthy retained history. Resolve those at the [Git](git.md#design-gate-continue-shared-history) and [storage](storage.md#resource-scope-and-repository-incrementality) boundaries rather than adding more command modes. [The release gates](roadmap.md#design-and-release-gates) define the next work. Existing invariants still apply:
+Verified [linear Git continuation](git.md#design-gate-continue-shared-history) and [streamed history](storage.md#resource-scope-and-repository-incrementality) address the earlier failures within their supported limits. Keep those regressions. Before freezing source identity, settle [cross-path conflicts](format.md#i-format-conformance-before-a-stable-release). Independent file proposals do not depend on that choice. Existing invariants still apply:
 
 - Independent codec vectors, insertion-order/property/fuzz tests and incremental radix edits.
 - Typed signed-conflict algebra, real text merge, repeated rebase/revert and adversarial file/path/binary cases.

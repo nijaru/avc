@@ -1,5 +1,33 @@
 # AVC — adversarial architecture decisions and evidence
 
+## Incremental source control: December 11 comparison
+
+**Separate three choices.** What must survive to reconstruct a revision? Which indexes make reads fast? When does a shared name move? A changeset log can feed a persistent radix or Prolly tree. A snapshot store can derive a changed-path index. Neither dictates a service, a filesystem, or the Git protocol.
+
+| System and evidence | Consequence for AVC |
+| --- | --- |
+| [Scion](https://www.anthropic.com/research/redesigning-source-control) records first-parent changes and separates creating them from moving a ref. [Mononoke's Bonsai implementation](https://github.com/facebook/sapling/blob/6c33b1abc60563715db3594238f2c5566a00556c/eden/mononoke/mononoke_types/src/bonsai_changeset.rs#L244-L284) validates paths and copy parents; its [derived data framework](https://github.com/facebook/sapling/blob/6c33b1abc60563715db3594238f2c5566a00556c/eden/mononoke/docs/2.3-derived-data.md) tracks dependencies, backfills and Git views. | Compare an authoritative edit log with immediate roots. Time the first read after a cold start too. A local CLI cannot assume a fleet has already built its indexes. |
+| [Fossil manifests](https://fossil-scm.org/home/doc/trunk/www/fileformat.wiki) refer directly to a full baseline. Its [writer](https://github.com/drhsqlite/fossil-mirror/blob/2ef02a01b398db6c6d1224b18274c32d8d98a131/src/checkin.c#L3184-L3224) can construct both alternatives before choosing. | One logical delta bounds replay depth, not the bytes examined or the cost of writing a new baseline. Monitor distinct paths changed since the baseline. |
+| [Dolt](https://github.com/dolthub/dolt/blob/62dab3e5e841d38cf34c79aaa49dfb18d2ec8aee/go/store/prolly/tree/node_splitter.go#L149-L202) uses a key hash with a size-dependent split threshold. The [chunker](https://github.com/dolthub/dolt/blob/62dab3e5e841d38cf34c79aaa49dfb18d2ec8aee/go/store/prolly/tree/chunker.go#L152-L177) can skip unchanged runs after boundaries realign. | Compare with the radix map on wide directories, insertions and range scans. Count bytes rewritten before resynchronization. This is an index decision, not a fourth kind of history. |
+| [GitHub](https://github.blog/engineering/architecture-optimization/inside-githubs-new-git-storage-architecture/) and [Pando](https://openai.com/index/scaling-git-at-openai/) isolate ref coordination from immutable storage. Pando also reuses packs across readers. | Measure unrelated proposals separately from contention for one name. Keep validation outside the writer lock where inputs remain pinned. SQLite still serializes writes. These are hosting results, not local speedups. |
+| [Jujutsu](https://github.com/jj-vcs/jj/blob/8918d84a7a6bb111eb40daacbfcdea48233f874b/lib/src/repo.rs#L374-L409) reconciles divergent operations. [Pijul](https://pijul.org/manual/theory.html) distinguishes equal lines introduced by different changes. | Preserve both proposals on divergence. A logical change ID helps track rewrites but cannot establish line identity or prove a move. Don't auto-merge a stale publication lease. |
+| [EdenFS](https://github.com/facebook/sapling/blob/6c33b1abc60563715db3594238f2c5566a00556c/eden/fs/inodes/TreeInode.cpp#L645-L672) distinguishes materialized directories from backing trees. [Buck2 DICE](https://github.com/facebook/buck2/blob/4ebe5e0283286f4d4b37dbc3a806aa87079b4b63/dice/dice/src/api/key.rs#L84-L104) makes equality a correctness decision for cached computations. | Keep workspace availability separate from source identity. Equal source roots allow reuse of a source diff, not ancestry, provenance or publication decisions. Try path queries before a virtual filesystem. |
+
+### Metadata replay on AVC history
+
+A disposable Python check replayed the 256 first-parent transitions ending at [fdf7738](https://github.com/nijaru/avc/commit/fdf77383697918cb9c6abd6150c3c99969da92ea). The initial tree had 70 files and the last 173. All flat reconstructions matched their Git path, mode and blob maps. These are **uncompressed metadata counts**, not timings or on-disk sizes.
+
+| Representation | Units emitted after the initial tree | Payload bytes | Longest logical delta chain |
+| --- | ---: | ---: | ---: |
+| Changed paths from first parent | 2,030 path records | 116,685 | 256 |
+| Fossil-inspired baseline policy | 9,735 path records | 579,183 | 1 |
+| Full path list at each revision | 35,720 path records | 2,154,618 | 0 |
+| Current AVC per-directory radix maps | 1,844 distinct new nodes | 918,813 | 0 |
+
+To reproduce: reverse `git rev-list --first-parent -n257 fdf7738`; read `git ls-tree -rz` at each commit. Encode raw blob contents with [the independent codec](../reference/check.py), preserve modes, and build each directory bottom-up with `Store.map`. Sum payload lengths once per previously unseen map ID, seeding the seen set with the first tree. For the flat estimates charge each written path two length bytes, its raw full name and the same AVC entry (one byte for deletion). Use the union of old and new paths to find exact differences. For the baseline case emit the difference from the last full list only when `(changed + 1)² < 3 × current file count − 9`; otherwise replace the baseline (55 times). This adapts Fossil's heuristic, not its encoding.
+
+The comparison excludes blob bodies, commit and baseline pointers, indexes, database overhead, compression and verification. A radix snapshot needs no ancestor replay, but does require tree reads. The flat log's smaller write volume buys no direct path proof or root. Adding a full flat checkpoint every 32 transitions instead took 3,122 records and at most 31 deltas. On a separate 10,000-file synthetic map, 256 one-file edits took **256** records under the baseline policy when repeatedly changing one file, **28,364** when touching a new file each time. Locality matters even at identical edit counts. These checks justify testing deferred indexing, not replacing the codec.
+
 ## What Git already does
 
 A disposable check with Git 2.56.1 used two direct children of one commit. The base stored `unit=seconds` and `timeout=1` in separate files. One child changed the unit to milliseconds; the other changed the timeout to 30. Separate temporary indexes and `git commit-tree` produced both proposals. `git merge-tree --write-tree` returned a clean tree containing 30 milliseconds. After moving a separate integration ref to the first child, `git update-ref` correctly refused the second update against the old OID. The checked-out branch, staged tree and a different live edit stayed intact.
@@ -52,7 +80,7 @@ Git + Jujutsu + GitButler + an agent harness already provides immutable Git sour
 
 [Anthropic Scion (Oct 13, 2026)](https://www.anthropic.com/research/redesigning-source-control) records canonical first-parent changed-file sets and derives manifests, ancestry/path/blame indexes on servers. [Mononoke Bonsai](https://github.com/facebook/sapling/blob/main/eden/mononoke/docs/2.1-bonsai-data-model.md) applies a similar separation at large scale. These are powerful for extremely high-rate, always-online commits with infrequently materialized source. **Their vendor-measured speedups mix caching, virtual workspaces, distributed metadata, traffic and compute; they are not controlled proof that canonical changesets beat Merkle roots.**
 
-**Selected for AVC:** canonical snapshot roots built **incrementally** via structural sharing; a normal one-file edit need not rebuild or copy the entire repository tree. Direct exact source identity and offline readiness matter on ordinary local and ephemeral workloads. Store changed-path summaries as derived authenticated hints, not a second canonical interpretation.
+**Current implementation:** canonical snapshot roots built incrementally via structural sharing. Direct exact source identity and offline readiness matter on ordinary local and ephemeral workloads. The [new comparison](#metadata-replay-on-avc-history) reopens the cost of constructing the root synchronously; no second authority is implemented.
 
 **Falsification:** if a correct incremental Merkle implementation cannot achieve acceptable edit/clone/query performance while a changeset-first model demonstrably can with comparable offline proof/custody, revisit authority before v1 release.
 

@@ -1,12 +1,35 @@
 # AVC product direction and native architecture
 
-**Decision: test a Git-first review workflow before building more of the native VCS.** This is a proposed product, not a shipped command. The current Rust implementation remains a native VCS. Its [format](format.md), [storage](storage.md), [sync](sync.md), [Git bridge](git.md) and [editor](ux.md) contracts still govern existing repositories. They do not prescribe the backend for new work. See the [next experiment](roadmap.md#next-work) and [evidence](research.md#what-git-already-does).
+**Direction: local-first source control for concurrent human and agent work.** Compare Git and native representations on the same tasks. Neither a Git-only review tool nor a replacement for Git is the predetermined outcome. The [implementation plan](roadmap.md#next-work) follows the [source and metadata comparison](research.md#incremental-source-control-december-11-comparison). The existing [format](format.md), [storage](storage.md), [sync](sync.md), [Git bridge](git.md) and [editor](ux.md) contracts still govern shipped code in this experimental repository.
 
 The November 2 and November 3 implementations/specifications were *unreleased prototypes*. Their code and ~187 KB research corpus are historical evidence in [Git history at af66a638](https://github.com/nijaru/avc/tree/af66a63898f383b596e4828199dc625a80e28a72). Nothing there is a compatibility contract. New format objects should have **new IDs and fixtures** rather than shims to obsolete kinds.
 
 ## 1. Product definition and target workflows
 
-**Help a developer decide which independently produced changes can go together, and hand off exactly what they reviewed.** Start with developers already receiving work from several agents or teammates as Git commits. They should not have to migrate the project, give a tool their working directory, or ask contributors to adopt AVC.
+A developer should be able to keep editing while several contributors independently read, change, compare and return exact source. A contributor might be an offline human with a complete store or a short-lived agent with access to a few files. Neither needs to claim a shared branch or another person's directory to start. A reviewer can combine proposals, test an exact result and publish only if the intended target still matches.
+
+### What a write must do
+
+Use four separate identities: the source value, an immutable authored revision with ordered parents, the logical change across rewrites, and a mutable name with a lease. A worktree's selection and undo history are local. Two revisions may have identical source and different ancestry; neither their blame nor their publication rights follow from tree equality.
+
+1. **Prepare independently.** Read paths at a pinned base, check all expected entries and build a candidate without a checkout. A complete local store must work offline. A partial client must distinguish unknown from absent; it can return a conditional proposal, not an offline completeness claim.
+2. **Keep work before sharing it.** A caller may discard scratch, request private retention or author an immutable revision without moving the shared name. Only acknowledge retention after the holder owns the required bytes and recovery record. A disconnected contributor keeps the proposal until publication is reconciled. A client that only submits a proposal need not pay for a separate private pin.
+3. **Integrate explicitly.** Compare the exact inputs, preserve unresolved choices, keep the logical change ID through replay and issue a new revision for changed parents. If two agents race, the loser still has a proposal. Recheck the whole batch on the winner's tip; never silently overwrite an overlapping edit.
+4. **Publish narrowly.** Validate against pinned inputs before entering the write transaction where possible. Recheck every mutable precondition inside it. Atomically protect the accepted closure, change the requested name and record the retry outcome. A lost reply retrieves that outcome, not the name's latest value. Applying files or pushing to an external Git host has its own recovery protocol.
+
+### What to compute eagerly
+
+**Working choice:** keep AVC's exact snapshot root at the durable native revision boundary. Use small witnessed changes as the input to preparation, not a second durable definition of the revision. This gives immediate source equality, contextual path proofs and offline reads without a parent replay. It does not require building every query index on the write path.
+
+| Data | Rule |
+| --- | --- |
+| File contents, source choices, parents, authored metadata, required Git origins and recovery ownership | Protect before acknowledging the operation that promises them. Never reconstruct intent from equal content. |
+| Changed paths, blame, path history, search and Git projections | Derive on demand. Key by exact inputs and algorithm version. Parent-relative results need the comparison parent; Git projections need origin and export policy. A miss costs work, not correctness. |
+| Workspace files and private notes | Belong to their own workspace or owner. Never export implicitly, or treat a checkout as a rebuildable cache of unsaved edits. |
+
+**Challenger:** accept an immutable, validated first-parent edit set and derive the directory index later. A change ID or log position is not a source commitment. Until the root can be independently checked, no path proof, native snapshot export or root-based approval is available. An offline store needs every reconstruction dependency or an independently sufficient checkpoint. Test the cost of the first such request with all derived data removed. Keep this a separate experiment, not a second interpretation of v1 bytes.
+
+Use one embedded store and no required background process for the local comparison. A different index layout, a separate physical store and moving computation to a server are independent decisions. Only change one at a time.
 
 ### Review a set of changes (proposed)
 
@@ -21,7 +44,7 @@ This is a review aid, not a semantic merge oracle. A declaration can miss a depe
 
 ### Scope of the native implementation
 
-The existing system explores a broader alternative: a local-first version-control system with its own exact source, history, recovery and collaboration model. Keep it usable for comparison. Replacing Git, running a service, designing a universal proposal format and maintaining two production backends are **not** prerequisites or current commitments.
+The current native system is the baseline. The Git review workflow above is one interoperability test, not the product boundary. A hosted service, universal proposal format and multiple production backends are not prerequisites.
 
 Native workflows already designed or under development:
 
@@ -37,7 +60,7 @@ Native workflows already designed or under development:
 
 ### First differentiation test, before hosting or advanced UI
 
-The pure native library established that agents can compose witnessed changes without sharing a checkout. Git also supports checkout-free composition. The next question is whether AVC improves the review decision, not whether it can produce another tree. See [research §12](research.md#12-evidence-first-resolution) for earlier comparisons.
+Both Git and AVC can compose changes without a checkout. Compare the cost from first read to recoverable result, including stale retries, offline reopen and ordinary editor use. Also test whether interaction reporting improves a real review decision. See [research §12](research.md#12-evidence-first-resolution) for earlier comparisons.
 
 Before declaring the selected conflict format stable, **reuse published Jujutsu/Pijul counterexamples and merge-evaluation datasets** to examine repeated rebase/revert and independent edit order, running fresh tests only where AVC's exact signed terms or source witnesses differ. AVC **does not claim** Pijul-style commutation or complete latent-intent preservation from its snapshot representation. The test is a **release-gate falsification of the chosen model**, not permission to silently change released source objects or to restart open-ended research. See [Stage 1A](roadmap.md#stage-1a-research-resolved).
 
@@ -133,7 +156,7 @@ The Rust implementation should have one owner for each concern, organized by **c
 - Native object/proof/remote and separate foreign Git adapter.
 - Thin CLI/TUI/agent bindings that call the same library rather than reimplementing semantics.
 
-If the [roadmap comparison](roadmap.md#next-work) justifies native proposals, extend named file replacement before designing another service. Keep full-holder verification as the control when measuring incremental alternatives.
+Extend the existing named file replacement path for native proposals rather than designing another service. Keep full-holder verification as the control in the [roadmap comparison](roadmap.md#next-work).
 
 **Repository incrementality is unfinished.** The pure engine path-copies source nodes, but repository source-edit/commit paths still load/verify whole source closures. Store-backed reads and validated unchanged-subtree reuse must reach the command path before claiming end-to-end incremental costs. Keep explicit full verification and untrusted-import validation; do not fix this by adding another backend.
 

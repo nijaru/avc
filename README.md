@@ -2,7 +2,7 @@
 
 AVC is an experimental native version control system. Its goal is to let a team work together and recover its work without needing another VCS. Today it stores exact source snapshots and keeps earlier revisions when you amend or rebase. Git interoperability lets you bring projects in, collaborate with Git users, and export representable history. Git does not store AVC’s local history or unfinished work.
 
-[Next design question](docs/roadmap.md#next-work): can AVC help reviewers catch interactions between proposed changes in an existing Git repository, without migrating it? That experiment is planned. The commands below use the current native implementation.
+[Next design question](docs/roadmap.md#next-work): how cheaply can independent contributors prepare, recover and share changes without copying the repository or interrupting an editor? The comparison includes Git and native designs. The commands below use today's native implementation.
 
 **Keep the original project and independent backups.** AVC is still `0.0.1`, with an unreleased repository format.
 

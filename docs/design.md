@@ -1,14 +1,29 @@
-# AVC — authoritative architecture
+# AVC product direction and native architecture
 
-**Design baseline: November 4, 2026; implementation begun November 5; local storage backend resolved to SQLite-only November 9. Not a released format.** This file owns goals, authority boundaries and non-negotiable architectural decisions. The **normative detail is deliberately split by ownership**: [canonical objects/merge](format.md), [local durability/recovery](storage.md), [native sync](sync.md), [foreign Git adapter](git.md), [user/API workflows](ux.md), [implementation and verification](roadmap.md), and [adversarial rationale](research.md). A future agent must read the relevant owner, not apply an old design from chat or Git history.
+**Decision: test a Git-first review workflow before building more of the native VCS.** This is a proposed product, not a shipped command. The current Rust implementation remains a native VCS. Its [format](format.md), [storage](storage.md), [sync](sync.md), [Git bridge](git.md) and [editor](ux.md) contracts still govern existing repositories. They do not prescribe the backend for new work. See the [next experiment](roadmap.md#next-work) and [evidence](research.md#what-git-already-does).
 
 The November 2 and November 3 implementations/specifications were *unreleased prototypes*. Their code and ~187 KB research corpus are historical evidence in [Git history at af66a638](https://github.com/nijaru/avc/tree/af66a63898f383b596e4828199dc625a80e28a72). Nothing there is a compatibility contract. New format objects should have **new IDs and fixtures** rather than shims to obsolete kinds.
 
 ## 1. Product definition and target workflows
 
-**AVC is a native, local-first, general-purpose version-control system**, designed to make exact source state, editable history, interrupted work, and concurrent agent-produced changes easy to inspect and manipulate. It must be credible for an ordinary laptop and offline editor **without** a service or daemon, and also support sparse metadata-first API work in large remote repositories, transient containers and CI.
+**Help a developer decide which independently produced changes can go together, and hand off exactly what they reviewed.** Start with developers already receiving work from several agents or teammates as Git commits. They should not have to migrate the project, give a tool their working directory, or ask contributors to adopt AVC.
 
-Core user journeys:
+### Review a set of changes (proposed)
+
+The unit of review is a particular combination, not a stack of individually green branches. Suppose one change switches a configuration unit from seconds to milliseconds. Another sets a timeout to 30 assuming seconds. They merge cleanly. The reviewer needs to know that an assumption changed, which proposal to revisit, and whether a test ran on the combined result.
+
+1. **Collect.** Resolve an integration tip and each proposed commit once. Show the exact base, author, changed paths and modes. Start with local direct children of a common base. No agent protocol is required. An optional declaration says “this proposal also depends on these unchanged paths at this base.” Bind it to the exact proposal. Distinguish no declaration from an explicitly empty list.
+2. **Compare.** For each selected proposal, compare its declared inputs with the result of the other selected changes and any target advance. Report the old and new bindings and which changes touched them. Check both directions, independent of selection order. Separate write collisions, changed inputs, unavailable inputs and missing declarations. Never infer independence from a clean merge or claim to know what an agent read.
+3. **Preview.** Show the combined diff relative to the target, the contribution of each proposal and the interactions. Dropping a proposal recomputes the preview from the pinned inputs, not an inverse patch. A changed input requires fresh review; an unresolved collision requires a new proposal. A reviewer can inspect a risky combination without approving it.
+4. **Hand off.** Bind approval to the target, selected commits, declarations, acknowledged changes and exact result. Bind any external check to the commit it actually tested; never transfer a green check to a new combination. Produce a local Git commit for existing review and CI tools. Do not push, change the active branch or install the result in the developer's folder.
+
+This is a review aid, not a semantic merge oracle. A declaration can miss a dependency, and a changed file need not invalidate a change. If useful declarations require agents to predict every dependency, drop that feature. If ordinary Git review plus testing the combined commit is just as effective, stop rather than build an inbox around it.
+
+### Scope of the native implementation
+
+The existing system explores a broader alternative: a local-first version-control system with its own exact source, history, recovery and collaboration model. Keep it usable for comparison. Replacing Git, running a service, designing a universal proposal format and maintaining two production backends are **not** prerequisites or current commitments.
+
+Native workflows already designed or under development:
 
 1. Clone a normal repository, edit with ordinary tools, inspect/commit/rebase, share via GitHub/GitLab (Git adapter).
 2. Clone/fetch a native source tip without all historical blobs, then expand history/paths on demand; explicitly obtain a full offline repository/backup.
@@ -22,11 +37,13 @@ Core user journeys:
 
 ### First differentiation test, before hosting or advanced UI
 
-**Implementation priority:** prove the **checkout-free source transaction + independent candidate composition** workflow early with the pure persistent source library, before building a hosted native protocol or full multi-stack UI. Two agents should be able to read an exact source root, submit witnessed edits, receive immutable candidates, compose disjoint changes and receive unambiguous stale/conflict outcomes without copying a repository into separate directories. Git's `merge-tree` and GitHub's Trees API already establish checkout-free source operations; AVC's potential value is an **integrated exact-witness/sparse-proof/recovery contract**, not invention of checkout-free editing. The library's derived composition does not become a second canonical patch history. Existing prior-art findings and the narrow test cases are recorded in [research §12](research.md#12-evidence-first-resolution).
+The pure native library established that agents can compose witnessed changes without sharing a checkout. Git also supports checkout-free composition. The next question is whether AVC improves the review decision, not whether it can produce another tree. See [research §12](research.md#12-evidence-first-resolution) for earlier comparisons.
 
 Before declaring the selected conflict format stable, **reuse published Jujutsu/Pijul counterexamples and merge-evaluation datasets** to examine repeated rebase/revert and independent edit order, running fresh tests only where AVC's exact signed terms or source witnesses differ. AVC **does not claim** Pijul-style commutation or complete latent-intent preservation from its snapshot representation. The test is a **release-gate falsification of the chosen model**, not permission to silently change released source objects or to restart open-ended research. See [Stage 1A](roadmap.md#stage-1a-research-resolved).
 
 ## 2. Logical model and one source authority
+
+Sections 2–8 describe the **native system**. A Git-only review experiment instead uses [Git objects and refs](git.md#local-review-experiment) directly. No repository has two competing histories.
 
 **Selected:** immutable **snapshot-root persistent Merkle source trees** with incremental path-copy updates, plus immutable authored revisions and distinct stable logical ChangeIds. This is not a full copy of a repository per revision. A changed path rewrites only touched directory-map nodes and parent links; unchanged blob/tree IDs are reused.
 
@@ -95,9 +112,9 @@ Today's native clone exchanges complete history, sometimes in stages. The target
 
 **Git is early adoption, not native backing.** For ordinary repos, import/verify all selected tip source bytes into a native root, retain a *foreign ancestry frontier* for missing old Git history, and export/push representable native commits against the exact Git remote/ref with a lease. A huge filtered Git repository may instead be opened as an **explicit foreign partial view** and support Git-relative edits/push without claiming native source IDs or offline complete custody. See [git.md](git.md); no hidden dual-write Git checkout by default.
 
-### Permanent Git compatibility without a second Git-backed core
+### Git compatibility for native repositories
 
-**Selected long-term contract:** AVC has exactly **one canonical native source/history engine**. Git is supported through (1) ongoing local and remote import/export/fetch/push adapters and, **once native hosting is justified**, (2) a standard Git smart-protocol frontend that translates *representable* native source/history into derived Git objects and converts accepted Git pushes into validated native changes. The Git object cache is rebuildable physical/derived data, not an independently writable repository or alternate source authority.
+A native repository has one canonical source/history engine. Its Git bridge handles import, export and synchronization. The following hosting design is conditional on pursuing native hosting.
 
 A native branch designated **Git-visible** must satisfy an exportability policy at every accepted ref update: its source, supported ancestry, commit metadata and required Git object mappings must be representable at the corresponding Git ref. The translation and native ref advance are one conditional publication decision; a Git push must compare the advertised old Git OID **and** the underlying native ref generation. If an update is not exportable, reject that update on the Git-visible branch or use an explicitly separate native-only ref; **never silently omit conflicts/empty directories, advertise stale Git data as current, or allow independent drifting Git and AVC heads under one ref name**. Unresolved source, unsupported gitlinks/metadata, incomplete ancestry and signatures that cannot be preserved are explicit conversion failures. Native-only refs retain AVC's full semantics.
 
@@ -116,7 +133,7 @@ The Rust implementation should have one owner for each concern, organized by **c
 - Native object/proof/remote and separate foreign Git adapter.
 - Thin CLI/TUI/agent bindings that call the same library rather than reimplementing semantics.
 
-The [roadmap](roadmap.md#next-work) orders the next vertical slices. Extend named file replacement before designing another agent service. Keep full-holder verification as the control when measuring incremental alternatives.
+If the [roadmap comparison](roadmap.md#next-work) justifies native proposals, extend named file replacement before designing another service. Keep full-holder verification as the control when measuring incremental alternatives.
 
 **Repository incrementality is unfinished.** The pure engine path-copies source nodes, but repository source-edit/commit paths still load/verify whole source closures. Store-backed reads and validated unchanged-subtree reuse must reach the command path before claiming end-to-end incremental costs. Keep explicit full verification and untrusted-import validation; do not fix this by adding another backend.
 

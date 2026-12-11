@@ -1,5 +1,13 @@
 # AVC — adversarial architecture decisions and evidence
 
+## What Git already does
+
+A disposable check with Git 2.56.1 used two direct children of one commit. The base stored `unit=seconds` and `timeout=1` in separate files. One child changed the unit to milliseconds; the other changed the timeout to 30. Separate temporary indexes and `git commit-tree` produced both proposals. `git merge-tree --write-tree` returned a clean tree containing 30 milliseconds. After moving a separate integration ref to the first child, `git update-ref` correctly refused the second update against the old OID. The checked-out branch, staged tree and a different live edit stayed intact.
+
+Git already supplies isolation, exact composition and conditional ref updates for this case. The example assumes the second author meant 30 seconds; neither Git nor AVC can infer that from the writes. A declaration that the timeout change relied on the old unit would expose the interaction. This is a constructed counterexample, not evidence that declarations are cheap, common or better than a test. Compare against Git plus a small path-intersection script, not just bare Git. If the script suffices, prefer it.
+
+The earlier native-backend choices below describe the system built so far. The [current direction](design.md#1-product-definition-and-target-workflows) reopens the product and backend decisions.
+
 ## December 2026 design review
 
 The single native snapshot authority and SQLite remain the baseline. The [design gates](roadmap.md#design-and-release-gates) supersede earlier statements that collaboration and portability decisions are closed. On a disposable bare Git fixture using AVC `316ee78` and Jujutsu 0.47.1, both published a local commit and accepted a stock Git peer advance. Jujutsu could then update in the same folder, preserve an unrelated edit, and publish a child whose sole Git parent was the peer tip. AVC's merge route preserved native history but exported an extra merge commit. A separate bare fixture confirmed that raw linear commit records and their endpoint trees do not prove complete Git connectivity when an intermediate tree is missing.
@@ -38,7 +46,7 @@ Sections 1–12 synthesize upstream documentation and earlier bounded experiment
 
 Git + Jujutsu + GitButler + an agent harness already provides immutable Git source, stable logical change IDs, operation history, change stacks, flexible UI and broad adoption. [Jujutsu architecture](https://docs.jj-vcs.dev/latest/technical/architecture/) deliberately separates repository data, operation storage, working copy and presentation; [GitButler parallel branches](https://docs.gitbutler.com/features/branch-management/virtual-branches) supports several applied branches in one directory. A Git backend would reduce protocol, storage, migration and ecosystem risk enormously.
 
-**Reason to pursue AVC nevertheless:** the user explicitly wants a genuinely native VCS whose source object model, on-demand fetch, conditional agent edits, structured conflict semantics and offline recovery do not inherit Git's format or client requirements. This is a *product bet*, not a proof of intrinsic superiority. AVC must win at complete source-development workflows and trustworthiness, not novelty or microbenchmarks. **Stop/reassess** if the native implementation cannot deliver meaningful practical gains over Git plus mature clients.
+**Reason to keep the native comparison:** native typed conflicts, conditional sparse edits and offline recovery may solve cases where Git plus a thin tool falls short. Require a concrete workflow advantage before making teams migrate.
 
 ## 2. Scion/Mononoke changesets versus persistent Merkle snapshots
 

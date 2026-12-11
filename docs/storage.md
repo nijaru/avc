@@ -190,7 +190,15 @@ Filesystem durability assumptions and unsupported network/overlay filesystems mu
 
 Reading any retained immutable object verifies its typed hash and canonical length and requires a row for every direct owned dependency. A full source load decodes each borrowed SQLite payload into an owned object once, visits every dependency, and verifies the assembled graph in context. Single-object reads still check direct dependency rows explicitly. A missing dependency row is damaged storage, not a cache miss or something admission may silently repair.
 
-Object admission need not *re-hash or traverse* every unchanged subtree on every edit: immutable verified base roots and trusted cached node summaries can establish ownership of already retained subtrees. Newly admitted objects and all changed owning links must be validated. **Importing untrusted roots** requires full verification or a verified trusted authority with explicit signed/path commitments. Never use a borrowed verification flag from a different codec version/authority.
+### Verification reuse boundary
+
+**Target for incremental operations.** A content ID establishes what bytes should be present; a previous successful read does not establish that they are still present. For operations that promise a complete check, reuse verification work only within the same pinned observation of the same store and rules. A ref generation can remain unchanged while an old blob is damaged. Neither a durable “verified” bit nor a matching root on reopen is sufficient. Explicit path-only reads make a narrower claim.
+
+- In a [SQLite WAL read snapshot](https://sqlite.org/isolation.html), one traversal may serve multiple paths. Keep evidence scoped to that transaction. Separate object validity from contextual checks: a valid map moved under a longer prefix can violate path limits. Account for shared subtrees at every required context, even when their payload is hashed once.
+- For a proposed direct child, first check the **unmodified** retained parent graph. Only then consider newly constructed objects. A candidate may reproduce a missing parent blob; it must never supply it to the parent check. A future verifier may reuse parent facts for that same snapshot if it separately checks changed edges, per-source and union bounds, ancestry roots, and exact bytes for retained IDs. The journal and publication fences still apply.
+- Do not hold a read snapshot across agent work or assume it can be promoted to a writer after intervening commits. Before using prepared evidence for admission, prove the store observation is still valid under the write transaction, or revalidate. A stale view must not be accepted because the target name happened to stay put. Any optimization spanning that boundary needs its own failure tests. The [measured read batch](research.md#shared-proof-experiment) does not justify skipping a publication check.
+
+The distinction is observable: [fs-verity](https://docs.kernel.org/filesystems/fsverity.html) can authenticate a read-only file's digest cheaply but still detects damaged pages when they are read. It is not a substitute for checking all promised bytes, nor a proposed dependency for AVC. Full verification and untrusted import retain their existing contracts.
 
 ### Resource scope and repository incrementality
 

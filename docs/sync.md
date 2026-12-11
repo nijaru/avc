@@ -236,6 +236,17 @@ publish(target,expected_version,candidate) -> Accepted | StaleRef | Denied | Nee
 
 Nothing requires a checkout or shell. A remote may compute a derived path query, blame or merge base lazily; derived data never authorizes a different canonical source or hides unknown ancestry. Read operations may populate immutable caches when online policy permits, but must not silently author commits, execute source hooks or move refs.
 
+### One snapshot for several proofs (planned)
+
+Start with an explicit local request for distinct regular files on **one** exact name, revision and generation. This is a read, not a multi-file edit. One caller must be entitled to all returned evidence, including sibling names. Do not wait for unrelated callers to form a batch. Separate callers can still benefit from avoiding the full tip load.
+
+1. Bound the path count and total request size and validate all paths before opening the read snapshot. Check the fence and load the pinned revision in that snapshot. A moved name before observation is stale. A move afterwards does not change the meaning of the result.
+2. Verify retained ancestry once against the original rows. Keep the current source's own contextual and byte limits distinct from the larger history budget. Accumulate tip accounting during verification or check it separately; dropping `load_root` must not accidentally widen admission. Use transaction-aware helpers rather than nesting public operations that require an idle handle.
+3. Trace each path against that same root, checking every requested map ID and final blob. Return the existing standalone proof per path in request order. Bound total response bytes including repeated nodes, reject duplicates and fail the entire request on an invalid binding or budget exhaustion. No proof of absence from an incomplete route.
+4. Release the snapshot before returning, waiting for clients or attempting publication. The client verifies each proof independently. No read lease reserves a write. Publication rechecks the exact lease and establishes its own [custody evidence](storage.md#verification-reuse-boundary).
+
+The [disposable comparison](research.md#shared-proof-experiment) did not add this API. Qualify file proofs before extending the read batch to mixed file and absence requests.
+
 ### First batch: replace existing files on one named tip (planned)
 
 Extend the local complete holder's single-file receive path. Use one exact named lease, one native direct child and one request key for the batch. Start with two or more distinct existing regular files, including executable files; preserve the one-file case. No creation, moves, partial acceptance, automatic merge, network protocol or persistent thin store in this slice.

@@ -1,5 +1,49 @@
 # AVC — adversarial architecture decisions and evidence
 
+## Two proposals on one named tip
+
+**Finding: remove duplicate verification within a request before changing the history format.** In a disposable release build of [f6ba945](https://github.com/nijaru/avc/tree/f6ba945), a client's proof check and one-file replacement took 9–12 µs at the median. The holder spent milliseconds checking and loading data the client never saw. A thin response does not imply a cheap read.
+
+### Race and retry
+
+[Individual samples](evidence/named-proposals-2026-12-11.csv) are in microseconds. Run numbers restart in each of the four separate experiments (AVC, Git, proof pair, instrumented retry); only the two proof columns are paired observations. Warmups are excluded. The first two experiments ran seven measured rounds, the others eight.
+
+Apple M3 Max, macOS, Rust 1.100.1, default release features, Git 2.56.1. Start with [the thin receive fixture](../tests/thin_receive.rs): 96 distinct 1 KiB repeated-byte files, then delete file 95. Replace files 5 and 68 independently, append three bytes each and set executable mode. Rotate three fresh-store cases: ordinary, four additional historical versions of a now-absent 4 MiB asset, or files 91–94 enlarged to 4 MiB each at the tip. Discard one warmup per case. Medians in ms over seven warm runs per case, total ranges in parentheses. No network.
+
+| Fixture | Prepare both | Race | Refresh and retry | AVC total | Git script total |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ordinary | 1.3 | 59.4 | 10.1 | 72 (52–82) | 157 (137–173) |
+| Extra history | 13.0 | 82.3 | 27.8 | 123 (108–127) | 155 (139–172) |
+| Larger tip | 24.8 | 100.8 | 47.6 | 173 (159–192) | 162 (130–203) |
+
+AVC used the in-process API. Prepare two proposals sequentially from one lease. Race includes opening two writable handles, concurrent submission behind a barrier and joining both threads. Retry includes checking the outcome, refusing the stale proof and resubmitting on the new parent with the same logical change ID after checking the old entry. Total ends at the second acknowledgement; phase medians need not sum. Outside timing, reopen, recover the first receipt after the name moved again, and check parents, both payloads and modes, the other ref, saved selection and live bytes. A separate same-file check discarded the first reply, reopened, recovered the winner and rejected the loser's original witness against fresh bytes. This simulated reply loss, not process termination.
+
+The Python control invoked Git CLI plumbing on loose objects: `ls-tree`, `cat-file`, `hash-object -w`, `mktree --missing`, `commit-tree`, concurrent `update-ref` with the old OID, then re-read, check the loser's old entry and rebuild. It checked the final parents, files, modes, original branch, staged tree and dirty file, then ran `fsck --full` outside timing. **Do not rank engines by these totals.** Git paid process startup but neither checked full custody per operation nor provided generation fencing or receipt recovery. Neither run included private durable proposal pins, initial import, cold storage, a Jujutsu editor workflow or remote transfer.
+
+### Where the time went
+
+A separate instrumented run timed the successful uncontended retry inside [receive_file_replacement](../src/repository/transfer.rs), excluding fetching its proof. Eight post-warmup medians per case, ms. Publication includes transaction acquisition, admission and commit, not just lock hold time.
+
+| Fixture | Verify retained history | Load tip | Construct edit | Check result source | Check child graph | Reconcile and stage | Publish |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Ordinary | 0.38 | 0.31 | 0.009 | 0.14 | 0.25 | 0.73 | 8.88 |
+| Extra history | 5.21 | 0.36 | 0.011 | 0.14 | 5.06 | 0.81 | 11.20 |
+| Larger tip | 5.46 | 5.53 | 0.011 | 2.44 | 2.58 | 7.09 | 11.48 |
+
+The old graph is checked before any overlay can mask missing objects. The new graph then reaches the old history again. Staging encodes the result's whole source closure, including unchanged files. A faster directory tree alone removes neither cost. On the small case opening a writable handle separately took about 12 ms; don't attribute the whole race to verification.
+
+### Shared proof experiment
+
+Alternated the order of two existing `prove_ref_file` calls and one disposable two-path prototype, on the same open holder. The prototype checked one lease, verified the complete revision graph once inside a SQLite read transaction and used `read_path_scoped` to collect each map route and decode its file instead of loading every tip blob into an engine. Eight paired post-warmup medians per case, ms:
+
+| Fixture | Two separate calls | One batch |
+| --- | ---: | ---: |
+| Ordinary | 1.31 | 0.27 |
+| Extra history | 12.84 | 6.13 |
+| Larger tip | 23.92 | 5.77 |
+
+Revision, ordered map payloads and file bytes matched exactly. Stale leases, a damaged historical blob and a deleted historical blob refused. All seven existing thin-receive tests passed on the original build. These are **proof generation** results, not a measured improvement to the full race. The prototype combined two changes (shared verification and no whole-tip load), covered only existing files and did not reproduce every source and aggregate resource limit. It was discarded. The [batch contract](sync.md#one-snapshot-for-several-proofs-planned) keeps those limits and forbids carrying this evidence across requests.
+
 ## Incremental source control: December 11 comparison
 
 **Separate three choices.** What must survive to reconstruct a revision? Which indexes make reads fast? When does a shared name move? A changeset log can feed a persistent radix or Prolly tree. A snapshot store can derive a changed-path index. Neither dictates a service, a filesystem, or the Git protocol.

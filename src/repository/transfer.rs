@@ -3,7 +3,7 @@
 use super::references::{RefLease, RefUpdate};
 use super::*;
 mod thin;
-pub use thin::FileReplacement;
+pub use thin::{FileReplacement, SavedFileProposal};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Format {

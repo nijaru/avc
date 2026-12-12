@@ -7,6 +7,9 @@ use crate::engine::{
 };
 use rusqlite::Transaction;
 
+mod saved;
+pub use saved::SavedFileProposal;
+
 #[cfg(test)]
 mod tests;
 
@@ -179,25 +182,6 @@ impl Repository {
         request_key: &str,
     ) -> Result<RefReceipt> {
         self.ensure_idle()?;
-        check_request_key(request_key)?;
-        if base.generation == 0
-            || child.git_origin.is_some()
-            || child.parents.as_slice() != [base.revision]
-        {
-            return Err(invalid(
-                "file receive requires one parent at the leased revision",
-            ));
-        }
-        validate_files(files.iter().map(|file| file.path))?;
-        let mut bytes = 0;
-        for file in files {
-            if !matches!(file.expected, Entry::File { .. }) {
-                return Err(invalid(
-                    "file receive requires an existing regular file witness",
-                ));
-            }
-            budget(&mut bytes, bounded_length(file.bytes.len() as u64)?)?;
-        }
         let request = FileRequest::new(name, base, child, files, request_key)?;
         self.publish_files(&request, || {})
     }
@@ -282,6 +266,13 @@ enum Outcome {
     Replay(RefReceipt),
 }
 
+struct PreparedFiles<'a> {
+    view: crate::engine::ObservationView,
+    owning: BTreeSet<Id>,
+    roots: BTreeSet<Id>,
+    supplied: BTreeMap<Id, &'a [u8]>,
+}
+
 struct FileRequest<'a> {
     name: &'a RefName,
     base: RefValue,
@@ -300,6 +291,25 @@ impl<'a> FileRequest<'a> {
         files: &'a [FileReplacement<'a>],
         request_key: &'a str,
     ) -> Result<Self> {
+        check_request_key(request_key)?;
+        if base.generation == 0
+            || child.git_origin.is_some()
+            || child.parents.as_slice() != [base.revision]
+        {
+            return Err(invalid(
+                "file receive requires one parent at the leased revision",
+            ));
+        }
+        validate_files(files.iter().map(|file| file.path))?;
+        let mut bytes = 0;
+        for file in files {
+            if !matches!(file.expected, Entry::File { .. }) {
+                return Err(invalid(
+                    "file receive requires an existing regular file witness",
+                ));
+            }
+            budget(&mut bytes, bounded_length(file.bytes.len() as u64)?)?;
+        }
         let claimed_root = child.root;
         let child = DecodedObject::constructed(Object::Revision(child))?;
         let revision = child.id();
@@ -327,62 +337,12 @@ impl<'a> FileRequest<'a> {
         if prior.is_none() {
             update.check_before(tx)?;
         }
-        let base_root = history::read_revision(tx, self.base.revision)?.root;
-        let mut row = tx.prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
-        // Load the bounded source first. Its authenticated records can serve
-        // the parent walk; no proposed bytes enter either check.
-        let mut view = source_inventory::verify_sources([base_root], limits(), |id| {
-            read_graph_record(&mut row, id)
-        })?
-        .into_observation(limits(), MAX_OBJECT_BYTES);
-        let mut roots = BTreeSet::new();
-        let parent = verify_parent_history(
-            self.base.revision,
-            Limits {
-                bytes: usize::MAX,
-                ..limits()
-            },
-            MAX_BLOB_BYTES,
-            |id| -> Result<_> {
-                if let Some(record) = view.retained_record(id) {
-                    return Ok(record.into_overlay());
-                }
-                let record = read_graph_record(&mut row, id)?;
-                if let Some(Object::Revision(revision)) = record.object()
-                    && revision.parents.is_empty()
-                {
-                    roots.insert(id);
-                }
-                Ok(record.into_overlay())
-            },
-        )?;
-        let mut root = base_root;
-        let mut supplied = BTreeMap::new();
-        for file in self.files {
-            let blob = view.record_blob(file.bytes)?;
-            if let Some(prior) = supplied.insert(blob, file.bytes)
-                && prior != file.bytes
-            {
-                return Err(invalid("object collision"));
-            }
-            let value = Entry::File {
-                blob,
-                executable: file.executable,
-            };
-            // Distinct existing leaves cannot change another witness.
-            let next = view.put(root, file.path, file.expected.clone(), value)?;
-            if next == root {
-                return Err(invalid("file replacement requires a changed authored root"));
-            }
-            root = next;
-        }
-        if root == base_root || root != self.claimed_root {
-            return Err(invalid(
-                "file replacement does not match a changed authored root",
-            ));
-        }
-        let owning = view.verify_candidate(root)?;
-        view.verify_child(parent, &self.child)?;
+        let PreparedFiles {
+            view,
+            owning,
+            roots,
+            supplied,
+        } = self.reconstruct(tx)?;
         if let Some(receipt) = prior {
             return Ok(Outcome::Replay(receipt));
         }
@@ -405,4 +365,88 @@ impl<'a> FileRequest<'a> {
         })?;
         Ok(Outcome::Published(receipt))
     }
+
+    // Validate the immutable proposal independently of any publication lease.
+    fn reconstruct(&self, tx: &Transaction<'_>) -> Result<PreparedFiles<'a>> {
+        let (prepared, parent, root) = prepare_files(tx, self.base, self.files)?;
+        if root != self.claimed_root {
+            return Err(invalid(
+                "file replacement does not match a changed authored root",
+            ));
+        }
+        prepared.view.verify_child(parent, &self.child)?;
+        Ok(prepared)
+    }
+}
+
+// A recovered proposal can also use this walk to derive a new root, but
+// only after the caller explicitly supplies a fresh lease and request key.
+fn prepare_files<'a>(
+    tx: &Transaction<'_>,
+    base: RefValue,
+    files: &[FileReplacement<'a>],
+) -> Result<(PreparedFiles<'a>, crate::engine::VerifiedParent, Id)> {
+    let base_root = history::read_revision(tx, base.revision)?.root;
+    let mut row = tx.prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
+    // Load the bounded source first. Its authenticated records can serve
+    // the parent walk; no proposed bytes enter either check.
+    let mut view = source_inventory::verify_sources([base_root], limits(), |id| {
+        read_graph_record(&mut row, id)
+    })?
+    .into_observation(limits(), MAX_OBJECT_BYTES);
+    let mut roots = BTreeSet::new();
+    let parent = verify_parent_history(
+        base.revision,
+        Limits {
+            bytes: usize::MAX,
+            ..limits()
+        },
+        MAX_BLOB_BYTES,
+        |id| -> Result<_> {
+            if let Some(record) = view.retained_record(id) {
+                return Ok(record.into_overlay());
+            }
+            let record = read_graph_record(&mut row, id)?;
+            if let Some(Object::Revision(revision)) = record.object()
+                && revision.parents.is_empty()
+            {
+                roots.insert(id);
+            }
+            Ok(record.into_overlay())
+        },
+    )?;
+    let mut root = base_root;
+    let mut supplied = BTreeMap::new();
+    for file in files {
+        let blob = view.record_blob(file.bytes)?;
+        if let Some(prior) = supplied.insert(blob, file.bytes)
+            && prior != file.bytes
+        {
+            return Err(invalid("object collision"));
+        }
+        let value = Entry::File {
+            blob,
+            executable: file.executable,
+        };
+        // Distinct existing leaves cannot change another witness.
+        let next = view.put(root, file.path, file.expected.clone(), value)?;
+        if next == root {
+            return Err(invalid("file replacement requires a changed authored root"));
+        }
+        root = next;
+    }
+    if root == base_root {
+        return Err(invalid("file replacement requires a changed authored root"));
+    }
+    let owning = view.verify_candidate(root)?;
+    Ok((
+        PreparedFiles {
+            view,
+            owning,
+            roots,
+            supplied,
+        },
+        parent,
+        root,
+    ))
 }

@@ -31,7 +31,7 @@ impl Repository {
         branch_switch::require_no_pending(&snapshot, None)?;
         let (staged, saved) = stage_copy(&snapshot, parent(output), BACKUP_ID)?;
         snapshot.commit()?;
-        install(staged, output)?;
+        install_standalone(staged, output)?;
         Ok(saved)
     }
 
@@ -71,7 +71,7 @@ impl Repository {
         let admin = project.join(".avc");
         create_directory(&admin)?;
         let database = admin.join("store.sqlite");
-        install(staged, &database)?;
+        install_standalone(staged, &database)?;
         sync_directory(project)?;
         sync_standalone_file(&database)?;
         Ok(saved)
@@ -209,25 +209,4 @@ fn open_immutable(path: &Path) -> Result<Connection> {
 
 fn create_directory(path: &Path) -> Result<()> {
     fs::create_dir(path).map_err(|error| files_error(path, error))
-}
-
-fn files_error(path: &Path, error: std::io::Error) -> Error {
-    if error.kind() == std::io::ErrorKind::AlreadyExists {
-        Error::AlreadyExists(path.to_owned())
-    } else {
-        error.into()
-    }
-}
-
-fn install(staged: TempPath, output: &Path) -> Result<()> {
-    sync_standalone_file(&staged)?;
-    staged
-        .persist_noclobber(output)
-        .map_err(|e| files_error(output, e.error))?;
-    sync_directory(parent(output))?;
-    sync_standalone_file(output)
-}
-
-fn sync_standalone_file(path: &Path) -> Result<()> {
-    sync_file(&fs::OpenOptions::new().write(true).open(path)?)
 }

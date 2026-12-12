@@ -3,7 +3,7 @@ use avc::{
     engine::{Edit, Engine, VerifiedFileEdit, VerifiedFilePath},
     repository::{
         Error, FileReplacement, MAX_CLOSURE_BYTES, MAX_OBJECT_BYTES, RefFileProof, RefName,
-        RefOperation, RefValue, Repository,
+        RefOperation, RefValue, Repository, SavedFileProposal,
     },
 };
 use rusqlite::Connection;
@@ -188,6 +188,137 @@ fn read_proposal(
 
 fn path(file: u8) -> Vec<Vec<u8>> {
     vec![format!("asset-{file:02}").into_bytes()]
+}
+
+#[test]
+fn saved_proposal_survives_proposer_exit_and_a_lost_publication_reply() {
+    const PROJECT: &str = "AVC_TEST_SAVED_PROPOSAL_PROJECT";
+    const OUTPUT: &str = "AVC_TEST_SAVED_PROPOSAL_OUTPUT";
+    if let Some(project) = std::env::var_os(PROJECT) {
+        let output = std::path::PathBuf::from(std::env::var_os(OUTPUT).unwrap());
+        let repo = Repository::open(std::path::Path::new(&project)).unwrap();
+        let name = "shared/task".parse().unwrap();
+        let base = repo.reference(&name).unwrap().unwrap();
+        let p = read_proposal(&repo, &name, base, 5, 9);
+        let id = repo
+            .save_file_proposal(&output, &name, base, p.child.clone(), &[p.file()], "saved")
+            .unwrap();
+        assert_eq!(id, p.id());
+        return;
+    }
+    let Holder {
+        dir,
+        repo,
+        name,
+        lease,
+    } = Holder::new();
+    let selected = repo.status().unwrap();
+    let private = tempfile::tempdir().unwrap();
+    let output = private.path().join("agent.proposal");
+    drop(repo);
+    assert!(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "saved_proposal_survives_proposer_exit_and_a_lost_publication_reply"
+            ])
+            .env(PROJECT, dir.path())
+            .env(OUTPUT, &output)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let saved = SavedFileProposal::open(&output).unwrap();
+    assert_eq!(saved.name(), &name);
+    assert_eq!(saved.base(), lease);
+    assert_eq!(saved.request_key(), "saved");
+    let mut repo = Repository::open(dir.path()).unwrap();
+    let p = read_proposal(&repo, &name, lease, 5, 9);
+    assert_eq!(saved.child(), &p.child);
+    assert_eq!(repo.reference(&name).unwrap(), Some(lease));
+    assert!(repo.receipt("saved").unwrap().is_none());
+    assert!(matches!(
+        repo.revision(p.id()),
+        Err(Error::MissingObject(_))
+    ));
+    let mut other = Holder::new();
+    assert!(
+        matches!(saved.publish(&mut other.repo), Err(Error::Invalid(e)) if e.contains("different repository"))
+    );
+    assert!(other.repo.receipt("saved").unwrap().is_none());
+    let receipt = saved.publish(&mut repo).unwrap();
+    assert_eq!(receipt.after.revision, p.id());
+    drop(saved);
+    let next = read_proposal(&repo, &name, receipt.after, 6, 10);
+    let advanced = next
+        .apply(&mut repo, &name, receipt.after, "advance")
+        .unwrap()
+        .after;
+    drop(repo);
+    let mut repo = Repository::open(dir.path()).unwrap();
+    let replay = SavedFileProposal::open(&output)
+        .unwrap()
+        .publish(&mut repo)
+        .unwrap();
+    assert_eq!(replay, receipt);
+    assert_eq!(repo.reference(&name).unwrap(), Some(advanced));
+    assert_eq!(repo.status().unwrap(), selected);
+    assert_eq!(
+        fs::read(dir.path().join("live")).unwrap(),
+        b"live unselected bytes"
+    );
+    repo.verify(advanced.revision).unwrap();
+}
+
+#[test]
+fn saving_stale_work_does_not_retarget_it_or_overwrite_another_request() {
+    let Holder {
+        mut repo,
+        name,
+        lease,
+        dir: _dir,
+    } = Holder::new();
+    let private = tempfile::tempdir().unwrap();
+    let path = private.path().join("retry");
+    let p = read_proposal(&repo, &name, lease, 5, 1);
+    let newer = repo
+        .set_reference(&name, lease.revision, lease.generation, "moved")
+        .unwrap()
+        .after;
+    let save = |child, key| repo.save_file_proposal(&path, &name, lease, child, &[p.file()], key);
+    let mut wrong = p.child.clone();
+    wrong.root = repo.revision(lease.revision).unwrap().root;
+    assert!(save(wrong, "bad").is_err());
+    assert!(!path.exists());
+    save(p.child.clone(), "stale").unwrap();
+    let original = fs::read(&path).unwrap();
+    assert!(matches!(
+        save(p.child.clone(), "different"),
+        Err(Error::AlreadyExists(_))
+    ));
+    assert_eq!(fs::read(&path).unwrap(), original);
+    let saved = SavedFileProposal::open(&path).unwrap();
+    assert!(matches!(
+        saved.publish(&mut repo),
+        Err(Error::StaleReference {
+            expected: 1,
+            actual: 2,
+            ..
+        })
+    ));
+    assert_eq!(repo.reference(&name).unwrap(), Some(newer));
+    assert!(repo.receipt("stale").unwrap().is_none());
+    assert_eq!(fs::read(&path).unwrap(), original);
+    let mut damaged = original.clone();
+    damaged[8] ^= 1;
+    for bytes in [
+        damaged,
+        original[..original.len() - 1].to_vec(),
+        [original.as_slice(), &[0]].concat(),
+    ] {
+        fs::write(&path, bytes).unwrap();
+        assert!(SavedFileProposal::open(&path).is_err());
+    }
 }
 
 #[test]
@@ -454,6 +585,23 @@ fn racing_batches_require_every_old_binding_on_a_fresh_parent() {
     let candidates = files.map(|pair| prepare(&repo, lease, pair));
     let barrier = Barrier::new(2);
     let keys = ["left", "right"];
+    let private = tempfile::tempdir().unwrap();
+    let save = |pair: &[Proposal], key: &str| {
+        repo.save_file_proposal(
+            &private.path().join(key),
+            &name,
+            lease,
+            pair[0].child.clone(),
+            &[pair[0].file(), pair[1].file()],
+            key,
+        )
+        .unwrap();
+    };
+    for (pair, key) in candidates.iter().zip(keys) {
+        save(pair, key);
+    }
+    // Exactly one binding will be stale, whichever candidate wins.
+    save(&prepare(&repo, lease, [6, 69]), "mixed");
     let results = std::thread::scope(|scope| {
         let jobs: [_; 2] = std::array::from_fn(|i| {
             let mut writer = Repository::open(dir.path()).unwrap();
@@ -486,7 +634,36 @@ fn racing_batches_require_every_old_binding_on_a_fresh_parent() {
         assert_eq!(old.expected, new.expected);
         assert_eq!(old.bytes, new.bytes);
     }
-    let final_tip = publish(&mut repo, next, &retry, "retry").unwrap().after;
+    drop(repo);
+    let mut repo = Repository::open(dir.path()).unwrap();
+    let load = |key: &str| SavedFileProposal::open(&private.path().join(key)).unwrap();
+    let output = private.path().join("rebased");
+    assert!(matches!(
+        load("mixed").save_rebased(&repo, &output, next, "mixed-retry"),
+        Err(Error::Source(avc::Error::Stale))
+    ));
+    assert!(
+        matches!(load(keys[1-loser]).save_rebased(&repo, &output, next, "duplicate"),
+        Err(Error::Invalid(e)) if e.contains("already has a receipt"))
+    );
+    let lost = load(keys[loser]);
+    assert!(
+        lost.save_rebased(&repo, &output, next, keys[loser])
+            .is_err()
+    );
+    assert!(lost.save_rebased(&repo, &output, lease, "retry").is_err());
+    assert!(!output.exists());
+    assert_eq!(
+        lost.save_rebased(&repo, &output, next, "retry").unwrap(),
+        retry[0].id()
+    );
+    assert_eq!(load(keys[loser]).base(), lease);
+    let rebased = load("rebased");
+    assert_eq!(rebased.base(), next);
+    assert_eq!(rebased.child(), &retry[0].child);
+    assert_eq!(repo.reference(&name).unwrap(), Some(next));
+    assert!(repo.receipt("retry").unwrap().is_none());
+    let final_tip = rebased.publish(&mut repo).unwrap().after;
     assert_eq!(final_tip.generation, 3);
     repo.verify(final_tip.revision).unwrap();
     let paths: Vec<_> = candidates
@@ -552,6 +729,18 @@ fn batch_proofs_are_ordered_standalone_and_publication_is_atomic() {
         executable: changes[i].executable,
     });
     let key = "three";
+    let private = tempfile::tempdir().unwrap();
+    let saved_path = private.path().join("batch");
+    repo.save_file_proposal(&saved_path, &name, lease, child.clone(), &files, key)
+        .unwrap();
+    let saved = SavedFileProposal::open(&saved_path).unwrap();
+    assert_eq!(saved.replacements().len(), files.len());
+    for (got, expected) in saved.replacements().zip(&files) {
+        assert_eq!(got.path, expected.path);
+        assert_eq!(got.expected, expected.expected);
+        assert_eq!(got.executable, expected.executable);
+        assert_eq!(got.bytes, expected.bytes);
+    }
     let publish = |repo: &mut Repository, files: &[FileReplacement<'_>]| {
         repo.receive_file_replacements(&name, lease, child.clone(), files, key)
     };
@@ -572,6 +761,7 @@ fn batch_proofs_are_ordered_standalone_and_publication_is_atomic() {
     let mut repo = Repository::open(dir.path()).unwrap();
     files.reverse();
     assert_eq!(publish(&mut repo, &files).unwrap(), receipt);
+    assert_eq!(saved.publish(&mut repo).unwrap(), receipt);
     assert_eq!(repo.revision(receipt.after.revision).unwrap(), child);
     repo.verify(receipt.after.revision).unwrap();
     assert_eq!(repo.status().unwrap(), selected);

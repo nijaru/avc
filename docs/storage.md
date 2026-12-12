@@ -215,6 +215,12 @@ The holder first checks the current source under its own limits. Those records c
 
 This bounds repeated work, not starvation. The [four-process run](research.md#named-file-batches-and-publication) includes caller retries under unrelated writes. A bounded local queue could serialize *admission attempts* before they acquire snapshots, but only among cooperating callers. It is not a substitute for SQLite isolation or a reason to require a daemon.
 
+### Saved file proposals
+
+A [saved batch](sync.md#recover-a-file-proposal-after-a-restart) belongs to the caller, not to the repository journal. Save and publication use the same reconstruction checks. Saving releases the read transaction before syncing a private temporary file beside the requested output, installing it without replacement, syncing the directory and syncing the installed file. If a late sync fails the output may already exist. Inspect it before retrying; a failed save is not a durability acknowledgment.
+
+The local `AVCFPR01` file stores the 16-byte repository instance, ref name, request key, generation, canonical child revision record and ordered file edits. The sole parent identifies the base revision. Each edit carries a slash-joined raw path, encoded old file entry, executable flag and replacement body. Lengths and count are little-endian u32 except the existing revision record length and generation (u64). The BLAKE3 digest covers everything through `AVCFEND1`; EOF is mandatory. This is not a canonical object or a network format. Backups of the same database preserve the instance, so the instance check is not proof that a restored copy has the latest journal.
+
 ### Resource scope and repository incrementality
 
 **Current behavior:** the 16 MiB payload, 256 MiB closure and 100,000-object bounds apply to buffered repository graph operations. `verify --root REVISION` reads payloads from SQLite as needed and retains bounded traversal metadata, not a copy of all historical payloads. It checks every owning ancestor, historical source and typed object hash. The object-count, per-payload and graph-work bounds still apply; the 256 MiB total does not apply to read-only revision verification. This verifies native custody, not the separate Git-origin evidence or its remote availability. Source-only verification still checks the source closure against the byte limit.

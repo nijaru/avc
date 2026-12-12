@@ -129,7 +129,7 @@ pub use references::{
     RefState, RefValue, TrackedGit,
 };
 mod transfer;
-pub use transfer::{FileReplacement, ForkPoint};
+pub use transfer::{FileReplacement, ForkPoint, SavedFileProposal};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use transfer::{
     NativeFetchTarget, NativePeerBinding, NativePublication, NativeRefPage, PullHistory, TlsPeer,
@@ -2980,6 +2980,27 @@ fn require_directory(path: &Path) -> Result<()> {
     }
     Ok(())
 }
+fn files_error(path: &Path, error: std::io::Error) -> Error {
+    if error.kind() == std::io::ErrorKind::AlreadyExists {
+        Error::AlreadyExists(path.to_owned())
+    } else {
+        error.into()
+    }
+}
+
+fn install_standalone(staged: tempfile::TempPath, output: &Path) -> Result<()> {
+    sync_standalone_file(&staged)?;
+    staged
+        .persist_noclobber(output)
+        .map_err(|e| files_error(output, e.error))?;
+    sync_directory(parent(output))?;
+    sync_standalone_file(output)
+}
+
+fn sync_standalone_file(path: &Path) -> Result<()> {
+    sync_file(&fs::OpenOptions::new().write(true).open(path)?)
+}
+
 fn sync_file(file: &File) -> Result<()> {
     file.sync_all()?;
     #[cfg(target_os = "macos")]

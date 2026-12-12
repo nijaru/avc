@@ -259,6 +259,17 @@ This is a local library contract. It does not authorize exposing raw proofs to p
 
 **Failure checks:** disconnect mid-upload, lost response after successful CAS, remote object promised but unavailable, stale expected path while editing, two agents racing a ref, corrupted compressed object, path-scope access denial, and signed/proven source no longer available offline. Each has a typed outcome and retains any already acknowledged input protection.
 
+### Recover a file proposal after a restart
+
+The Rust API can save a proposal without publishing a revision, reserving a name or changing an editor's selection. Use a trusted private directory **outside the checkout**: the file contains replacement bytes, paths, authorship and the request key in plaintext.
+
+1. Call `repo.save_file_proposal(output, name, base, child, files, key)`. The holder verifies the original retained base and reconstructs the exact child. Saving is allowed even if the name moved. The call returns the child ID after installing a complete file without overwriting an existing path. It does not reserve the request key.
+2. After restart, `SavedFileProposal::open(output)` checks framing, limits and checksum without a repository. Inspect `name()`, `base()`, `child()`, `request_key()` and `replacements()`. The checksum detects corruption, not substitution by someone who can write the file.
+3. Call `proposal.publish(&mut repo)` to submit the original request. The holder checks the repository instance, reconstructs from retained history and applies the normal lease and receipt rules. After a lost reply, retry the same file or check the receipt by key. Publication never deletes the file.
+4. For a stale, unaccepted proposal, review a newer lease of the same name. Call `proposal.save_rebased(&repo, new_output, fresh, new_key)` to create a separate proposal. The holder checks the exact newer lease and refuses an already receipted key. Every old blob and mode must still match. A mismatch leaves the original intact and creates no output. Success preserves the change ID, author, message, time and edits. Inspect the new child before publishing it; its lease can already be stale.
+
+This is [local retry storage](storage.md#saved-file-proposals), not a backup or an offline clone. The file does not pin the base, contain its history, or confer access to the repository. The caller owns retention and cleanup.
+
 ### Git smart protocol is a future frontend, not a native storage mode
 
 Once native hosting and conditional ref publication are qualified, an optional Git smart HTTP frontend may share the same **authoritative native refs and objects** through deterministic Git projections and guarded Git push conversion. It does **not** create an independent mutable Git repository, and the native object API remains the preferred feature-complete interface. Native-only refs may contain source/metadata that cannot be exported; a Git-visible ref must enforce exportability **before** any accepted update. See [Git contract](git.md#long-term-git-compatibility-one-engine-multiple-protocols). Derived Git pack/object caches are physical compatibility artifacts, not native source authority.

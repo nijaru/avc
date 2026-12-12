@@ -234,6 +234,35 @@ impl SavedFileProposal {
         request.save(output, self.instance)
     }
 
+    /// Export the unpublished child and all its owning history for offline
+    /// import into a fresh repository. Includes ancestor contents and Git
+    /// origins, not the publication lease, request key, or unrelated selection.
+    /// The output must be a new path in a trusted private directory.
+    pub fn export_history_file(&self, repo: &Repository, output: &Path) -> Result<Id> {
+        repo.ensure_idle()?;
+        let files: Vec<_> = self.replacements().collect();
+        let request =
+            FileRequest::new(&self.name, self.base, self.child.clone(), &files, &self.key)?;
+        let tx = repo.connection.unchecked_transaction()?;
+        self.check_store(&tx)?;
+        let prepared = request.reconstruct(&tx)?;
+        let (staged, _) = request.stage(&tx, prepared)?;
+        tx.commit()?;
+
+        // Only private scratch and immutable retained rows are needed from
+        // here. No worktree, journal entry or name is created in the holder.
+        let mut archive = tempfile::NamedTempFile::new_in(parent(output))?;
+        history_stream::Export::write_proposal(
+            repo,
+            self.child.root,
+            request.revision,
+            staged,
+            archive.as_file_mut(),
+        )?;
+        install_standalone(archive.into_temp_path(), output)?;
+        Ok(request.revision)
+    }
+
     /// Publish exactly the saved request or recover its receipt. Does not
     /// consume the file, refresh the lease or choose a different request key.
     pub fn publish(&self, repo: &mut Repository) -> Result<RefReceipt> {

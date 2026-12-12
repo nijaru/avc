@@ -337,15 +337,33 @@ impl<'a> FileRequest<'a> {
         if prior.is_none() {
             update.check_before(tx)?;
         }
+        let prepared = self.reconstruct(tx)?;
+        if let Some(receipt) = prior {
+            return Ok(Outcome::Replay(receipt));
+        }
+        let (mut staged, roots) = self.stage(tx, prepared)?;
+        before_write();
+        let receipt = Repository::insert_reference(tx, update, |tx| {
+            require_shared_native_roots(tx, roots)?;
+            staged.install(tx)?;
+            Ok(self.revision)
+        })?;
+        Ok(Outcome::Published(receipt))
+    }
+
+    // Publication and private export must compare the same reachable bytes
+    // against any existing rows, without admitting intermediate map versions.
+    fn stage(
+        &self,
+        tx: &Transaction<'_>,
+        prepared: PreparedFiles<'_>,
+    ) -> Result<(StagedObjects, BTreeSet<Id>)> {
         let PreparedFiles {
             view,
             owning,
             roots,
             supplied,
-        } = self.reconstruct(tx)?;
-        if let Some(receipt) = prior {
-            return Ok(Outcome::Replay(receipt));
-        }
+        } = prepared;
         let mut staged = StagedObjects::default();
         for (id, bytes) in supplied {
             staged.stage(tx, id, bytes)?;
@@ -357,13 +375,7 @@ impl<'a> FileRequest<'a> {
             staged.stage_object(tx, id, object)?;
         }
         staged.stage_object(tx, self.revision, self.child.object())?;
-        before_write();
-        let receipt = Repository::insert_reference(tx, update, |tx| {
-            require_shared_native_roots(tx, roots)?;
-            staged.install(tx)?;
-            Ok(self.revision)
-        })?;
-        Ok(Outcome::Published(receipt))
+        Ok((staged, roots))
     }
 
     // Validate the immutable proposal independently of any publication lease.

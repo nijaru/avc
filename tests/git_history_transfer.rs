@@ -1192,20 +1192,46 @@ fn native_receive_keeps_git_ancestry_out_even_if_the_claim_is_omitted() {
         git_origin: None,
     };
     let before = durable_rows(&db(&f.native));
-    let error = f
+    let edit = || FileReplacement {
+        path: &path,
+        expected: verified.entry(),
+        bytes,
+        executable: false,
+    };
+    // Private archival preserves the Git anchor, but does not turn it into
+    // a shared native root eligible for named publication.
+    let request = f.temp.path().join("private-request");
+    let archive = f.temp.path().join("private-history");
+    let proposed_id = f
         .repo
-        .receive_file_replacement(
+        .save_file_proposal(
+            &request,
             &name,
             lease,
-            child,
-            FileReplacement {
-                path: &path,
-                expected: verified.entry(),
-                bytes,
-                executable: false,
-            },
+            child.clone(),
+            &[edit()],
             "return-file",
         )
+        .unwrap();
+    avc::repository::SavedFileProposal::open(&request)
+        .unwrap()
+        .export_history_file(&f.repo, &archive)
+        .unwrap();
+    let fresh = tempfile::tempdir().unwrap();
+    let mut recovered = Repository::init(fresh.path()).unwrap();
+    let selected = recovered
+        .import_history(fs::File::open(archive).unwrap(), "recover")
+        .unwrap()
+        .after;
+    assert_eq!(selected.revision, Some(proposed_id));
+    assert_eq!(
+        recovered.git_origin(f.anchor).unwrap().unwrap().raw_commit,
+        f.raw
+    );
+    assert_eq!(recovered.revision(proposed_id).unwrap(), child);
+    let error = f
+        .repo
+        .receive_file_replacement(&name, lease, child, edit(), "return-file")
         .unwrap_err();
     assert!(
         error

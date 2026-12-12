@@ -139,6 +139,7 @@ impl Export {
             &mut hash,
             self.ids.difference(&base.ids).copied(),
             self.format,
+            &mut StagedObjects::default(),
         )?;
         origins::write(&mut writer, &mut hash, self.claims, &repo.connection)?;
         write_completion(writer, hash, end)

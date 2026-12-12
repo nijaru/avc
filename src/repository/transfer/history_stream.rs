@@ -41,6 +41,23 @@ pub(super) fn check_history(
     selection: Selection,
     max_object_bytes: usize,
 ) -> Result<CheckedHistory> {
+    check_history_with(
+        repo,
+        selection,
+        max_object_bytes,
+        &mut StagedObjects::default(),
+    )
+}
+
+// Private proposal records are eligible only after the original retained
+// graph has been verified without them. Verify the full portable graph again
+// here, including origin evidence and the wire profile's per-object cap.
+fn check_history_with(
+    repo: &Repository,
+    selection: Selection,
+    max_object_bytes: usize,
+    staged: &mut StagedObjects,
+) -> Result<CheckedHistory> {
     repo.ensure_idle()?;
     let Selection { root, revision, .. } = selection;
     check_roots(root, revision)?;
@@ -48,6 +65,9 @@ pub(super) fn check_history(
         .connection
         .prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
     let mut load = |id| {
+        if let Some(payload) = staged.read(id)? {
+            return Ok(DecodedObject::decode_owned(id, payload)?);
+        }
         query_payload(&mut row, id, |raw| Ok(DecodedObject::decode(id, raw)?))?
             .ok_or(Error::MissingObject(id))
     };
@@ -145,7 +165,40 @@ impl Export {
         })
     }
 
-    pub(super) fn write(self, repo: &Repository, mut writer: impl Write) -> Result<()> {
+    pub(super) fn write(self, repo: &Repository, writer: impl Write) -> Result<()> {
+        self.write_with(repo, writer, &mut StagedObjects::default())
+    }
+
+    pub(super) fn write_proposal(
+        repo: &Repository,
+        root: Id,
+        revision: Id,
+        mut staged: StagedObjects,
+        writer: impl Write,
+    ) -> Result<()> {
+        let selection = Selection {
+            root,
+            revision: Some(revision),
+            generation: 0,
+        };
+        let CheckedHistory { ids, claims } =
+            check_history_with(repo, selection, MAX_OBJECT_BYTES, &mut staged)?;
+        Self {
+            format: Format::History,
+            root,
+            revision: Some(revision),
+            ids,
+            claims,
+        }
+        .write_with(repo, writer, &mut staged)
+    }
+
+    fn write_with(
+        self,
+        repo: &Repository,
+        mut writer: impl Write,
+        staged: &mut StagedObjects,
+    ) -> Result<()> {
         let mut hash = blake3::Hasher::new();
         let has_origins = !self.claims.is_empty();
         Header {
@@ -162,6 +215,7 @@ impl Export {
             &mut hash,
             self.ids,
             self.format,
+            staged,
         )?;
         origins::write(&mut writer, &mut hash, self.claims, &repo.connection)?;
         write_completion(writer, hash, self.format.markers(has_origins).1)
@@ -173,10 +227,17 @@ impl Export {
         hash: &mut blake3::Hasher,
         ids: impl IntoIterator<Item = Id>,
         format: Format,
+        staged: &mut StagedObjects,
     ) -> Result<()> {
         let mut statement =
             connection.prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
         for id in ids {
+            // StagedObjects::read authenticates scratch again before emission.
+            if let Some(payload) = staged.read(id)? {
+                format.check_record(id, payload.len() as u64)?;
+                write_record(writer, hash, id, &payload)?;
+                continue;
+            }
             let payload = query_payload(&mut statement, id, |payload| {
                 format.check_record(id, payload.len() as u64)?;
                 if Id::hash(id.kind, payload)? != id {

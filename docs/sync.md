@@ -270,6 +270,12 @@ The Rust API can save a proposal without publishing a revision, reserving a name
 
 This is [local retry storage](storage.md#saved-file-proposals), not a backup or an offline clone. The file does not pin the base, contain its history, or confer access to the repository. The caller owns retention and cleanup.
 
+### Recover an unpublished child without the original repository
+
+While the original holder is available, call `proposal.export_history_file(&repo, archive_path)` and keep the returned child ID separately. This creates a **new private history archive** without publishing, even if the proposal's lease is stale. Choose a trusted directory outside the checkout. Unlike the retry file, this archive discloses all owning native ancestry, including deleted file contents and retained Git origin records.
+
+To recover, initialize a fresh repository and call `fresh.import_history(File::open(archive_path)?, "recover")`. Check that the returned `after.revision` matches the saved child ID. The import selects the child's source and head without materializing files. It does not restore the old repository identity, named ref, lease, request key or receipts. Keep the original retry file if you still need to reconcile publication with the original holder.
+
 ### Git smart protocol is a future frontend, not a native storage mode
 
 Once native hosting and conditional ref publication are qualified, an optional Git smart HTTP frontend may share the same **authoritative native refs and objects** through deterministic Git projections and guarded Git push conversion. It does **not** create an independent mutable Git repository, and the native object API remains the preferred feature-complete interface. Native-only refs may contain source/metadata that cannot be exported; a Git-visible ref must enforce exportability **before** any accepted update. See [Git contract](git.md#long-term-git-compatibility-one-engine-multiple-protocols). Derived Git pack/object caches are physical compatibility artifacts, not native source authority.

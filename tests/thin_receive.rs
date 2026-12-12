@@ -271,6 +271,72 @@ fn saved_proposal_survives_proposer_exit_and_a_lost_publication_reply() {
 }
 
 #[test]
+fn unpublished_history_survives_loss_of_both_holder_and_request() {
+    let offline = tempfile::tempdir().unwrap();
+    let archive = offline.path().join("history");
+    let (p, lease, name, other) = {
+        let Holder {
+            dir,
+            mut repo,
+            name,
+            lease,
+        } = Holder::new();
+        let p = read_proposal(&repo, &name, lease, 5, 9);
+        let request = offline.path().join("request");
+        repo.save_file_proposal(
+            &request,
+            &name,
+            lease,
+            p.child.clone(),
+            &[p.file()],
+            "private",
+        )
+        .unwrap();
+        let other = read_proposal(&repo, &name, lease, 6, 10);
+        let current = other
+            .apply(&mut repo, &name, lease, "advance")
+            .unwrap()
+            .after;
+        let selected = repo.status().unwrap();
+        let saved = SavedFileProposal::open(&request).unwrap();
+        assert_eq!(saved.export_history_file(&repo, &archive).unwrap(), p.id());
+        assert!(matches!(
+            saved.export_history_file(&repo, &archive),
+            Err(Error::AlreadyExists(_))
+        ));
+        assert!(matches!(
+            repo.revision(p.id()),
+            Err(Error::MissingObject(_))
+        ));
+        assert!(repo.receipt("private").unwrap().is_none());
+        assert_eq!(repo.reference(&name).unwrap(), Some(current));
+        assert_eq!(repo.status().unwrap(), selected);
+        fs::remove_file(request).unwrap();
+        drop(repo);
+        dir.close().unwrap();
+        (p, lease, name, other.id())
+    };
+    let fresh = tempfile::tempdir().unwrap();
+    let mut repo = Repository::init(fresh.path()).unwrap();
+    let imported = repo
+        .import_history(fs::File::open(&archive).unwrap(), "recover")
+        .unwrap()
+        .after;
+    assert_eq!(imported.root, p.child.root);
+    assert_eq!(imported.revision, Some(p.id()));
+    assert_eq!(repo.revision(p.id()).unwrap(), p.child);
+    assert_eq!(repo.log(None, 3).unwrap()[1].0, lease.revision);
+    repo.verify(p.id()).unwrap();
+    assert!(matches!(repo.revision(other), Err(Error::MissingObject(_))));
+    assert!(repo.receipt("private").unwrap().is_none());
+    assert!(repo.reference(&name).unwrap().is_none());
+    assert!(!fresh.path().join("asset-05").exists());
+    let mut roundtrip = Vec::new();
+    repo.export_history(&mut roundtrip).unwrap();
+    assert_eq!(roundtrip, fs::read(archive).unwrap());
+}
+
+#[test]
 fn saving_stale_work_does_not_retarget_it_or_overwrite_another_request() {
     let Holder {
         mut repo,
@@ -734,6 +800,8 @@ fn batch_proofs_are_ordered_standalone_and_publication_is_atomic() {
     repo.save_file_proposal(&saved_path, &name, lease, child.clone(), &files, key)
         .unwrap();
     let saved = SavedFileProposal::open(&saved_path).unwrap();
+    let before = private.path().join("unpublished");
+    saved.export_history_file(&repo, &before).unwrap();
     assert_eq!(saved.replacements().len(), files.len());
     for (got, expected) in saved.replacements().zip(&files) {
         assert_eq!(got.path, expected.path);
@@ -762,6 +830,9 @@ fn batch_proofs_are_ordered_standalone_and_publication_is_atomic() {
     files.reverse();
     assert_eq!(publish(&mut repo, &files).unwrap(), receipt);
     assert_eq!(saved.publish(&mut repo).unwrap(), receipt);
+    let after = private.path().join("published");
+    saved.export_history_file(&repo, &after).unwrap();
+    assert_eq!(fs::read(before).unwrap(), fs::read(after).unwrap());
     assert_eq!(repo.revision(receipt.after.revision).unwrap(), child);
     repo.verify(receipt.after.revision).unwrap();
     assert_eq!(repo.status().unwrap(), selected);
@@ -996,6 +1067,21 @@ fn thin_receive_does_not_skip_a_damaged_ancestor_outside_the_current_source() {
         .replace(&recreates_missing.expected, &recreates_missing.bytes, true)
         .unwrap()
         .root();
+    let private = tempfile::tempdir().unwrap();
+    let request = private.path().join("recreate");
+    holder
+        .repo
+        .save_file_proposal(
+            &request,
+            &holder.name,
+            holder.lease,
+            recreates_missing.child.clone(),
+            &[recreates_missing.file()],
+            "recreate",
+        )
+        .unwrap();
+    let saved = SavedFileProposal::open(&request).unwrap();
+    let archive = private.path().join("archive");
     let base = holder.repo.revision(holder.lease.revision).unwrap().root;
     let db = holder.database();
     db.execute_batch("DROP TRIGGER objects_no_update").unwrap();
@@ -1010,6 +1096,14 @@ fn thin_receive_does_not_skip_a_damaged_ancestor_outside_the_current_source() {
         1
     );
     holder.repo.load_root(base).unwrap(); // Current source is healthy in isolation.
+    assert!(
+        saved
+            .export_history_file(&holder.repo, &archive)
+            .unwrap_err()
+            .to_string()
+            .contains("object hash mismatch")
+    );
+    assert!(!archive.exists());
     assert!(matches!(
         holder.repo.prove_ref_files(&holder.name,holder.lease,&[path(5),path(68)]),
         Err(e) if e.to_string().contains("object hash mismatch")
@@ -1050,6 +1144,9 @@ fn thin_receive_does_not_skip_a_damaged_ancestor_outside_the_current_source() {
         recreates_missing.apply(&mut holder.repo, &holder.name, holder.lease, "recreate"),
         Err(Error::MissingObject(id)) if id == old_blob
     ));
+    assert!(matches!(saved.export_history_file(&holder.repo, &archive),
+        Err(Error::MissingObject(id)) if id == old_blob));
+    assert!(!archive.exists());
     assert!(holder.repo.receipt("recreate").unwrap().is_none());
     assert_eq!(
         holder.repo.reference(&holder.name).unwrap(),

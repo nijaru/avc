@@ -1,6 +1,6 @@
 use avc::{
     BLOB_KIND, Entry, Error, Id, MAP_BRANCH_KIND, Object,
-    engine::{Edit, Engine, VerifiedFilePath, verify_absent_path},
+    engine::{Edit, Engine, VerifiedFileEdit, VerifiedFilePath, verify_absent_path},
     repository::{Error as RepoError, Repository},
 };
 use std::sync::Barrier;
@@ -108,6 +108,89 @@ fn exact_file_proof_rewrites_branch_terminals_without_their_siblings() {
     assert!(engine.prove_file_path(base, &path(&[b"dir00"])).is_err());
     assert!(engine.prove_file_path(base, &path(&[b"dir"])).is_err());
     assert!(engine.prove_file_path(base, &[]).is_err());
+}
+
+#[test]
+fn batch_rebuilds_shared_routes_but_not_identical_subtrees_at_other_paths() {
+    let mut engine = Engine::new();
+    let blob = engine.blob(vec![0]).unwrap();
+    let file = Entry::File {
+        blob,
+        executable: false,
+    };
+    let mut entries: Vec<_> = (0..64)
+        .map(|i| (format!("p{i:02}").into_bytes(), file.clone()))
+        .collect();
+    entries.push((b"p".to_vec(), file.clone()));
+    let empty = engine.empty().unwrap();
+    let insert = |(name, value)| Edit {
+        path: vec![name],
+        expected: Entry::Absent,
+        value,
+    };
+    let shared = engine
+        .edit(empty, &entries.into_iter().map(insert).collect::<Vec<_>>())
+        .unwrap();
+    let base = engine
+        .edit(
+            empty,
+            &[b"a", b"b", b"c"].map(|n| insert((n.to_vec(), Entry::Directory(shared)))),
+        )
+        .unwrap();
+    let targets = [
+        path(&[b"a", b"p"]),
+        path(&[b"a", b"p00"]),
+        path(&[b"a", b"p01"]),
+        path(&[b"b", b"p00"]),
+    ];
+    let proof = |root, p: &[Vec<u8>]| {
+        VerifiedFilePath::verify(root, p, &engine.prove_file_path(root, p).unwrap()).unwrap()
+    };
+    let routes = targets.each_ref().map(|p| proof(base, p));
+    let foreign = proof(shared, &path(&[b"p"]));
+    let bytes = [[1], [2], [3], [4]];
+    let mut batch: [_; 4] = std::array::from_fn(|i| VerifiedFileEdit {
+        proof: &routes[i],
+        expected: &file,
+        bytes: &bytes[i],
+        executable: i % 2 == 0,
+    });
+    let full: Vec<_> = targets
+        .into_iter()
+        .zip(&batch)
+        .map(|(path, edit)| Edit {
+            path,
+            expected: file.clone(),
+            value: Entry::File {
+                blob: engine.blob(edit.bytes.to_vec()).unwrap(),
+                executable: edit.executable,
+            },
+        })
+        .collect();
+    let expected = engine.edit(base, &full).unwrap();
+    assert_eq!(
+        VerifiedFilePath::replace_batch(&batch).unwrap().root(),
+        expected
+    );
+    batch.reverse();
+    assert_eq!(
+        VerifiedFilePath::replace_batch(&batch).unwrap().root(),
+        expected
+    );
+    assert!(VerifiedFilePath::replace_batch(&[]).is_err());
+    batch[1].proof = batch[0].proof;
+    assert!(VerifiedFilePath::replace_batch(&batch).is_err());
+    batch[1].proof = &foreign;
+    assert!(matches!(
+        VerifiedFilePath::replace_batch(&batch),
+        Err(Error::Stale)
+    ));
+    batch[1].proof = &routes[2];
+    batch[1].expected = &Entry::Absent;
+    assert!(matches!(
+        VerifiedFilePath::replace_batch(&batch),
+        Err(Error::Stale)
+    ));
 }
 
 #[test]

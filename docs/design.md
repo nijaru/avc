@@ -156,7 +156,7 @@ The Rust implementation should have one owner for each concern, organized by **c
 - Native object/proof/remote and separate foreign Git adapter.
 - Thin CLI/TUI/agent bindings that call the same library rather than reimplementing semantics.
 
-Start with [batched proof reads](sync.md#one-snapshot-for-several-proofs-planned) on the existing complete holder. The [race and retry comparison](research.md#two-proposals-on-one-named-tip) found repeated checks of untouched history and source, while constructing the one-file edit took microseconds. Share verified work inside a bounded request, not through a persistent trust flag. Keep the current representation as the control; these measurements do not settle cold reads, wide maps or history encoding.
+The complete holder now shares [proof reads](sync.md#one-snapshot-for-several-proofs) and admits [atomic file batches](sync.md#first-batch-replace-existing-files-on-one-named-tip). The [race and retry comparison](research.md#two-proposals-on-one-named-tip) found repeated checks of untouched history and source, while constructing the one-file edit took microseconds. Share verified work inside a bounded request, not through a persistent trust flag. Keep the current representation as the control; these measurements do not settle cold reads, wide maps or history encoding.
 
 **Repository incrementality is unfinished.** The pure engine path-copies source nodes, but repository source-edit/commit paths still load/verify whole source closures. Store-backed reads and validated unchanged-subtree reuse must reach the command path before claiming end-to-end incremental costs. Keep explicit full verification and untrusted-import validation; do not fix this by adding another backend.
 

@@ -2,16 +2,8 @@
 //! optional exact Git origins use checked owning closures and completion.
 use super::references::{RefLease, RefUpdate};
 use super::*;
-use crate::{Revision, engine::Edit};
-
-/// One existing regular file's exact old binding and its replacement bytes.
-/// This is an in-process input, not a serialized request or an access grant.
-pub struct FileReplacement<'a> {
-    pub path: &'a [Vec<u8>],
-    pub expected: &'a Entry,
-    pub bytes: &'a [u8],
-    pub executable: bool,
-}
+mod thin;
+pub use thin::FileReplacement;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Format {
@@ -459,123 +451,6 @@ impl Repository {
         let header = Header::read(&mut reader, &mut hash, Format::History)?;
         let staged = history_stream::Import::read(reader, &header, hash)?;
         staged.receive_peer(self, header, name, revision, expected, request_key)
-    }
-
-    /// Reconstruct and receive an exact authored direct child of a named native
-    /// tip, from one changed file instead of a full history stream. Both the
-    /// tip revision and generation are leased; selection and files are untouched.
-    /// Author metadata comes from `child`, not from a holder identity or clock.
-    /// Even on retry, reconstruction needs the fully readable retained base.
-    pub fn receive_file_replacement(
-        &mut self,
-        name: &RefName,
-        base: RefValue,
-        child: Revision,
-        file: FileReplacement<'_>,
-        request_key: &str,
-    ) -> Result<RefReceipt> {
-        self.ensure_idle()?;
-        check_request_key(request_key)?;
-        if base.generation == 0
-            || child.git_origin.is_some()
-            || child.parents.as_slice() != [base.revision]
-        {
-            return Err(invalid(
-                "file receive requires one parent at the leased revision",
-            ));
-        }
-        if !matches!(file.expected, Entry::File { .. }) {
-            return Err(invalid(
-                "file receive requires an existing regular file witness",
-            ));
-        }
-        if file.path.is_empty() {
-            return Err(invalid("file receive requires a nonempty path"));
-        }
-        crate::validate_path(file.path)?;
-        bounded_length(file.bytes.len() as u64)?;
-        let claimed_root = child.root;
-        let child = Object::Revision(child);
-        let revision = child.id()?;
-        let update = RefUpdate {
-            name,
-            lease: RefLease::Exact(base),
-            key: request_key,
-            operation: RefOperation::ReceiveHistory { revision },
-        };
-        if let Err(error) = update.check_before(&self.connection)
-            && update.recover(&self.connection)?.is_none()
-        {
-            return Err(error);
-        }
-
-        // Check the original retained closure without an overlay: the new
-        // file might reproduce a missing historical object, which must still
-        // cause refusal. The client supplies no reusable objects or proofs.
-        let base_root = self.revision(base.revision)?.root;
-        self.verify(base.revision)?;
-        let mut engine = self.load_root(base_root)?;
-        let blob = engine.blob(file.bytes.to_vec())?;
-        let root = engine.edit(
-            base_root,
-            &[Edit {
-                path: file.path.to_vec(),
-                expected: file.expected.clone(),
-                value: Entry::File {
-                    blob,
-                    executable: file.executable,
-                },
-            }],
-        )?;
-        if root == base_root || root != claimed_root {
-            return Err(invalid(
-                "file replacement does not match a changed authored root",
-            ));
-        }
-        let ids = engine.verify_bounded_closure(root, limits(), MAX_OBJECT_BYTES)?;
-        engine.store(child)?;
-        let mut roots = BTreeSet::new();
-        self.verify_graph_visiting(
-            [revision],
-            Limits {
-                bytes: usize::MAX,
-                ..limits()
-            },
-            |id| match engine.object(id) {
-                Ok(object) => Ok(Some(Cow::Borrowed(object))),
-                Err(crate::Error::NeedObjects(_)) => Ok(None),
-                Err(error) => Err(error.into()),
-            },
-            |id, revision| {
-                if revision.parents.is_empty() {
-                    roots.insert(id);
-                }
-            },
-        )?;
-        if let Some(prior) = update.recover_committed(&self.connection)? {
-            return Ok(prior);
-        }
-        let prepared = (|| -> Result<_> {
-            update.check_before(&self.connection)?;
-            let mut objects = StagedObjects::default();
-            for id in ids.into_iter().chain([revision]) {
-                objects.stage(&self.connection, id, &encode_bounded(engine.object(id)?)?)?;
-            }
-            Ok(objects)
-        })();
-        let mut objects = match prepared {
-            Ok(objects) => objects,
-            Err(error) => {
-                // Preflight may race an identical request that commits first.
-                return update.recover_committed(&self.connection)?.ok_or(error);
-            }
-        };
-        self.publish_reference(update, |tx| {
-            // Admission and the native ancestry fence share the name lease.
-            require_shared_native_roots(tx, roots)?;
-            objects.install(tx)?;
-            Ok(revision)
-        })
     }
 
     fn import_transfer(

@@ -208,6 +208,12 @@ impl ObservationView {
         self.resolve_positive_binding(root, path, expected, take)
     }
 
+    /// Overlay only generated records when rechecking a proposed revision.
+    /// Retained dependencies must still come from the verified store snapshot.
+    pub(crate) fn observed_record(&self, id: Id) -> Option<&GraphRecord<Object>> {
+        self.observed.get(&id)
+    }
+
     pub(crate) fn observed_metadata(&self) -> impl Iterator<Item = (Id, &Object)> {
         self.observed
             .iter()

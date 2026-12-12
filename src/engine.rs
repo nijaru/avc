@@ -10,7 +10,7 @@ mod snapshot;
 mod structure;
 pub(crate) use merge::merge_graph_records;
 pub use merge::{Candidate, MergeBudget, Merged};
-pub use proof::{ConditionalFileRoot, VerifiedFilePath, verify_absent_path};
+pub use proof::{ConditionalFileRoot, VerifiedFileEdit, VerifiedFilePath, verify_absent_path};
 pub(crate) use proof::{decode_path_node, read_history_binding, read_path_scoped};
 pub(crate) use snapshot::SnapshotAssembly;
 use structure::Structure;
@@ -69,6 +69,10 @@ impl<T: Borrow<Object>> DecodedObject<T> {
         let id = Id::hash(object.borrow().kind(), payload)?;
         let bytes = payload.len();
         Ok(Self { id, bytes, object })
+    }
+
+    pub(crate) fn id(&self) -> Id {
+        self.id
     }
 
     pub(crate) fn object(&self) -> &Object {
@@ -722,7 +726,7 @@ pub(crate) fn visit_bindings<O: Borrow<Object>, E: From<Error>>(
 
 /// Storage evidence for graph walks that do not consume blob contents.
 /// A blob fact cannot serve as an Object or enter the in-memory authority.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct GraphRecord<T> {
     id: Id,
     bytes: usize,
@@ -745,6 +749,26 @@ impl<'a, T: Borrow<Object>> From<&'a DecodedObject<T>> for GraphRecord<&'a Objec
             id: record.id,
             bytes: record.bytes,
             object: Some(record.object()),
+        }
+    }
+}
+
+impl GraphRecord<Object> {
+    pub(crate) fn into_overlay<'a>(self) -> GraphRecord<Cow<'a, Object>> {
+        GraphRecord {
+            id: self.id,
+            bytes: self.bytes,
+            object: self.object.map(Cow::Owned),
+        }
+    }
+}
+
+impl<'a> GraphRecord<&'a Object> {
+    pub(crate) fn into_overlay(self) -> GraphRecord<Cow<'a, Object>> {
+        GraphRecord {
+            id: self.id,
+            bytes: self.bytes,
+            object: self.object.map(Cow::Borrowed),
         }
     }
 }
@@ -881,25 +905,48 @@ impl<const N: usize> CheckedSources<Object, N> {
     }
 }
 
-fn check_graph_records<T: Borrow<Object>, E: From<Error>>(
-    roots: impl IntoIterator<Item = Id>,
+/// Qualify the current source under its own byte cap, then continue the
+/// same walk through ancestry without charging history to that cap.
+pub(crate) fn verify_tip_history<T: Borrow<Object>, E: From<Error>>(
+    tip: Id,
+    root: Id,
+    source_limits: Limits,
+    max_object_bytes: usize,
+    load: impl FnMut(Id) -> VerifyResult<GraphRecord<T>, E>,
+) -> VerifyResult<(), E> {
+    let mut verifier = graph_verifier(source_limits, max_object_bytes, load);
+    verifier.verify(root)?;
+    verifier.limits.bytes = usize::MAX;
+    verifier.verify(tip)
+}
+
+fn graph_verifier<T: Borrow<Object>, E: From<Error>>(
     limits: Limits,
     max_object_bytes: usize,
     mut load: impl FnMut(Id) -> VerifyResult<GraphRecord<T>, E>,
-) -> VerifyResult<(BTreeSet<Id>, Summaries), E> {
-    let checked = |id| -> VerifyResult<_, E> {
+) -> Verifier<impl FnMut(Id) -> VerifyResult<GraphRecord<T>, E>, GraphRecord<T>> {
+    let checked = move |id| -> VerifyResult<_, E> {
         let record = load(id)?;
         if record.id != id {
             return Err(invalid("decoded object identity mismatch").into());
         }
         Ok(record)
     };
-    let mut verifier = Verifier {
+    Verifier {
         max_object_bytes,
         ..Verifier::with_view(checked, limits, GraphRecord::object, |_, row, budget| {
             budget.check(row.bytes)
         })
-    };
+    }
+}
+
+fn check_graph_records<T: Borrow<Object>, E: From<Error>>(
+    roots: impl IntoIterator<Item = Id>,
+    limits: Limits,
+    max_object_bytes: usize,
+    load: impl FnMut(Id) -> VerifyResult<GraphRecord<T>, E>,
+) -> VerifyResult<(BTreeSet<Id>, Summaries), E> {
+    let mut verifier = graph_verifier(limits, max_object_bytes, load);
     for root in roots {
         verifier.verify(root)?;
     }

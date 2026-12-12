@@ -188,6 +188,7 @@ pub enum Error {
     SwitchPending,
     RestorePending,
     DurabilityPending,
+    PublicationBusy,
     MissingObject(Id),
     NoMergeBase,
     AmbiguousMergeBase(Vec<Id>),
@@ -287,6 +288,9 @@ impl fmt::Display for Error {
             }
             Self::DurabilityPending => f.write_str(
                 "WAL durability checkpoint incomplete: retry after active readers/writers release",
+            ),
+            Self::PublicationBusy => f.write_str(
+                "publication contention: retry the same proposal, lease and request key",
             ),
             Self::MissingObject(id) => write!(f, "missing retained object {id}"),
             Self::NoMergeBase => f.write_str("no common revision; no merge base was inferred"),

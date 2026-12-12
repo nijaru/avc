@@ -1,6 +1,6 @@
 use avc::{
     BLOB_KIND, Entry, Id, Object, Revision,
-    engine::{Edit, Engine},
+    engine::{Edit, Engine, VerifiedFileEdit, VerifiedFilePath},
     repository::{
         Error, FileReplacement, MAX_CLOSURE_BYTES, MAX_OBJECT_BYTES, RefFileProof, RefName,
         RefOperation, RefValue, Repository,
@@ -409,6 +409,189 @@ fn thin_agents_race_a_named_tip_and_only_the_ref_moves() {
 }
 
 #[test]
+fn racing_batches_require_every_old_binding_on_a_fresh_parent() {
+    let Holder {
+        dir,
+        mut repo,
+        name,
+        lease,
+    } = Holder::new();
+    let prepare = |repo: &Repository, base: RefValue, files: [u8; 2]| {
+        let paths = files.map(path);
+        let packets = repo.prove_ref_files(&name, base, &paths).unwrap();
+        let proofs: Vec<_> = packets
+            .iter()
+            .zip(&paths)
+            .map(|(p, path)| {
+                VerifiedFilePath::verify(p.revision.root, path, &p.map_payloads).unwrap()
+            })
+            .collect();
+        let mut pair: Vec<_> = packets
+            .into_iter()
+            .zip(paths)
+            .zip(files)
+            .map(|((p, path), n)| Proposal::make(base.revision, path, p, n, files[0]))
+            .collect();
+        let edits: [_; 2] = std::array::from_fn(|i| VerifiedFileEdit {
+            proof: &proofs[i],
+            expected: &pair[i].expected,
+            bytes: &pair[i].bytes,
+            executable: true,
+        });
+        pair[0].child.root = VerifiedFilePath::replace_batch(&edits).unwrap().root();
+        pair
+    };
+    let publish = |repo: &mut Repository, base, pair: &[Proposal], key: &str| {
+        repo.receive_file_replacements(
+            &name,
+            base,
+            pair[0].child.clone(),
+            &[pair[0].file(), pair[1].file()],
+            key,
+        )
+    };
+    let files = [[5, 6], [68, 69]];
+    let candidates = files.map(|pair| prepare(&repo, lease, pair));
+    let barrier = Barrier::new(2);
+    let keys = ["left", "right"];
+    let results = std::thread::scope(|scope| {
+        let jobs: [_; 2] = std::array::from_fn(|i| {
+            let mut writer = Repository::open(dir.path()).unwrap();
+            let (pair, barrier) = (&candidates[i], &barrier);
+            scope.spawn(move || {
+                barrier.wait();
+                publish(&mut writer, lease, pair, keys[i])
+            })
+        });
+        jobs.map(|job| job.join().unwrap())
+    });
+    let loser = usize::from(results[0].is_ok());
+    let next = results[1 - loser].as_ref().unwrap().after;
+    assert!(matches!(
+        results[loser],
+        Err(Error::StaleReference { actual: 2, .. })
+    ));
+    assert!(repo.receipt(keys[loser]).unwrap().is_none());
+    // A fresh lease alone cannot authorize overwriting even one changed file.
+    let mut overlap = prepare(&repo, next, [files[loser][0], files[1 - loser][1]]);
+    overlap[1].expected = candidates[1 - loser][1].expected.clone();
+    assert!(matches!(
+        publish(&mut repo, next, &overlap, "overlap"),
+        Err(Error::Source(avc::Error::Stale))
+    ));
+    assert_eq!(repo.reference(&name).unwrap(), Some(next));
+    assert!(repo.receipt("overlap").unwrap().is_none());
+    let retry = prepare(&repo, next, files[loser]);
+    for (old, new) in candidates[loser].iter().zip(&retry) {
+        assert_eq!(old.expected, new.expected);
+        assert_eq!(old.bytes, new.bytes);
+    }
+    let final_tip = publish(&mut repo, next, &retry, "retry").unwrap().after;
+    assert_eq!(final_tip.generation, 3);
+    repo.verify(final_tip.revision).unwrap();
+    let paths: Vec<_> = candidates
+        .iter()
+        .flatten()
+        .map(|p| p.path.clone())
+        .collect();
+    let packets = repo.prove_ref_files(&name, final_tip, &paths).unwrap();
+    for (packet, proposal) in packets.into_iter().zip(candidates.iter().flatten()) {
+        assert_eq!(
+            packet.verify(final_tip.revision, &proposal.path).unwrap().1,
+            proposal.bytes
+        );
+    }
+}
+
+#[test]
+fn batch_proofs_are_ordered_standalone_and_publication_is_atomic() {
+    let Holder {
+        dir,
+        mut repo,
+        name,
+        lease,
+    } = Holder::new();
+    let selected = repo.status().unwrap();
+    let paths = [path(68), path(5), path(6)];
+    let fetch = |paths: &[Vec<Vec<u8>>]| repo.prove_ref_files(&name, lease, paths);
+    assert!(fetch(&[]).is_err());
+    assert!(fetch(&[path(0), path(0)]).is_err());
+    assert!(fetch(&[path(1), vec![b"asset-01".to_vec(), b"x".to_vec()]]).is_err());
+    assert!(fetch(&[path(0), path(95)]).is_err());
+    assert!(matches!(fetch(&vec![path(1); 257]), Err(Error::Limit(_))));
+    let packets = fetch(&paths).unwrap();
+    let engine = repo.load_root(lease.revision).unwrap();
+    let proofs: Vec<_> = packets
+        .into_iter()
+        .zip(&paths)
+        .map(|(packet, p)| {
+            assert_eq!(
+                packet.map_payloads,
+                engine.prove_file_path(packet.revision.root, p).unwrap()
+            );
+            let (proof, bytes) = packet.verify(lease.revision, p).unwrap();
+            let Entry::File { blob, .. } = proof.entry() else {
+                panic!()
+            };
+            assert_eq!(engine.object(*blob).unwrap(), &Object::Blob(bytes));
+            proof
+        })
+        .collect();
+    let changes: [_; 3] = std::array::from_fn(|i| VerifiedFileEdit {
+        proof: &proofs[i],
+        expected: proofs[i].entry(),
+        bytes: if i == 0 { b"shared" } else { b"both" },
+        executable: i == 2,
+    });
+    let mut child = read_proposal(&repo, &name, lease, 5, 9).child;
+    child.root = VerifiedFilePath::replace_batch(&changes).unwrap().root();
+    let mut files: [_; 3] = std::array::from_fn(|i| FileReplacement {
+        path: &paths[i],
+        expected: changes[i].expected,
+        bytes: changes[i].bytes,
+        executable: changes[i].executable,
+    });
+    let key = "three";
+    let publish = |repo: &mut Repository, files: &[FileReplacement<'_>]| {
+        repo.receive_file_replacements(&name, lease, child.clone(), files, key)
+    };
+    files[2].expected = changes[0].expected;
+    assert!(matches!(
+        publish(&mut repo, &files),
+        Err(Error::Source(avc::Error::Stale))
+    ));
+    files[2].expected = changes[2].expected;
+    assert!(publish(&mut repo, &files[..2]).is_err());
+    assert_eq!(repo.reference(&name).unwrap(), Some(lease));
+    assert!(repo.receipt(key).unwrap().is_none());
+    assert!(repo.load_root(child.root).is_err());
+    files.reverse();
+    let receipt = publish(&mut repo, &files).unwrap();
+    assert_eq!(receipt.after.generation, lease.generation + 1);
+    drop(repo);
+    let mut repo = Repository::open(dir.path()).unwrap();
+    files.reverse();
+    assert_eq!(publish(&mut repo, &files).unwrap(), receipt);
+    assert_eq!(repo.revision(receipt.after.revision).unwrap(), child);
+    repo.verify(receipt.after.revision).unwrap();
+    assert_eq!(repo.status().unwrap(), selected);
+    assert_eq!(
+        fs::read(dir.path().join("live")).unwrap(),
+        b"live unselected bytes"
+    );
+    let packets = repo.prove_ref_files(&name, receipt.after, &paths).unwrap();
+    for (packet, file) in packets.into_iter().zip(&files) {
+        let (proof, bytes) = packet.verify(receipt.after.revision, file.path).unwrap();
+        assert_eq!(bytes, file.bytes);
+        assert!(matches!(proof.entry(),Entry::File{executable,..} if *executable==file.executable));
+    }
+    assert!(matches!(
+        repo.prove_ref_files(&name, lease, &paths),
+        Err(Error::StaleReference { .. })
+    ));
+}
+
+#[test]
 fn ref_file_proof_verifies_exact_revision_path_and_payload() {
     let holder = Holder::new();
     let Holder {
@@ -637,6 +820,10 @@ fn thin_receive_does_not_skip_a_damaged_ancestor_outside_the_current_source() {
         1
     );
     holder.repo.load_root(base).unwrap(); // Current source is healthy in isolation.
+    assert!(matches!(
+        holder.repo.prove_ref_files(&holder.name,holder.lease,&[path(5),path(68)]),
+        Err(e) if e.to_string().contains("object hash mismatch")
+    ));
     assert!(matches!(
         holder.repo.prove_ref_file(&holder.name, holder.lease, &path(7)),
         Err(e) if e.to_string().contains("object hash mismatch")

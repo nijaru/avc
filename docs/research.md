@@ -1,5 +1,19 @@
 # AVC — adversarial architecture decisions and evidence
 
+## Named file batches and publication
+
+**One shared read and snapshot-scoped admission reduced median race time, but unrelated writers still forced retries.** Compare [932190b](https://github.com/nijaru/avc/tree/932190b) with the [local batch implementation](sync.md#one-snapshot-for-several-proofs). Same M3 Max, release builds, disposable stores, alternating build order, rotating fixture order. [Raw microseconds](evidence/thin-publication-2026-12-12.csv) include warm-up round zero; medians below use rounds 1–8, in milliseconds (control → new).
+
+| Fixture | Two proofs | Final receive alone | Race through disjoint retry |
+| --- | ---: | ---: | ---: |
+| Ordinary | 1.48 → 0.37 | 7.59 → 6.12 | 58.14 → 46.79 |
+| More history | 13.94 → 6.30 | 18.54 → 11.77 | 108.69 → 78.02 |
+| Larger tip | 25.66 → 6.28 | 32.33 → 12.88 | 153.56 → 80.54 |
+
+Use the `tests/thin_receive.rs` holder, adding four historical 4 MiB versions or enlarging assets 91–94 to 4 MiB each. Time from requesting proofs for assets 5 and 68 (two calls versus one batch). Construct two single-file children, open separate handles, race on a barrier, require one stale generation, reprove that file and check its old binding before issuing a new request. Stop after the second publication. Reopen, check generation three and verify the final revision outside the timer. This measures a caller allowed to read both files, not arbitrary proof coalescing or multi-file write throughput.
+
+On the larger tip, four processes each published a different file (5–8) to a separate name starting at the same revision. From releasing the barrier to observing all four completion files, median time fell from **113.13 to 87.80 ms**, including **14 caller retries across 32 publications** versus none on the control. On `PublicationBusy`, each process waited its slot number (1–4 ms) and retried identical inputs, at most eight times. Check all four generations and verify the revisions afterwards. Internal restarts are not counted. Processes opened and prepared serially before the barrier: a preliminary simultaneous open encountered `DurabilityPending`. These numbers exclude startup contention, do not establish fairness, and do not compare storage formats. Unrelated history still costs a full check.
+
 ## Admission under concurrent writes
 
 **A verified transaction can save work, but its snapshot covers the database, not just the leased name.** A disposable [7ff20a4](https://github.com/nijaru/avc/tree/7ff20a4) experiment extended the [two-proposal study](#two-proposals-on-one-named-tip) to publishing one file. No repository format or production path changed.
@@ -85,7 +99,7 @@ Alternated the order of two existing `prove_ref_file` calls and one disposable t
 | Extra history | 12.84 | 6.13 |
 | Larger tip | 23.92 | 5.77 |
 
-Revision, ordered map payloads and file bytes matched exactly. Stale leases, a damaged historical blob and a deleted historical blob refused. All seven existing thin-receive tests passed on the original build. These are **proof generation** results, not a measured improvement to the full race. The prototype combined two changes (shared verification and no whole-tip load), covered only existing files and did not reproduce every source and aggregate resource limit. It was discarded. The [batch contract](sync.md#one-snapshot-for-several-proofs-planned) keeps those limits and forbids carrying this evidence across requests.
+Revision, ordered map payloads and file bytes matched exactly. Stale leases, a damaged historical blob and a deleted historical blob refused. All seven existing thin-receive tests passed on the original build. These are **proof generation** results, not a measured improvement to the full race. The prototype combined two changes (shared verification and no whole-tip load), covered only existing files and did not reproduce every source and aggregate resource limit. It was discarded. The [batch contract](sync.md#one-snapshot-for-several-proofs) keeps those limits and forbids carrying this evidence across requests.
 
 ## Incremental source control: December 11 comparison
 

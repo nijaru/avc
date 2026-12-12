@@ -229,7 +229,7 @@ impl RefLease {
         }
     }
 
-    fn check(&self, name: &RefName, before: RefState) -> Result<u64> {
+    pub(super) fn check(&self, name: &RefName, before: RefState) -> Result<u64> {
         if matches!(before, RefState::Retired(_)) && !matches!(self, Self::Retired(_)) {
             return Err(Error::ReferenceRetired(name.clone()));
         }
@@ -391,65 +391,6 @@ impl Repository {
     pub fn reference_state(&self, name: &RefName) -> Result<RefState> {
         self.ensure_idle()?;
         Ok(RefState::from_current(current(&self.connection, name)?))
-    }
-
-    /// Read one existing regular or executable file at an exact name lease.
-    /// Check the lease at the initial observation, then verify the complete
-    /// immutable revision closure. A later ref move does not change the proof;
-    /// the lease still needs rechecking at publication. No checkout is read.
-    pub fn prove_ref_file(
-        &self,
-        name: &RefName,
-        expected: RefValue,
-        path: &[Vec<u8>],
-    ) -> Result<RefFileProof> {
-        let (engine, revision) = self.proof_revision(name, expected, path)?;
-        let Entry::File { blob, .. } = engine.read(revision.root, path)? else {
-            return Err(invalid(
-                "file proof requires an existing file at the exact path",
-            ));
-        };
-        let Object::Blob(bytes) = engine.object(blob)? else {
-            return Err(invalid("file proof requires a blob"));
-        };
-        Ok(RefFileProof {
-            map_payloads: engine.prove_file_path(revision.root, path)?,
-            revision,
-            bytes: bytes.clone(),
-        })
-    }
-
-    /// Prove a missing component at an exact name lease. As for a file
-    /// proof, the holder checks the full retained revision, not merely the
-    /// returned path. Conflict and non-directory traversal are errors.
-    pub fn prove_ref_absence(
-        &self,
-        name: &RefName,
-        expected: RefValue,
-        path: &[Vec<u8>],
-    ) -> Result<RefAbsenceProof> {
-        let (engine, revision) = self.proof_revision(name, expected, path)?;
-        Ok(RefAbsenceProof {
-            map_payloads: engine.prove_absent_path(revision.root, path)?,
-            revision,
-        })
-    }
-
-    fn proof_revision(
-        &self,
-        name: &RefName,
-        expected: RefValue,
-        path: &[Vec<u8>],
-    ) -> Result<(Engine, Revision)> {
-        if path.is_empty() {
-            return Err(invalid("path proof requires a nonempty path"));
-        }
-        crate::validate_path(path)?;
-        RefLease::Exact(expected).check(name, self.reference_state(name)?)?;
-        let revision = self.revision(expected.revision)?;
-        self.verify(expected.revision)?;
-        let engine = self.load_root(revision.root)?;
-        Ok((engine, revision))
     }
 
     /// The binding and most recent accepted snapshot, from one SQL snapshot.

@@ -3,6 +3,16 @@ use super::{
     Engine, Entry, Error, Id, Node, Object, Result, Structure, invalid, nibbles, validate_nonempty,
 };
 use crate::{BLOB_KIND, CONFLICT_KIND, DecodeLimits, MAP_BRANCH_KIND, MAP_LEAF_KIND};
+use std::collections::{BTreeMap, btree_map::Entry as SlotEntry};
+
+/// A replacement relative to a proven binding. The expected entry is
+/// independent of the proof so a refreshed route cannot hide a stale edit.
+pub struct VerifiedFileEdit<'a> {
+    pub proof: &'a VerifiedFilePath,
+    pub expected: &'a Entry,
+    pub bytes: &'a [u8],
+    pub executable: bool,
+}
 
 // A v1 map leaf bounds the size of either map kind: count plus at most 32
 // packed 510-nibble suffixes (with lengths) and 35-byte entry descriptors.
@@ -104,27 +114,84 @@ impl VerifiedFilePath {
         bytes: &[u8],
         executable: bool,
     ) -> Result<ConditionalFileRoot> {
-        if expected != &self.entry {
-            return Err(Error::Stale);
-        }
-        let mut value = Entry::File {
-            blob: Id::hash(BLOB_KIND, bytes)?,
+        Self::replace_batch(&[VerifiedFileEdit {
+            proof: self,
+            expected,
+            bytes,
             executable,
-        };
-        for frame in self.route.iter().rev() {
-            value = Entry::Directory(frame.replace(value)?);
+        }])
+    }
+
+    /// Combine distinct existing files from one pinned source, without
+    /// needing any sibling payloads. No partial result is returned on failure.
+    pub fn replace_batch(edits: &[VerifiedFileEdit<'_>]) -> Result<ConditionalFileRoot> {
+        let first = edits.first().ok_or_else(|| invalid("empty file batch"))?;
+        let base = first.proof.base;
+        // Index occurrences by parent and slot, never by map ID: two directories
+        // can share their entire immutable subtree and receive different edits.
+        let mut nodes = vec![Pending::new(&first.proof.route[0].node)];
+        for edit in edits {
+            if edit.proof.base != base || edit.expected != edit.proof.entry() {
+                return Err(Error::Stale);
+            }
+            let (last, ancestors) = edit.proof.route.split_last().expect("verified file route");
+            let mut index = 0;
+            for (frame, next) in ancestors.iter().zip(&edit.proof.route[1..]) {
+                let fresh = nodes.len();
+                match nodes[index].changes.entry(frame.slot) {
+                    SlotEntry::Occupied(slot) => {
+                        let Change::Child(child) = slot.get() else {
+                            return Err(invalid("overlapping file replacements"));
+                        };
+                        index = *child;
+                    }
+                    SlotEntry::Vacant(slot) => {
+                        slot.insert(Change::Child(fresh));
+                        nodes.push(Pending::new(&next.node));
+                        index = fresh;
+                    }
+                }
+            }
+            let value = Entry::File {
+                blob: Id::hash(BLOB_KIND, edit.bytes)?,
+                executable: edit.executable,
+            };
+            if nodes[index]
+                .changes
+                .insert(last.slot, Change::File(value))
+                .is_some()
+            {
+                return Err(invalid("duplicate file replacement"));
+            }
         }
-        let Entry::Directory(root) = value else {
-            unreachable!("verified nonempty file route")
-        };
-        Ok(ConditionalFileRoot {
-            base: self.base,
-            root,
-        })
+        // Children were allocated after parents. Rebuild each touched map
+        // exactly once, without recursion on long directory/radix paths.
+        let mut ids = vec![base; nodes.len()];
+        for (index, pending) in nodes.into_iter().enumerate().rev() {
+            let mut node = pending.original.clone();
+            for (slot, change) in pending.changes {
+                let value = match change {
+                    Change::Child(child) => Entry::Directory(ids[child]),
+                    Change::File(value) => value,
+                };
+                match (&mut node, slot, value) {
+                    (Node::Leaf(entries), Slot::Leaf(i), value) => entries[i].1 = value,
+                    (Node::Branch { terminal, .. }, Slot::Terminal, value) => {
+                        *terminal = Some(value)
+                    }
+                    (Node::Branch { children, .. }, Slot::Child(i), Entry::Directory(id)) => {
+                        children.insert(i, id);
+                    }
+                    _ => return Err(invalid("inconsistent file routes")),
+                }
+            }
+            ids[index] = Object::Map(node).id()?;
+        }
+        Ok(ConditionalFileRoot { base, root: ids[0] })
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
 enum Slot {
     Leaf(usize),
     Terminal,
@@ -136,18 +203,22 @@ struct Frame {
     slot: Slot,
 }
 
-impl Frame {
-    fn replace(&self, value: Entry) -> Result<Id> {
-        let mut node = self.node.clone();
-        match (&mut node, self.slot, value) {
-            (Node::Leaf(entries), Slot::Leaf(index), value) => entries[index].1 = value,
-            (Node::Branch { terminal, .. }, Slot::Terminal, value) => *terminal = Some(value),
-            (Node::Branch { children, .. }, Slot::Child(slot), Entry::Directory(id)) => {
-                children.insert(slot, id);
-            }
-            _ => unreachable!("route slots are derived from these nodes"),
+enum Change {
+    Child(usize),
+    File(Entry),
+}
+
+struct Pending<'a> {
+    original: &'a Node,
+    changes: BTreeMap<Slot, Change>,
+}
+
+impl<'a> Pending<'a> {
+    fn new(original: &'a Node) -> Self {
+        Self {
+            original,
+            changes: BTreeMap::new(),
         }
-        Object::Map(node).id()
     }
 }
 

@@ -200,6 +200,19 @@ Reading any retained immutable object verifies its typed hash and canonical leng
 
 The distinction is observable: [fs-verity](https://docs.kernel.org/filesystems/fsverity.html) can authenticate a read-only file's digest cheaply but still detects damaged pages when they are read. It is not a substitute for checking all promised bytes, nor a proposed dependency for AVC. Full verification and untrusted import retain their existing contracts.
 
+### Publication after verification
+
+**Proposed for named file replacement, not implemented.** The [interleaving experiment](research.md#what-invalidated-the-snapshot) distinguishes content evidence from a ref lease. Today's receive checks the original graph before opening a separate immediate publication transaction. It relies on retained objects remaining immutable between those steps. It does not detect every intervening out-of-contract store mutation. Do not claim that changing the history format or rechecking the name closes that interval.
+
+Use one bounded attempt for one fully supplied request. No network I/O or waiting for a proposer inside the transaction.
+
+1. Pin an observation, reconcile request identity and check the exact lease. A possible replay still requires reconstruction under the existing receive contract. Verify the original graph before using any proposed bytes. Keep blob facts private to this attempt and budget their count and memory. Check the resulting source and full child graph, including contextual and ancestry bounds. Stage only supplied or generated owning objects, comparing any existing values exactly.
+2. Attempt the first write in that same deferred transaction. Reuse the existing transactional ancestry, lease and receipt rules. Success commits objects and the receipt together. Release a read transaction before fencing a recovered receipt. Never turn a busy error into a claim that the name moved.
+3. On a known pre-commit busy failure, roll back and verify the handle is idle. Discard snapshot evidence. Permit **one** fresh attempt with the identical request key, child, witnesses and original lease. A different generation is stale even if the revision is unchanged. An identical committed request must converge on its original receipt. Do not change the parent, silently merge or allocate a new key.
+4. If contention persists, return a retryable outcome with the original request identity. Do not spin or automatically promote a history scan to an immediate writer. The attempt count does not bound SQLite wait time; budget those waits separately. If rollback fails, retire the handle. If commit or durability is uncertain, reconcile through the journal and existing durability fence instead of treating it as a pre-commit failure.
+
+This bounds repeated work, not starvation. Test independent processes under unrelated writes and measure completed requests including caller retries. A bounded local queue could serialize *admission attempts* before they acquire snapshots, but only among cooperating callers. It is not a substitute for SQLite isolation or a reason to require a daemon.
+
 ### Resource scope and repository incrementality
 
 **Current behavior:** the 16 MiB payload, 256 MiB closure and 100,000-object bounds apply to buffered repository graph operations. `verify --root REVISION` reads payloads from SQLite as needed and retains bounded traversal metadata, not a copy of all historical payloads. It checks every owning ancestor, historical source and typed object hash. The object-count, per-payload and graph-work bounds still apply; the 256 MiB total does not apply to read-only revision verification. This verifies native custody, not the separate Git-origin evidence or its remote availability. Source-only verification still checks the source closure against the byte limit.

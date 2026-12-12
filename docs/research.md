@@ -1,5 +1,48 @@
 # AVC — adversarial architecture decisions and evidence
 
+## Admission under concurrent writes
+
+**A verified transaction can save work, but its snapshot covers the database, not just the leased name.** A disposable [7ff20a4](https://github.com/nijaru/avc/tree/7ff20a4) experiment extended the [two-proposal study](#two-proposals-on-one-named-tip) to publishing one file. No repository format or production path changed.
+
+### What was reused
+
+The control followed [receive_file_replacement](../src/repository/transfer.rs). The prototype began a deferred SQLite transaction, verified the original parent graph without the proposal, and kept typed blob IDs and lengths, not blob bodies. It reused those records for the tip inventory and child verification while still checking contextual limits. It applied the replacement through [ObservationView](../src/engine/observation.rs) and staged the submitted blob, newly constructed maps reachable from the result and the revision. Retained IDs still had to match exactly when staging supplied bytes. The same transaction checked the name, ancestry roots and request, installed objects and recorded the receipt. It took the writer lock at the first write. The experiment combined these changes; it did not isolate their individual contributions.
+
+[Paired samples](evidence/admission-2026-12-12.csv), same machine, release settings and three [fixtures](#race-and-retry) as before. In each fresh store use two names on the same parent, replacing file 5 on the first and file 6 on the second. Alternate which implementation goes first. Time only receive on open handles, not proof preparation or reopen. Verify both children, names, bytes and executable modes after reopening. Medians in ms over ten pairs per fixture after excluding round zero:
+
+| Fixture | Current | Deferred |
+| --- | ---: | ---: |
+| Ordinary | 7.39 | 6.02 |
+| Extra history | 19.39 | 12.31 |
+| Larger tip | 29.41 | 11.63 |
+
+All 30 pairs favored the prototype. The seven [thin receive tests](../tests/thin_receive.rs) passed on the original and when routed through the prototype with bounded busy retries. This covers the default profile, not equivalence for all limits, memory use, crash windows or other mutation paths.
+
+### What invalidated the snapshot
+
+A deterministic hook let a second connection commit after staging, just before the control called `publish_reference` or the prototype called `insert_reference`. All four deferred attempts hit [SQLITE_BUSY_SNAPSHOT](https://sqlite.org/isolation.html) (517). Rolling back and starting over with the same inputs and request key distinguished four different outcomes:
+
+| Intervening commit | Current path | Deferred path after restart |
+| --- | --- | --- |
+| Move a different name | Published | Published |
+| Advance the same name's generation without changing its revision | Stale | Stale |
+| Complete the identical request | Original receipt | Original receipt |
+| Damage an ancestor-only blob without moving the name | Published; later verification failed | Refused; no receipt or ref movement |
+
+The last row is deliberate fault injection, **not a normal AVC writer**. On a disposable store with the immutability trigger disabled before preparation, the other connection replaced file 95's historical payload with equal-length zeroes. The current path committed a child and receipt; after reopen its name still pointed at that child and verification reported a hash mismatch. The original check had been true when performed. A lease alone cannot certify continued custody. The prototype detected a committed SQLite change, not arbitrary physical damage invisible to SQLite.
+
+### Cost of unrelated writers
+
+[Four-writer samples](evidence/writers-2026-12-12.csv): four pre-opened handles, independent names at one larger tip, distinct edits to files 5–8 prepared before a common barrier. Time to first and last acknowledgement from barrier release, not CPU or lock time. Rotate modes, exclude round zero. Verify all four children, generations and receipts afterwards. The harness immediately retried database-busy failures with the same inputs after checking the handle was idle, at most 16 attempts per request. This stress policy is not a recommended retry loop.
+
+| Mode | Median first (ms) | Median last (ms) | Last range (ms) | Retries across six rounds |
+| --- | ---: | ---: | ---: | ---: |
+| Current | 61.8 | 91.8 | 80–109 | 0 |
+| Deferred prototype | 26.2 | 77.5 | 71–236 | 51 |
+| Same prototype, immediate writer before verification | 18.2 | 92.5 | 72–407 | 0 |
+
+The deferred path incurred 31 stale snapshots and 20 other busy retries for 24 successful publications. A better median did not buy predictable completion. Taking the writer lock first avoided retries here but serialized history checks. Six rounds cannot establish tail percentiles or sustained throughput. Test [bounded restart and progress](storage.md#publication-after-verification) before adopting either strategy.
+
 ## Two proposals on one named tip
 
 **Finding: remove duplicate verification within a request before changing the history format.** In a disposable release build of [f6ba945](https://github.com/nijaru/avc/tree/f6ba945), a client's proof check and one-file replacement took 9–12 µs at the median. The holder spent milliseconds checking and loading data the client never saw. A thin response does not imply a cheap read.

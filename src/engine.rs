@@ -726,7 +726,7 @@ pub(crate) fn visit_bindings<O: Borrow<Object>, E: From<Error>>(
 
 /// Storage evidence for graph walks that do not consume blob contents.
 /// A blob fact cannot serve as an Object or enter the in-memory authority.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct GraphRecord<T> {
     id: Id,
     bytes: usize,
@@ -902,6 +902,74 @@ impl<const N: usize> CheckedSources<Object, N> {
         max_object_bytes: usize,
     ) -> ObservationView {
         ObservationView::new(self.records, self.summaries, limits, max_object_bytes)
+    }
+}
+
+/// One-shot continuation of a complete parent walk. No payloads, transaction
+/// handles or persisted trust flags. Consume only in the original snapshot.
+pub(crate) struct VerifiedParent {
+    tip: Id,
+    limits: Limits,
+    max_object_bytes: usize,
+    visited: BTreeSet<Id>,
+    roots: BTreeMap<Id, Bounds>,
+    bindings: usize,
+    bytes: usize,
+}
+
+pub(crate) fn verify_parent_history<T: Borrow<Object>, E: From<Error>>(
+    tip: Id,
+    limits: Limits,
+    max_object_bytes: usize,
+    load: impl FnMut(Id) -> VerifyResult<GraphRecord<T>, E>,
+) -> VerifyResult<VerifiedParent, E> {
+    if tip.kind != crate::REVISION_KIND {
+        return Err(invalid("expected a parent revision").into());
+    }
+    let mut walk = graph_verifier(limits, max_object_bytes, load);
+    walk.verify(tip)?;
+    Ok(VerifiedParent {
+        tip,
+        limits,
+        max_object_bytes,
+        visited: walk.visited,
+        roots: walk.roots,
+        bindings: walk.bindings,
+        bytes: walk.bytes,
+    })
+}
+
+impl VerifiedParent {
+    /// The only new owning edges are the revision's source and the exact
+    /// verified parent. Preserve union budgets and directory bounds, but
+    /// recompute radix partition counts in each new prefix context.
+    pub(crate) fn verify_child<'a>(
+        self,
+        child: &'a DecodedObject,
+        mut source: impl FnMut(Id) -> Result<GraphRecord<&'a Object>>,
+    ) -> Result<()> {
+        let Object::Revision(revision) = child.object() else {
+            return Err(invalid("expected a child revision"));
+        };
+        if revision.parents.as_slice() != [self.tip] {
+            return Err(invalid("child must have exactly the verified parent"));
+        }
+        let mut walk = Verifier {
+            visited: self.visited,
+            roots: self.roots,
+            bindings: self.bindings,
+            bytes: self.bytes,
+            ..graph_verifier(self.limits, self.max_object_bytes, |id| {
+                if id == child.id() {
+                    Ok(GraphRecord::from(child))
+                } else {
+                    source(id)
+                }
+            })
+        };
+        walk.object(child.id())?;
+        walk.source_root(revision.root)?;
+        Ok(())
     }
 }
 
@@ -1439,6 +1507,89 @@ mod decoded_tests {
         assert_eq!(*id, root);
         assert_eq!(object.id().unwrap(), root);
         assert_eq!(used, (256 + object.encode().unwrap().len()) as u64);
+    }
+
+    #[test]
+    fn direct_child_continuation_matches_full_history_without_reopening_ancestry() {
+        let mut engine = Engine::new();
+        let blob = engine.blob(vec![7; 512]).unwrap();
+        let file = |executable| Entry::File { blob, executable };
+        let shared = engine
+            .directory(vec![(b"leaf".to_vec(), file(false))])
+            .unwrap();
+        let [before, after] = [false, true].map(|mode| {
+            engine
+                .directory(vec![
+                    (b"dir".to_vec(), Entry::Directory(shared)),
+                    (b"file".to_vec(), file(mode)),
+                ])
+                .unwrap()
+        });
+        let revision = |root, parents| {
+            Object::Revision(crate::Revision {
+                root,
+                parents,
+                change: [1; 16],
+                author: "agent".into(),
+                message: "edit".into(),
+                time_ns: 0,
+                timezone_minutes: 0,
+                git_origin: None,
+            })
+        };
+        let parent = engine.store(revision(before, vec![])).unwrap();
+        let child = engine.store(revision(after, vec![parent])).unwrap();
+        let ids = [parent, child, before, after, shared, blob];
+        let exact = Limits {
+            objects: ids.len(),
+            bindings: 5, // both root directories, but the shared directory only once
+            bytes: ids
+                .iter()
+                .map(|id| engine.admitted_object(*id).unwrap().encoded_len())
+                .sum(),
+        };
+        let load = |id| Ok::<_, Error>(GraphRecord::from(engine.admitted_object(id).unwrap()));
+        let extend = |limits, child: &DecodedObject| {
+            let history = verify_parent_history(parent, limits, 512, load)?;
+            history.verify_child(child, |id| {
+                assert!(![parent, before, blob].contains(&id));
+                load(id)
+            })
+        };
+        for limits in [
+            exact,
+            Limits {
+                bindings: exact.bindings - 1,
+                ..exact
+            },
+            Limits {
+                objects: exact.objects - 1,
+                ..exact
+            },
+            Limits {
+                bytes: exact.bytes - 1,
+                ..exact
+            },
+        ] {
+            let full = verify_graph_records([child], limits, 512, load);
+            let resumed = extend(limits, engine.admitted_object(child).unwrap());
+            assert_eq!(
+                full.as_ref().err().map(ToString::to_string),
+                resumed.err().map(|e| e.to_string())
+            );
+            if limits.bytes == exact.bytes
+                && limits.objects == exact.objects
+                && limits.bindings == exact.bindings
+            {
+                assert_eq!(full.unwrap(), BTreeSet::from(ids));
+            } else {
+                assert!(matches!(full, Err(Error::Limit(_))));
+            }
+        }
+        for parents in [vec![], vec![child], vec![parent, child]] {
+            let wrong = DecodedObject::constructed(revision(after, parents)).unwrap();
+            assert!(extend(Limits::default(), &wrong).is_err());
+        }
     }
 
     #[test]

@@ -2,8 +2,8 @@
 //! owns one SQLite snapshot; no verification facts escape that snapshot.
 use super::*;
 use crate::engine::{
-    DecodedObject, GraphRecord, ObservationTree, decode_path_node, read_path_scoped,
-    verify_graph_records, verify_tip_history,
+    DecodedObject, ObservationTree, decode_path_node, read_path_scoped, verify_parent_history,
+    verify_tip_history,
 };
 use rusqlite::Transaction;
 
@@ -329,32 +329,33 @@ impl<'a> FileRequest<'a> {
         }
         let base_root = history::read_revision(tx, self.base.revision)?.root;
         let mut row = tx.prepare("SELECT length, payload FROM objects WHERE id = ?1")?;
-        // Only cache authenticated blob facts (no bodies or unbounded history
-        // metadata). The graph verifier bounds the number of distinct IDs.
-        let mut blobs = BTreeMap::<Id, GraphRecord<Object>>::new();
-        let mut retained = |id: Id| -> Result<GraphRecord<Object>> {
-            if let Some(fact) = blobs.get(&id) {
-                return Ok(fact.clone());
-            }
-            let record = read_graph_record(&mut row, id)?;
-            if id.kind == crate::BLOB_KIND {
-                blobs.insert(id, record.clone());
-            }
-            Ok(record)
-        };
-        // Do not let even an identical proposed blob repair a damaged parent.
-        let history_limits = Limits {
-            bytes: usize::MAX,
-            ..limits()
-        };
-        verify_graph_records(
-            [self.base.revision],
-            history_limits,
+        // Load the bounded source first. Its authenticated records can serve
+        // the parent walk; no proposed bytes enter either check.
+        let mut view = source_inventory::verify_sources([base_root], limits(), |id| {
+            read_graph_record(&mut row, id)
+        })?
+        .into_observation(limits(), MAX_OBJECT_BYTES);
+        let mut roots = BTreeSet::new();
+        let parent = verify_parent_history(
+            self.base.revision,
+            Limits {
+                bytes: usize::MAX,
+                ..limits()
+            },
             MAX_BLOB_BYTES,
-            &mut retained,
+            |id| -> Result<_> {
+                if let Some(record) = view.retained_record(id) {
+                    return Ok(record.into_overlay());
+                }
+                let record = read_graph_record(&mut row, id)?;
+                if let Some(Object::Revision(revision)) = record.object()
+                    && revision.parents.is_empty()
+                {
+                    roots.insert(id);
+                }
+                Ok(record.into_overlay())
+            },
         )?;
-        let mut view = source_inventory::verify_sources([base_root], limits(), &mut retained)?
-            .into_observation(limits(), MAX_OBJECT_BYTES);
         let mut root = base_root;
         let mut supplied = BTreeMap::new();
         for file in self.files {
@@ -381,27 +382,7 @@ impl<'a> FileRequest<'a> {
             ));
         }
         let owning = view.verify_candidate(root)?;
-        let mut roots = BTreeSet::new();
-        verify_graph_records(
-            [self.revision],
-            history_limits,
-            MAX_BLOB_BYTES,
-            |id| -> Result<_> {
-                let record = if id == self.revision {
-                    GraphRecord::from(&self.child).into_overlay()
-                } else if let Some(record) = view.observed_record(id) {
-                    record.as_ref().into_overlay()
-                } else {
-                    retained(id)?.into_overlay()
-                };
-                if let Some(Object::Revision(revision)) = record.object()
-                    && revision.parents.is_empty()
-                {
-                    roots.insert(id);
-                }
-                Ok(record)
-            },
-        )?;
+        view.verify_child(parent, &self.child)?;
         if let Some(receipt) = prior {
             return Ok(Outcome::Replay(receipt));
         }

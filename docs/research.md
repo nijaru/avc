@@ -1,5 +1,16 @@
 # AVC — adversarial architecture decisions and evidence
 
+## Direct-child verification
+
+A named file batch now [continues the parent walk](storage.md#publication-after-verification) rather than traversing ancestry a second time. The parent must still be complete. The new walk saves metadata reads, not a second pass over all blob bytes: [06d6c89](https://github.com/nijaru/avc/tree/06d6c89) already cached authenticated blob facts within an attempt.
+
+| Extra historical versions | Publish (ms), before → after | Replay (ms), before → after |
+| --- | ---: | ---: |
+| 0 | 6.55 → 6.50 | 9.63 → 9.40 |
+| 128 | 9.19 → 8.46 | 12.08 → 11.29 |
+
+[Release samples](evidence/direct-child.csv), M3 Max, in build order base/new/new/base. Each run used fresh `tests/thin_receive.rs` holders with zero or 128 extra 1 KiB versions. For each of eleven new names at the same tip, prepare a change to asset 5 with a distinct change ID, time publication and then time identical replay including its durability fence. Check the returned receipt and independently verify the child outside the timers. Medians exclude trial zero for each holder (20 observations per cell). The payload and source repeat across trials, so this measures a warm store with deduplication, not fresh uploads. Ranges overlap. The ordinary case barely moved; this is not evidence of edit-sized publication or improved concurrent throughput.
+
 ## Named file batches and publication
 
 **One shared read and snapshot-scoped admission reduced median race time, but unrelated writers still forced retries.** Compare [932190b](https://github.com/nijaru/avc/tree/932190b) with the [local batch implementation](sync.md#one-snapshot-for-several-proofs). Same M3 Max, release builds, disposable stores, alternating build order, rotating fixture order. [Raw microseconds](evidence/thin-publication-2026-12-12.csv) include warm-up round zero; medians below use rounds 1–8, in milliseconds (control → new).
